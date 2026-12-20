@@ -519,6 +519,21 @@ impl CudaPrinter {
                 }
             }
             BlockExpr::CodecConvert { op, expr } => {
+                if *op == CodecConvertOp::Bf16ToF32
+                    && let BlockExpr::VecExtract {
+                        vec,
+                        elem_ty: ScalarType::Bf16,
+                        lane,
+                    } = expr.as_ref()
+                {
+                    let v = self.emit_expr(vec);
+                    return match *lane {
+                        0 => format!("siphon_dsl::bf16_lo(({v}).x)"),
+                        1 => format!("siphon_dsl::bf16_hi(({v}).x)"),
+                        2 => format!("siphon_dsl::bf16_lo(({v}).y)"),
+                        _ => format!("siphon_dsl::bf16_hi(({v}).y)"),
+                    };
+                }
                 let x = self.emit_expr(expr);
                 match op {
                     CodecConvertOp::Bf16ToF32 => format!("__bfloat162float({x})"),
@@ -616,6 +631,29 @@ impl CudaPrinter {
                     self.emit_expr(&vl.index)
                 )
             }
+            BlockExpr::VecExtract { vec, elem_ty, lane } => {
+                let v = self.emit_expr(vec);
+                if *elem_ty == ScalarType::Bf16 {
+                    match *lane {
+                        0 => format!(
+                            "__ushort_as_bfloat16(static_cast<uint16_t>(({v}).x & 0xffffu))"
+                        ),
+                        1 => format!("__ushort_as_bfloat16(static_cast<uint16_t>(({v}).x >> 16u))"),
+                        2 => format!(
+                            "__ushort_as_bfloat16(static_cast<uint16_t>(({v}).y & 0xffffu))"
+                        ),
+                        _ => format!("__ushort_as_bfloat16(static_cast<uint16_t>(({v}).y >> 16u))"),
+                    }
+                } else {
+                    let comp = match *lane {
+                        0 => "x",
+                        1 => "y",
+                        2 => "z",
+                        _ => "w",
+                    };
+                    format!("(({v}).{comp})")
+                }
+            }
             BlockExpr::QuantRead(q) => self.emit_quant_read(q),
             BlockExpr::WarpShuffleXor { value, mask } => format!(
                 "__shfl_xor_sync(0xffffffffu, {}, {})",
@@ -676,7 +714,9 @@ impl CudaPrinter {
                     | CodecConvertOp::E2m1NibbleToF32
                     | CodecConvertOp::Ue8m0ToF32
             ),
-            BlockExpr::Load { elem_ty, .. } => elem_ty.is_float(),
+            BlockExpr::Load { elem_ty, .. } | BlockExpr::VecExtract { elem_ty, .. } => {
+                elem_ty.is_float()
+            }
             BlockExpr::Unary { op, expr } => match op {
                 BlockUnaryOp::Not => false,
                 BlockUnaryOp::Neg => self.is_float_expr(expr),
@@ -749,7 +789,8 @@ const fn cuda_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
     match (elem, lanes) {
         (ScalarType::F32, 2) => "float2",
         (ScalarType::F32, 4) => "float4",
-        (ScalarType::U32, 2) => "uint2",
+        (ScalarType::U32, 2) | (ScalarType::Bf16 | ScalarType::F16, 4) => "uint2",
+        (ScalarType::Bf16 | ScalarType::F16, 2) => "uint32_t",
         (ScalarType::I32, 2) => "int2",
         (ScalarType::I32, 4) => "int4",
         (ScalarType::U8, 4) => "uchar4",

@@ -548,6 +548,16 @@ impl MetalPrinter {
                     self.emit_expr(&vl.index)
                 )
             }
+            BlockExpr::VecExtract { vec, lane, .. } => {
+                let v = self.emit_expr(vec);
+                let comp = match *lane {
+                    0 => "x",
+                    1 => "y",
+                    2 => "z",
+                    _ => "w",
+                };
+                format!("(({v}).{comp})")
+            }
             BlockExpr::QuantRead(q) => self.emit_quant_read(q),
             BlockExpr::WarpShuffleXor { value, mask } => format!(
                 "simd_shuffle_xor({}, ushort({}))",

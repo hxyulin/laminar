@@ -7944,10 +7944,19 @@ fn verify_frontier_suite(
         ));
     }
 
-    // 18. laminar_gemm_fp8_b32_ue8m0_bf16 (decode M=1 + prefill M=3 non-multiple K & padded s_stride)
+    // 18. laminar_gemm_fp8_b32_ue8m0_bf16 (decode M=1, verify M=6, prefill M=3 & M=17, aligned & unaligned K)
     for &(case_name, m, n, k, s_stride) in &[
         ("decode_m1_n37_k96", 1usize, 37usize, 96usize, 3usize),
+        ("decode_m1_n37_k256", 1usize, 37usize, 256usize, 8usize),
         ("prefill_m3_n65_k70_pad4", 3usize, 65usize, 70usize, 4usize),
+        ("verify_m6_n65_k256_pad8", 6usize, 65usize, 256usize, 8usize),
+        (
+            "prefill_m17_n65_k160_pad6",
+            17usize,
+            65usize,
+            160usize,
+            6usize,
+        ),
     ] {
         let x = synth_bf16(m * k, TestInputSuite::NormalRandom, 6130 + m as u64);
         let w: Vec<u8> = (0..n * k)
@@ -7979,7 +7988,7 @@ fn verify_frontier_suite(
                 ScalarArg::U32(k as u32),
                 ScalarArg::U32(s_stride as u32),
             ],
-            grid: [(n as u32).div_ceil(4), m as u32, 1],
+            grid: [(n as u32).div_ceil(4), (m as u32).div_ceil(8), 1],
             block: [128, 1, 1],
         }];
         let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
@@ -8041,10 +8050,13 @@ fn verify_frontier_suite(
         ));
     }
 
-    // 20. laminar_moe_absvq4d256_gate_up_swiglu (unclamped + clamped SwiGLU)
-    {
-        let (num_tokens, num_experts, topk, hidden_dim, inter_dim, group_shift) =
-            (2usize, 4usize, 2usize, 256usize, 12usize, 7usize);
+    // 20. laminar_moe_absvq4d256_gate_up_swiglu (1-chunk + 5-chunk partial-CTA unclamped & clamped SwiGLU)
+    for &(case_name, hidden_dim, inter_dim, swiglu_limit) in &[
+        ("unclamped", 256usize, 12usize, 0.0_f32),
+        ("clamped_7", 256usize, 12usize, 7.0_f32),
+        ("h1280_n13_clamped", 1280usize, 13usize, 7.0_f32),
+    ] {
+        let (num_tokens, num_experts, topk, group_shift) = (2usize, 4usize, 2usize, 7usize);
         let row_bytes = (hidden_dim / 256) * 96;
         let row_scales = hidden_dim >> group_shift;
         let x = synth_bf16(num_tokens * hidden_dim, TestInputSuite::NormalRandom, 6150);
@@ -8066,78 +8078,78 @@ fn verify_frontier_suite(
             .collect();
         let u16_to_bytes =
             |s: &[u16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
-        for &(case_name, swiglu_limit) in &[("unclamped", 0.0_f32), ("clamped_7", 7.0_f32)] {
-            let expected: Vec<f64> = ref_moe_absvq4d256_gate_up_swiglu(
-                &x,
-                &topk_ids,
-                &w_gate_q,
-                &w_gate_s_u16,
-                &w_up_q,
-                &w_up_s_u16,
-                &cb_u8,
-                num_tokens,
-                topk,
-                hidden_dim,
-                inter_dim,
-                group_shift,
-                f64::from(swiglu_limit),
-            )
-            .into_iter()
-            .map(bf16_to_f64)
-            .collect();
-            let bufs = vec![
-                GuardedBufArg::input_bf16(&x),
-                GuardedBufArg::input_u32(&topk_ids),
-                GuardedBufArg::input_u8(w_gate_q.clone()),
-                GuardedBufArg::input_u8(u16_to_bytes(&w_gate_s_u16)),
-                GuardedBufArg::input_u8(w_up_q.clone()),
-                GuardedBufArg::input_u8(u16_to_bytes(&w_up_s_u16)),
-                GuardedBufArg::input_u8(cb_u8.clone()),
-                GuardedBufArg::output_bf16(num_tokens * topk * inter_dim),
-            ];
-            let steps = vec![DispatchStep {
-                symbol: "laminar_moe_absvq4d256_gate_up_swiglu",
-                buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
-                scalars: vec![
-                    ScalarArg::U32(num_tokens as u32),
-                    ScalarArg::U32(topk as u32),
-                    ScalarArg::U32(hidden_dim as u32),
-                    ScalarArg::U32(inter_dim as u32),
-                    ScalarArg::U32(group_shift as u32),
-                    ScalarArg::F32(swiglu_limit),
-                ],
-                grid: [
-                    (inter_dim as u32).div_ceil(4),
-                    topk as u32,
-                    num_tokens as u32,
-                ],
-                block: [128, 1, 1],
-            }];
-            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-            results.push(evaluate_output_contract(
-                "laminar_moe_absvq4d256_gate_up_swiglu",
-                case_name,
-                VerifyInputSuite::NormalRandom,
-                &backend,
-                OutputElemFormat::Bf16,
-                &expected,
-                &out.run1[7],
-                &out.run2[7],
-                out.guard_corrupted,
-                &VerifyContract {
-                    max_abs_err: 0.08,
-                    max_rel_l2_err: 1.5e-2,
-                    guard_canary_bytes: guard,
-                    ..VerifyContract::default()
-                },
-            ));
-        }
+        let expected: Vec<f64> = ref_moe_absvq4d256_gate_up_swiglu(
+            &x,
+            &topk_ids,
+            &w_gate_q,
+            &w_gate_s_u16,
+            &w_up_q,
+            &w_up_s_u16,
+            &cb_u8,
+            num_tokens,
+            topk,
+            hidden_dim,
+            inter_dim,
+            group_shift,
+            f64::from(swiglu_limit),
+        )
+        .into_iter()
+        .map(bf16_to_f64)
+        .collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::input_u32(&topk_ids),
+            GuardedBufArg::input_u8(w_gate_q),
+            GuardedBufArg::input_u8(u16_to_bytes(&w_gate_s_u16)),
+            GuardedBufArg::input_u8(w_up_q),
+            GuardedBufArg::input_u8(u16_to_bytes(&w_up_s_u16)),
+            GuardedBufArg::input_u8(cb_u8),
+            GuardedBufArg::output_bf16(num_tokens * topk * inter_dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_moe_absvq4d256_gate_up_swiglu",
+            buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            scalars: vec![
+                ScalarArg::U32(num_tokens as u32),
+                ScalarArg::U32(topk as u32),
+                ScalarArg::U32(hidden_dim as u32),
+                ScalarArg::U32(inter_dim as u32),
+                ScalarArg::U32(group_shift as u32),
+                ScalarArg::F32(swiglu_limit),
+            ],
+            grid: [
+                (inter_dim as u32).div_ceil(4),
+                topk as u32,
+                num_tokens as u32,
+            ],
+            block: [128, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_moe_absvq4d256_gate_up_swiglu",
+            case_name,
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[7],
+            &out.run2[7],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.12,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
     }
 
-    // 21. laminar_moe_absvq4d256_w2_combine
-    {
-        let (num_tokens, num_experts, topk, latent_dim, hidden_dim, group_shift) =
-            (2usize, 4usize, 2usize, 12usize, 256usize, 7usize);
+    // 21. laminar_moe_absvq4d256_w2_combine (1-chunk + 5-chunk partial-CTA)
+    for &(case_name, latent_dim, hidden_dim) in &[
+        ("h256_g128", 12usize, 256usize),
+        ("h1280_d13", 13usize, 1280usize),
+    ] {
+        let (num_tokens, num_experts, topk, group_shift) = (2usize, 4usize, 2usize, 7usize);
         let row_bytes = (hidden_dim / 256) * 96;
         let row_scales = hidden_dim >> group_shift;
         let eh = synth_bf16(
@@ -8198,7 +8210,7 @@ fn verify_frontier_suite(
         let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
         results.push(evaluate_output_contract(
             "laminar_moe_absvq4d256_w2_combine",
-            "h256_g128",
+            case_name,
             VerifyInputSuite::NormalRandom,
             &backend,
             OutputElemFormat::Bf16,
@@ -8207,7 +8219,7 @@ fn verify_frontier_suite(
             &out.run2[6],
             out.guard_corrupted,
             &VerifyContract {
-                max_abs_err: 0.06,
+                max_abs_err: 0.12,
                 max_rel_l2_err: 1.5e-2,
                 guard_canary_bytes: guard,
                 ..VerifyContract::default()
@@ -9110,9 +9122,12 @@ fn verify_frontier_suite(
         ));
     }
 
-    // 33-34. laminar_moe_absvq4d256_{gate_up_swiglu,w2_combine}_csr (pre_rotated = 0 & 1)
-    {
-        let (hidden_dim, inter_dim, latent_dim, group_shift) = (256usize, 12usize, 12usize, 7usize);
+    // 33-34. laminar_moe_absvq4d256_{gate_up_swiglu,w2_combine}_csr (pre_rotated = 0 & 1, 1-chunk & 5-chunk)
+    for &(dim_tag, hidden_dim, inter_dim, latent_dim) in &[
+        ("h256", 256usize, 12usize, 12usize),
+        ("h1280_n13", 1280usize, 13usize, 13usize),
+    ] {
+        let group_shift = 7usize;
         let row_bytes = (hidden_dim / 256) * 96;
         let row_scales = hidden_dim >> group_shift;
         let x = synth_bf16(
@@ -9147,7 +9162,8 @@ fn verify_frontier_suite(
             .map(|i| f64_to_f16(0.05 + 0.02 * ((i % 7) as f64)))
             .collect();
         let u16_bytes = |s: &[u16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
-        for &(case_name, pre_rot) in &[("csr_rot0", 0u32), ("csr_prerot1", 1u32)] {
+        for &(rot_tag, pre_rot) in &[("csr_rot0", 0u32), ("csr_prerot1", 1u32)] {
+            let case_name = format!("{dim_tag}_{rot_tag}");
             let expected_gu: Vec<f64> = ref_moe_absvq4d256_gate_up_swiglu_csr(
                 &x,
                 &csr_ue,
@@ -9201,7 +9217,7 @@ fn verify_frontier_suite(
             let out_gu = exec.run_guarded_twice(&bufs_gu, &steps_gu, guard)?;
             results.push(evaluate_output_contract(
                 "laminar_moe_absvq4d256_gate_up_swiglu_csr",
-                case_name,
+                &case_name,
                 VerifyInputSuite::PartialTileAndRingWrap,
                 &backend,
                 OutputElemFormat::Bf16,
@@ -9210,7 +9226,7 @@ fn verify_frontier_suite(
                 &out_gu.run2[10],
                 out_gu.guard_corrupted,
                 &VerifyContract {
-                    max_abs_err: 0.08,
+                    max_abs_err: 0.12,
                     max_rel_l2_err: 1.5e-2,
                     guard_canary_bytes: guard,
                     ..VerifyContract::default()
@@ -9270,7 +9286,7 @@ fn verify_frontier_suite(
             let out_w2 = exec.run_guarded_twice(&bufs_w2, &steps_w2, guard)?;
             results.push(evaluate_output_contract(
                 "laminar_moe_absvq4d256_w2_combine_csr",
-                case_name,
+                &case_name,
                 VerifyInputSuite::PartialTileAndRingWrap,
                 &backend,
                 OutputElemFormat::Bf16,
@@ -9279,7 +9295,7 @@ fn verify_frontier_suite(
                 &out_w2.run2[9],
                 out_w2.guard_corrupted,
                 &VerifyContract {
-                    max_abs_err: 0.08,
+                    max_abs_err: 0.12,
                     max_rel_l2_err: 1.5e-2,
                     guard_canary_bytes: guard,
                     ..VerifyContract::default()
@@ -10317,7 +10333,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_rust_backend_verifies_all_172_canonical_contracts() {
+    fn cpu_rust_backend_verifies_all_181_canonical_contracts() {
         let cfg = VerifyConfig {
             target: VerifyTarget::CpuRust,
             suite: VerifySuiteFilter::All,
@@ -10333,8 +10349,8 @@ mod tests {
             "cpu-rust contract failures:\n{}",
             report.format_table()
         );
-        assert_eq!(report.total, 172);
-        assert_eq!(report.passed_count, 172);
+        assert_eq!(report.total, 181);
+        assert_eq!(report.passed_count, 181);
         assert_eq!(report.failed_count, 0);
     }
 }

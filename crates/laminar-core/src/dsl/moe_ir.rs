@@ -899,9 +899,26 @@ impl MoeSpec {
                 MoeRouterMode::Softmax256 => 0,
                 MoeRouterMode::GroupTopk => (512 * 2 + 64 * 2 + 8) * 4,
             },
-            MoeOp::ExpertW1Act | MoeOp::ExpertGateUp => 0,
+            MoeOp::ExpertW1Act => 0,
+            MoeOp::ExpertGateUp => {
+                if matches!(self.weight_enc, MoeWeightEnc::AbsVq4d256) {
+                    if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                        256 * 16 + 4 * 24 * 16 * 2 + 4 * 8 * 4 + 4 * 8 * 8
+                    } else {
+                        256 * 16 + 4 * 256 * 4 + 4 * 24 * 16 * 2
+                    }
+                } else {
+                    0
+                }
+            }
             MoeOp::ExpertDownCombine => {
-                if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                if matches!(self.weight_enc, MoeWeightEnc::AbsVq4d256) {
+                    if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                        256 * 16 + 4 * 24 * 16 + 4 * 8 * 4 * 3
+                    } else {
+                        256 * 16 + 4 * 256 * 4 + 4 * 24 * 16
+                    }
+                } else if matches!(self.batch_mode, MoeBatchMode::Csr) {
                     4 * 8 * 4
                 } else {
                     0

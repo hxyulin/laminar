@@ -298,6 +298,7 @@ fn scan_vk_expr(expr: &BlockExpr, needs: &mut VulkanSubgroupNeeds) {
         }
         BlockExpr::Load { index, .. } => scan_vk_expr(index, needs),
         BlockExpr::VecLoad(vl) => scan_vk_expr(&vl.index, needs),
+        BlockExpr::VecExtract { vec, .. } => scan_vk_expr(vec, needs),
         BlockExpr::QuantRead(q) => {
             scan_vk_expr(&q.data_base, needs);
             scan_vk_expr(&q.scale_base, needs);
@@ -974,14 +975,19 @@ impl VulkanPrinter {
                 if matches!(vl.lanes, 2 | 4) {
                     let vty = glsl_vec_type(vl.elem_ty, vl.lanes);
                     let elem_cast = |e: String| match vl.elem_ty {
-                        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+                        ScalarType::U8
+                        | ScalarType::U16
+                        | ScalarType::U32
+                        | ScalarType::U64
+                        | ScalarType::Bf16
+                        | ScalarType::F16 => {
                             format!("uint({e})")
                         }
                         ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
                             format!("int({e})")
                         }
                         ScalarType::F32 | ScalarType::F64 => format!("float({e})"),
-                        _ => e,
+                        ScalarType::Bool => e,
                     };
                     let elems: Vec<String> = (0..vl.lanes)
                         .map(|i| elem_cast(format!("{sbuf}[uint({idx}) + {i}u]")))
@@ -989,6 +995,20 @@ impl VulkanPrinter {
                     format!("{vty}({})", elems.join(", "))
                 } else {
                     format!("{sbuf}[uint({idx})]")
+                }
+            }
+            BlockExpr::VecExtract { vec, elem_ty, lane } => {
+                let v = self.emit_expr(vec);
+                let comp = match *lane {
+                    0 => "x",
+                    1 => "y",
+                    2 => "z",
+                    _ => "w",
+                };
+                if matches!(elem_ty, ScalarType::Bf16 | ScalarType::F16) {
+                    format!("uint16_t(({v}).{comp})")
+                } else {
+                    format!("(({v}).{comp})")
                 }
             }
             BlockExpr::QuantRead(q) => self.emit_quant_read(q),
@@ -1099,8 +1119,24 @@ const fn glsl_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
         (ScalarType::F32 | ScalarType::F64, 4) => "vec4",
         (ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64, 2) => "ivec2",
         (ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64, 4) => "ivec4",
-        (ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64, 2) => "uvec2",
-        (ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64, 4) => "uvec4",
+        (
+            ScalarType::U8
+            | ScalarType::U16
+            | ScalarType::U32
+            | ScalarType::U64
+            | ScalarType::Bf16
+            | ScalarType::F16,
+            2,
+        ) => "uvec2",
+        (
+            ScalarType::U8
+            | ScalarType::U16
+            | ScalarType::U32
+            | ScalarType::U64
+            | ScalarType::Bf16
+            | ScalarType::F16,
+            4,
+        ) => "uvec4",
         _ => glsl_scalar_type(elem),
     }
 }

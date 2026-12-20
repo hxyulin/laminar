@@ -9,6 +9,10 @@ use crate::dsl::{
 };
 
 /// Emits shared self-contained Metal helper functions for `MoeDesc` kernels.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single raw Metal helper namespace string for MoE lowering."
+)]
 pub fn emit_moe_metal_prelude(out: &mut String) {
     out.push_str(
         r"
@@ -102,6 +106,34 @@ inline void absvq_decode4x2(device const uchar* cb4d_u8, uint idx0, uint idx1, u
     w[5] = ((sgn & 32u) != 0u ? -float(b1.y) : float(b1.y)) * sc64;
     w[6] = ((sgn & 64u) != 0u ? -float(b1.z) : float(b1.z)) * sc64;
     w[7] = ((sgn & 128u) != 0u ? -float(b1.w) : float(b1.w)) * sc64;
+}
+
+inline float absvq_dot4x2_tg(threadgroup const float4* s_cb, uint idx0, uint idx1, uint sgn, float sc, thread const float x[8]) {
+    float4 c0 = s_cb[idx0];
+    float4 c1 = s_cb[idx1];
+    float sub = 0.0f;
+    sub = fma(((sgn & 1u)   != 0u ? -c0.x : c0.x), x[0], sub);
+    sub = fma(((sgn & 2u)   != 0u ? -c0.y : c0.y), x[1], sub);
+    sub = fma(((sgn & 4u)   != 0u ? -c0.z : c0.z), x[2], sub);
+    sub = fma(((sgn & 8u)   != 0u ? -c0.w : c0.w), x[3], sub);
+    sub = fma(((sgn & 16u)  != 0u ? -c1.x : c1.x), x[4], sub);
+    sub = fma(((sgn & 32u)  != 0u ? -c1.y : c1.y), x[5], sub);
+    sub = fma(((sgn & 64u)  != 0u ? -c1.z : c1.z), x[6], sub);
+    sub = fma(((sgn & 128u) != 0u ? -c1.w : c1.w), x[7], sub);
+    return sub * sc;
+}
+
+inline void absvq_decode4x2_tg(threadgroup const float4* s_cb, uint idx0, uint idx1, uint sgn, float sc, thread float w[8]) {
+    float4 c0 = s_cb[idx0];
+    float4 c1 = s_cb[idx1];
+    w[0] = ((sgn & 1u)   != 0u ? -c0.x : c0.x) * sc;
+    w[1] = ((sgn & 2u)   != 0u ? -c0.y : c0.y) * sc;
+    w[2] = ((sgn & 4u)   != 0u ? -c0.z : c0.z) * sc;
+    w[3] = ((sgn & 8u)   != 0u ? -c0.w : c0.w) * sc;
+    w[4] = ((sgn & 16u)  != 0u ? -c1.x : c1.x) * sc;
+    w[5] = ((sgn & 32u)  != 0u ? -c1.y : c1.y) * sc;
+    w[6] = ((sgn & 64u)  != 0u ? -c1.z : c1.z) * sc;
+    w[7] = ((sgn & 128u) != 0u ? -c1.w : c1.w) * sc;
 }
 
 inline float dot8_f32(thread const float w[8], thread const float x[8]) {
@@ -1105,6 +1137,84 @@ fn emit_expert_gate_up_csr_metal(
     spec: &MoeSpec,
     sig: &str,
 ) -> [u32; 3] {
+    if spec.weight_enc == MoeWeightEnc::AbsVq4d256 {
+        let _ = writeln!(
+            out,
+            "\n// Composable MoE IR (CSR multi-token T_TILE=8 weight-reuse Gate+Up+SwiGLU, weight = absvq_4d256, TG LUT)\n\
+             kernel void {sym}(\n\
+                 {sig}\n\
+             ) {{\n\
+                 uint u = tgid.y;\n\
+                 if (u >= num_unique_out[0] || p.num_tokens == 0u || p.topk == 0u) return;\n\
+                 threadgroup float4 s_cb[256];\n\
+                 for (uint i = tid; i < 256u; i += 128u) {{\n\
+                     uchar4 b = *(device const uchar4*)(cb_u8 + i * 4u);\n\
+                     s_cb[i] = float4(b) * 0.015625f;\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 uint out_n = tgid.x * 4u + sg;\n\
+                 if (out_n >= p.inter_dim) return;\n\
+                 uint expert_id = unique_expert_ids[u];\n\
+                 uint start = csr_offsets[u];\n\
+                 uint end = csr_offsets[u + 1u];\n\
+                 uint n_chunks = p.hidden_dim >> 8u;\n\
+                 uint row_bytes = n_chunks * 96u;\n\
+                 uint row_scales = p.hidden_dim >> p.group_shift;\n\
+                 ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);\n\
+                 device const uchar* gq_ptr = w_gate_q + expert_row * ulong(row_bytes);\n\
+                 device const half* gs_ptr = w_gate_s + expert_row * ulong(row_scales);\n\
+                 device const uchar* uq_ptr = w_up_q + expert_row * ulong(row_bytes);\n\
+                 device const half* us_ptr = w_up_s + expert_row * ulong(row_scales);\n\
+                 uint idx = start;\n\
+                 while (idx < end) {{\n\
+                     uint bc = min(8u, end - idx);\n\
+                     uint ts[8];\n\
+                     for (uint t = 0u; t < bc; ++t) ts[t] = sorted_tok_slot[idx + t];\n\
+                     float ag[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
+                     float au[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
+                     for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
+                         uint c0 = ch << 8u;\n\
+                         uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
+                         device const uchar* g_ch = gq_ptr + ulong(ch) * 96ul;\n\
+                         uint g_idxs = uint(*(device const ushort*)(g_ch + lane * 2u));\n\
+                         float g_sc = float(gs_ptr[s_idx]);\n\
+                         float wg[8];\n\
+                         laminar_moe_metal::absvq_decode4x2_tg(s_cb, g_idxs & 0xffu, g_idxs >> 8u, uint(g_ch[64u + lane]), g_sc, wg);\n\
+                         device const uchar* u_ch = uq_ptr + ulong(ch) * 96ul;\n\
+                         uint u_idxs = uint(*(device const ushort*)(u_ch + lane * 2u));\n\
+                         float u_sc = float(us_ptr[s_idx]);\n\
+                         float wu[8];\n\
+                         laminar_moe_metal::absvq_decode4x2_tg(s_cb, u_idxs & 0xffu, u_idxs >> 8u, uint(u_ch[64u + lane]), u_sc, wu);\n\
+                         for (uint t = 0u; t < bc; ++t) {{\n\
+                             device const bfloat* xt = x + ulong(ts[t] / p.topk) * ulong(p.hidden_dim) + c0 + lane * 8u;\n\
+                             bfloat4 a0 = *(device const bfloat4*)(xt);\n\
+                             bfloat4 a1 = *(device const bfloat4*)(xt + 4u);\n\
+                             float rx[8] = {{ float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) }};\n\
+                             if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);\n\
+                             ag[t] += laminar_moe_metal::dot8_f32(wg, rx);\n\
+                             au[t] += laminar_moe_metal::dot8_f32(wu, rx);\n\
+                         }}\n\
+                     }}\n\
+                     for (uint t = 0u; t < bc; ++t) {{\n\
+                         float gv = simd_sum(ag[t]);\n\
+                         float uv = simd_sum(au[t]);\n\
+                         if (lane == 0u) {{\n\
+                             if (p.swiglu_limit > 0.0f) {{ gv = min(gv, p.swiglu_limit); uv = clamp(uv, -p.swiglu_limit, p.swiglu_limit); }}\n\
+                             expert_hidden[ulong(ts[t]) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(gv) * uv);\n\
+                         }}\n\
+                     }}\n\
+                     idx += bc;\n\
+                 }}\n\
+             }}"
+        );
+        return [
+            u32::try_from(spec.intermediate_dim.div_ceil(4))
+                .unwrap_or(1)
+                .max(1),
+            u32::try_from(spec.top_k).unwrap_or(1).max(1),
+            1,
+        ];
+    }
     let body = match spec.weight_enc {
         MoeWeightEnc::Nvfp4Pe => {
             r"    uint n_blocks16 = p.hidden_dim >> 4u;
@@ -1439,6 +1549,92 @@ fn emit_expert_w2_combine_csr_metal(
     spec: &MoeSpec,
     sig: &str,
 ) -> [u32; 3] {
+    if spec.weight_enc == MoeWeightEnc::AbsVq4d256 {
+        let _ = writeln!(
+            out,
+            "\n// Composable MoE IR (CSR multi-token T_TILE=8 weight-reuse W2+Combine, 0-atomic deterministic, weight = absvq_4d256, TG LUT)\n\
+             kernel void {sym}(\n\
+                 {sig}\n\
+             ) {{\n\
+                 uint t_base = tgid.y * 8u;\n\
+                 if (t_base >= p.num_tokens || p.topk == 0u) return;\n\
+                 threadgroup float4 s_cb[256];\n\
+                 threadgroup float s_tot[4][8];\n\
+                 for (uint i = tid; i < 256u; i += 128u) {{\n\
+                     uchar4 b = *(device const uchar4*)(cb_u8 + i * 4u);\n\
+                     s_cb[i] = float4(b) * 0.015625f;\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 uint out_d = tgid.x * 4u + sg;\n\
+                 if (out_d >= p.latent_dim) return;\n\
+                 uint tc = min(8u, p.num_tokens - t_base);\n\
+                 uint t_end = t_base + tc;\n\
+                 if (lane < 8u) s_tot[sg][lane] = 0.0f;\n\
+                 simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 uint n_uniq = num_unique_out[0];\n\
+                 uint n_chunks = p.hidden_dim >> 8u;\n\
+                 uint row_bytes = n_chunks * 96u;\n\
+                 uint row_scales = p.hidden_dim >> p.group_shift;\n\
+                 for (uint u = 0u; u < n_uniq; ++u) {{\n\
+                     uint expert_id = unique_expert_ids[u];\n\
+                     uint start = csr_offsets[u];\n\
+                     uint end = csr_offsets[u + 1u];\n\
+                     ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);\n\
+                     device const uchar* q_ptr = w2_q + expert_row * ulong(row_bytes);\n\
+                     device const half* s_ptr = w2_s + expert_row * ulong(row_scales);\n\
+                     uint idx = start;\n\
+                     while (idx < end) {{\n\
+                         uint ts[8];\n\
+                         uint lt[8];\n\
+                         uint bc = 0u;\n\
+                         while (idx < end && bc < 8u) {{\n\
+                             uint tsv = sorted_tok_slot[idx++];\n\
+                             uint tok = tsv / p.topk;\n\
+                             if (tok >= t_base && tok < t_end) {{\n\
+                                 ts[bc] = tsv;\n\
+                                 lt[bc] = tok - t_base;\n\
+                                 bc += 1u;\n\
+                             }}\n\
+                         }}\n\
+                         if (bc == 0u) break;\n\
+                         float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
+                         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
+                             uint c0 = ch << 8u;\n\
+                             device const uchar* ch_q = q_ptr + ulong(ch) * 96ul;\n\
+                             uint idxs = uint(*(device const ushort*)(ch_q + lane * 2u));\n\
+                             uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
+                             float sc = float(s_ptr[s_idx]);\n\
+                             float wv[8];\n\
+                             laminar_moe_metal::absvq_decode4x2_tg(s_cb, idxs & 0xffu, idxs >> 8u, uint(ch_q[64u + lane]), sc, wv);\n\
+                             for (uint t = 0u; t < bc; ++t) {{\n\
+                                 device const bfloat* ht = expert_hidden + ulong(ts[t]) * ulong(p.hidden_dim) + c0 + lane * 8u;\n\
+                                 bfloat4 a0 = *(device const bfloat4*)(ht);\n\
+                                 bfloat4 a1 = *(device const bfloat4*)(ht + 4u);\n\
+                                 float x[8] = {{ float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) }};\n\
+                                 if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);\n\
+                                 acc[t] += laminar_moe_metal::dot8_f32(wv, x);\n\
+                             }}\n\
+                         }}\n\
+                         for (uint t = 0u; t < bc; ++t) {{\n\
+                             float v = simd_sum(acc[t]);\n\
+                             if (lane == 0u) s_tot[sg][lt[t]] = fma(v, topk_weights[ts[t]], s_tot[sg][lt[t]]);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (lane < tc) {{\n\
+                     latent_out[ulong(t_base + lane) * ulong(p.latent_dim) + ulong(out_d)] = bfloat(s_tot[sg][lane]);\n\
+                 }}\n\
+             }}"
+        );
+        return [
+            u32::try_from(spec.hidden_dim.div_ceil(4))
+                .unwrap_or(1)
+                .max(1),
+            1,
+            1,
+        ];
+    }
     let body = match spec.weight_enc {
         MoeWeightEnc::Nvfp4Pe => {
             r"    uint n_blocks16 = p.hidden_dim >> 4u;

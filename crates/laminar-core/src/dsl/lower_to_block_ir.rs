@@ -568,7 +568,8 @@ fn update_existing_vec_ops_expr(
             op.align = align.clone();
             true
         }
-        BlockExpr::Unary { expr: inner, .. }
+        BlockExpr::VecExtract { vec: inner, .. }
+        | BlockExpr::Unary { expr: inner, .. }
         | BlockExpr::Cast { expr: inner, .. }
         | BlockExpr::CodecConvert { expr: inner, .. }
         | BlockExpr::WarpReduce { value: inner, .. } => {
@@ -925,6 +926,9 @@ fn bind_axis_in_expr(expr: &mut BlockExpr, axis: &str, builtin: BlockBuiltin) {
             if let Some(v) = &mut op.value {
                 bind_axis_in_expr(v, axis, builtin);
             }
+        }
+        BlockExpr::VecExtract { vec, .. } => {
+            bind_axis_in_expr(vec, axis, builtin);
         }
         BlockExpr::QuantRead(q) => {
             bind_axis_in_expr(&mut q.data_base, axis, builtin);

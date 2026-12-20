@@ -371,6 +371,7 @@ fn expr_uniformity(expr: &BlockExpr, env: &BTreeMap<String, Uniformity>) -> Unif
             MemSpace::Global | MemSpace::Shared | MemSpace::Constant => expr_uniformity(index, env),
         },
         BlockExpr::VecLoad(v) => expr_uniformity(&v.index, env),
+        BlockExpr::VecExtract { vec, .. } => expr_uniformity(vec, env),
         BlockExpr::QuantRead(q) => {
             let mut u = expr_uniformity(&q.data_base, env)
                 .join(expr_uniformity(&q.scale_base, env))
@@ -1187,6 +1188,7 @@ fn check_expr_mem_reads(
             }
             Ok(())
         }
+        BlockExpr::VecExtract { vec, .. } => check_expr_mem_reads(vec, state, pdl_enabled, pdl_ro),
         BlockExpr::QuantRead(q) => {
             check_expr_mem_reads(&q.data_base, state, pdl_enabled, pdl_ro)?;
             check_expr_mem_reads(&q.scale_base, state, pdl_enabled, pdl_ro)?;
@@ -1644,6 +1646,7 @@ fn verify_expr_pass3(
             *vec_count += 1;
             Ok(())
         }
+        BlockExpr::VecExtract { vec, .. } => verify_expr_pass3(vec, env, vec_count, quant_count),
         BlockExpr::QuantRead(q) => {
             verify_expr_pass3(&q.data_base, env, vec_count, quant_count)?;
             verify_expr_pass3(&q.scale_base, env, vec_count, quant_count)?;
@@ -2749,6 +2752,9 @@ fn collect_backend_ops_expr(
                 });
             }
             Ok(())
+        }
+        BlockExpr::VecExtract { vec, .. } => {
+            collect_backend_ops_expr(backend, vec, ctx_label, regions, pdl_enabled, pdl_ro, out)
         }
         BlockExpr::QuantRead(q) => {
             collect_backend_ops_expr(

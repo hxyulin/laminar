@@ -416,14 +416,14 @@ impl<'a> KeelFuncEmitter<'a> {
     fn preallocate_block_locals(&mut self, stmts: &[BlockStmt]) {
         for stmt in stmts {
             match stmt {
-                BlockStmt::Let { name, ty, .. } => {
-                    let st = match ty {
-                        BlockType::Scalar(s)
-                        | BlockType::Vector { elem: s, .. }
-                        | BlockType::Array { elem: s, .. } => *s,
-                    };
-                    self.ensure_var_slot(name, st);
-                }
+                BlockStmt::Let { name, ty, .. } => match ty {
+                    BlockType::Vector { elem, lanes } => {
+                        self.ensure_local_array_slot(name, *elem, usize::from(*lanes));
+                    }
+                    BlockType::Scalar(s) | BlockType::Array { elem: s, .. } => {
+                        self.ensure_var_slot(name, *s);
+                    }
+                },
                 BlockStmt::LocalArray { name, elem_ty, len } => {
                     self.ensure_local_array_slot(name, *elem_ty, *len);
                 }
@@ -471,14 +471,14 @@ impl<'a> KeelFuncEmitter<'a> {
     fn preallocate_lane_locals(&mut self, stmts: &[LaneStmt]) {
         for stmt in stmts {
             match stmt {
-                LaneStmt::Let { name, ty, .. } => {
-                    let st = match ty {
-                        BlockType::Scalar(s)
-                        | BlockType::Vector { elem: s, .. }
-                        | BlockType::Array { elem: s, .. } => *s,
-                    };
-                    self.ensure_var_slot_with_uniformity(name, st, true);
-                }
+                LaneStmt::Let { name, ty, .. } => match ty {
+                    BlockType::Vector { elem, lanes } => {
+                        self.ensure_local_array_slot(name, *elem, usize::from(*lanes));
+                    }
+                    BlockType::Scalar(s) | BlockType::Array { elem: s, .. } => {
+                        self.ensure_var_slot_with_uniformity(name, *s, true);
+                    }
+                },
                 LaneStmt::LocalArray { name, elem_ty, len } => {
                     self.ensure_local_array_slot(name, *elem_ty, *len);
                 }
@@ -620,8 +620,12 @@ impl<'a> KeelFuncEmitter<'a> {
         }
         match stmt {
             BlockStmt::Let { name, expr, .. } | BlockStmt::Assign { name, expr } => {
-                let (val, vty) = self.emit_expr(expr);
-                self.store_var(name, val, vty);
+                if let BlockExpr::VecLoad(vl) = expr {
+                    self.emit_vec_load_to_local(name, vl);
+                } else {
+                    let (val, vty) = self.emit_expr(expr);
+                    self.store_var(name, val, vty);
+                }
             }
             BlockStmt::UniformEarlyReturn { cond } => {
                 let (cv, ct) = self.emit_expr(cond);
@@ -1058,6 +1062,7 @@ impl<'a> KeelFuncEmitter<'a> {
             }
             BlockExpr::Load { index, .. } => self.precompute_warp_ops_in_expr(index),
             BlockExpr::VecLoad(vl) => self.precompute_warp_ops_in_expr(&vl.index),
+            BlockExpr::VecExtract { vec, .. } => self.precompute_warp_ops_in_expr(vec),
             BlockExpr::QuantRead(q) => {
                 self.precompute_warp_ops_in_expr(&q.data_base);
                 self.precompute_warp_ops_in_expr(&q.scale_base);
@@ -1075,8 +1080,12 @@ impl<'a> KeelFuncEmitter<'a> {
     fn lower_phase_block_stmt(&mut self, stmt: &BlockStmt) {
         match stmt {
             BlockStmt::Let { name, expr, .. } | BlockStmt::Assign { name, expr } => {
-                let (v, t) = self.emit_expr(expr);
-                self.store_var(name, v, t);
+                if let BlockExpr::VecLoad(vl) = expr {
+                    self.emit_vec_load_to_local(name, vl);
+                } else {
+                    let (v, t) = self.emit_expr(expr);
+                    self.store_var(name, v, t);
+                }
             }
             BlockStmt::Store {
                 space,
@@ -1139,8 +1148,12 @@ impl<'a> KeelFuncEmitter<'a> {
             }
             match stmt {
                 LaneStmt::Let { name, expr, .. } | LaneStmt::Assign { name, expr } => {
-                    let (v, t) = self.emit_expr(expr);
-                    self.store_var(name, v, t);
+                    if let BlockExpr::VecLoad(vl) = expr {
+                        self.emit_vec_load_to_local(name, vl);
+                    } else {
+                        let (v, t) = self.emit_expr(expr);
+                        self.store_var(name, v, t);
+                    }
                 }
                 LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
                 LaneStmt::Store {
@@ -1310,6 +1323,27 @@ impl<'a> KeelFuncEmitter<'a> {
                 let addr = self.emit_bin("ptradd", base_ptr, byte_off);
                 (addr, info.elem_ty, info.scalar_ty)
             }
+        }
+    }
+
+    fn emit_vec_load_to_local(&mut self, name: &str, vl: &crate::dsl::block_ir::VecLoadStore) {
+        let (base_idx_v, base_idx_t) = self.emit_expr(&vl.index);
+        let base_idx64 = self.coerce_val(base_idx_v, base_idx_t, KTy::I64, true);
+        let &(base_ptr, st) = self.buffers.get(&vl.buf).unwrap_or(&(0, vl.elem_ty));
+        let mem_ty = KTy::from_scalar(st);
+        let stride = self.emit_iconst(KTy::I64, i64::from(mem_ty.byte_size()));
+        for lane in 0..vl.lanes {
+            let off_i = self.emit_iconst(KTy::I64, i64::from(lane));
+            let idx_i = self.emit_bin("iadd", base_idx64, off_i);
+            let byte_off = self.emit_bin("imul", idx_i, stride);
+            let src_addr = self.emit_bin("ptradd", base_ptr, byte_off);
+            let raw = self.fresh_val();
+            self.push_inst(format!("v{raw} = load.{} v{src_addr}", mem_ty.name()));
+            let lane_idx = BlockExpr::u32_lit(u32::from(lane));
+            let (dst_addr, dst_ty, dst_st) =
+                self.emit_mem_addr(MemSpace::Register, name, &lane_idx);
+            let coerced = self.coerce_val(raw, mem_ty, dst_ty, dst_st.is_unsigned_int());
+            self.push_inst(format!("store v{coerced}, v{dst_addr}"));
         }
     }
 
@@ -1663,6 +1697,31 @@ impl<'a> KeelFuncEmitter<'a> {
                 let coerced = self.coerce_val(raw, mem_ty, reg_ty, st.is_unsigned_int());
                 (coerced, reg_ty)
             }
+            BlockExpr::VecExtract { vec, elem_ty, lane } => match vec.as_ref() {
+                BlockExpr::Var(name) => {
+                    let lane_idx = BlockExpr::u32_lit(u32::from(*lane));
+                    let (addr, mem_ty, st) =
+                        self.emit_mem_addr(MemSpace::Register, name, &lane_idx);
+                    let raw = self.fresh_val();
+                    self.push_inst(format!("v{raw} = load.{} v{addr}", mem_ty.name()));
+                    let reg_ty = KTy::reg_from_scalar(*elem_ty);
+                    let coerced = self.coerce_val(raw, mem_ty, reg_ty, st.is_unsigned_int());
+                    (coerced, reg_ty)
+                }
+                BlockExpr::VecLoad(vl) => {
+                    let elem_idx = vl
+                        .index
+                        .clone()
+                        .bin(BlockBinaryOp::Add, BlockExpr::u64_lit(u64::from(*lane)));
+                    let (addr, mem_ty, st) = self.emit_mem_addr(vl.space, &vl.buf, &elem_idx);
+                    let raw = self.fresh_val();
+                    self.push_inst(format!("v{raw} = load.{} v{addr}", mem_ty.name()));
+                    let reg_ty = KTy::reg_from_scalar(*elem_ty);
+                    let coerced = self.coerce_val(raw, mem_ty, reg_ty, st.is_unsigned_int());
+                    (coerced, reg_ty)
+                }
+                other => self.emit_expr(other),
+            },
             BlockExpr::QuantRead(q) => self.emit_quant_read(q),
             BlockExpr::WarpShuffleXor { value, .. } | BlockExpr::WarpReduce { value, .. } => {
                 if let Some(&(slot_id, res_ty, by_warp)) = self
@@ -2041,6 +2100,7 @@ fn expr_has_warp_op(expr: &BlockExpr) -> bool {
         } => expr_has_warp_op(cond) || expr_has_warp_op(then_val) || expr_has_warp_op(else_val),
         BlockExpr::Load { index, .. } => expr_has_warp_op(index),
         BlockExpr::VecLoad(vl) => expr_has_warp_op(&vl.index),
+        BlockExpr::VecExtract { vec, .. } => expr_has_warp_op(vec),
         BlockExpr::QuantRead(q) => {
             expr_has_warp_op(&q.data_base)
                 || expr_has_warp_op(&q.scale_base)
@@ -2290,6 +2350,7 @@ fn scan_expr_helpers(expr: &BlockExpr, needs: &mut HelperNeeds) {
         }
         BlockExpr::Load { index, .. } => scan_expr_helpers(index, needs),
         BlockExpr::VecLoad(vl) => scan_expr_helpers(&vl.index, needs),
+        BlockExpr::VecExtract { vec, .. } => scan_expr_helpers(vec, needs),
         BlockExpr::QuantRead(q) => {
             needs.e2m1_lut = true;
             needs.e4m3_to_f32 = true;

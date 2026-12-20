@@ -780,6 +780,15 @@ pub enum BlockExpr {
     },
     /// Vectorized load with explicit [`AlignProof`].
     VecLoad(Box<VecLoadStore>),
+    /// Extracts a single scalar lane from a packed [`BlockType::Vector`] expression.
+    VecExtract {
+        /// Vector expression (typically a `Var` bound by `VecLoad`).
+        vec: Box<BlockExpr>,
+        /// Scalar element type of the vector.
+        elem_ty: ScalarType,
+        /// Static lane index (`0..lanes`).
+        lane: u8,
+    },
     /// Bounds-checked quantized block element read.
     QuantRead(Box<BlockQuantAccess>),
     /// Intra-warp XOR butterfly shuffle (`__shfl_xor_sync` / `simd_shuffle_xor` / `subgroupShuffleXor`).
@@ -1238,6 +1247,16 @@ impl BlockExpr {
             index: Box::new(index),
             scope: AccessScope::DisjointPerLane,
             align: AlignProof::Unaligned,
+        }
+    }
+
+    /// Extracts static lane `lane` from a packed vector expression.
+    #[must_use]
+    pub fn vec_extract(self, elem_ty: ScalarType, lane: u8) -> Self {
+        Self::VecExtract {
+            vec: Box::new(self),
+            elem_ty,
+            lane,
         }
     }
 }
