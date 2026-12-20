@@ -269,3 +269,83 @@ kernel laminar_moe_mxfp4_w2_combine_csr {
         batch_mode = csr,
     );
 }
+
+#[doc("Canonical AbsVQ-8D-256 (2.0625 bpw, 64 B/chunk) routed expert fused Gate + Up + clamped SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d256_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_8d256,
+        activation = clamped_swiglu,
+    );
+}
+
+#[doc("Canonical AbsVQ-8D-256 (2.0625 bpw, 64 B/chunk) routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d256_w2_combine {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_8d256,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-8D-256 (2.0625 bpw, 64 B/chunk) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d256_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_8d256,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-8D-256 (2.0625 bpw, 64 B/chunk) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d256_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_8d256,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical AbsVQ-8D-16 (1.5625 bpw, 48 B/chunk) routed expert fused Gate + Up + clamped SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d16_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_8d16,
+        activation = clamped_swiglu,
+    );
+}
+
+#[doc("Canonical AbsVQ-8D-16 (1.5625 bpw, 48 B/chunk) routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d16_w2_combine {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_8d16,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-8D-16 (1.5625 bpw, 48 B/chunk) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d16_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_8d16,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-8D-16 (1.5625 bpw, 48 B/chunk) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq8d16_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_8d16,
+        batch_mode = csr,
+    );
+}

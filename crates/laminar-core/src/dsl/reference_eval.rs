@@ -4145,6 +4145,638 @@ pub fn ref_moe_absvq4096_w2_combine(
     out
 }
 
+fn absvq8d_small_dot_rot_f64(
+    rx: &[f64],
+    q_row: &[u8],
+    s_row: &[u16],
+    cb_u8: &[u8],
+    dim: usize,
+    group_shift: usize,
+    is_8d16: bool,
+) -> f64 {
+    let n_chunks = dim / 256;
+    let ch_bytes = if is_8d16 { 48 } else { 64 };
+    let mut acc = 0.0_f64;
+    for ch in 0..n_chunks {
+        let c0 = ch * 256;
+        let ch_q = &q_row[ch * ch_bytes..(ch + 1) * ch_bytes];
+        for ln in 0..32 {
+            let (idx, sgn) = if is_8d16 {
+                let nb = ch_q[ln >> 1];
+                let i = usize::from(if (ln & 1) == 0 { nb & 0x0F } else { nb >> 4 });
+                (i, ch_q[16 + ln])
+            } else {
+                (usize::from(ch_q[ln * 2]), ch_q[ln * 2 + 1])
+            };
+            let s_idx = (c0 + ln * 8) >> group_shift;
+            let sc64 = f16_to_f64(s_row[s_idx]) * 0.015_625;
+            let mut sub = 0.0_f64;
+            for j in 0..8 {
+                let cv = f64::from(cb_u8[idx * 8 + j]);
+                let wv = if ((sgn >> j) & 1) != 0 { -cv } else { cv };
+                sub += wv * rx[c0 + ln * 8 + j];
+            }
+            acc += sub * sc64;
+        }
+    }
+    acc
+}
+
+fn absvq8d_small_dot_bf16_f64(
+    x_bf16: &[u16],
+    q_row: &[u8],
+    s_row: &[u16],
+    cb_u8: &[u8],
+    dim: usize,
+    group_shift: usize,
+    is_8d16: bool,
+) -> f64 {
+    let n_chunks = dim / 256;
+    let mut rx = vec![0.0_f64; dim];
+    for ch in 0..n_chunks {
+        let mut buf = [0.0_f64; 256];
+        for i in 0..256 {
+            buf[i] = bf16_to_f64(x_bf16[ch * 256 + i]);
+        }
+        fwht256_in_place_f64(&mut buf);
+        rx[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
+    }
+    absvq8d_small_dot_rot_f64(&rx, q_row, s_row, cb_u8, dim, group_shift, is_8d16)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared FP64 oracle for AbsVQ-8D-256 and AbsVQ-8D-16 Gate+Up+SwiGLU."
+)]
+fn ref_moe_absvq8d_small_gate_up_swiglu(
+    x: &[u16],
+    topk_ids: &[u32],
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: usize,
+    swiglu_limit: f64,
+    is_8d16: bool,
+) -> Vec<u16> {
+    let ch_bytes = if is_8d16 { 48 } else { 64 };
+    let row_bytes = (hidden_dim / 256) * ch_bytes;
+    let row_scales = hidden_dim >> group_shift;
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for t in 0..num_tokens {
+        let x_row = &x[t * hidden_dim..(t + 1) * hidden_dim];
+        for s in 0..topk {
+            let e = topk_ids[t * topk + s] as usize;
+            for n in 0..inter_dim {
+                let erow = e * inter_dim + n;
+                let g = absvq8d_small_dot_bf16_f64(
+                    x_row,
+                    &w_gate_q[erow * row_bytes..(erow + 1) * row_bytes],
+                    &w_gate_s[erow * row_scales..(erow + 1) * row_scales],
+                    cb_u8,
+                    hidden_dim,
+                    group_shift,
+                    is_8d16,
+                );
+                let u = absvq8d_small_dot_bf16_f64(
+                    x_row,
+                    &w_up_q[erow * row_bytes..(erow + 1) * row_bytes],
+                    &w_up_s[erow * row_scales..(erow + 1) * row_scales],
+                    cb_u8,
+                    hidden_dim,
+                    group_shift,
+                    is_8d16,
+                );
+                out[(t * topk + s) * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(g, u, swiglu_limit));
+            }
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared FP64 oracle for AbsVQ-8D-256 and AbsVQ-8D-16 W2+Combine."
+)]
+fn ref_moe_absvq8d_small_w2_combine(
+    expert_hidden: &[u16],
+    topk_ids: &[u32],
+    topk_weights: &[f32],
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: usize,
+    is_8d16: bool,
+) -> Vec<u16> {
+    let ch_bytes = if is_8d16 { 48 } else { 64 };
+    let row_bytes = (hidden_dim / 256) * ch_bytes;
+    let row_scales = hidden_dim >> group_shift;
+    let mut out = vec![0u16; num_tokens * latent_dim];
+    for t in 0..num_tokens {
+        for d in 0..latent_dim {
+            let mut tot = 0.0_f64;
+            for s in 0..topk {
+                let ts = t * topk + s;
+                let e = topk_ids[ts] as usize;
+                let wt = f64::from(topk_weights[ts]);
+                let erow = e * latent_dim + d;
+                let acc = absvq8d_small_dot_bf16_f64(
+                    &expert_hidden[ts * hidden_dim..(ts + 1) * hidden_dim],
+                    &w2_q[erow * row_bytes..(erow + 1) * row_bytes],
+                    &w2_s[erow * row_scales..(erow + 1) * row_scales],
+                    cb_u8,
+                    hidden_dim,
+                    group_shift,
+                    is_8d16,
+                );
+                tot += wt * acc;
+            }
+            out[t * latent_dim + d] = f64_to_bf16(tot);
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared FP64 oracle for AbsVQ-8D-256 and AbsVQ-8D-16 CSR Gate+Up+SwiGLU."
+)]
+fn ref_moe_absvq8d_small_gate_up_swiglu_csr(
+    x: &[u16],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: u32,
+    swiglu_limit: f32,
+    pre_rotated: bool,
+    is_8d16: bool,
+) -> Vec<u16> {
+    let ch_bytes = if is_8d16 { 48 } else { 64 };
+    let n_chunks = hidden_dim / 256;
+    let row_bytes = n_chunks * ch_bytes;
+    let row_scales = hidden_dim >> group_shift;
+    let mut x_rot = vec![0.0_f64; num_tokens * hidden_dim];
+    for t in 0..num_tokens {
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            for j in 0..256 {
+                buf[j] = bf16_to_f64(x[t * hidden_dim + ch * 256 + j]);
+            }
+            if !pre_rotated {
+                fwht256_in_place_f64(&mut buf);
+            }
+            x_rot[t * hidden_dim + ch * 256..t * hidden_dim + (ch + 1) * 256].copy_from_slice(&buf);
+        }
+    }
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            let rx = &x_rot[tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim];
+            for n in 0..inter_dim {
+                let erow = e * inter_dim + n;
+                let ag = absvq8d_small_dot_rot_f64(
+                    rx,
+                    &w_gate_q[erow * row_bytes..(erow + 1) * row_bytes],
+                    &w_gate_s[erow * row_scales..(erow + 1) * row_scales],
+                    cb_u8,
+                    hidden_dim,
+                    group_shift as usize,
+                    is_8d16,
+                );
+                let au = absvq8d_small_dot_rot_f64(
+                    rx,
+                    &w_up_q[erow * row_bytes..(erow + 1) * row_bytes],
+                    &w_up_s[erow * row_scales..(erow + 1) * row_scales],
+                    cb_u8,
+                    hidden_dim,
+                    group_shift as usize,
+                    is_8d16,
+                );
+                out[ts * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, f64::from(swiglu_limit)));
+            }
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared FP64 oracle for AbsVQ-8D-256 and AbsVQ-8D-16 CSR W2+Combine."
+)]
+fn ref_moe_absvq8d_small_w2_combine_csr(
+    expert_hidden: &[u16],
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: u32,
+    pre_rotated: bool,
+    is_8d16: bool,
+) -> Vec<u16> {
+    let ch_bytes = if is_8d16 { 48 } else { 64 };
+    let n_chunks = hidden_dim / 256;
+    let row_bytes = n_chunks * ch_bytes;
+    let row_scales = hidden_dim >> group_shift;
+    let mut acc_out = vec![0.0_f64; num_tokens * latent_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            let wt = f64::from(topk_weights[ts]);
+            let mut h_rot = vec![0.0_f64; hidden_dim];
+            for ch in 0..n_chunks {
+                let mut buf = [0.0_f64; 256];
+                for j in 0..256 {
+                    buf[j] = bf16_to_f64(expert_hidden[ts * hidden_dim + ch * 256 + j]);
+                }
+                if !pre_rotated {
+                    fwht256_in_place_f64(&mut buf);
+                }
+                h_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
+            }
+            for d in 0..latent_dim {
+                let erow = e * latent_dim + d;
+                let acc = absvq8d_small_dot_rot_f64(
+                    &h_rot,
+                    &w2_q[erow * row_bytes..(erow + 1) * row_bytes],
+                    &w2_s[erow * row_scales..(erow + 1) * row_scales],
+                    cb_u8,
+                    hidden_dim,
+                    group_shift as usize,
+                    is_8d16,
+                );
+                acc_out[tok_idx * latent_dim + d] += wt * acc;
+            }
+        }
+    }
+    acc_out.into_iter().map(f64_to_bf16).collect()
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d256_gate_up_swiglu`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d256_gate_up_swiglu."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d256_gate_up_swiglu(
+    x: &[u16],
+    topk_ids: &[u32],
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: usize,
+    swiglu_limit: f64,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_gate_up_swiglu(
+        x,
+        topk_ids,
+        w_gate_q,
+        w_gate_s,
+        w_up_q,
+        w_up_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        hidden_dim,
+        inter_dim,
+        group_shift,
+        swiglu_limit,
+        false,
+    )
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d256_w2_combine`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d256_w2_combine."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d256_w2_combine(
+    expert_hidden: &[u16],
+    topk_ids: &[u32],
+    topk_weights: &[f32],
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: usize,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_w2_combine(
+        expert_hidden,
+        topk_ids,
+        topk_weights,
+        w2_q,
+        w2_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        latent_dim,
+        hidden_dim,
+        group_shift,
+        false,
+    )
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d256_gate_up_swiglu_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d256_gate_up_swiglu_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d256_gate_up_swiglu_csr(
+    x: &[u16],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: u32,
+    swiglu_limit: f32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_gate_up_swiglu_csr(
+        x,
+        unique_expert_ids,
+        csr_offsets,
+        sorted_tok_slot,
+        num_unique,
+        w_gate_q,
+        w_gate_s,
+        w_up_q,
+        w_up_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        hidden_dim,
+        inter_dim,
+        group_shift,
+        swiglu_limit,
+        pre_rotated,
+        false,
+    )
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d256_w2_combine_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d256_w2_combine_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d256_w2_combine_csr(
+    expert_hidden: &[u16],
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: u32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_w2_combine_csr(
+        expert_hidden,
+        topk_weights,
+        unique_expert_ids,
+        csr_offsets,
+        sorted_tok_slot,
+        num_unique,
+        w2_q,
+        w2_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        latent_dim,
+        hidden_dim,
+        group_shift,
+        pre_rotated,
+        false,
+    )
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d16_gate_up_swiglu`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d16_gate_up_swiglu."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d16_gate_up_swiglu(
+    x: &[u16],
+    topk_ids: &[u32],
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: usize,
+    swiglu_limit: f64,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_gate_up_swiglu(
+        x,
+        topk_ids,
+        w_gate_q,
+        w_gate_s,
+        w_up_q,
+        w_up_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        hidden_dim,
+        inter_dim,
+        group_shift,
+        swiglu_limit,
+        true,
+    )
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d16_w2_combine`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d16_w2_combine."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d16_w2_combine(
+    expert_hidden: &[u16],
+    topk_ids: &[u32],
+    topk_weights: &[f32],
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: usize,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_w2_combine(
+        expert_hidden,
+        topk_ids,
+        topk_weights,
+        w2_q,
+        w2_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        latent_dim,
+        hidden_dim,
+        group_shift,
+        true,
+    )
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d16_gate_up_swiglu_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d16_gate_up_swiglu_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d16_gate_up_swiglu_csr(
+    x: &[u16],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: u32,
+    swiglu_limit: f32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_gate_up_swiglu_csr(
+        x,
+        unique_expert_ids,
+        csr_offsets,
+        sorted_tok_slot,
+        num_unique,
+        w_gate_q,
+        w_gate_s,
+        w_up_q,
+        w_up_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        hidden_dim,
+        inter_dim,
+        group_shift,
+        swiglu_limit,
+        pre_rotated,
+        true,
+    )
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq8d16_w2_combine_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq8d16_w2_combine_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq8d16_w2_combine_csr(
+    expert_hidden: &[u16],
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: u32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    ref_moe_absvq8d_small_w2_combine_csr(
+        expert_hidden,
+        topk_weights,
+        unique_expert_ids,
+        csr_offsets,
+        sorted_tok_slot,
+        num_unique,
+        w2_q,
+        w2_s,
+        cb_u8,
+        num_tokens,
+        topk,
+        latent_dim,
+        hidden_dim,
+        group_shift,
+        pre_rotated,
+        true,
+    )
+}
+
 /// FP64 reference oracle for `laminar_moe_mxfp4_gate_up_swiglu`.
 #[expect(
     clippy::too_many_arguments,

@@ -685,8 +685,8 @@ mod tests {
         ];
 
         let programs = canonical_core_programs();
-        assert_eq!(programs.len(), 107);
-        assert_eq!(CANONICAL_CORE_KERNEL_NAMES.len(), 107);
+        assert_eq!(programs.len(), 115);
+        assert_eq!(CANONICAL_CORE_KERNEL_NAMES.len(), 115);
 
         for prog in &programs {
             let abi = prog
@@ -801,7 +801,7 @@ mod tests {
             assert!(vk_meta.block_dim[0] > 0);
             struct_count += 1;
         }
-        assert_eq!(struct_count, 107);
+        assert_eq!(struct_count, 115);
 
         // Compile the generated Rust module with real `rustc` to verify every generated
         // `#[repr(C)]` struct and `const _: () = assert!(size_of::<...>() == ...)` passes.

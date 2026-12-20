@@ -106,8 +106,10 @@ pub enum MoeWeightEnc {
     Nvfp4Pe,
     /// Symmetric INT8 expert weights.
     Int8,
-    /// AbsVQ-8D-256 (uint16 codes + F16 group scales + 2 KB u8 LUT + FWHT-256).
+    /// AbsVQ-8D-256 legacy (uint16 codes + F16 group scales + 2 KB u8 LUT + FWHT-256).
     AbsVq256,
+    /// AbsVQ-8D-256 canonical (64 B/256w u8 codes: 32 x [idx_u8, sgn_u8] + F16 scales + 2 KB LUT + FWHT-256).
+    AbsVq8d256,
     /// AbsVQ-8D-4096 (80 B/256w packed 12-bit idx + 8-bit signs + F16 scales + 32 KB LUT + FWHT-256).
     AbsVq4096,
     /// AbsVQ-4D-256 (96 B/256w 64 B u8 idxs + 32 B signs + F16 scales + 1 KB LUT + FWHT-256).
@@ -130,6 +132,7 @@ impl MoeWeightEnc {
             Self::Nvfp4Pe => "nvfp4_pe",
             Self::Int8 => "int8",
             Self::AbsVq256 => "absvq_256",
+            Self::AbsVq8d256 => "absvq_8d256",
             Self::AbsVq4096 => "absvq_4096",
             Self::AbsVq4d256 => "absvq_4d256",
             Self::AbsVq8d16 => "absvq_8d16",
@@ -148,6 +151,7 @@ impl MoeWeightEnc {
             | Self::Nvfp4
             | Self::Nvfp4Pe
             | Self::AbsVq256
+            | Self::AbsVq8d256
             | Self::AbsVq4096
             | Self::AbsVq4d256
             | Self::AbsVq8d16 => QuantEncoding::Nvfp4,
@@ -159,7 +163,11 @@ impl MoeWeightEnc {
     pub const fn is_absvq(self) -> bool {
         matches!(
             self,
-            Self::AbsVq256 | Self::AbsVq4096 | Self::AbsVq4d256 | Self::AbsVq8d16
+            Self::AbsVq256
+                | Self::AbsVq8d256
+                | Self::AbsVq4096
+                | Self::AbsVq4d256
+                | Self::AbsVq8d16
         )
     }
 }
@@ -426,6 +434,7 @@ impl MoeSpec {
                     }
                     MoeWeightEnc::AbsVq4096
                     | MoeWeightEnc::AbsVq4d256
+                    | MoeWeightEnc::AbsVq8d256
                     | MoeWeightEnc::AbsVq8d16 => {
                         params.push(buf(
                             "w1_q",
@@ -583,6 +592,7 @@ impl MoeSpec {
                     }
                     MoeWeightEnc::AbsVq4d256
                     | MoeWeightEnc::AbsVq4096
+                    | MoeWeightEnc::AbsVq8d256
                     | MoeWeightEnc::AbsVq8d16 => {
                         params.push(buf(
                             "w_gate_q",
@@ -775,6 +785,7 @@ impl MoeSpec {
                     }
                     MoeWeightEnc::AbsVq4096
                     | MoeWeightEnc::AbsVq4d256
+                    | MoeWeightEnc::AbsVq8d256
                     | MoeWeightEnc::AbsVq8d16 => {
                         params.push(buf(
                             "w2_q",
@@ -907,6 +918,18 @@ impl MoeSpec {
                     } else {
                         256 * 4 + 2 * 4 * 32 * 16 + 4 * 24 * 16 * 2 + 4 * 16 * 2 * 2
                     }
+                } else if matches!(self.weight_enc, MoeWeightEnc::AbsVq8d256) {
+                    if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                        256 * 16 + 12 * 32 * 16 + 4 * 32 * 16 * 2 + 4 * 32 * 2 * 2 + 6 * 4 + 6 * 8
+                    } else {
+                        256 * 16 + 8 * 32 * 16 + 4 * 32 * 16 * 2 + 4 * 32 * 2 * 2
+                    }
+                } else if matches!(self.weight_enc, MoeWeightEnc::AbsVq8d16) {
+                    if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                        16 * 16 + 12 * 32 * 16 + 4 * 24 * 16 * 2 + 4 * 32 * 2 * 2 + 6 * 4 + 6 * 8
+                    } else {
+                        16 * 16 + 10 * 32 * 16 + 4 * 30 * 16 * 2 + 4 * 32 * 2 * 2
+                    }
                 } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
                     && matches!(self.batch_mode, MoeBatchMode::Csr)
                 {
@@ -927,6 +950,30 @@ impl MoeSpec {
                             + 4 * 8
                     } else {
                         256 * 4 + 12 * 32 * 16 + 4 * 30 * 16 + 4 * 20 * 2
+                    }
+                } else if matches!(self.weight_enc, MoeWeightEnc::AbsVq8d256) {
+                    if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                        256 * 16
+                            + 9 * 32 * 16
+                            + 4 * 32 * 16
+                            + 4 * 32 * 2
+                            + 4 * 8 * 4
+                            + 4 * 4 * 2
+                            + 4 * 8
+                    } else {
+                        256 * 16 + 9 * 32 * 16 + 4 * 32 * 16 + 4 * 32 * 2
+                    }
+                } else if matches!(self.weight_enc, MoeWeightEnc::AbsVq8d16) {
+                    if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                        16 * 16
+                            + 12 * 32 * 16
+                            + 4 * 24 * 16
+                            + 4 * 32 * 2
+                            + 4 * 8 * 4
+                            + 4 * 4 * 2
+                            + 4 * 8
+                    } else {
+                        16 * 16 + 12 * 32 * 16 + 4 * 30 * 16 + 4 * 32 * 2
                     }
                 } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
                     && matches!(self.batch_mode, MoeBatchMode::Csr)
