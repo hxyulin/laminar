@@ -98,8 +98,234 @@ pub fn emit_utility_desc_cuda(
         | UtilityOp::MhcPre
         | UtilityOp::MhcPost
         | UtilityOp::GatedStreamInject
-        | UtilityOp::GemmFp8B32Ue8m0
         | UtilityOp::QuantPackNvfp4B16 => unreachable!("lowered by BlockIr"),
+        UtilityOp::GemmFp8B32Ue8m0 => {
+            let opt_attrs = {
+                let min_b = program.schedule.occupancy.min_blocks_per_sm.max(8);
+                format!("__launch_bounds__(128, {min_b})")
+            };
+            let _ = writeln!(
+                out,
+                "\n// Composable Utility IR (Block-32x32 FP8 E4M3 + UE8M0 W8A16 GEMV/GEMM, uint4 streaming + SMEM-shared x for T_TILE=8)\n\
+                 extern \"C\" __global__ {opt_attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     const uint32_t t_base = blockIdx.y * 8u;\n\
+                     if (t_base >= m) return;\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp_id = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t out_n = blockIdx.x * 4u + warp_id;\n\
+                     const bool n_ok = (out_n < n);\n\
+                     const uint32_t n_tok = (m - t_base < 8u) ? (m - t_base) : 8u;\n\
+                     const uint64_t k_u64 = static_cast<uint64_t>(k);\n\
+                     const uint64_t n_u64 = static_cast<uint64_t>(n);\n\
+                     const uint32_t safe_n = n_ok ? out_n : 0u;\n\
+                     const uint8_t* w_row = w + static_cast<uint64_t>(safe_n) * k_u64;\n\
+                     const uint8_t* s_row = scale + static_cast<uint64_t>(safe_n >> 5u) * static_cast<uint64_t>(s_stride);\n\
+                     const __nv_bfloat16* x_base = x + static_cast<uint64_t>(t_base) * k_u64;\n\
+                     __nv_bfloat16* y_base = y + static_cast<uint64_t>(t_base) * n_u64 + safe_n;\n\
+                     const uint32_t n_blk_k = (k + 31u) >> 5u;\n\
+                     auto ld_w_u4 = [](const uint8_t* p) -> uint4 {{\n\
+                         uint4 v;\n\
+                         asm volatile(\"ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                                      : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                                      : \"l\"(p));\n\
+                         return v;\n\
+                     }};\n\
+                     auto ld_s_u8 = [](const uint8_t* p) -> uint8_t {{\n\
+                         uint32_t v;\n\
+                         asm volatile(\"ld.global.nc.u8 %0, [%1];\" : \"=r\"(v) : \"l\"(p));\n\
+                         return static_cast<uint8_t>(v);\n\
+                     }};\n\
+                     if (n_tok == 1u) {{\n\
+                         if (!n_ok) return;\n\
+                         auto dot16_m1 = [](uint4 wv, const __nv_bfloat16* xp) -> float {{\n\
+                             const uint4 x0 = *reinterpret_cast<const uint4*>(xp);\n\
+                             const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 8u);\n\
+                             const float2 f0 = siphon_dsl::e4m3x2_to_float2(wv.x & 0xffffu);\n\
+                             const float2 f1 = siphon_dsl::e4m3x2_to_float2(wv.x >> 16u);\n\
+                             float a0 = siphon_dsl::bf16_lo(x0.x) * f0.x;\n\
+                             float a1 = siphon_dsl::bf16_hi(x0.x) * f0.y;\n\
+                             float a2 = siphon_dsl::bf16_lo(x0.y) * f1.x;\n\
+                             float a3 = siphon_dsl::bf16_hi(x0.y) * f1.y;\n\
+                             const float2 f2 = siphon_dsl::e4m3x2_to_float2(wv.y & 0xffffu);\n\
+                             const float2 f3 = siphon_dsl::e4m3x2_to_float2(wv.y >> 16u);\n\
+                             a0 = fmaf(siphon_dsl::bf16_lo(x0.z), f2.x, a0);\n\
+                             a1 = fmaf(siphon_dsl::bf16_hi(x0.z), f2.y, a1);\n\
+                             a2 = fmaf(siphon_dsl::bf16_lo(x0.w), f3.x, a2);\n\
+                             a3 = fmaf(siphon_dsl::bf16_hi(x0.w), f3.y, a3);\n\
+                             const float2 f4 = siphon_dsl::e4m3x2_to_float2(wv.z & 0xffffu);\n\
+                             const float2 f5 = siphon_dsl::e4m3x2_to_float2(wv.z >> 16u);\n\
+                             a0 = fmaf(siphon_dsl::bf16_lo(x1.x), f4.x, a0);\n\
+                             a1 = fmaf(siphon_dsl::bf16_hi(x1.x), f4.y, a1);\n\
+                             a2 = fmaf(siphon_dsl::bf16_lo(x1.y), f5.x, a2);\n\
+                             a3 = fmaf(siphon_dsl::bf16_hi(x1.y), f5.y, a3);\n\
+                             const float2 f6 = siphon_dsl::e4m3x2_to_float2(wv.w & 0xffffu);\n\
+                             const float2 f7 = siphon_dsl::e4m3x2_to_float2(wv.w >> 16u);\n\
+                             a0 = fmaf(siphon_dsl::bf16_lo(x1.z), f6.x, a0);\n\
+                             a1 = fmaf(siphon_dsl::bf16_hi(x1.z), f6.y, a1);\n\
+                             a2 = fmaf(siphon_dsl::bf16_lo(x1.w), f7.x, a2);\n\
+                             a3 = fmaf(siphon_dsl::bf16_hi(x1.w), f7.y, a3);\n\
+                             return (a0 + a1) + (a2 + a3);\n\
+                         }};\n\
+                         float acc0 = 0.0f;\n\
+                         if ((k & 31u) == 0u) {{\n\
+                             const uint32_t lane_blk = lane >> 1u;\n\
+                             const uint32_t lane_col = lane << 4u;\n\
+                             uint32_t bk = 0u;\n\
+                             for (; bk + 32u <= n_blk_k; bk += 32u) {{\n\
+                                 const uint32_t col0 = (bk << 5u) + lane_col;\n\
+                                 const uint32_t col1 = col0 + 512u;\n\
+                                 const uint4 wv0 = ld_w_u4(w_row + col0);\n\
+                                 const uint8_t sb0 = ld_s_u8(s_row + bk + lane_blk);\n\
+                                 const uint4 wv1 = ld_w_u4(w_row + col1);\n\
+                                 const uint8_t sb1 = ld_s_u8(s_row + bk + 16u + lane_blk);\n\
+                                 acc0 = fmaf(dot16_m1(wv0, x_base + col0), siphon_dsl::ue8m0_to_f32(sb0), acc0);\n\
+                                 acc0 = fmaf(dot16_m1(wv1, x_base + col1), siphon_dsl::ue8m0_to_f32(sb1), acc0);\n\
+                             }}\n\
+                             for (; bk + 16u <= n_blk_k; bk += 16u) {{\n\
+                                 const uint32_t col0 = (bk << 5u) + lane_col;\n\
+                                 const uint4 wv0 = ld_w_u4(w_row + col0);\n\
+                                 const float sc0 = siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk + lane_blk));\n\
+                                 acc0 = fmaf(dot16_m1(wv0, x_base + col0), sc0, acc0);\n\
+                             }}\n\
+                             for (; bk < n_blk_k; ++bk) {{\n\
+                                 const uint32_t col = (bk << 5u) + lane;\n\
+                                 const float sc = siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk));\n\
+                                 acc0 = fmaf(__bfloat162float(x_base[col]) * siphon_dsl::e4m3_to_f32(w_row[col]), sc, acc0);\n\
+                             }}\n\
+                         }} else {{\n\
+                             for (uint32_t bk = 0u; bk < n_blk_k; ++bk) {{\n\
+                                 const uint32_t col = (bk << 5u) + lane;\n\
+                                 if (col < k) {{\n\
+                                     const float sc = siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk));\n\
+                                     acc0 = fmaf(__bfloat162float(x_base[col]) * siphon_dsl::e4m3_to_f32(w_row[col]), sc, acc0);\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         acc0 = siphon_dsl::warp_sum_f32(acc0);\n\
+                         if (lane == 0u) y_base[0] = __float2bfloat16_rn(acc0);\n\
+                         return;\n\
+                     }}\n\
+                     __shared__ uint4 s_x[8][72];\n\
+                     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n\
+                     float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;\n\
+                     auto dot8_smem = [](const float w0, const float w1, const float w2, const float w3,\n\
+                                         const float w4, const float w5, const float w6, const float w7,\n\
+                                         const uint4 xv, float acc) -> float {{\n\
+                         float p0 = siphon_dsl::bf16_lo(xv.x) * w0;\n\
+                         float p1 = siphon_dsl::bf16_hi(xv.x) * w1;\n\
+                         p0 = fmaf(siphon_dsl::bf16_lo(xv.y), w2, p0);\n\
+                         p1 = fmaf(siphon_dsl::bf16_hi(xv.y), w3, p1);\n\
+                         p0 = fmaf(siphon_dsl::bf16_lo(xv.z), w4, p0);\n\
+                         p1 = fmaf(siphon_dsl::bf16_hi(xv.z), w5, p1);\n\
+                         p0 = fmaf(siphon_dsl::bf16_lo(xv.w), w6, p0);\n\
+                         p1 = fmaf(siphon_dsl::bf16_hi(xv.w), w7, p1);\n\
+                         return acc + (p0 + p1);\n\
+                     }};\n\
+                     const uint32_t s_idx0 = (lane << 1u) + (lane >> 2u);\n\
+                     const uint32_t s_idx1 = s_idx0 + 1u;\n\
+                     auto accum_half_smem = [&](uint32_t wd0, uint32_t wd1, float sc, uint32_t s_col) {{\n\
+                         const float2 f0 = siphon_dsl::e4m3x2_to_float2(wd0 & 0xffffu);\n\
+                         const float2 f1 = siphon_dsl::e4m3x2_to_float2(wd0 >> 16u);\n\
+                         const float2 f2 = siphon_dsl::e4m3x2_to_float2(wd1 & 0xffffu);\n\
+                         const float2 f3 = siphon_dsl::e4m3x2_to_float2(wd1 >> 16u);\n\
+                         const float w0 = f0.x * sc, w1 = f0.y * sc, w2 = f1.x * sc, w3 = f1.y * sc;\n\
+                         const float w4 = f2.x * sc, w5 = f2.y * sc, w6 = f3.x * sc, w7 = f3.y * sc;\n\
+                         acc0 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[0][s_col], acc0);\n\
+                         acc1 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[1][s_col], acc1);\n\
+                         if (n_tok == 8u) {{\n\
+                             acc2 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[2][s_col], acc2);\n\
+                             acc3 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[3][s_col], acc3);\n\
+                             acc4 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[4][s_col], acc4);\n\
+                             acc5 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[5][s_col], acc5);\n\
+                             acc6 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[6][s_col], acc6);\n\
+                             acc7 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[7][s_col], acc7);\n\
+                         }} else {{\n\
+                             if (n_tok >= 3u) acc2 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[2][s_col], acc2);\n\
+                             if (n_tok >= 4u) acc3 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[3][s_col], acc3);\n\
+                             if (n_tok >= 5u) acc4 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[4][s_col], acc4);\n\
+                             if (n_tok >= 6u) acc5 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[5][s_col], acc5);\n\
+                             if (n_tok >= 7u) acc6 = dot8_smem(w0, w1, w2, w3, w4, w5, w6, w7, s_x[6][s_col], acc6);\n\
+                         }}\n\
+                     }};\n\
+                     auto accum_scalar = [&](uint32_t col, float ws) {{\n\
+                         const __nv_bfloat16* xp = x_base + col;\n\
+                         acc0 = fmaf(__bfloat162float(xp[0]), ws, acc0);\n\
+                         acc1 = fmaf(__bfloat162float(xp[k_u64]), ws, acc1);\n\
+                         if (n_tok >= 3u) acc2 = fmaf(__bfloat162float(xp[2ull * k_u64]), ws, acc2);\n\
+                         if (n_tok >= 4u) acc3 = fmaf(__bfloat162float(xp[3ull * k_u64]), ws, acc3);\n\
+                         if (n_tok >= 5u) acc4 = fmaf(__bfloat162float(xp[4ull * k_u64]), ws, acc4);\n\
+                         if (n_tok >= 6u) acc5 = fmaf(__bfloat162float(xp[5ull * k_u64]), ws, acc5);\n\
+                         if (n_tok >= 7u) acc6 = fmaf(__bfloat162float(xp[6ull * k_u64]), ws, acc6);\n\
+                         if (n_tok >= 8u) acc7 = fmaf(__bfloat162float(xp[7ull * k_u64]), ws, acc7);\n\
+                     }};\n\
+                     if ((k & 31u) == 0u) {{\n\
+                         const uint32_t lane_blk = lane >> 1u;\n\
+                         const uint32_t lane_col = lane << 4u;\n\
+                         const uint32_t total_u4 = n_tok << 6u;\n\
+                         uint32_t bk = 0u;\n\
+                         for (; bk + 16u <= n_blk_k; bk += 16u) {{\n\
+                             const uint32_t bk_col = bk << 5u;\n\
+                             uint4 wv = make_uint4(0u, 0u, 0u, 0u);\n\
+                             uint8_t sb = 127u;\n\
+                             if (n_ok) {{\n\
+                                 wv = ld_w_u4(w_row + bk_col + lane_col);\n\
+                                 sb = ld_s_u8(s_row + bk + lane_blk);\n\
+                             }}\n\
+                             for (uint32_t idx = tid; idx < total_u4; idx += 128u) {{\n\
+                                 const uint32_t ti = idx >> 6u;\n\
+                                 const uint32_t c = idx & 63u;\n\
+                                 s_x[ti][c + (c >> 3u)] = *reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(ti) * k_u64 + bk_col + (c << 3u));\n\
+                             }}\n\
+                             __syncthreads();\n\
+                             if (n_ok) {{\n\
+                                 const float sc = siphon_dsl::ue8m0_to_f32(sb);\n\
+                                 accum_half_smem(wv.x, wv.y, sc, s_idx0);\n\
+                                 accum_half_smem(wv.z, wv.w, sc, s_idx1);\n\
+                             }}\n\
+                             __syncthreads();\n\
+                         }}\n\
+                         if (n_ok) {{\n\
+                             for (; bk < n_blk_k; ++bk) {{\n\
+                                 const uint32_t col = (bk << 5u) + lane;\n\
+                                 const float ws = siphon_dsl::e4m3_to_f32(w_row[col]) * siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk));\n\
+                                 accum_scalar(col, ws);\n\
+                             }}\n\
+                         }}\n\
+                     }} else if (n_ok) {{\n\
+                         for (uint32_t bk = 0u; bk < n_blk_k; ++bk) {{\n\
+                             const uint32_t col = (bk << 5u) + lane;\n\
+                             if (col < k) {{\n\
+                                 const float ws = siphon_dsl::e4m3_to_f32(w_row[col]) * siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk));\n\
+                                 accum_scalar(col, ws);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     if (!n_ok) return;\n\
+                     acc0 = siphon_dsl::warp_sum_f32(acc0);\n\
+                     acc1 = siphon_dsl::warp_sum_f32(acc1);\n\
+                     if (n_tok >= 3u) acc2 = siphon_dsl::warp_sum_f32(acc2);\n\
+                     if (n_tok >= 4u) acc3 = siphon_dsl::warp_sum_f32(acc3);\n\
+                     if (n_tok >= 5u) acc4 = siphon_dsl::warp_sum_f32(acc4);\n\
+                     if (n_tok >= 6u) acc5 = siphon_dsl::warp_sum_f32(acc5);\n\
+                     if (n_tok >= 7u) acc6 = siphon_dsl::warp_sum_f32(acc6);\n\
+                     if (n_tok >= 8u) acc7 = siphon_dsl::warp_sum_f32(acc7);\n\
+                     if (lane == 0u) {{\n\
+                         y_base[0] = __float2bfloat16_rn(acc0);\n\
+                         y_base[n_u64] = __float2bfloat16_rn(acc1);\n\
+                         if (n_tok >= 3u) y_base[2ull * n_u64] = __float2bfloat16_rn(acc2);\n\
+                         if (n_tok >= 4u) y_base[3ull * n_u64] = __float2bfloat16_rn(acc3);\n\
+                         if (n_tok >= 5u) y_base[4ull * n_u64] = __float2bfloat16_rn(acc4);\n\
+                         if (n_tok >= 6u) y_base[5ull * n_u64] = __float2bfloat16_rn(acc5);\n\
+                         if (n_tok >= 7u) y_base[6ull * n_u64] = __float2bfloat16_rn(acc6);\n\
+                         if (n_tok >= 8u) y_base[7ull * n_u64] = __float2bfloat16_rn(acc7);\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
         UtilityOp::QuantActInt8 => {
             let _ = writeln!(
                 out,
@@ -932,10 +1158,14 @@ pub fn emit_utility_desc_cuda(
             [1, 1, 1]
         }
         UtilityOp::GemvInt8RowwiseF32 => {
+            let opt_attrs = {
+                let min_b = program.schedule.occupancy.min_blocks_per_sm.max(10);
+                format!("__launch_bounds__(128, {min_b})")
+            };
             let _ = writeln!(
                 out,
-                "\n// Composable Utility IR (row-wise symmetric INT8 weight x BF16 activations -> FP32 logits, multi-token weight reuse)\n\
-                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                "\n// Composable Utility IR (row-wise symmetric INT8 weight x BF16 activations -> FP32 logits, zero-I2F PRMT+HADD2 + uint4 streaming)\n\
+                 extern \"C\" __global__ {opt_attrs} void {sym}(\n\
                      {sig}\n\
                  ) {{\n\
                      const uint32_t warp_id = threadIdx.x >> 5u;\n\
@@ -944,64 +1174,105 @@ pub fn emit_utility_desc_cuda(
                      const uint32_t t_base = blockIdx.y * 4u;\n\
                      if (out_n >= n || t_base >= m) return;\n\
                      const uint32_t tc = (m - t_base < 4u) ? (m - t_base) : 4u;\n\
-                     const int8_t* w_row = w_q + static_cast<uint64_t>(out_n) * static_cast<uint64_t>(k);\n\
-                     const __nv_bfloat16* x0 = x + static_cast<uint64_t>(t_base) * static_cast<uint64_t>(k);\n\
-                     const __nv_bfloat16* x1 = (tc >= 2u) ? (x0 + k) : x0;\n\
-                     const __nv_bfloat16* x2 = (tc >= 3u) ? (x1 + k) : x0;\n\
-                     const __nv_bfloat16* x3 = (tc >= 4u) ? (x2 + k) : x0;\n\
+                     const uint64_t k_u64 = static_cast<uint64_t>(k);\n\
+                     const int8_t* w_row = w_q + static_cast<uint64_t>(out_n) * k_u64;\n\
+                     const __nv_bfloat16* x0 = x + static_cast<uint64_t>(t_base) * k_u64;\n\
                      float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n\
                      if ((k & 15u) == 0u) {{\n\
                          const uint32_t n_vec = k >> 4u;\n\
-                         auto dot16_i8_bf16 = [](uint4 wv, const __nv_bfloat16* xp) -> float {{\n\
-                             const uint4 a0 = *reinterpret_cast<const uint4*>(xp);\n\
-                             const uint4 a1 = *reinterpret_cast<const uint4*>(xp + 8u);\n\
-                             float s = 0.0f;\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.x & 0xffu)), siphon_dsl::bf16_lo(a0.x), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a0.x), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a0.y), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.x >> 24u)), siphon_dsl::bf16_hi(a0.y), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.y & 0xffu)), siphon_dsl::bf16_lo(a0.z), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a0.z), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a0.w), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.y >> 24u)), siphon_dsl::bf16_hi(a0.w), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.z & 0xffu)), siphon_dsl::bf16_lo(a1.x), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.z >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a1.x), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.z >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a1.y), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.z >> 24u)), siphon_dsl::bf16_hi(a1.y), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.w & 0xffu)), siphon_dsl::bf16_lo(a1.z), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.w >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a1.z), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.w >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a1.w), s);\n\
-                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.w >> 24u)), siphon_dsl::bf16_hi(a1.w), s);\n\
-                             return s;\n\
+                         const __half2 h_bias = __float2half2_rn(-1152.0f);\n\
+                         auto ld_w_u4 = [](const int8_t* p) -> uint4 {{\n\
+                             uint4 v;\n\
+                             asm volatile(\"ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                                          : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                                          : \"l\"(p));\n\
+                             return v;\n\
+                         }};\n\
+                         auto i8x4_to_f2x2 = [h_bias](uint32_t wd, float2& f01, float2& f23) {{\n\
+                             const uint32_t u = wd ^ 0x80808080u;\n\
+                             const uint32_t h01 = __byte_perm(u, 0x00006400u, 0x5150u);\n\
+                             const uint32_t h23 = __byte_perm(u, 0x00006400u, 0x5352u);\n\
+                             f01 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h01), h_bias));\n\
+                             f23 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h23), h_bias));\n\
                          }};\n\
                          if (tc == 1u) {{\n\
-                             for (uint32_t v = lane; v < n_vec; v += 32u) {{\n\
-                                 uint4 wv;\n\
-                                 asm volatile(\"ld.global.nc.L1::no_allocate.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
-                                              : \"=r\"(wv.x), \"=r\"(wv.y), \"=r\"(wv.z), \"=r\"(wv.w)\n\
-                                              : \"l\"(w_row + (static_cast<uint64_t>(v) << 4u)));\n\
-                                 acc0 += dot16_i8_bf16(wv, x0 + (static_cast<uint64_t>(v) << 4u));\n\
+                             auto dot16_m1 = [&](uint4 wv, const __nv_bfloat16* xp) -> float {{\n\
+                                 const uint4 a0 = *reinterpret_cast<const uint4*>(xp);\n\
+                                 const uint4 a1 = *reinterpret_cast<const uint4*>(xp + 8u);\n\
+                                 float2 f0, f1, f2, f3;\n\
+                                 i8x4_to_f2x2(wv.x, f0, f1);\n\
+                                 float s0 = f0.x * siphon_dsl::bf16_lo(a0.x);\n\
+                                 float s1 = f0.y * siphon_dsl::bf16_hi(a0.x);\n\
+                                 float s2 = f1.x * siphon_dsl::bf16_lo(a0.y);\n\
+                                 float s3 = f1.y * siphon_dsl::bf16_hi(a0.y);\n\
+                                 i8x4_to_f2x2(wv.y, f2, f3);\n\
+                                 s0 = fmaf(f2.x, siphon_dsl::bf16_lo(a0.z), s0);\n\
+                                 s1 = fmaf(f2.y, siphon_dsl::bf16_hi(a0.z), s1);\n\
+                                 s2 = fmaf(f3.x, siphon_dsl::bf16_lo(a0.w), s2);\n\
+                                 s3 = fmaf(f3.y, siphon_dsl::bf16_hi(a0.w), s3);\n\
+                                 i8x4_to_f2x2(wv.z, f0, f1);\n\
+                                 s0 = fmaf(f0.x, siphon_dsl::bf16_lo(a1.x), s0);\n\
+                                 s1 = fmaf(f0.y, siphon_dsl::bf16_hi(a1.x), s1);\n\
+                                 s2 = fmaf(f1.x, siphon_dsl::bf16_lo(a1.y), s2);\n\
+                                 s3 = fmaf(f1.y, siphon_dsl::bf16_hi(a1.y), s3);\n\
+                                 i8x4_to_f2x2(wv.w, f2, f3);\n\
+                                 s0 = fmaf(f2.x, siphon_dsl::bf16_lo(a1.z), s0);\n\
+                                 s1 = fmaf(f2.y, siphon_dsl::bf16_hi(a1.z), s1);\n\
+                                 s2 = fmaf(f3.x, siphon_dsl::bf16_lo(a1.w), s2);\n\
+                                 s3 = fmaf(f3.y, siphon_dsl::bf16_hi(a1.w), s3);\n\
+                                 return (s0 + s1) + (s2 + s3);\n\
+                             }};\n\
+                             uint32_t v = lane;\n\
+                             for (; v + 32u < n_vec; v += 64u) {{\n\
+                                 const uint64_t off0 = static_cast<uint64_t>(v) << 4u;\n\
+                                 const uint64_t off1 = off0 + 512ull;\n\
+                                 const uint4 wv0 = ld_w_u4(w_row + off0);\n\
+                                 const uint4 wv1 = ld_w_u4(w_row + off1);\n\
+                                 acc0 += dot16_m1(wv0, x0 + off0);\n\
+                                 acc0 += dot16_m1(wv1, x0 + off1);\n\
+                             }}\n\
+                             if (v < n_vec) {{\n\
+                                 const uint64_t off = static_cast<uint64_t>(v) << 4u;\n\
+                                 acc0 += dot16_m1(ld_w_u4(w_row + off), x0 + off);\n\
                              }}\n\
                          }} else {{\n\
+                             auto dot8_u4 = [](const float2 f0, const float2 f1, const float2 f2, const float2 f3,\n\
+                                               const __nv_bfloat16* xp, float acc) -> float {{\n\
+                                 const uint4 xv = *reinterpret_cast<const uint4*>(xp);\n\
+                                 acc = fmaf(f0.x, siphon_dsl::bf16_lo(xv.x), acc);\n\
+                                 acc = fmaf(f0.y, siphon_dsl::bf16_hi(xv.x), acc);\n\
+                                 acc = fmaf(f1.x, siphon_dsl::bf16_lo(xv.y), acc);\n\
+                                 acc = fmaf(f1.y, siphon_dsl::bf16_hi(xv.y), acc);\n\
+                                 acc = fmaf(f2.x, siphon_dsl::bf16_lo(xv.z), acc);\n\
+                                 acc = fmaf(f2.y, siphon_dsl::bf16_hi(xv.z), acc);\n\
+                                 acc = fmaf(f3.x, siphon_dsl::bf16_lo(xv.w), acc);\n\
+                                 acc = fmaf(f3.y, siphon_dsl::bf16_hi(xv.w), acc);\n\
+                                 return acc;\n\
+                             }};\n\
+                             auto accum_half = [&](uint32_t wd0, uint32_t wd1, const __nv_bfloat16* xp) {{\n\
+                                 float2 f0, f1, f2, f3;\n\
+                                 i8x4_to_f2x2(wd0, f0, f1);\n\
+                                 i8x4_to_f2x2(wd1, f2, f3);\n\
+                                 acc0 = dot8_u4(f0, f1, f2, f3, xp, acc0);\n\
+                                 acc1 = dot8_u4(f0, f1, f2, f3, xp + k_u64, acc1);\n\
+                                 if (tc >= 3u) acc2 = dot8_u4(f0, f1, f2, f3, xp + 2ull * k_u64, acc2);\n\
+                                 if (tc >= 4u) acc3 = dot8_u4(f0, f1, f2, f3, xp + 3ull * k_u64, acc3);\n\
+                             }};\n\
                              for (uint32_t v = lane; v < n_vec; v += 32u) {{\n\
-                                 uint4 wv;\n\
-                                 asm volatile(\"ld.global.nc.L1::no_allocate.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
-                                              : \"=r\"(wv.x), \"=r\"(wv.y), \"=r\"(wv.z), \"=r\"(wv.w)\n\
-                                              : \"l\"(w_row + (static_cast<uint64_t>(v) << 4u)));\n\
                                  const uint64_t off = static_cast<uint64_t>(v) << 4u;\n\
-                                 acc0 += dot16_i8_bf16(wv, x0 + off);\n\
-                                 acc1 += dot16_i8_bf16(wv, x1 + off);\n\
-                                 if (tc >= 3u) acc2 += dot16_i8_bf16(wv, x2 + off);\n\
-                                 if (tc >= 4u) acc3 += dot16_i8_bf16(wv, x3 + off);\n\
+                                 const uint4 wv = ld_w_u4(w_row + off);\n\
+                                 accum_half(wv.x, wv.y, x0 + off);\n\
+                                 accum_half(wv.z, wv.w, x0 + off + 8u);\n\
                              }}\n\
                          }}\n\
                      }} else {{\n\
                          for (uint32_t c = lane; c < k; c += 32u) {{\n\
                              const float wf = static_cast<float>(w_row[c]);\n\
-                             acc0 = fmaf(wf, __bfloat162float(x0[c]), acc0);\n\
-                             if (tc >= 2u) acc1 = fmaf(wf, __bfloat162float(x1[c]), acc1);\n\
-                             if (tc >= 3u) acc2 = fmaf(wf, __bfloat162float(x2[c]), acc2);\n\
-                             if (tc >= 4u) acc3 = fmaf(wf, __bfloat162float(x3[c]), acc3);\n\
+                             const __nv_bfloat16* xp = x0 + c;\n\
+                             acc0 = fmaf(wf, __bfloat162float(xp[0]), acc0);\n\
+                             if (tc >= 2u) acc1 = fmaf(wf, __bfloat162float(xp[k_u64]), acc1);\n\
+                             if (tc >= 3u) acc2 = fmaf(wf, __bfloat162float(xp[2ull * k_u64]), acc2);\n\
+                             if (tc >= 4u) acc3 = fmaf(wf, __bfloat162float(xp[3ull * k_u64]), acc3);\n\
                          }}\n\
                      }}\n\
                      const float sc = w_scale[out_n] * out_mul;\n\

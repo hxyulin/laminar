@@ -903,9 +903,9 @@ impl MoeSpec {
             MoeOp::ExpertGateUp => {
                 if matches!(self.weight_enc, MoeWeightEnc::AbsVq4d256) {
                     if matches!(self.batch_mode, MoeBatchMode::Csr) {
-                        256 * 16 + 4 * 24 * 16 * 2 + 4 * 8 * 4 + 4 * 8 * 8
+                        256 * 4 + 4 * 256 * 4 + 4 * 24 * 16 * 2 + 4 * 16 * 2 * 2 + 8 * 4 + 8 * 8
                     } else {
-                        256 * 16 + 4 * 256 * 4 + 4 * 24 * 16 * 2
+                        256 * 4 + 4 * 256 * 4 + 4 * 24 * 16 * 2 + 4 * 16 * 2 * 2
                     }
                 } else {
                     0
@@ -914,9 +914,15 @@ impl MoeSpec {
             MoeOp::ExpertDownCombine => {
                 if matches!(self.weight_enc, MoeWeightEnc::AbsVq4d256) {
                     if matches!(self.batch_mode, MoeBatchMode::Csr) {
-                        256 * 16 + 4 * 24 * 16 + 4 * 8 * 4 * 3
+                        256 * 4
+                            + 4 * 256 * 4
+                            + 4 * 24 * 16
+                            + 4 * 16 * 2
+                            + 4 * 8 * 4
+                            + 8 * 4 * 2
+                            + 8 * 8
                     } else {
-                        256 * 16 + 4 * 256 * 4 + 4 * 24 * 16
+                        256 * 4 + 4 * 256 * 4 + 4 * 24 * 16 + 4 * 16 * 2
                     }
                 } else if matches!(self.batch_mode, MoeBatchMode::Csr) {
                     4 * 8 * 4

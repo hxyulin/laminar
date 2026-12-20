@@ -330,6 +330,19 @@ fn emit_cuda_body(
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> anyhow::Result<[u32; 3]> {
+    if let KernelBody::UtilityDesc(u) = &program.body
+        && u.op == crate::dsl::utility_ir::UtilityOp::GemmFp8B32Ue8m0
+        && u.in_enc == QuantEncoding::Bf16
+    {
+        return Ok(super::lower_utility_cuda::emit_utility_desc_cuda(
+            src,
+            entry_symbol,
+            u,
+            program,
+            is_sm89,
+            pdl_enabled,
+        ));
+    }
     if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
         let (mut kernel, _report) = res?;
         entry_symbol.clone_into(&mut kernel.name);

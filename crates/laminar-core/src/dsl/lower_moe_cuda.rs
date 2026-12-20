@@ -223,7 +223,7 @@ __device__ __forceinline__ float dot16_e4m3_bf16(const uint32_t* xp, uint4 wv) {
 
 __device__ __forceinline__ uint4 load_weight_u4(const void* p) {
     uint4 v;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
@@ -263,12 +263,16 @@ __device__ __forceinline__ uint32_t load_weight_u32(const void* p) {
     return v;
 }
 
-__device__ __forceinline__ float load_scale_f16(const __half* p) {
+__device__ __forceinline__ uint16_t load_scale_u16(const __half* p) {
     uint16_t bits;
     asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];"
                  : "=h"(bits)
                  : "l"(p));
-    return __half2float(__ushort_as_half(bits));
+    return bits;
+}
+
+__device__ __forceinline__ float load_scale_f16(const __half* p) {
+    return __half2float(__ushort_as_half(load_scale_u16(p)));
 }
 
 __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* p, float dst[8]) {
@@ -279,46 +283,90 @@ __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* p, float dst[8]
     dst[6] = siphon_dsl::bf16_lo(v.w); dst[7] = siphon_dsl::bf16_hi(v.w);
 }
 
+__device__ __forceinline__ void u8x4_to_f2x2(uint32_t cv, float2& f01, float2& f23) {
+    const __half2 bias = __float2half2_rn(-1024.0f);
+    const uint32_t h01 = __byte_perm(cv, 0x00006400u, 0x5150u);
+    const uint32_t h23 = __byte_perm(cv, 0x00006400u, 0x5352u);
+    f01 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h01), bias));
+    f23 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h23), bias));
+}
+
 __device__ __forceinline__ float absvq_dot4x2_smem(
-    const float4* __restrict__ s_cb,
+    const uint32_t* __restrict__ s_cb,
     uint32_t idx0,
     uint32_t idx1,
     uint32_t sgn,
     float sc,
     const float x[8]
 ) {
-    const float4 c0 = s_cb[idx0];
-    const float4 c1 = s_cb[idx1];
-    float sub = 0.0f;
-    sub = fmaf(((sgn & 1u)   != 0u ? -c0.x : c0.x), x[0], sub);
-    sub = fmaf(((sgn & 2u)   != 0u ? -c0.y : c0.y), x[1], sub);
-    sub = fmaf(((sgn & 4u)   != 0u ? -c0.z : c0.z), x[2], sub);
-    sub = fmaf(((sgn & 8u)   != 0u ? -c0.w : c0.w), x[3], sub);
-    sub = fmaf(((sgn & 16u)  != 0u ? -c1.x : c1.x), x[4], sub);
-    sub = fmaf(((sgn & 32u)  != 0u ? -c1.y : c1.y), x[5], sub);
-    sub = fmaf(((sgn & 64u)  != 0u ? -c1.z : c1.z), x[6], sub);
-    sub = fmaf(((sgn & 128u) != 0u ? -c1.w : c1.w), x[7], sub);
-    return sub * sc;
+    float2 a01, a23, b01, b23;
+    u8x4_to_f2x2(s_cb[idx0], a01, a23);
+    u8x4_to_f2x2(s_cb[idx1], b01, b23);
+    float s0 = (((sgn & 1u)   != 0u) ? -a01.x : a01.x) * x[0];
+    float s1 = (((sgn & 2u)   != 0u) ? -a01.y : a01.y) * x[1];
+    float s2 = (((sgn & 4u)   != 0u) ? -a23.x : a23.x) * x[2];
+    float s3 = (((sgn & 8u)   != 0u) ? -a23.y : a23.y) * x[3];
+    s0 = fmaf((((sgn & 16u)  != 0u) ? -b01.x : b01.x), x[4], s0);
+    s1 = fmaf((((sgn & 32u)  != 0u) ? -b01.y : b01.y), x[5], s1);
+    s2 = fmaf((((sgn & 64u)  != 0u) ? -b23.x : b23.x), x[6], s2);
+    s3 = fmaf((((sgn & 128u) != 0u) ? -b23.y : b23.y), x[7], s3);
+    return ((s0 + s1) + (s2 + s3)) * (sc * 0.015625f);
+}
+
+__device__ __forceinline__ float absvq_dot4x2_smem_bf16u4(
+    const uint32_t* __restrict__ s_cb,
+    uint32_t idx0,
+    uint32_t idx1,
+    uint32_t sgn,
+    float sc,
+    uint4 xv
+) {
+    float2 a01, a23, b01, b23;
+    u8x4_to_f2x2(s_cb[idx0], a01, a23);
+    u8x4_to_f2x2(s_cb[idx1], b01, b23);
+    float s0 = (((sgn & 1u)   != 0u) ? -a01.x : a01.x) * siphon_dsl::bf16_lo(xv.x);
+    float s1 = (((sgn & 2u)   != 0u) ? -a01.y : a01.y) * siphon_dsl::bf16_hi(xv.x);
+    float s2 = (((sgn & 4u)   != 0u) ? -a23.x : a23.x) * siphon_dsl::bf16_lo(xv.y);
+    float s3 = (((sgn & 8u)   != 0u) ? -a23.y : a23.y) * siphon_dsl::bf16_hi(xv.y);
+    s0 = fmaf((((sgn & 16u)  != 0u) ? -b01.x : b01.x), siphon_dsl::bf16_lo(xv.z), s0);
+    s1 = fmaf((((sgn & 32u)  != 0u) ? -b01.y : b01.y), siphon_dsl::bf16_hi(xv.z), s1);
+    s2 = fmaf((((sgn & 64u)  != 0u) ? -b23.x : b23.x), siphon_dsl::bf16_lo(xv.w), s2);
+    s3 = fmaf((((sgn & 128u) != 0u) ? -b23.y : b23.y), siphon_dsl::bf16_hi(xv.w), s3);
+    return ((s0 + s1) + (s2 + s3)) * (sc * 0.015625f);
+}
+
+__device__ __forceinline__ float dot8_f32_bf16u4(const float w[8], uint4 xv) {
+    float s0 = w[0] * siphon_dsl::bf16_lo(xv.x);
+    float s1 = w[1] * siphon_dsl::bf16_hi(xv.x);
+    float s2 = w[2] * siphon_dsl::bf16_lo(xv.y);
+    float s3 = w[3] * siphon_dsl::bf16_hi(xv.y);
+    s0 = fmaf(w[4], siphon_dsl::bf16_lo(xv.z), s0);
+    s1 = fmaf(w[5], siphon_dsl::bf16_hi(xv.z), s1);
+    s2 = fmaf(w[6], siphon_dsl::bf16_lo(xv.w), s2);
+    s3 = fmaf(w[7], siphon_dsl::bf16_hi(xv.w), s3);
+    return (s0 + s1) + (s2 + s3);
 }
 
 __device__ __forceinline__ void absvq_decode4x2_smem(
-    const float4* __restrict__ s_cb,
+    const uint32_t* __restrict__ s_cb,
     uint32_t idx0,
     uint32_t idx1,
     uint32_t sgn,
     float sc,
     float w[8]
 ) {
-    const float4 c0 = s_cb[idx0];
-    const float4 c1 = s_cb[idx1];
-    w[0] = (((sgn & 1u)   != 0u) ? -c0.x : c0.x) * sc;
-    w[1] = (((sgn & 2u)   != 0u) ? -c0.y : c0.y) * sc;
-    w[2] = (((sgn & 4u)   != 0u) ? -c0.z : c0.z) * sc;
-    w[3] = (((sgn & 8u)   != 0u) ? -c0.w : c0.w) * sc;
-    w[4] = (((sgn & 16u)  != 0u) ? -c1.x : c1.x) * sc;
-    w[5] = (((sgn & 32u)  != 0u) ? -c1.y : c1.y) * sc;
-    w[6] = (((sgn & 64u)  != 0u) ? -c1.z : c1.z) * sc;
-    w[7] = (((sgn & 128u) != 0u) ? -c1.w : c1.w) * sc;
+    const float sc64 = sc * 0.015625f;
+    float2 a01, a23, b01, b23;
+    u8x4_to_f2x2(s_cb[idx0], a01, a23);
+    u8x4_to_f2x2(s_cb[idx1], b01, b23);
+    w[0] = (((sgn & 1u)   != 0u) ? -a01.x : a01.x) * sc64;
+    w[1] = (((sgn & 2u)   != 0u) ? -a01.y : a01.y) * sc64;
+    w[2] = (((sgn & 4u)   != 0u) ? -a23.x : a23.x) * sc64;
+    w[3] = (((sgn & 8u)   != 0u) ? -a23.y : a23.y) * sc64;
+    w[4] = (((sgn & 16u)  != 0u) ? -b01.x : b01.x) * sc64;
+    w[5] = (((sgn & 32u)  != 0u) ? -b01.y : b01.y) * sc64;
+    w[6] = (((sgn & 64u)  != 0u) ? -b23.x : b23.x) * sc64;
+    w[7] = (((sgn & 128u) != 0u) ? -b23.y : b23.y) * sc64;
 }
 
 } // namespace siphon_moe_cuda
@@ -798,27 +846,23 @@ fn emit_expert_gate_up_cuda(
         };
         let _ = writeln!(
             out,
-            "\n// Composable MoE IR (routed expert fused Gate+Up+SwiGLU, weight = absvq_4d256, SMEM LUT + 4-warp FWHT + uint4 streaming)\n\
-             extern \"C\" __global__ {attrs} void {sym}(\n\
+            "\n// Composable MoE IR (routed expert fused Gate+Up+SwiGLU, weight = absvq_4d256, SMEM LUT + 4-warp FWHT + uint4/scale prefetch)\n\
+             extern \"C\" __global__ __launch_bounds__(128, 8) void {sym}(\n\
                  {sig}\n\
              ) {{\n\
                  const uint32_t slot = blockIdx.y;\n\
                  const uint32_t row = blockIdx.z;\n\
                  if (slot >= topk || row >= num_tokens) return;\n\
-                 __shared__ float4 s_cb[256];\n\
-                 __shared__ float s_rx[4][256];\n\
+                 __shared__ uint32_t s_cb[256];\n\
+                 __shared__ float s_rx[4][2][128];\n\
                  __shared__ uint4 s_qg[4][24];\n\
                  __shared__ uint4 s_qu[4][24];\n\
+                 __shared__ uint16_t s_gs[4][16];\n\
+                 __shared__ uint16_t s_us[4][16];\n\
                  const uint32_t tid = threadIdx.x;\n\
                  #pragma unroll\n\
                  for (uint32_t i = tid; i < 256u; i += 128u) {{\n\
-                     const uchar4 b = *reinterpret_cast<const uchar4*>(cb_u8 + i * 4u);\n\
-                     s_cb[i] = make_float4(\n\
-                         static_cast<float>(b.x) * 0.015625f,\n\
-                         static_cast<float>(b.y) * 0.015625f,\n\
-                         static_cast<float>(b.z) * 0.015625f,\n\
-                         static_cast<float>(b.w) * 0.015625f\n\
-                     );\n\
+                     s_cb[i] = *reinterpret_cast<const uint32_t*>(cb_u8 + i * 4u);\n\
                  }}\n\
                  __syncthreads();\n\
                  const uint32_t warp_id = tid >> 5u;\n\
@@ -829,6 +873,8 @@ fn emit_expert_gate_up_cuda(
                  const uint32_t n_chunks = hidden_dim >> 8u;\n\
                  const uint32_t row_bytes = n_chunks * 96u;\n\
                  const uint32_t row_scales = hidden_dim >> group_shift;\n\
+                 const bool fast_sc = (group_shift >= 6u && group_shift <= 10u);\n\
+                 const uint32_t n_sc4 = fast_sc ? (1024u >> group_shift) : 0u;\n\
                  const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + (n_ok ? static_cast<uint64_t>(out_n) : 0ull);\n\
                  const uint8_t* gq_ptr = w_gate_q + expert_row * static_cast<uint64_t>(row_bytes);\n\
                  const __half* gs_ptr = w_gate_s + expert_row * static_cast<uint64_t>(row_scales);\n\
@@ -841,36 +887,56 @@ fn emit_expert_gate_up_cuda(
                  for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
                      uint4 g4 = make_uint4(0u, 0u, 0u, 0u);\n\
                      uint4 u4 = make_uint4(0u, 0u, 0u, 0u);\n\
-                     if (n_ok && lane < 24u) {{\n\
-                         const uint64_t q_off = static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 16ull;\n\
-                         g4 = siphon_moe_cuda::load_weight_u4(gq_ptr + q_off);\n\
-                         u4 = siphon_moe_cuda::load_weight_u4(uq_ptr + q_off);\n\
+                     uint16_t gs0 = 0u, gs1 = 0u, us0 = 0u, us1 = 0u;\n\
+                     if (n_ok) {{\n\
+                         if (lane < 24u) {{\n\
+                             const uint64_t q_off = static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 16ull;\n\
+                             g4 = siphon_moe_cuda::load_weight_u4(gq_ptr + q_off);\n\
+                             u4 = siphon_moe_cuda::load_weight_u4(uq_ptr + q_off);\n\
+                         }} else if (fast_sc) {{\n\
+                             const uint32_t j = lane - 24u;\n\
+                             const uint32_t s_base = (ch << 8u) >> group_shift;\n\
+                             if (j < n_sc4) {{\n\
+                                 gs0 = siphon_moe_cuda::load_scale_u16(gs_ptr + s_base + j);\n\
+                                 us0 = siphon_moe_cuda::load_scale_u16(us_ptr + s_base + j);\n\
+                             }}\n\
+                             if (j + 8u < n_sc4) {{\n\
+                                 gs1 = siphon_moe_cuda::load_scale_u16(gs_ptr + s_base + j + 8u);\n\
+                                 us1 = siphon_moe_cuda::load_scale_u16(us_ptr + s_base + j + 8u);\n\
+                             }}\n\
+                         }}\n\
                      }}\n\
                      float rx[8];\n\
                      siphon_moe_cuda::load_bf16x8(x_ptr + ((ch + warp_id) << 8u) + lane * 8u, rx);\n\
                      siphon_moe_cuda::fwht256_warp(rx, lane);\n\
-                     *reinterpret_cast<float4*>(&s_rx[warp_id][lane * 8u]) = make_float4(rx[0], rx[1], rx[2], rx[3]);\n\
-                     *reinterpret_cast<float4*>(&s_rx[warp_id][lane * 8u + 4u]) = make_float4(rx[4], rx[5], rx[6], rx[7]);\n\
-                     if (n_ok && lane < 24u) {{\n\
-                         s_qg[warp_id][lane] = g4;\n\
-                         s_qu[warp_id][lane] = u4;\n\
+                     *reinterpret_cast<float4*>(&s_rx[warp_id][0][lane * 4u]) = make_float4(rx[0], rx[1], rx[2], rx[3]);\n\
+                     *reinterpret_cast<float4*>(&s_rx[warp_id][1][lane * 4u]) = make_float4(rx[4], rx[5], rx[6], rx[7]);\n\
+                     if (n_ok) {{\n\
+                         if (lane < 24u) {{\n\
+                             s_qg[warp_id][lane] = g4;\n\
+                             s_qu[warp_id][lane] = u4;\n\
+                         }} else if (fast_sc) {{\n\
+                             const uint32_t j = lane - 24u;\n\
+                             if (j < n_sc4) {{ s_gs[warp_id][j] = gs0; s_us[warp_id][j] = us0; }}\n\
+                             if (j + 8u < n_sc4) {{ s_gs[warp_id][j + 8u] = gs1; s_us[warp_id][j + 8u] = us1; }}\n\
+                         }}\n\
                      }}\n\
                      __syncthreads();\n\
                      if (n_ok) {{\n\
-                         #pragma unroll\n\
+                         #pragma unroll 1\n\
                          for (uint32_t k = 0u; k < 4u; ++k) {{\n\
-                             const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[k][lane * 8u]);\n\
-                             const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[k][lane * 8u + 4u]);\n\
+                             const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[k][0][lane * 4u]);\n\
+                             const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[k][1][lane * 4u]);\n\
                              rx[0] = r0.x; rx[1] = r0.y; rx[2] = r0.z; rx[3] = r0.w;\n\
                              rx[4] = r1.x; rx[5] = r1.y; rx[6] = r1.z; rx[7] = r1.w;\n\
-                             const uint32_t s_idx = (((ch + k) << 8u) + lane * 8u) >> group_shift;\n\
+                             const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
                              const uint8_t* g_sq = reinterpret_cast<const uint8_t*>(&s_qg[warp_id][k * 6u]);\n\
                              const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
-                             const float g_sc = siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx);\n\
+                             const float g_sc = fast_sc ? __half2float(__ushort_as_half(s_gs[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(gs_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
                              acc_g += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, rx);\n\
                              const uint8_t* u_sq = reinterpret_cast<const uint8_t*>(&s_qu[warp_id][k * 6u]);\n\
                              const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
-                             const float u_sc = siphon_moe_cuda::load_scale_f16(us_ptr + s_idx);\n\
+                             const float u_sc = fast_sc ? __half2float(__ushort_as_half(s_us[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(us_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
                              acc_u += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, rx);\n\
                          }}\n\
                      }}\n\
@@ -1137,25 +1203,20 @@ fn emit_expert_w2_combine_cuda(
     if spec.weight_enc == MoeWeightEnc::AbsVq4d256 {
         let _ = writeln!(
             out,
-            "\n// Composable MoE IR (routed expert W2 + weighted combine, weight = absvq_4d256, SMEM LUT + 4-warp FWHT + uint4 streaming)\n\
-             extern \"C\" __global__ {attrs} void {sym}(\n\
+            "\n// Composable MoE IR (routed expert W2 + weighted combine, weight = absvq_4d256, 1KB u32 SMEM LUT + 4-warp FWHT + uint4/scale prefetch)\n\
+             extern \"C\" __global__ __launch_bounds__(128, 6) void {sym}(\n\
                  {sig}\n\
              ) {{\n\
                  const uint32_t row = blockIdx.y;\n\
                  if (row >= num_tokens) return;\n\
-                 __shared__ float4 s_cb[256];\n\
-                 __shared__ float s_rx[4][256];\n\
+                 __shared__ uint32_t s_cb[256];\n\
+                 __shared__ float s_rx[4][2][128];\n\
                  __shared__ uint4 s_q[4][24];\n\
+                 __shared__ uint16_t s_sc[4][16];\n\
                  const uint32_t tid = threadIdx.x;\n\
                  #pragma unroll\n\
                  for (uint32_t i = tid; i < 256u; i += 128u) {{\n\
-                     const uchar4 b = *reinterpret_cast<const uchar4*>(cb_u8 + i * 4u);\n\
-                     s_cb[i] = make_float4(\n\
-                         static_cast<float>(b.x) * 0.015625f,\n\
-                         static_cast<float>(b.y) * 0.015625f,\n\
-                         static_cast<float>(b.z) * 0.015625f,\n\
-                         static_cast<float>(b.w) * 0.015625f\n\
-                     );\n\
+                     s_cb[i] = *reinterpret_cast<const uint32_t*>(cb_u8 + i * 4u);\n\
                  }}\n\
                  __syncthreads();\n\
                  const uint32_t warp_id = tid >> 5u;\n\
@@ -1165,11 +1226,12 @@ fn emit_expert_w2_combine_cuda(
                  const uint32_t n_chunks = hidden_dim >> 8u;\n\
                  const uint32_t row_bytes = n_chunks * 96u;\n\
                  const uint32_t row_scales = hidden_dim >> group_shift;\n\
+                 const bool fast_sc = (group_shift >= 6u && group_shift <= 10u);\n\
+                 const uint32_t n_sc4 = fast_sc ? (1024u >> group_shift) : 0u;\n\
                  float total = 0.0f;\n\
                  for (uint32_t slot = 0u; slot < topk; ++slot) {{\n\
                      const uint64_t slot_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot;\n\
                      const uint32_t expert_id = topk_ids[slot_idx];\n\
-                     const float weight = topk_weights[slot_idx];\n\
                      const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + (d_ok ? static_cast<uint64_t>(out_d) : 0ull);\n\
                      const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_bytes);\n\
                      const __half* s_ptr = w2_s + expert_row * static_cast<uint64_t>(row_scales);\n\
@@ -1178,27 +1240,34 @@ fn emit_expert_w2_combine_cuda(
                      uint32_t ch = 0u;\n\
                      for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
                          uint4 w4 = make_uint4(0u, 0u, 0u, 0u);\n\
-                         if (d_ok && lane < 24u) {{\n\
-                             w4 = siphon_moe_cuda::load_weight_u4(q_ptr + static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 16ull);\n\
+                         if (d_ok) {{\n\
+                             if (lane < 24u) {{\n\
+                                 w4 = siphon_moe_cuda::load_weight_u4(q_ptr + (ch * 96u + lane * 16u));\n\
+                             }} else if (fast_sc) {{\n\
+                                 const uint32_t j = lane - 24u;\n\
+                                 const uint32_t s_base = (ch << 8u) >> group_shift;\n\
+                                 if (j < n_sc4) s_sc[warp_id][j] = siphon_moe_cuda::load_scale_u16(s_ptr + s_base + j);\n\
+                                 if (j + 8u < n_sc4) s_sc[warp_id][j + 8u] = siphon_moe_cuda::load_scale_u16(s_ptr + s_base + j + 8u);\n\
+                             }}\n\
                          }}\n\
                          float x[8];\n\
                          siphon_moe_cuda::load_bf16x8(h_ptr + ((ch + warp_id) << 8u) + lane * 8u, x);\n\
                          siphon_moe_cuda::fwht256_warp(x, lane);\n\
-                         *reinterpret_cast<float4*>(&s_rx[warp_id][lane * 8u]) = make_float4(x[0], x[1], x[2], x[3]);\n\
-                         *reinterpret_cast<float4*>(&s_rx[warp_id][lane * 8u + 4u]) = make_float4(x[4], x[5], x[6], x[7]);\n\
+                         *reinterpret_cast<float4*>(&s_rx[warp_id][0][lane * 4u]) = make_float4(x[0], x[1], x[2], x[3]);\n\
+                         *reinterpret_cast<float4*>(&s_rx[warp_id][1][lane * 4u]) = make_float4(x[4], x[5], x[6], x[7]);\n\
                          if (d_ok && lane < 24u) s_q[warp_id][lane] = w4;\n\
                          __syncthreads();\n\
                          if (d_ok) {{\n\
-                             #pragma unroll\n\
+                             #pragma unroll 1\n\
                              for (uint32_t k = 0u; k < 4u; ++k) {{\n\
-                                 const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[k][lane * 8u]);\n\
-                                 const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[k][lane * 8u + 4u]);\n\
+                                 const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[k][0][lane * 4u]);\n\
+                                 const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[k][1][lane * 4u]);\n\
                                  x[0] = r0.x; x[1] = r0.y; x[2] = r0.z; x[3] = r0.w;\n\
                                  x[4] = r1.x; x[5] = r1.y; x[6] = r1.z; x[7] = r1.w;\n\
                                  const uint8_t* sq = reinterpret_cast<const uint8_t*>(&s_q[warp_id][k * 6u]);\n\
                                  const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
-                                 const uint32_t s_idx = (((ch + k) << 8u) + lane * 8u) >> group_shift;\n\
-                                 const float sc = siphon_moe_cuda::load_scale_f16(s_ptr + s_idx);\n\
+                                 const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
+                                 const float sc = fast_sc ? __half2float(__ushort_as_half(s_sc[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(s_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
                                  acc += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, x);\n\
                              }}\n\
                          }}\n\
@@ -1207,7 +1276,7 @@ fn emit_expert_w2_combine_cuda(
                      if (d_ok) {{\n\
                          for (; ch < n_chunks; ++ch) {{\n\
                              if (lane < 24u) {{\n\
-                                 reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 4ull);\n\
+                                 reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + (ch * 96u + lane * 4u));\n\
                              }}\n\
                              const uint32_t c0 = ch << 8u;\n\
                              float x[8];\n\
@@ -1221,7 +1290,7 @@ fn emit_expert_w2_combine_cuda(
                              acc += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, x);\n\
                              __syncwarp();\n\
                          }}\n\
-                         total = fmaf(acc, weight, total);\n\
+                         total = fmaf(acc, topk_weights[slot_idx], total);\n\
                      }}\n\
                  }}\n\
                  if (!d_ok) return;\n\
@@ -2082,44 +2151,62 @@ fn emit_expert_gate_up_csr_cuda(
     if spec.weight_enc == MoeWeightEnc::AbsVq4d256 {
         let _ = writeln!(
             out,
-            "\n// Composable MoE IR (CSR multi-token T_TILE=8 weight-reuse Gate+Up+SwiGLU, weight = absvq_4d256, SMEM LUT + uint4 streaming)\n\
-             extern \"C\" __global__ {attrs} void {sym}(\n\
+            "\n// Composable MoE IR (CSR multi-token T_TILE=8 weight-reuse Gate+Up+SwiGLU, weight = absvq_4d256, 1KB u32 SMEM LUT + pipelined uint4/scale prefetch)\n\
+             extern \"C\" __global__ __launch_bounds__(128, 6) void {sym}(\n\
                  {sig}\n\
              ) {{\n\
                  const uint32_t u = blockIdx.y;\n\
                  if (u >= num_unique_out[0] || num_tokens == 0u || topk == 0u) return;\n\
-                 __shared__ float4 s_cb[256];\n\
+                 __shared__ uint32_t s_cb[256];\n\
+                 __shared__ float s_rx[4][2][128];\n\
                  __shared__ uint4 s_qg[4][24];\n\
                  __shared__ uint4 s_qu[4][24];\n\
-                 __shared__ uint32_t s_ts[4][8];\n\
-                 __shared__ uint64_t s_xoff[4][8];\n\
+                 __shared__ uint16_t s_gs[4][16];\n\
+                 __shared__ uint16_t s_us[4][16];\n\
+                 __shared__ uint32_t s_ts[8];\n\
+                 __shared__ uint64_t s_xoff[8];\n\
                  const uint32_t tid = threadIdx.x;\n\
                  #pragma unroll\n\
                  for (uint32_t i = tid; i < 256u; i += 128u) {{\n\
-                     const uchar4 b = *reinterpret_cast<const uchar4*>(cb_u8 + i * 4u);\n\
-                     s_cb[i] = make_float4(\n\
-                         static_cast<float>(b.x) * 0.015625f,\n\
-                         static_cast<float>(b.y) * 0.015625f,\n\
-                         static_cast<float>(b.z) * 0.015625f,\n\
-                         static_cast<float>(b.w) * 0.015625f\n\
-                     );\n\
+                     s_cb[i] = *reinterpret_cast<const uint32_t*>(cb_u8 + i * 4u);\n\
                  }}\n\
                  __syncthreads();\n\
                  const uint32_t warp_id = tid >> 5u;\n\
                  const uint32_t lane = tid & 31u;\n\
                  const uint32_t out_n = blockIdx.x * 4u + warp_id;\n\
-                 if (out_n >= inter_dim) return;\n\
+                 const bool n_ok = (out_n < inter_dim);\n\
                  const uint32_t expert_id = unique_expert_ids[u];\n\
                  const uint32_t start = csr_offsets[u];\n\
                  const uint32_t end = csr_offsets[u + 1u];\n\
                  const uint32_t n_chunks = hidden_dim >> 8u;\n\
                  const uint32_t row_bytes = n_chunks * 96u;\n\
                  const uint32_t row_scales = hidden_dim >> group_shift;\n\
-                 const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;\n\
+                 const bool fast_sc = (group_shift >= 6u && group_shift <= 10u);\n\
+                 const uint32_t n_sc4 = fast_sc ? (1024u >> group_shift) : 0u;\n\
+                 const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + (n_ok ? static_cast<uint64_t>(out_n) : 0ull);\n\
                  const uint8_t* gq_ptr = w_gate_q + expert_row * static_cast<uint64_t>(row_bytes);\n\
                  const __half* gs_ptr = w_gate_s + expert_row * static_cast<uint64_t>(row_scales);\n\
                  const uint8_t* uq_ptr = w_up_q + expert_row * static_cast<uint64_t>(row_bytes);\n\
                  const __half* us_ptr = w_up_s + expert_row * static_cast<uint64_t>(row_scales);\n\
+                 auto load_4ch_weights = [&](uint32_t ch) {{\n\
+                     if (!n_ok) return;\n\
+                     if (lane < 24u) {{\n\
+                         const uint32_t q_off = ch * 96u + lane * 16u;\n\
+                         s_qg[warp_id][lane] = siphon_moe_cuda::load_weight_u4(gq_ptr + q_off);\n\
+                         s_qu[warp_id][lane] = siphon_moe_cuda::load_weight_u4(uq_ptr + q_off);\n\
+                     }} else if (fast_sc) {{\n\
+                         const uint32_t j = lane - 24u;\n\
+                         const uint32_t s_base = (ch << 8u) >> group_shift;\n\
+                         if (j < n_sc4) {{\n\
+                             s_gs[warp_id][j] = siphon_moe_cuda::load_scale_u16(gs_ptr + s_base + j);\n\
+                             s_us[warp_id][j] = siphon_moe_cuda::load_scale_u16(us_ptr + s_base + j);\n\
+                         }}\n\
+                         if (j + 8u < n_sc4) {{\n\
+                             s_gs[warp_id][j + 8u] = siphon_moe_cuda::load_scale_u16(gs_ptr + s_base + j + 8u);\n\
+                             s_us[warp_id][j + 8u] = siphon_moe_cuda::load_scale_u16(us_ptr + s_base + j + 8u);\n\
+                         }}\n\
+                     }}\n\
+                 }};\n\
                  uint32_t p = start;\n\
                  while (p < end) {{\n\
                      const uint32_t bc = (end - p >= 8u) ? 8u : (end - p);\n\
@@ -2128,144 +2215,287 @@ fn emit_expert_gate_up_csr_cuda(
                          const __nv_bfloat16* x0 = x + static_cast<uint64_t>(ts0 / topk) * static_cast<uint64_t>(hidden_dim);\n\
                          float ag0 = 0.0f, au0 = 0.0f;\n\
                          uint32_t ch = 0u;\n\
-                         for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
-                             if (lane < 24u) {{\n\
-                                 const uint64_t q_off = static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 16ull;\n\
-                                 const uint4 g4 = siphon_moe_cuda::load_weight_u4(gq_ptr + q_off);\n\
-                                 const uint4 u4 = siphon_moe_cuda::load_weight_u4(uq_ptr + q_off);\n\
-                                 s_qg[warp_id][lane] = g4;\n\
-                                 s_qu[warp_id][lane] = u4;\n\
+                         if (pre_rotated != 0u) {{\n\
+                             if (n_ok) {{\n\
+                                 uint4 g_cur = make_uint4(0u, 0u, 0u, 0u), u_cur = make_uint4(0u, 0u, 0u, 0u);\n\
+                                 if (n_chunks >= 4u && lane < 24u) {{\n\
+                                     g_cur = siphon_moe_cuda::load_weight_u4(gq_ptr + lane * 16u);\n\
+                                     u_cur = siphon_moe_cuda::load_weight_u4(uq_ptr + lane * 16u);\n\
+                                 }}\n\
+                                 for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                     if (lane < 24u) {{ s_qg[warp_id][lane] = g_cur; s_qu[warp_id][lane] = u_cur; }}\n\
+                                     else if (fast_sc) {{\n\
+                                         const uint32_t j = lane - 24u;\n\
+                                         const uint32_t s_base = (ch << 8u) >> group_shift;\n\
+                                         if (j < n_sc4) {{ s_gs[warp_id][j] = siphon_moe_cuda::load_scale_u16(gs_ptr + s_base + j); s_us[warp_id][j] = siphon_moe_cuda::load_scale_u16(us_ptr + s_base + j); }}\n\
+                                         if (j + 8u < n_sc4) {{ s_gs[warp_id][j + 8u] = siphon_moe_cuda::load_scale_u16(gs_ptr + s_base + j + 8u); s_us[warp_id][j + 8u] = siphon_moe_cuda::load_scale_u16(us_ptr + s_base + j + 8u); }}\n\
+                                     }}\n\
+                                     __syncwarp();\n\
+                                     if (ch + 8u <= n_chunks && lane < 24u) {{\n\
+                                         const uint32_t q_off = (ch + 4u) * 96u + lane * 16u;\n\
+                                         g_cur = siphon_moe_cuda::load_weight_u4(gq_ptr + q_off);\n\
+                                         u_cur = siphon_moe_cuda::load_weight_u4(uq_ptr + q_off);\n\
+                                     }}\n\
+                                     #pragma unroll 1\n\
+                                     for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                         const uint32_t c0 = (ch + k) << 8u;\n\
+                                         const uint4 xv = *reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u);\n\
+                                         const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
+                                         const uint8_t* g_sq = reinterpret_cast<const uint8_t*>(&s_qg[warp_id][k * 6u]);\n\
+                                         const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
+                                         const float g_sc = fast_sc ? __half2float(__ushort_as_half(s_gs[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(gs_ptr + ((c0 + lane * 8u) >> group_shift));\n\
+                                         ag0 += siphon_moe_cuda::absvq_dot4x2_smem_bf16u4(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, xv);\n\
+                                         const uint8_t* u_sq = reinterpret_cast<const uint8_t*>(&s_qu[warp_id][k * 6u]);\n\
+                                         const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
+                                         const float u_sc = fast_sc ? __half2float(__ushort_as_half(s_us[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(us_ptr + ((c0 + lane * 8u) >> group_shift));\n\
+                                         au0 += siphon_moe_cuda::absvq_dot4x2_smem_bf16u4(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, xv);\n\
+                                     }}\n\
+                                     __syncwarp();\n\
+                                 }}\n\
+                                 for (; ch < n_chunks; ++ch) {{\n\
+                                     if (lane < 24u) {{\n\
+                                         const uint32_t q_off = ch * 96u + lane * 4u;\n\
+                                         reinterpret_cast<uint32_t*>(s_qg[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(gq_ptr + q_off);\n\
+                                         reinterpret_cast<uint32_t*>(s_qu[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(uq_ptr + q_off);\n\
+                                     }}\n\
+                                     const uint32_t c0 = ch << 8u;\n\
+                                     const uint4 xv = *reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u);\n\
+                                     __syncwarp();\n\
+                                     const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
+                                     const uint8_t* g_sq = reinterpret_cast<const uint8_t*>(s_qg[warp_id]);\n\
+                                     const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
+                                     const float g_sc = siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx);\n\
+                                     ag0 += siphon_moe_cuda::absvq_dot4x2_smem_bf16u4(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, xv);\n\
+                                     const uint8_t* u_sq = reinterpret_cast<const uint8_t*>(s_qu[warp_id]);\n\
+                                     const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
+                                     const float u_sc = siphon_moe_cuda::load_scale_f16(us_ptr + s_idx);\n\
+                                     au0 += siphon_moe_cuda::absvq_dot4x2_smem_bf16u4(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, xv);\n\
+                                     __syncwarp();\n\
+                                 }}\n\
                              }}\n\
-                             __syncwarp();\n\
-                             #pragma unroll\n\
-                             for (uint32_t k = 0u; k < 4u; ++k) {{\n\
-                                 const uint32_t c0 = (ch + k) << 8u;\n\
+                         }} else {{\n\
+                             for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                 load_4ch_weights(ch);\n\
                                  float rx[8];\n\
-                                 siphon_moe_cuda::load_bf16x8(x0 + c0 + lane * 8u, rx);\n\
-                                 if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);\n\
-                                 const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
-                                 const uint8_t* g_sq = reinterpret_cast<const uint8_t*>(&s_qg[warp_id][k * 6u]);\n\
-                                 const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
-                                 const float g_sc = siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx);\n\
-                                 ag0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, rx);\n\
-                                 const uint8_t* u_sq = reinterpret_cast<const uint8_t*>(&s_qu[warp_id][k * 6u]);\n\
-                                 const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
-                                 const float u_sc = siphon_moe_cuda::load_scale_f16(us_ptr + s_idx);\n\
-                                 au0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, rx);\n\
+                                 siphon_moe_cuda::load_bf16x8(x0 + ((ch + warp_id) << 8u) + lane * 8u, rx);\n\
+                                 siphon_moe_cuda::fwht256_warp(rx, lane);\n\
+                                 *reinterpret_cast<float4*>(&s_rx[warp_id][0][lane * 4u]) = make_float4(rx[0], rx[1], rx[2], rx[3]);\n\
+                                 *reinterpret_cast<float4*>(&s_rx[warp_id][1][lane * 4u]) = make_float4(rx[4], rx[5], rx[6], rx[7]);\n\
+                                 __syncthreads();\n\
+                                 if (n_ok) {{\n\
+                                     #pragma unroll 1\n\
+                                     for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                         const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[k][0][lane * 4u]);\n\
+                                         const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[k][1][lane * 4u]);\n\
+                                         rx[0] = r0.x; rx[1] = r0.y; rx[2] = r0.z; rx[3] = r0.w;\n\
+                                         rx[4] = r1.x; rx[5] = r1.y; rx[6] = r1.z; rx[7] = r1.w;\n\
+                                         const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
+                                         const uint8_t* g_sq = reinterpret_cast<const uint8_t*>(&s_qg[warp_id][k * 6u]);\n\
+                                         const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
+                                         const float g_sc = fast_sc ? __half2float(__ushort_as_half(s_gs[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(gs_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
+                                         ag0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, rx);\n\
+                                         const uint8_t* u_sq = reinterpret_cast<const uint8_t*>(&s_qu[warp_id][k * 6u]);\n\
+                                         const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
+                                         const float u_sc = fast_sc ? __half2float(__ushort_as_half(s_us[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(us_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
+                                         au0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, rx);\n\
+                                     }}\n\
+                                 }}\n\
+                                 __syncthreads();\n\
                              }}\n\
-                             __syncwarp();\n\
-                         }}\n\
-                         for (; ch < n_chunks; ++ch) {{\n\
-                             if (lane < 24u) {{\n\
-                                 const uint64_t q_off = static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 4ull;\n\
-                                 reinterpret_cast<uint32_t*>(s_qg[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(gq_ptr + q_off);\n\
-                                 reinterpret_cast<uint32_t*>(s_qu[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(uq_ptr + q_off);\n\
+                             if (n_ok) {{\n\
+                                 for (; ch < n_chunks; ++ch) {{\n\
+                                     if (lane < 24u) {{\n\
+                                         const uint32_t q_off = ch * 96u + lane * 4u;\n\
+                                         reinterpret_cast<uint32_t*>(s_qg[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(gq_ptr + q_off);\n\
+                                         reinterpret_cast<uint32_t*>(s_qu[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(uq_ptr + q_off);\n\
+                                     }}\n\
+                                     const uint32_t c0 = ch << 8u;\n\
+                                     float rx[8];\n\
+                                     siphon_moe_cuda::load_bf16x8(x0 + c0 + lane * 8u, rx);\n\
+                                     siphon_moe_cuda::fwht256_warp(rx, lane);\n\
+                                     __syncwarp();\n\
+                                     const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
+                                     const uint8_t* g_sq = reinterpret_cast<const uint8_t*>(s_qg[warp_id]);\n\
+                                     const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
+                                     const float g_sc = siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx);\n\
+                                     ag0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, rx);\n\
+                                     const uint8_t* u_sq = reinterpret_cast<const uint8_t*>(s_qu[warp_id]);\n\
+                                     const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
+                                     const float u_sc = siphon_moe_cuda::load_scale_f16(us_ptr + s_idx);\n\
+                                     au0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, rx);\n\
+                                     __syncwarp();\n\
+                                 }}\n\
                              }}\n\
-                             const uint32_t c0 = ch << 8u;\n\
-                             float rx[8];\n\
-                             siphon_moe_cuda::load_bf16x8(x0 + c0 + lane * 8u, rx);\n\
-                             if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);\n\
-                             __syncwarp();\n\
-                             const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
-                             const uint8_t* g_sq = reinterpret_cast<const uint8_t*>(s_qg[warp_id]);\n\
-                             const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
-                             const float g_sc = siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx);\n\
-                             ag0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, rx);\n\
-                             const uint8_t* u_sq = reinterpret_cast<const uint8_t*>(s_qu[warp_id]);\n\
-                             const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
-                             const float u_sc = siphon_moe_cuda::load_scale_f16(us_ptr + s_idx);\n\
-                             au0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, rx);\n\
-                             __syncwarp();\n\
                          }}\n\
-                         ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);\n\
-                         if (lane == 0u) {{\n\
-                             if (swiglu_limit > 0.0f) {{ ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }}\n\
-                             expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);\n\
+                         if (n_ok) {{\n\
+                             ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);\n\
+                             if (lane == 0u) {{\n\
+                                 if (swiglu_limit > 0.0f) {{ ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }}\n\
+                                 expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);\n\
+                             }}\n\
                          }}\n\
                      }} else if (bc > 1u) {{\n\
-                         if (lane < bc) {{\n\
-                             const uint32_t ts = sorted_tok_slot[p + lane];\n\
-                             s_ts[warp_id][lane] = ts;\n\
-                             s_xoff[warp_id][lane] = static_cast<uint64_t>(ts / topk) * static_cast<uint64_t>(hidden_dim);\n\
+                         if (tid < bc) {{\n\
+                             const uint32_t ts = sorted_tok_slot[p + tid];\n\
+                             s_ts[tid] = ts;\n\
+                             s_xoff[tid] = static_cast<uint64_t>(ts / topk) * static_cast<uint64_t>(hidden_dim);\n\
                          }}\n\
-                         __syncwarp();\n\
+                         __syncthreads();\n\
                          float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f, ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;\n\
                          float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f, au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;\n\
-                         auto accum_chunk = [&](const uint8_t* g_sq, const uint8_t* u_sq, uint32_t c0) {{\n\
-                             const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
-                             const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
-                             const float g_sc = siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx);\n\
-                             float wg[8];\n\
-                             siphon_moe_cuda::absvq_decode4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, wg);\n\
-                             const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
-                             const float u_sc = siphon_moe_cuda::load_scale_f16(us_ptr + s_idx);\n\
-                             float wu[8];\n\
-                             siphon_moe_cuda::absvq_decode4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, wu);\n\
-                             float rx[8];\n\
-                             auto dot_tok = [&](uint32_t ti, float& ag, float& au) {{\n\
-                                 siphon_moe_cuda::load_bf16x8(x + s_xoff[warp_id][ti] + c0 + lane * 8u, rx);\n\
-                                 if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);\n\
-                                 ag += siphon_moe_cuda::dot8_f32(wg, rx);\n\
-                                 au += siphon_moe_cuda::dot8_f32(wu, rx);\n\
-                             }};\n\
-                             dot_tok(0u, ag0, au0);\n\
-                             dot_tok(1u, ag1, au1);\n\
-                             if (bc >= 3u) dot_tok(2u, ag2, au2);\n\
-                             if (bc >= 4u) dot_tok(3u, ag3, au3);\n\
-                             if (bc >= 5u) dot_tok(4u, ag4, au4);\n\
-                             if (bc >= 6u) dot_tok(5u, ag5, au5);\n\
-                             if (bc >= 7u) dot_tok(6u, ag6, au6);\n\
-                             if (bc >= 8u) dot_tok(7u, ag7, au7);\n\
-                         }};\n\
-                         uint32_t ch = 0u;\n\
-                         for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
-                             if (lane < 24u) {{\n\
-                                 const uint64_t q_off = static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 16ull;\n\
-                                 const uint4 g4 = siphon_moe_cuda::load_weight_u4(gq_ptr + q_off);\n\
-                                 const uint4 u4 = siphon_moe_cuda::load_weight_u4(uq_ptr + q_off);\n\
-                                 s_qg[warp_id][lane] = g4;\n\
-                                 s_qu[warp_id][lane] = u4;\n\
+                         if (pre_rotated != 0u) {{\n\
+                                 if (n_ok) {{\n\
+                                     auto dot_t = [&](uint32_t ti, const float wg[8], const float wu[8], uint32_t col, float& ag, float& au) {{\n\
+                                         const uint4 xv = *reinterpret_cast<const uint4*>(x + s_xoff[ti] + col);\n\
+                                         ag += siphon_moe_cuda::dot8_f32_bf16u4(wg, xv);\n\
+                                         au += siphon_moe_cuda::dot8_f32_bf16u4(wu, xv);\n\
+                                     }};\n\
+                                     auto accum_chunk_prerot = [&](const uint8_t* g_sq, const uint8_t* u_sq, float g_sc, float u_sc, uint32_t c0) {{\n\
+                                         const uint32_t col = c0 + lane * 8u;\n\
+                                         float wg[8], wu[8];\n\
+                                         const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
+                                         siphon_moe_cuda::absvq_decode4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], g_sc, wg);\n\
+                                         const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
+                                         siphon_moe_cuda::absvq_decode4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], u_sc, wu);\n\
+                                         dot_t(0u, wg, wu, col, ag0, au0);\n\
+                                         dot_t(1u, wg, wu, col, ag1, au1);\n\
+                                         if (bc >= 3u) dot_t(2u, wg, wu, col, ag2, au2);\n\
+                                         if (bc >= 4u) dot_t(3u, wg, wu, col, ag3, au3);\n\
+                                         if (bc >= 5u) dot_t(4u, wg, wu, col, ag4, au4);\n\
+                                         if (bc >= 6u) dot_t(5u, wg, wu, col, ag5, au5);\n\
+                                         if (bc >= 7u) dot_t(6u, wg, wu, col, ag6, au6);\n\
+                                         if (bc >= 8u) dot_t(7u, wg, wu, col, ag7, au7);\n\
+                                     }};\n\
+                                     uint32_t ch = 0u;\n\
+                                     for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                         load_4ch_weights(ch);\n\
+                                         __syncwarp();\n\
+                                         #pragma unroll 1\n\
+                                         for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                             const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
+                                             const float g_sc = fast_sc ? __half2float(__ushort_as_half(s_gs[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(gs_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
+                                             const float u_sc = fast_sc ? __half2float(__ushort_as_half(s_us[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(us_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
+                                             accum_chunk_prerot(\n\
+                                                 reinterpret_cast<const uint8_t*>(&s_qg[warp_id][k * 6u]),\n\
+                                                 reinterpret_cast<const uint8_t*>(&s_qu[warp_id][k * 6u]),\n\
+                                                 g_sc, u_sc, (ch + k) << 8u\n\
+                                             );\n\
+                                         }}\n\
+                                         __syncwarp();\n\
+                                     }}\n\
+                                 for (; ch < n_chunks; ++ch) {{\n\
+                                     if (lane < 24u) {{\n\
+                                         const uint32_t q_off = ch * 96u + lane * 4u;\n\
+                                         reinterpret_cast<uint32_t*>(s_qg[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(gq_ptr + q_off);\n\
+                                         reinterpret_cast<uint32_t*>(s_qu[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(uq_ptr + q_off);\n\
+                                     }}\n\
+                                     __syncwarp();\n\
+                                     const uint32_t s_idx = ((ch << 8u) + lane * 8u) >> group_shift;\n\
+                                     accum_chunk_prerot(\n\
+                                         reinterpret_cast<const uint8_t*>(s_qg[warp_id]),\n\
+                                         reinterpret_cast<const uint8_t*>(s_qu[warp_id]),\n\
+                                         siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx),\n\
+                                         siphon_moe_cuda::load_scale_f16(us_ptr + s_idx),\n\
+                                         ch << 8u\n\
+                                     );\n\
+                                     __syncwarp();\n\
+                                 }}\n\
                              }}\n\
-                             __syncwarp();\n\
-                             #pragma unroll\n\
-                             for (uint32_t k = 0u; k < 4u; ++k) {{\n\
-                                 accum_chunk(\n\
-                                     reinterpret_cast<const uint8_t*>(&s_qg[warp_id][k * 6u]),\n\
-                                     reinterpret_cast<const uint8_t*>(&s_qu[warp_id][k * 6u]),\n\
-                                     (ch + k) << 8u\n\
+                         }} else {{\n\
+                             auto accum_chunk_rot = [&](const uint8_t* g_sq, const uint8_t* u_sq, uint32_t c0) {{\n\
+                                 for (uint32_t tb = 0u; tb < bc; tb += 4u) {{\n\
+                                     if (tb + warp_id < bc) {{\n\
+                                         float rx[8];\n\
+                                         siphon_moe_cuda::load_bf16x8(x + s_xoff[tb + warp_id] + c0 + lane * 8u, rx);\n\
+                                         siphon_moe_cuda::fwht256_warp(rx, lane);\n\
+                                         *reinterpret_cast<float4*>(&s_rx[warp_id][0][lane * 4u]) = make_float4(rx[0], rx[1], rx[2], rx[3]);\n\
+                                         *reinterpret_cast<float4*>(&s_rx[warp_id][1][lane * 4u]) = make_float4(rx[4], rx[5], rx[6], rx[7]);\n\
+                                     }}\n\
+                                     __syncthreads();\n\
+                                     if (n_ok) {{\n\
+                                         const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
+                                         float wv[8], rx[8];\n\
+                                         auto load_s_rx = [&](uint32_t slot_w) {{\n\
+                                             const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[slot_w][0][lane * 4u]);\n\
+                                             const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[slot_w][1][lane * 4u]);\n\
+                                             rx[0] = r0.x; rx[1] = r0.y; rx[2] = r0.z; rx[3] = r0.w;\n\
+                                             rx[4] = r1.x; rx[5] = r1.y; rx[6] = r1.z; rx[7] = r1.w;\n\
+                                         }};\n\
+                                         const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_sq + lane * 2u);\n\
+                                         siphon_moe_cuda::absvq_decode4x2_smem(s_cb, g_idxs & 0xffu, g_idxs >> 8u, g_sq[64u + lane], siphon_moe_cuda::load_scale_f16(gs_ptr + s_idx), wv);\n\
+                                         if (tb == 0u) {{\n\
+                                             load_s_rx(0u); ag0 += siphon_moe_cuda::dot8_f32(wv, rx);\n\
+                                             load_s_rx(1u); ag1 += siphon_moe_cuda::dot8_f32(wv, rx);\n\
+                                             if (bc >= 3u) {{ load_s_rx(2u); ag2 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                             if (bc >= 4u) {{ load_s_rx(3u); ag3 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                         }} else {{\n\
+                                             load_s_rx(0u); ag4 += siphon_moe_cuda::dot8_f32(wv, rx);\n\
+                                             if (bc >= 6u) {{ load_s_rx(1u); ag5 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                             if (bc >= 7u) {{ load_s_rx(2u); ag6 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                             if (bc >= 8u) {{ load_s_rx(3u); ag7 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                         }}\n\
+                                         const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_sq + lane * 2u);\n\
+                                         siphon_moe_cuda::absvq_decode4x2_smem(s_cb, u_idxs & 0xffu, u_idxs >> 8u, u_sq[64u + lane], siphon_moe_cuda::load_scale_f16(us_ptr + s_idx), wv);\n\
+                                         if (tb == 0u) {{\n\
+                                             load_s_rx(0u); au0 += siphon_moe_cuda::dot8_f32(wv, rx);\n\
+                                             load_s_rx(1u); au1 += siphon_moe_cuda::dot8_f32(wv, rx);\n\
+                                             if (bc >= 3u) {{ load_s_rx(2u); au2 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                             if (bc >= 4u) {{ load_s_rx(3u); au3 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                         }} else {{\n\
+                                             load_s_rx(0u); au4 += siphon_moe_cuda::dot8_f32(wv, rx);\n\
+                                             if (bc >= 6u) {{ load_s_rx(1u); au5 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                             if (bc >= 7u) {{ load_s_rx(2u); au6 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                             if (bc >= 8u) {{ load_s_rx(3u); au7 += siphon_moe_cuda::dot8_f32(wv, rx); }}\n\
+                                         }}\n\
+                                     }}\n\
+                                     __syncthreads();\n\
+                                 }}\n\
+                             }};\n\
+                             uint32_t ch = 0u;\n\
+                             for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                 load_4ch_weights(ch);\n\
+                                 __syncwarp();\n\
+                                 #pragma unroll 1\n\
+                                 for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                     accum_chunk_rot(\n\
+                                         reinterpret_cast<const uint8_t*>(&s_qg[warp_id][k * 6u]),\n\
+                                         reinterpret_cast<const uint8_t*>(&s_qu[warp_id][k * 6u]),\n\
+                                         (ch + k) << 8u\n\
+                                     );\n\
+                                 }}\n\
+                             }}\n\
+                             for (; ch < n_chunks; ++ch) {{\n\
+                                 if (n_ok && lane < 24u) {{\n\
+                                     const uint32_t q_off = ch * 96u + lane * 4u;\n\
+                                     reinterpret_cast<uint32_t*>(s_qg[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(gq_ptr + q_off);\n\
+                                     reinterpret_cast<uint32_t*>(s_qu[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(uq_ptr + q_off);\n\
+                                 }}\n\
+                                 __syncwarp();\n\
+                                 accum_chunk_rot(\n\
+                                     reinterpret_cast<const uint8_t*>(s_qg[warp_id]),\n\
+                                     reinterpret_cast<const uint8_t*>(s_qu[warp_id]),\n\
+                                     ch << 8u\n\
                                  );\n\
                              }}\n\
-                             __syncwarp();\n\
                          }}\n\
-                         for (; ch < n_chunks; ++ch) {{\n\
-                             if (lane < 24u) {{\n\
-                                 const uint64_t q_off = static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 4ull;\n\
-                                 reinterpret_cast<uint32_t*>(s_qg[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(gq_ptr + q_off);\n\
-                                 reinterpret_cast<uint32_t*>(s_qu[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(uq_ptr + q_off);\n\
-                             }}\n\
-                             __syncwarp();\n\
-                             accum_chunk(\n\
-                                 reinterpret_cast<const uint8_t*>(s_qg[warp_id]),\n\
-                                 reinterpret_cast<const uint8_t*>(s_qu[warp_id]),\n\
-                                 ch << 8u\n\
-                             );\n\
-                             __syncwarp();\n\
+                         if (n_ok) {{\n\
+                             auto finish_tok = [&](uint32_t ti, float ag, float au) {{\n\
+                                 ag = siphon_dsl::warp_sum_f32(ag); au = siphon_dsl::warp_sum_f32(au);\n\
+                                 if (lane == 0u) {{\n\
+                                     if (swiglu_limit > 0.0f) {{ ag = fminf(ag, swiglu_limit); au = fminf(fmaxf(au, -swiglu_limit), swiglu_limit); }}\n\
+                                     expert_hidden[static_cast<uint64_t>(s_ts[ti]) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag) * au);\n\
+                                 }}\n\
+                             }};\n\
+                             finish_tok(0u, ag0, au0);\n\
+                             finish_tok(1u, ag1, au1);\n\
+                             if (bc >= 3u) finish_tok(2u, ag2, au2);\n\
+                             if (bc >= 4u) finish_tok(3u, ag3, au3);\n\
+                             if (bc >= 5u) finish_tok(4u, ag4, au4);\n\
+                             if (bc >= 6u) finish_tok(5u, ag5, au5);\n\
+                             if (bc >= 7u) finish_tok(6u, ag6, au6);\n\
+                             if (bc >= 8u) finish_tok(7u, ag7, au7);\n\
                          }}\n\
-                         auto finish_tok = [&](uint32_t ti, float ag, float au) {{\n\
-                             ag = siphon_dsl::warp_sum_f32(ag); au = siphon_dsl::warp_sum_f32(au);\n\
-                             if (lane == 0u) {{\n\
-                                 if (swiglu_limit > 0.0f) {{ ag = fminf(ag, swiglu_limit); au = fminf(fmaxf(au, -swiglu_limit), swiglu_limit); }}\n\
-                                 expert_hidden[static_cast<uint64_t>(s_ts[warp_id][ti]) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag) * au);\n\
-                             }}\n\
-                         }};\n\
-                         finish_tok(0u, ag0, au0);\n\
-                         finish_tok(1u, ag1, au1);\n\
-                         if (bc >= 3u) finish_tok(2u, ag2, au2);\n\
-                         if (bc >= 4u) finish_tok(3u, ag3, au3);\n\
-                         if (bc >= 5u) finish_tok(4u, ag4, au4);\n\
-                         if (bc >= 6u) finish_tok(5u, ag5, au5);\n\
-                         if (bc >= 7u) finish_tok(6u, ag6, au6);\n\
-                         if (bc >= 8u) finish_tok(7u, ag7, au7);\n\
+                         __syncthreads();\n\
                      }}\n\
                      p += bc;\n\
                  }}\n\
@@ -2757,170 +2987,285 @@ fn emit_expert_w2_combine_csr_cuda(
     if spec.weight_enc == MoeWeightEnc::AbsVq4d256 {
         let _ = writeln!(
             out,
-            "\n// Composable MoE IR (CSR multi-token T_TILE=8 weight-reuse W2+Combine, 0-atomic deterministic, weight = absvq_4d256, SMEM LUT + uint4 streaming)\n\
-             extern \"C\" __global__ {attrs} void {sym}(\n\
+            "\n// Composable MoE IR (CSR multi-token T_TILE=8 weight-reuse W2+Combine, 0-atomic deterministic, weight = absvq_4d256, 1KB u32 SMEM LUT + pipelined uint4/scale prefetch)\n\
+             extern \"C\" __global__ __launch_bounds__(128, 6) void {sym}(\n\
                  {sig}\n\
              ) {{\n\
                  const uint32_t t_base = blockIdx.y * 8u;\n\
                  if (t_base >= num_tokens || topk == 0u) return;\n\
-                 __shared__ float4 s_cb[256];\n\
+                 __shared__ uint32_t s_cb[256];\n\
+                 __shared__ float s_rx[4][2][128];\n\
                  __shared__ uint4 s_q[4][24];\n\
+                 __shared__ uint16_t s_sc[4][16];\n\
                  __shared__ float s_tot[4][8];\n\
-                 __shared__ uint32_t s_ts[4][8];\n\
-                 __shared__ uint32_t s_lt[4][8];\n\
+                 __shared__ uint32_t s_ts[8];\n\
+                 __shared__ uint32_t s_lt[8];\n\
+                 __shared__ uint64_t s_hoff[8];\n\
                  const uint32_t tid = threadIdx.x;\n\
                  #pragma unroll\n\
                  for (uint32_t i = tid; i < 256u; i += 128u) {{\n\
-                     const uchar4 b = *reinterpret_cast<const uchar4*>(cb_u8 + i * 4u);\n\
-                     s_cb[i] = make_float4(\n\
-                         static_cast<float>(b.x) * 0.015625f,\n\
-                         static_cast<float>(b.y) * 0.015625f,\n\
-                         static_cast<float>(b.z) * 0.015625f,\n\
-                         static_cast<float>(b.w) * 0.015625f\n\
-                     );\n\
+                     s_cb[i] = *reinterpret_cast<const uint32_t*>(cb_u8 + i * 4u);\n\
                  }}\n\
-                 __syncthreads();\n\
                  const uint32_t warp_id = tid >> 5u;\n\
                  const uint32_t lane = tid & 31u;\n\
-                 const uint32_t out_d = blockIdx.x * 4u + warp_id;\n\
-                 if (out_d >= latent_dim) return;\n\
-                 const uint32_t tc = (num_tokens - t_base < 8u) ? (num_tokens - t_base) : 8u;\n\
-                 const uint32_t t_end = t_base + tc;\n\
                  if (lane < 8u) s_tot[warp_id][lane] = 0.0f;\n\
-                 __syncwarp();\n\
+                 __syncthreads();\n\
+                 const uint32_t out_d = blockIdx.x * 4u + warp_id;\n\
+                 const bool d_ok = (out_d < latent_dim);\n\
+                 const uint32_t tc = (num_tokens - t_base < 8u) ? (num_tokens - t_base) : 8u;\n\
                  const uint32_t n_uniq = num_unique_out[0];\n\
                  const uint32_t n_chunks = hidden_dim >> 8u;\n\
-                 const uint32_t row_bytes = n_chunks * 96u;\n\
-                 const uint32_t row_scales = hidden_dim >> group_shift;\n\
+                 const bool fast_sc = (group_shift >= 6u && group_shift <= 10u);\n\
                  for (uint32_t u = 0u; u < n_uniq; ++u) {{\n\
-                     const uint32_t expert_id = unique_expert_ids[u];\n\
-                     const uint32_t start = csr_offsets[u];\n\
+                     const uint64_t expert_row = static_cast<uint64_t>(unique_expert_ids[u]) * static_cast<uint64_t>(latent_dim) + (d_ok ? static_cast<uint64_t>(out_d) : 0ull);\n\
+                     const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(n_chunks * 96u);\n\
+                     const __half* s_ptr = w2_s + expert_row * static_cast<uint64_t>(hidden_dim >> group_shift);\n\
                      const uint32_t end = csr_offsets[u + 1u];\n\
-                     const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;\n\
-                     const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_bytes);\n\
-                     const __half* s_ptr = w2_s + expert_row * static_cast<uint64_t>(row_scales);\n\
-                     uint32_t p = start;\n\
+                     uint32_t p = csr_offsets[u];\n\
+                     auto load_4ch_w2 = [&](uint32_t ch) {{\n\
+                         if (!d_ok) return;\n\
+                         if (lane < 24u) {{\n\
+                             s_q[warp_id][lane] = siphon_moe_cuda::load_weight_u4(q_ptr + (ch * 96u + lane * 16u));\n\
+                         }} else if (fast_sc) {{\n\
+                             const uint32_t j = lane - 24u;\n\
+                             const uint32_t n_sc4 = 1024u >> group_shift;\n\
+                             const uint32_t s_base = (ch << 8u) >> group_shift;\n\
+                             if (j < n_sc4) s_sc[warp_id][j] = siphon_moe_cuda::load_scale_u16(s_ptr + s_base + j);\n\
+                             if (j + 8u < n_sc4) s_sc[warp_id][j + 8u] = siphon_moe_cuda::load_scale_u16(s_ptr + s_base + j + 8u);\n\
+                         }}\n\
+                     }};\n\
                      while (p < end) {{\n\
                          uint32_t bc = 0u;\n\
                          while (p < end && bc < 8u) {{\n\
                              const uint32_t ts = sorted_tok_slot[p++];\n\
                              const uint32_t tok = ts / topk;\n\
-                             if (tok >= t_base && tok < t_end) {{\n\
-                                 if (lane == 0u) {{\n\
-                                     s_ts[warp_id][bc] = ts;\n\
-                                     s_lt[warp_id][bc] = tok - t_base;\n\
+                             if (tok >= t_base && tok < t_base + tc) {{\n\
+                                 if (tid == 0u) {{\n\
+                                     s_ts[bc] = ts;\n\
+                                     s_lt[bc] = tok - t_base;\n\
+                                     s_hoff[bc] = static_cast<uint64_t>(ts) * static_cast<uint64_t>(hidden_dim);\n\
                                  }}\n\
                                  bc += 1u;\n\
                              }}\n\
                          }}\n\
                          if (bc == 0u) break;\n\
-                         __syncwarp();\n\
+                         __syncthreads();\n\
                          if (bc == 1u) {{\n\
-                             const uint32_t ts0 = s_ts[warp_id][0];\n\
-                             const uint32_t lt0 = s_lt[warp_id][0];\n\
-                             const __nv_bfloat16* h0 = expert_hidden + static_cast<uint64_t>(ts0) * static_cast<uint64_t>(hidden_dim);\n\
+                             const __nv_bfloat16* h0 = expert_hidden + s_hoff[0];\n\
                              float acc0 = 0.0f;\n\
                              uint32_t ch = 0u;\n\
-                             for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
-                                 if (lane < 24u) {{\n\
-                                     s_q[warp_id][lane] = siphon_moe_cuda::load_weight_u4(q_ptr + static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 16ull);\n\
+                             if (pre_rotated != 0u) {{\n\
+                                 if (d_ok) {{\n\
+                                     uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);\n\
+                                     if (n_chunks >= 4u && lane < 24u) w_cur = siphon_moe_cuda::load_weight_u4(q_ptr + lane * 16u);\n\
+                                     for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                         if (lane < 24u) s_q[warp_id][lane] = w_cur;\n\
+                                         else if (fast_sc) {{\n\
+                                             const uint32_t j = lane - 24u;\n\
+                                             const uint32_t n_sc4 = 1024u >> group_shift;\n\
+                                             const uint32_t s_base = (ch << 8u) >> group_shift;\n\
+                                             if (j < n_sc4) s_sc[warp_id][j] = siphon_moe_cuda::load_scale_u16(s_ptr + s_base + j);\n\
+                                             if (j + 8u < n_sc4) s_sc[warp_id][j + 8u] = siphon_moe_cuda::load_scale_u16(s_ptr + s_base + j + 8u);\n\
+                                         }}\n\
+                                         __syncwarp();\n\
+                                         if (ch + 8u <= n_chunks && lane < 24u) {{\n\
+                                             w_cur = siphon_moe_cuda::load_weight_u4(q_ptr + ((ch + 4u) * 96u + lane * 16u));\n\
+                                         }}\n\
+                                         #pragma unroll 1\n\
+                                         for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                             const uint32_t c0 = (ch + k) << 8u;\n\
+                                             const uint4 xv = *reinterpret_cast<const uint4*>(h0 + c0 + lane * 8u);\n\
+                                             const uint8_t* sq = reinterpret_cast<const uint8_t*>(&s_q[warp_id][k * 6u]);\n\
+                                             const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
+                                             const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
+                                             const float sc = fast_sc ? __half2float(__ushort_as_half(s_sc[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(s_ptr + ((c0 + lane * 8u) >> group_shift));\n\
+                                             acc0 += siphon_moe_cuda::absvq_dot4x2_smem_bf16u4(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, xv);\n\
+                                         }}\n\
+                                         __syncwarp();\n\
+                                     }}\n\
+                                     for (; ch < n_chunks; ++ch) {{\n\
+                                         if (lane < 24u) {{\n\
+                                             reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + (ch * 96u + lane * 4u));\n\
+                                         }}\n\
+                                         const uint32_t c0 = ch << 8u;\n\
+                                         const uint4 xv = *reinterpret_cast<const uint4*>(h0 + c0 + lane * 8u);\n\
+                                         __syncwarp();\n\
+                                         const uint8_t* sq = reinterpret_cast<const uint8_t*>(s_q[warp_id]);\n\
+                                         const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
+                                         const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
+                                         const float sc = siphon_moe_cuda::load_scale_f16(s_ptr + s_idx);\n\
+                                         acc0 += siphon_moe_cuda::absvq_dot4x2_smem_bf16u4(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, xv);\n\
+                                         __syncwarp();\n\
+                                     }}\n\
                                  }}\n\
-                                 __syncwarp();\n\
-                                 #pragma unroll\n\
-                                 for (uint32_t k = 0u; k < 4u; ++k) {{\n\
-                                     const uint32_t c0 = (ch + k) << 8u;\n\
+                             }} else {{\n\
+                                 for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                     load_4ch_w2(ch);\n\
                                      float x[8];\n\
-                                     siphon_moe_cuda::load_bf16x8(h0 + c0 + lane * 8u, x);\n\
-                                     if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);\n\
-                                     const uint8_t* sq = reinterpret_cast<const uint8_t*>(&s_q[warp_id][k * 6u]);\n\
-                                     const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
-                                     const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
-                                     const float sc = siphon_moe_cuda::load_scale_f16(s_ptr + s_idx);\n\
-                                     acc0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, x);\n\
+                                     siphon_moe_cuda::load_bf16x8(h0 + ((ch + warp_id) << 8u) + lane * 8u, x);\n\
+                                     siphon_moe_cuda::fwht256_warp(x, lane);\n\
+                                     *reinterpret_cast<float4*>(&s_rx[warp_id][0][lane * 4u]) = make_float4(x[0], x[1], x[2], x[3]);\n\
+                                     *reinterpret_cast<float4*>(&s_rx[warp_id][1][lane * 4u]) = make_float4(x[4], x[5], x[6], x[7]);\n\
+                                     __syncthreads();\n\
+                                     if (d_ok) {{\n\
+                                         #pragma unroll 1\n\
+                                         for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                             const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[k][0][lane * 4u]);\n\
+                                             const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[k][1][lane * 4u]);\n\
+                                             x[0] = r0.x; x[1] = r0.y; x[2] = r0.z; x[3] = r0.w;\n\
+                                             x[4] = r1.x; x[5] = r1.y; x[6] = r1.z; x[7] = r1.w;\n\
+                                             const uint8_t* sq = reinterpret_cast<const uint8_t*>(&s_q[warp_id][k * 6u]);\n\
+                                             const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
+                                             const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
+                                             const float sc = fast_sc ? __half2float(__ushort_as_half(s_sc[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(s_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
+                                             acc0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, x);\n\
+                                         }}\n\
+                                     }}\n\
+                                     __syncthreads();\n\
                                  }}\n\
-                                 __syncwarp();\n\
-                             }}\n\
-                             for (; ch < n_chunks; ++ch) {{\n\
-                                 if (lane < 24u) {{\n\
-                                     reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 4ull);\n\
+                                 if (d_ok) {{\n\
+                                     for (; ch < n_chunks; ++ch) {{\n\
+                                         if (lane < 24u) {{\n\
+                                             reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + (ch * 96u + lane * 4u));\n\
+                                         }}\n\
+                                         const uint32_t c0 = ch << 8u;\n\
+                                         float x[8];\n\
+                                         siphon_moe_cuda::load_bf16x8(h0 + c0 + lane * 8u, x);\n\
+                                         siphon_moe_cuda::fwht256_warp(x, lane);\n\
+                                         __syncwarp();\n\
+                                         const uint8_t* sq = reinterpret_cast<const uint8_t*>(s_q[warp_id]);\n\
+                                         const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
+                                         const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
+                                         const float sc = siphon_moe_cuda::load_scale_f16(s_ptr + s_idx);\n\
+                                         acc0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, x);\n\
+                                         __syncwarp();\n\
+                                     }}\n\
                                  }}\n\
-                                 const uint32_t c0 = ch << 8u;\n\
-                                 float x[8];\n\
-                                 siphon_moe_cuda::load_bf16x8(h0 + c0 + lane * 8u, x);\n\
-                                 if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);\n\
-                                 __syncwarp();\n\
-                                 const uint8_t* sq = reinterpret_cast<const uint8_t*>(s_q[warp_id]);\n\
-                                 const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
-                                 const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
-                                 const float sc = siphon_moe_cuda::load_scale_f16(s_ptr + s_idx);\n\
-                                 acc0 += siphon_moe_cuda::absvq_dot4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, x);\n\
-                                 __syncwarp();\n\
                              }}\n\
-                             acc0 = siphon_dsl::warp_sum_f32(acc0);\n\
-                             if (lane == 0u) s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0], s_tot[warp_id][lt0]);\n\
+                             if (d_ok) {{\n\
+                                 acc0 = siphon_dsl::warp_sum_f32(acc0);\n\
+                                 if (lane == 0u) s_tot[warp_id][s_lt[0]] = fmaf(acc0, topk_weights[s_ts[0]], s_tot[warp_id][s_lt[0]]);\n\
+                             }}\n\
                          }} else {{\n\
                              float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;\n\
-                             auto accum_chunk = [&](const uint8_t* sq, uint32_t c0) {{\n\
-                                 const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
-                                 const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
-                                 const float sc = siphon_moe_cuda::load_scale_f16(s_ptr + s_idx);\n\
-                                 float wv[8];\n\
-                                 siphon_moe_cuda::absvq_decode4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, wv);\n\
-                                 float x[8];\n\
-                                 auto dot_tok = [&](uint32_t ti, float& acc) {{\n\
-                                     const uint64_t h_off = static_cast<uint64_t>(s_ts[warp_id][ti]) * static_cast<uint64_t>(hidden_dim) + c0 + lane * 8u;\n\
-                                     siphon_moe_cuda::load_bf16x8(expert_hidden + h_off, x);\n\
-                                     if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);\n\
-                                     acc += siphon_moe_cuda::dot8_f32(wv, x);\n\
+                             if (pre_rotated != 0u) {{\n\
+                                 if (d_ok) {{\n\
+                                     auto accum_chunk_prerot = [&](const uint8_t* sq, float sc, uint32_t c0) {{\n\
+                                         const uint32_t col = c0 + lane * 8u;\n\
+                                         const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
+                                         float wv[8];\n\
+                                         siphon_moe_cuda::absvq_decode4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], sc, wv);\n\
+                                         acc0 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[0] + col));\n\
+                                         acc1 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[1] + col));\n\
+                                         if (bc >= 3u) acc2 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[2] + col));\n\
+                                         if (bc >= 4u) acc3 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[3] + col));\n\
+                                         if (bc >= 5u) acc4 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[4] + col));\n\
+                                         if (bc >= 6u) acc5 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[5] + col));\n\
+                                         if (bc >= 7u) acc6 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[6] + col));\n\
+                                         if (bc >= 8u) acc7 += siphon_moe_cuda::dot8_f32_bf16u4(wv, *reinterpret_cast<const uint4*>(expert_hidden + s_hoff[7] + col));\n\
+                                     }};\n\
+                                     uint32_t ch = 0u;\n\
+                                     for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                         load_4ch_w2(ch);\n\
+                                         __syncwarp();\n\
+                                         #pragma unroll 1\n\
+                                         for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                             const uint32_t local_s = ((k << 8u) + lane * 8u) >> group_shift;\n\
+                                             const float sc = fast_sc ? __half2float(__ushort_as_half(s_sc[warp_id][local_s])) : siphon_moe_cuda::load_scale_f16(s_ptr + ((((ch + k) << 8u) + lane * 8u) >> group_shift));\n\
+                                             accum_chunk_prerot(reinterpret_cast<const uint8_t*>(&s_q[warp_id][k * 6u]), sc, (ch + k) << 8u);\n\
+                                         }}\n\
+                                         __syncwarp();\n\
+                                     }}\n\
+                                     for (; ch < n_chunks; ++ch) {{\n\
+                                         if (lane < 24u) {{\n\
+                                             reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + (ch * 96u + lane * 4u));\n\
+                                         }}\n\
+                                         __syncwarp();\n\
+                                         const float sc = siphon_moe_cuda::load_scale_f16(s_ptr + (((ch << 8u) + lane * 8u) >> group_shift));\n\
+                                         accum_chunk_prerot(reinterpret_cast<const uint8_t*>(s_q[warp_id]), sc, ch << 8u);\n\
+                                         __syncwarp();\n\
+                                     }}\n\
+                                 }}\n\
+                             }} else {{\n\
+                                 auto accum_chunk_rot = [&](const uint8_t* sq, uint32_t c0) {{\n\
+                                     for (uint32_t tb = 0u; tb < bc; tb += 4u) {{\n\
+                                         if (tb + warp_id < bc) {{\n\
+                                             float x[8];\n\
+                                             const uint64_t h_off = static_cast<uint64_t>(s_ts[tb + warp_id]) * static_cast<uint64_t>(hidden_dim) + c0 + lane * 8u;\n\
+                                             siphon_moe_cuda::load_bf16x8(expert_hidden + h_off, x);\n\
+                                             siphon_moe_cuda::fwht256_warp(x, lane);\n\
+                                             *reinterpret_cast<float4*>(&s_rx[warp_id][0][lane * 4u]) = make_float4(x[0], x[1], x[2], x[3]);\n\
+                                             *reinterpret_cast<float4*>(&s_rx[warp_id][1][lane * 4u]) = make_float4(x[4], x[5], x[6], x[7]);\n\
+                                         }}\n\
+                                         __syncthreads();\n\
+                                         if (d_ok) {{\n\
+                                             const uint32_t idxs = *reinterpret_cast<const uint16_t*>(sq + lane * 2u);\n\
+                                             const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;\n\
+                                             float wv[8];\n\
+                                             siphon_moe_cuda::absvq_decode4x2_smem(s_cb, idxs & 0xffu, idxs >> 8u, sq[64u + lane], siphon_moe_cuda::load_scale_f16(s_ptr + s_idx), wv);\n\
+                                             auto dot_s_rx = [&](uint32_t slot_w) -> float {{\n\
+                                                 const float4 r0 = *reinterpret_cast<const float4*>(&s_rx[slot_w][0][lane * 4u]);\n\
+                                                 const float4 r1 = *reinterpret_cast<const float4*>(&s_rx[slot_w][1][lane * 4u]);\n\
+                                                 float s0 = wv[0] * r0.x, s1 = wv[1] * r0.y, s2 = wv[2] * r0.z, s3 = wv[3] * r0.w;\n\
+                                                 s0 = fmaf(wv[4], r1.x, s0); s1 = fmaf(wv[5], r1.y, s1);\n\
+                                                 s2 = fmaf(wv[6], r1.z, s2); s3 = fmaf(wv[7], r1.w, s3);\n\
+                                                 return (s0 + s1) + (s2 + s3);\n\
+                                             }};\n\
+                                             if (tb == 0u) {{\n\
+                                                 acc0 += dot_s_rx(0u);\n\
+                                                 acc1 += dot_s_rx(1u);\n\
+                                                 if (bc >= 3u) acc2 += dot_s_rx(2u);\n\
+                                                 if (bc >= 4u) acc3 += dot_s_rx(3u);\n\
+                                             }} else {{\n\
+                                                 acc4 += dot_s_rx(0u);\n\
+                                                 if (bc >= 6u) acc5 += dot_s_rx(1u);\n\
+                                                 if (bc >= 7u) acc6 += dot_s_rx(2u);\n\
+                                                 if (bc >= 8u) acc7 += dot_s_rx(3u);\n\
+                                             }}\n\
+                                         }}\n\
+                                         __syncthreads();\n\
+                                     }}\n\
                                  }};\n\
-                                 dot_tok(0u, acc0);\n\
-                                 dot_tok(1u, acc1);\n\
-                                 if (bc >= 3u) dot_tok(2u, acc2);\n\
-                                 if (bc >= 4u) dot_tok(3u, acc3);\n\
-                                 if (bc >= 5u) dot_tok(4u, acc4);\n\
-                                 if (bc >= 6u) dot_tok(5u, acc5);\n\
-                                 if (bc >= 7u) dot_tok(6u, acc6);\n\
-                                 if (bc >= 8u) dot_tok(7u, acc7);\n\
-                             }};\n\
-                             uint32_t ch = 0u;\n\
-                             for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
-                                 if (lane < 24u) {{\n\
-                                     s_q[warp_id][lane] = siphon_moe_cuda::load_weight_u4(q_ptr + static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 16ull);\n\
+                                 uint32_t ch = 0u;\n\
+                                 for (; ch + 4u <= n_chunks; ch += 4u) {{\n\
+                                     load_4ch_w2(ch);\n\
+                                     __syncwarp();\n\
+                                     #pragma unroll 1\n\
+                                     for (uint32_t k = 0u; k < 4u; ++k) {{\n\
+                                         accum_chunk_rot(reinterpret_cast<const uint8_t*>(&s_q[warp_id][k * 6u]), (ch + k) << 8u);\n\
+                                     }}\n\
                                  }}\n\
-                                 __syncwarp();\n\
-                                 #pragma unroll\n\
-                                 for (uint32_t k = 0u; k < 4u; ++k) {{\n\
-                                     accum_chunk(reinterpret_cast<const uint8_t*>(&s_q[warp_id][k * 6u]), (ch + k) << 8u);\n\
+                                 for (; ch < n_chunks; ++ch) {{\n\
+                                     if (d_ok && lane < 24u) {{\n\
+                                         reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + (ch * 96u + lane * 4u));\n\
+                                     }}\n\
+                                     __syncwarp();\n\
+                                     accum_chunk_rot(reinterpret_cast<const uint8_t*>(s_q[warp_id]), ch << 8u);\n\
                                  }}\n\
-                                 __syncwarp();\n\
                              }}\n\
-                             for (; ch < n_chunks; ++ch) {{\n\
-                                 if (lane < 24u) {{\n\
-                                     reinterpret_cast<uint32_t*>(s_q[warp_id])[lane] = siphon_moe_cuda::load_weight_u32(q_ptr + static_cast<uint64_t>(ch) * 96ull + static_cast<uint64_t>(lane) * 4ull);\n\
-                                 }}\n\
-                                 __syncwarp();\n\
-                                 accum_chunk(reinterpret_cast<const uint8_t*>(s_q[warp_id]), ch << 8u);\n\
-                                 __syncwarp();\n\
+                             if (d_ok) {{\n\
+                                 auto finish_tok = [&](uint32_t ti, float acc) {{\n\
+                                     acc = siphon_dsl::warp_sum_f32(acc);\n\
+                                     if (lane == 0u) {{\n\
+                                         const uint32_t ts = s_ts[ti];\n\
+                                         const uint32_t lt = s_lt[ti];\n\
+                                         s_tot[warp_id][lt] = fmaf(acc, topk_weights[ts], s_tot[warp_id][lt]);\n\
+                                     }}\n\
+                                 }};\n\
+                                 finish_tok(0u, acc0);\n\
+                                 finish_tok(1u, acc1);\n\
+                                 if (bc >= 3u) finish_tok(2u, acc2);\n\
+                                 if (bc >= 4u) finish_tok(3u, acc3);\n\
+                                 if (bc >= 5u) finish_tok(4u, acc4);\n\
+                                 if (bc >= 6u) finish_tok(5u, acc5);\n\
+                                 if (bc >= 7u) finish_tok(6u, acc6);\n\
+                                 if (bc >= 8u) finish_tok(7u, acc7);\n\
                              }}\n\
-                             auto finish_tok = [&](uint32_t ti, float acc) {{\n\
-                                 acc = siphon_dsl::warp_sum_f32(acc);\n\
-                                 if (lane == 0u) {{\n\
-                                     const uint32_t ts = s_ts[warp_id][ti];\n\
-                                     const uint32_t lt = s_lt[warp_id][ti];\n\
-                                     s_tot[warp_id][lt] = fmaf(acc, topk_weights[ts], s_tot[warp_id][lt]);\n\
-                                 }}\n\
-                             }};\n\
-                             finish_tok(0u, acc0);\n\
-                             finish_tok(1u, acc1);\n\
-                             if (bc >= 3u) finish_tok(2u, acc2);\n\
-                             if (bc >= 4u) finish_tok(3u, acc3);\n\
-                             if (bc >= 5u) finish_tok(4u, acc4);\n\
-                             if (bc >= 6u) finish_tok(5u, acc5);\n\
-                             if (bc >= 7u) finish_tok(6u, acc6);\n\
-                             if (bc >= 8u) finish_tok(7u, acc7);\n\
                          }}\n\
+                         __syncthreads();\n\
                      }}\n\
                  }}\n\
+                 if (!d_ok) return;\n\
                  __syncwarp();\n\
                  if (lane < tc) {{\n\
                      latent_out[static_cast<uint64_t>(t_base + lane) * static_cast<uint64_t>(latent_dim) + out_d] = __float2bfloat16_rn(s_tot[warp_id][lane]);\n\

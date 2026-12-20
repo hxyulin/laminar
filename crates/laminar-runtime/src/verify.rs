@@ -7948,8 +7948,16 @@ fn verify_frontier_suite(
     for &(case_name, m, n, k, s_stride) in &[
         ("decode_m1_n37_k96", 1usize, 37usize, 96usize, 3usize),
         ("decode_m1_n37_k256", 1usize, 37usize, 256usize, 8usize),
+        ("decode_m1_n37_k1056", 1usize, 37usize, 1056usize, 33usize),
         ("prefill_m3_n65_k70_pad4", 3usize, 65usize, 70usize, 4usize),
         ("verify_m6_n65_k256_pad8", 6usize, 65usize, 256usize, 8usize),
+        (
+            "verify_m6_n65_k1056_pad34",
+            6usize,
+            65usize,
+            1056usize,
+            34usize,
+        ),
         (
             "prefill_m17_n65_k160_pad6",
             17usize,
@@ -9717,6 +9725,7 @@ fn verify_frontier_suite(
 
     // 40. laminar_gemv_int8_rowwise_f32 (16-aligned T_TILE=4 + softcap AND unaligned tail)
     for &(case_name, m, n, k, out_mul, softcap) in &[
+        ("m1_n37_k1040", 1usize, 37usize, 1040usize, 1.0_f32, 0.0_f32),
         (
             "m6_n32_k256_softcap",
             6usize,
