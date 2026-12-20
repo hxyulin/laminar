@@ -377,7 +377,7 @@ impl KernelContract {
         }];
 
         match &baseline.body {
-            KernelBody::TileProgram(_) => {
+            KernelBody::TileProgram(_) | KernelBody::ScalarKernel(_) => {
                 if target.arch == TargetArch::Metal {
                     let vec16 = KernelBuilder::from_program(clean.clone())
                         .vec_bytes(16)
@@ -698,6 +698,7 @@ impl KernelContract {
             if matches!(
                 self.baseline.body,
                 KernelBody::TileProgram(_)
+                    | KernelBody::ScalarKernel(_)
                     | KernelBody::Contract(_)
                     | KernelBody::TiledGemmDesc(_)
                     | KernelBody::Scan(_)

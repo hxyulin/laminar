@@ -5,15 +5,8 @@ kernel laminar_add_inplace_bf16(
     act b: bf16,
     param n_elems: u32,
 ) {
-    tile_program elements(count = n_elems) {
-        let av = load_tile(a, 0);
-        let bv = load_tile(b, 0);
-        store_tile(a, 0, av + bv);
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
+    map idx in 0..n_elems {
+        a[idx] = a[idx] + b[idx];
     }
 }
 
@@ -26,17 +19,8 @@ kernel laminar_add_bias_bf16(
     param dim: u32,
     param rows: u32,
 ) {
-    tile_program rows(rows = rows, width = dim) {
-        let xv = load_tile(x, row * dim);
-        let bv = load_tile(bias, 0);
-        store_tile(y, row * dim, xv + bv);
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-        unroll: 4,
-        reduce: block,
+    reduce_rows r in 0..rows, c in 0..dim {
+        y[r, c] = x[r, c] + bias[c];
     }
 }
 

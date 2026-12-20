@@ -48,7 +48,7 @@ impl RecipeOpKind {
             KernelBody::AttentionPrefill { .. } => Self::AttentionPrefill,
             KernelBody::RmsNorm { .. } => Self::RmsNorm,
             KernelBody::MoeCombine { .. } | KernelBody::MoeDesc(_) => Self::MoeCombine,
-            KernelBody::TileProgram(_) => Self::TileProgram,
+            KernelBody::TileProgram(_) | KernelBody::ScalarKernel(_) => Self::TileProgram,
             KernelBody::Contract(_) => Self::Contract,
             KernelBody::Scan(_) => Self::Scan,
             _ => Self::Other,
@@ -239,6 +239,10 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
         } => (128, num_q_heads, head_dim),
         KernelBody::TileProgram(ref tp) => {
             let w = tp.static_width().unwrap_or(0);
+            (1, w, w)
+        }
+        KernelBody::ScalarKernel(ref s) => {
+            let w = s.static_width().unwrap_or(0);
             (1, w, w)
         }
         KernelBody::Contract(ref c) => match c.geometry {

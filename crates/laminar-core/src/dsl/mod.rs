@@ -63,6 +63,7 @@ pub mod moe_ir;
 pub mod presets;
 pub mod quant;
 pub mod reference_eval;
+pub mod scalar_ir;
 pub mod scan_ir;
 pub mod schedule;
 pub mod spec;
@@ -192,6 +193,10 @@ pub use reference_eval::{
     ref_rope_interleaved_partial_bf16, ref_sample_topkp_dflash_f32, ref_scan_delta_rule,
     ref_situ_bf16, ref_sparse_kv_attn_sink_bf16, ref_sparse_kv_attn_sink_nvfp4, ref_swiglu_bf16,
     ref_topk_f32_i32, ue8m0_to_f64,
+};
+pub use scalar_ir::{
+    ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex, ScalarKernelSpec,
+    ScalarReduceOp, ScalarStmt, ScalarUnaryOp, lower_scalar_kernel_to_block_ir,
 };
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{

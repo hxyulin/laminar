@@ -676,6 +676,9 @@ fn emit_metal_body(
         KernelBody::TileProgram(tp) => {
             super::lower_tile_metal::emit_tile_program_metal(src, entry_symbol, tp, program)
         }
+        KernelBody::ScalarKernel(_) => {
+            unreachable!("ScalarKernel is always lowered via try_lower_to_block_ir")
+        }
         KernelBody::Contract(c) => {
             super::lower_contract_metal::emit_contract_metal(src, entry_symbol, c, program)
         }

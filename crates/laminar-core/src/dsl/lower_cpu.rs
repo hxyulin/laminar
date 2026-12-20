@@ -205,6 +205,7 @@ fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
     let params: Vec<TileParam> = match &program.body {
         KernelBody::Contract(c) => c.full_cuda_params(),
         KernelBody::TileProgram(tp) => tp.params.clone(),
+        KernelBody::ScalarKernel(s) => s.params.clone(),
         KernelBody::TiledGemmDesc(g) => g.full_cuda_params(),
         KernelBody::AttentionDesc(a) => a.full_cuda_params(),
         KernelBody::MoeDesc(m) => m.full_cuda_params(),
@@ -721,6 +722,11 @@ pub(crate) fn emit_cpu_program_body(
             [1, 1, 1]
         }
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(src, entry_symbol, tp, program),
+        KernelBody::ScalarKernel(_) => {
+            anyhow::bail!(
+                "ScalarKernel `{entry_symbol}` runs natively via `laminar_runtime::cpu_rust::RustCpuRuntime` / `eval_block_ir`"
+            );
+        }
         KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {
             if g.is_modelopt_nvfp4() || g.is_u32_bf16() || g.is_strided_io() {

@@ -1604,6 +1604,45 @@ fn workload_for_body(
                 extra_reduce_us: if tp.has_reduction() { 0.4 } else { 0.0 },
             }
         }
+        KernelBody::ScalarKernel(s) => {
+            let grid = s.default_grid(schedule.block_threads.max(32));
+            let ctas = u64::from(grid[0].max(1))
+                .saturating_mul(u64::from(grid[1].max(1)))
+                .saturating_mul(u64::from(grid[2].max(1)));
+            let width = s
+                .static_width()
+                .unwrap_or(schedule.tile_k.max(256) as usize) as u64;
+            let mut bytes_read = 0u64;
+            let mut bytes_written = 0u64;
+            for p in &s.params {
+                if let crate::dsl::TileParam::Buffer {
+                    encoding,
+                    read_only,
+                    ..
+                } = p
+                {
+                    let elem_bytes = (encoding.payload_bits() as u64).div_ceil(8);
+                    let row_bytes = width.saturating_mul(elem_bytes);
+                    if *read_only {
+                        bytes_read = bytes_read.saturating_add(row_bytes);
+                    } else {
+                        bytes_written = bytes_written.saturating_add(row_bytes);
+                    }
+                }
+            }
+            let total_r =
+                ctas.saturating_mul(bytes_read.max(u64::from(schedule.block_threads) * 8));
+            let total_w =
+                ctas.saturating_mul(bytes_written.max(u64::from(schedule.block_threads) * 4));
+            BodyWorkload {
+                grid_dims: grid,
+                bytes_read: total_r,
+                bytes_written: total_w,
+                flops: ctas.saturating_mul(width).saturating_mul(6),
+                est_regs: schedule.occupancy.max_registers.unwrap_or(32),
+                extra_reduce_us: if s.has_reduction() { 0.4 } else { 0.0 },
+            }
+        }
         KernelBody::Contract(c) => {
             #[expect(
                 clippy::cast_sign_loss,
@@ -2336,7 +2375,7 @@ fn generate_default_points(
                 }
             }
         }
-        KernelBody::TileProgram(_) => {
+        KernelBody::TileProgram(_) | KernelBody::ScalarKernel(_) => {
             let tile_threads: Vec<i64> = if target.arch == TargetArch::Metal {
                 vec![64, 128, 256]
             } else {

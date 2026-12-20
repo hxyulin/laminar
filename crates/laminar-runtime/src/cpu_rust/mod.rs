@@ -575,6 +575,88 @@ impl RustCpuRuntime {
         )
     }
 
+    /// Lowers any `BlockIr`-supported [`laminar_core::dsl::KernelProgram`] (including any
+    /// user-written `.lam` `ScalarKernel` `map` / `reduce_rows` kernel) through all 4 deterministic
+    /// verification passes and executes it in pure Rust at the requested precision
+    /// ([`laminar_core::dsl::EvalPrecision::F32`] or [`laminar_core::dsl::EvalPrecision::F64`]).
+    ///
+    /// When `grid` or `block` is `None`, launch geometry is derived automatically for
+    /// `KernelBody::ScalarKernel` and canonical `BlockIr` kernels.
+    ///
+    /// # Errors
+    /// Returns an error if the program does not lower to `BlockIr`, fails any verification pass,
+    /// or fails execution (e.g. out-of-bounds access or missing scalar bound).
+    pub fn eval_program(
+        program: &laminar_core::dsl::KernelProgram,
+        bufs: &mut [&mut [u8]],
+        scalars: &[laminar_core::dsl::EvalScalar],
+        grid: Option<[u32; 3]>,
+        block: Option<[u32; 3]>,
+        prec: laminar_core::dsl::EvalPrecision,
+    ) -> anyhow::Result<()> {
+        let (kernel, _report) = laminar_core::dsl::try_lower_to_block_ir(program)
+            .with_context(|| format!("kernel `{}` does not lower to BlockIr", program.name))??;
+        let (auto_grid, auto_block) = match &program.body {
+            laminar_core::dsl::KernelBody::ScalarKernel(sk) => {
+                sk.resolve_launch(scalars, kernel.launch.block_dim[0])?
+            }
+            _ => laminar_core::dsl::canonical_block_launch(&kernel.name, scalars)
+                .unwrap_or((kernel.launch.default_grid, kernel.launch.block_dim)),
+        };
+        laminar_core::dsl::eval_block_ir(
+            &kernel,
+            bufs,
+            scalars,
+            grid.unwrap_or(auto_grid),
+            block.unwrap_or(auto_block),
+            prec,
+        )
+    }
+
+    /// Executes any `BlockIr`-lowerable [`laminar_core::dsl::KernelProgram`] (including custom
+    /// inline `.lam` `ScalarKernel`s) in single-precision (`f32`) pure Rust.
+    ///
+    /// # Errors
+    /// Returns an error if lowering, verification, or execution fails.
+    pub fn eval_program_f32(
+        program: &laminar_core::dsl::KernelProgram,
+        bufs: &mut [&mut [u8]],
+        scalars: &[laminar_core::dsl::EvalScalar],
+        grid: Option<[u32; 3]>,
+        block: Option<[u32; 3]>,
+    ) -> anyhow::Result<()> {
+        Self::eval_program(
+            program,
+            bufs,
+            scalars,
+            grid,
+            block,
+            laminar_core::dsl::EvalPrecision::F32,
+        )
+    }
+
+    /// Executes any `BlockIr`-lowerable [`laminar_core::dsl::KernelProgram`] (including custom
+    /// inline `.lam` `ScalarKernel`s) as its own automatic `FP64` reference oracle.
+    ///
+    /// # Errors
+    /// Returns an error if lowering, verification, or execution fails.
+    pub fn eval_program_f64(
+        program: &laminar_core::dsl::KernelProgram,
+        bufs: &mut [&mut [u8]],
+        scalars: &[laminar_core::dsl::EvalScalar],
+        grid: Option<[u32; 3]>,
+        block: Option<[u32; 3]>,
+    ) -> anyhow::Result<()> {
+        Self::eval_program(
+            program,
+            bufs,
+            scalars,
+            grid,
+            block,
+            laminar_core::dsl::EvalPrecision::F64,
+        )
+    }
+
     /// Dispatches one of the 47 canonical kernels over strictly bounded byte slices and typed
     /// scalars matching `stdlib/core_ops.lam` / `full_cuda_params()` ABI order.
     #[expect(

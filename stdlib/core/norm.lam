@@ -9,17 +9,12 @@ kernel laminar_rmsnorm_bf16(
     param rows: u32,
     param plus_one: u32,
 ) {
-    tile_program rows(rows = rows, width = dim) {
-        let xv = load_tile(x, row * dim);
-        let wt = load_tile(w, 0);
-        store_tile(y, row * dim, rms_norm_mode(xv, wt, eps, plus_one));
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-        unroll: 4,
-        reduce: block,
+    reduce_rows r in 0..rows, c in 0..dim {
+        let xv = x[r, c];
+        let inv = rsqrt(sum(xv * xv) / dim + eps);
+        let wt = w[c];
+        let scale = select(plus_one != 0, 1.0 + wt, wt);
+        y[r, c] = xv * inv * scale;
     }
 }
 
@@ -70,26 +65,16 @@ kernel laminar_layernorm_bf16(
     param rows: u32,
     param has_bias: u32,
 ) {
-    tile_program rows(rows = rows, width = dim) {
-        let xv = load_tile(x, row * dim);
-        let mu = mean(xv);
+    reduce_rows r in 0..rows, c in 0..dim {
+        let xv = x[r, c];
+        let mu = sum(xv) / dim;
         let dx = xv - mu;
-        let inv = rsqrt(mean(dx * dx) + eps);
-        let g = load_tile(gamma, 0);
-        let scaled = dx * inv * g;
+        let inv = rsqrt(sum(dx * dx) / dim + eps);
+        let scaled = dx * inv * gamma[c];
         if has_bias != 0 {
-            let b = load_tile(beta, 0);
-            store_tile(y, row * dim, scaled + b);
+            y[r, c] = scaled + beta[c];
+        } else {
+            y[r, c] = scaled;
         }
-        if has_bias == 0 {
-            store_tile(y, row * dim, scaled);
-        }
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-        unroll: 4,
-        reduce: block,
     }
 }

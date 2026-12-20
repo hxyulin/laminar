@@ -970,6 +970,9 @@ fn emit_cuda_body(
             is_sm89,
             pdl_enabled,
         ),
+        KernelBody::ScalarKernel(_) => {
+            unreachable!("ScalarKernel is always lowered via try_lower_to_block_ir")
+        }
         KernelBody::Contract(c) => super::lower_contract_cuda::emit_contract_cuda(
             src,
             entry_symbol,

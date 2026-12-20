@@ -76,6 +76,26 @@ impl KernelBuilder {
         }
     }
 
+    /// Starts a first-class inline [`super::scalar_ir::ScalarKernelSpec`] kernel with a smart default schedule.
+    #[must_use]
+    pub fn scalar_kernel(
+        name: impl Into<String>,
+        spec: super::scalar_ir::ScalarKernelSpec,
+    ) -> Self {
+        let schedule = spec.default_schedule(PdlPolicy::disabled(), OccupancyContract::default());
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::ScalarKernel(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
     /// Starts a composable [`ContractSpec`] contraction kernel with a smart default schedule.
     #[must_use]
     pub fn contract(name: impl Into<String>, spec: ContractSpec) -> Self {

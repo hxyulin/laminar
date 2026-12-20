@@ -163,6 +163,26 @@ fn write_program(out: &mut String, program: &KernelProgram) {
                 write_tune_space(out, tune);
             }
         }
+        KernelBody::ScalarKernel(sk) => {
+            write_scalar_kernel_header(out, &program.name, sk);
+            write_scalar_kernel_body(out, sk);
+            let default_sched =
+                sk.default_schedule(program.schedule.pdl, program.schedule.occupancy);
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
         KernelBody::Contract(contract) => {
             write_contract_header(out, &program.name, contract);
             write_contract_body(out, contract);
@@ -1245,6 +1265,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             out.push_str("    );\n");
         }
         KernelBody::TileProgram(_) => unreachable!("TileProgram body handled separately"),
+        KernelBody::ScalarKernel(_) => unreachable!("ScalarKernel body handled separately"),
         KernelBody::Contract(_) => unreachable!("Contract body handled separately"),
         KernelBody::TiledGemmDesc(_) => unreachable!("TiledGemmDesc body handled separately"),
         KernelBody::Scan(_) => unreachable!("Scan body handled separately"),
@@ -1717,6 +1738,178 @@ fn write_tile_program_header(out: &mut String, name: &str, tp: &TileProgramSpec)
     let _ = writeln!(out, "kernel {name}(");
     write_tile_params(out, &tp.params);
     out.push_str(") {\n");
+}
+
+fn write_scalar_kernel_header(out: &mut String, name: &str, sk: &crate::dsl::ScalarKernelSpec) {
+    if sk.params.is_empty() {
+        let _ = writeln!(out, "kernel {name}() {{");
+        return;
+    }
+    let _ = writeln!(out, "kernel {name}(");
+    write_tile_params(out, &sk.params);
+    out.push_str(") {\n");
+}
+
+fn format_scalar_bound(bound: &crate::dsl::ScalarBound) -> String {
+    match bound {
+        crate::dsl::ScalarBound::Param(name) => name.clone(),
+        crate::dsl::ScalarBound::Lit(n) => format!("{n}"),
+    }
+}
+
+fn format_scalar_index(idx: &crate::dsl::ScalarIndex) -> String {
+    match idx {
+        crate::dsl::ScalarIndex::Idx1(e) => format_scalar_expr(e, 0),
+        crate::dsl::ScalarIndex::Idx2(r, c) => {
+            format!("{}, {}", format_scalar_expr(r, 0), format_scalar_expr(c, 0))
+        }
+    }
+}
+
+fn format_scalar_expr(expr: &crate::dsl::ScalarExpr, parent_prec: u8) -> String {
+    use crate::dsl::{ScalarBinaryOp, ScalarExpr, ScalarUnaryOp};
+    match expr {
+        ScalarExpr::Float(v) => format_f64_lit(*v),
+        ScalarExpr::Int(v) => format!("{v}"),
+        ScalarExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        ScalarExpr::Var(name) => name.clone(),
+        ScalarExpr::Load { buf, index } => format!("{buf}[{}]", format_scalar_index(index)),
+        ScalarExpr::Unary { op, expr: inner } => {
+            if let Some(fn_name) = op.fn_name() {
+                format!("{fn_name}({})", format_scalar_expr(inner, 0))
+            } else {
+                let prefix = match op {
+                    ScalarUnaryOp::Neg => "-",
+                    ScalarUnaryOp::Not => "!",
+                    _ => unreachable!(),
+                };
+                let inner_s = format_scalar_expr(inner, 6);
+                let s = format!("{prefix}{inner_s}");
+                if parent_prec > 6 { format!("({s})") } else { s }
+            }
+        }
+        ScalarExpr::Binary { op, lhs, rhs } => {
+            if let Some(tok) = op.infix_token() {
+                let prec = op.precedence();
+                let left_s = format_scalar_expr(lhs, prec);
+                // Non-associative / right-tight operators (`-`, `/`, `%`, comparisons) parenthesize equal-precedence RHS.
+                let right_prec = match op {
+                    ScalarBinaryOp::Sub
+                    | ScalarBinaryOp::Div
+                    | ScalarBinaryOp::Rem
+                    | ScalarBinaryOp::Eq
+                    | ScalarBinaryOp::Ne
+                    | ScalarBinaryOp::Lt
+                    | ScalarBinaryOp::Le
+                    | ScalarBinaryOp::Gt
+                    | ScalarBinaryOp::Ge => prec + 1,
+                    _ => prec,
+                };
+                let right_s = format_scalar_expr(rhs, right_prec);
+                let s = format!("{left_s} {tok} {right_s}");
+                if prec < parent_prec {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            } else {
+                let fn_name = match op {
+                    ScalarBinaryOp::Max => "max",
+                    ScalarBinaryOp::Min => "min",
+                    ScalarBinaryOp::Pow => "pow",
+                    _ => unreachable!(),
+                };
+                format!(
+                    "{fn_name}({}, {})",
+                    format_scalar_expr(lhs, 0),
+                    format_scalar_expr(rhs, 0)
+                )
+            }
+        }
+        ScalarExpr::Clamp { x, lo, hi } => format!(
+            "clamp({}, {}, {})",
+            format_scalar_expr(x, 0),
+            format_scalar_expr(lo, 0),
+            format_scalar_expr(hi, 0)
+        ),
+        ScalarExpr::Fma { a, b, c } => format!(
+            "fma({}, {}, {})",
+            format_scalar_expr(a, 0),
+            format_scalar_expr(b, 0),
+            format_scalar_expr(c, 0)
+        ),
+        ScalarExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => format!(
+            "select({}, {}, {})",
+            format_scalar_expr(cond, 0),
+            format_scalar_expr(then_val, 0),
+            format_scalar_expr(else_val, 0)
+        ),
+        ScalarExpr::Reduce { op, expr: inner } => {
+            format!("{}({})", op.fn_name(), format_scalar_expr(inner, 0))
+        }
+    }
+}
+
+fn write_scalar_stmts(out: &mut String, stmts: &[crate::dsl::ScalarStmt], indent: &str) {
+    use crate::dsl::ScalarStmt;
+    for stmt in stmts {
+        match stmt {
+            ScalarStmt::Let { name, expr } => {
+                let _ = writeln!(out, "{indent}let {name} = {};", format_scalar_expr(expr, 0));
+            }
+            ScalarStmt::Store { buf, index, value } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{buf}[{}] = {};",
+                    format_scalar_index(index),
+                    format_scalar_expr(value, 0)
+                );
+            }
+            ScalarStmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                let _ = writeln!(out, "{indent}if {} {{", format_scalar_expr(cond, 0));
+                let inner = format!("{indent}    ");
+                write_scalar_stmts(out, then_stmts, &inner);
+                if else_stmts.is_empty() {
+                    let _ = writeln!(out, "{indent}}}");
+                } else {
+                    let _ = writeln!(out, "{indent}}} else {{");
+                    write_scalar_stmts(out, else_stmts, &inner);
+                    let _ = writeln!(out, "{indent}}}");
+                }
+            }
+        }
+    }
+}
+
+fn write_scalar_kernel_body(out: &mut String, sk: &crate::dsl::ScalarKernelSpec) {
+    match &sk.domain {
+        crate::dsl::ScalarDomain::Map { var, bound } => {
+            let _ = writeln!(out, "    map {var} in 0..{} {{", format_scalar_bound(bound));
+        }
+        crate::dsl::ScalarDomain::ReduceRows {
+            row_var,
+            rows_bound,
+            col_var,
+            cols_bound,
+        } => {
+            let _ = writeln!(
+                out,
+                "    reduce_rows {row_var} in 0..{}, {col_var} in 0..{} {{",
+                format_scalar_bound(rows_bound),
+                format_scalar_bound(cols_bound)
+            );
+        }
+    }
+    write_scalar_stmts(out, &sk.stmts, "        ");
+    out.push_str("    }\n");
 }
 
 fn write_contract_header(out: &mut String, name: &str, contract: &ContractSpec) {

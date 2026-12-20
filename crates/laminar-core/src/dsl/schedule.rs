@@ -824,6 +824,13 @@ impl TileSchedule {
                     0
                 }
             }
+            KernelBody::ScalarKernel(s) => {
+                if s.has_reduction() {
+                    (self.block_threads as usize) * 4
+                } else {
+                    0
+                }
+            }
             KernelBody::Custom(custom) => custom.smem_bytes,
         };
         estimated.max(self.occupancy.max_dynamic_smem)
@@ -2079,6 +2086,9 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::TileProgram(tp) => {
             tp.validate()?;
+        }
+        KernelBody::ScalarKernel(s) => {
+            s.validate()?;
         }
         KernelBody::Contract(contract) => {
             contract.validate()?;

@@ -17,11 +17,11 @@ use crate::dsl::{
     KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MemSpace, MmaInst, MoeActivation,
     MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc, OccupancyContract, OutputFusion,
     OutputGateKind, PdlMode, PdlPolicy, PdlTrigger, PosEncKind, QkNormKind, QuantEncoding,
-    QuantFormat, ReduceScope, ScanExecMode, ScanKind, ScanSpec, ScheduleTransform, SourceLoc,
-    StageCopyKind, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec,
-    TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp, TiledGemmSpec,
-    TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace, TuneUnaryOp,
-    TuneValue, UtilityOp, UtilitySpec, VectorizeProofHint, WarpSpecialize,
+    QuantFormat, ReduceScope, ScalarDomain, ScalarKernelSpec, ScalarStmt, ScanExecMode, ScanKind,
+    ScanSpec, ScheduleTransform, SourceLoc, StageCopyKind, StagingMode, TileBinaryOp, TileDomain,
+    TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp,
+    TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
+    TuneSpace, TuneUnaryOp, TuneValue, UtilityOp, UtilitySpec, VectorizeProofHint, WarpSpecialize,
 };
 
 use super::{
@@ -876,6 +876,7 @@ impl Parser {
 
         let mut op_body: Option<KernelBody> = None;
         let mut tile_program_body: Option<(TileDomain, Vec<TileStmt>)> = None;
+        let mut scalar_kernel_body: Option<(ScalarDomain, Vec<ScalarStmt>)> = None;
         let mut contract_body: Option<ContractSpec> = None;
         let mut tiled_gemm_body: Option<TiledGemmSpec> = None;
         let mut scan_body: Option<ScanSpec> = None;
@@ -917,6 +918,35 @@ impl Parser {
                         ));
                     }
                     tile_program_body = Some(self.parse_tile_program_block(&scalar_name_set)?);
+                }
+                "map" => {
+                    if scalar_kernel_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!(
+                                "duplicate scalar kernel block (`map`/`reduce_rows`) in kernel `{name}`"
+                            ),
+                        ));
+                    }
+                    scalar_kernel_body = Some(super::scalar_parser::parse_scalar_map_block(
+                        &self.tokens,
+                        &mut self.pos,
+                    )?);
+                }
+                "reduce_rows" => {
+                    if scalar_kernel_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!(
+                                "duplicate scalar kernel block (`map`/`reduce_rows`) in kernel `{name}`"
+                            ),
+                        ));
+                    }
+                    scalar_kernel_body =
+                        Some(super::scalar_parser::parse_scalar_reduce_rows_block(
+                            &self.tokens,
+                            &mut self.pos,
+                        )?);
                 }
                 "contract" => {
                     if contract_body.is_some() {
@@ -1536,6 +1566,68 @@ impl Parser {
                 name,
                 entry_symbol: attrs.entry,
                 body: KernelBody::Contract(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
+
+        if let Some((domain, stmts)) = scalar_kernel_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `map`/`reduce_rows` with `op`, `tile_program`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            let mut tile_params = Vec::with_capacity(raw_order.len());
+            let mut ai = 0usize;
+            let mut si = 0usize;
+            for &is_arg in &raw_order {
+                if is_arg {
+                    let a = &args[ai];
+                    tile_params.push(TileParam::Buffer {
+                        name: a.name.clone(),
+                        role: a.role,
+                        encoding: a.encoding,
+                        read_only: a.read_only,
+                        layout: a.layout,
+                        shape: a.shape.clone(),
+                    });
+                    ai += 1;
+                } else {
+                    let (ty, pname) = &scalar_params[si];
+                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                    tile_params.push(TileParam::Scalar {
+                        name: pname.clone(),
+                        encoding: enc,
+                    });
+                    si += 1;
+                }
+            }
+            let spec = ScalarKernelSpec {
+                params: tile_params,
+                domain,
+                stmts,
+            };
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                spec.default_schedule(
+                    attrs.pdl.unwrap_or_else(PdlPolicy::disabled),
+                    attrs.occupancy.unwrap_or_default(),
+                )
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::ScalarKernel(spec),
                 schedule,
                 epilogue: epilogue.unwrap_or_default(),
                 tune_space,

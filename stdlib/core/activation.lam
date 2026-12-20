@@ -6,15 +6,10 @@ kernel laminar_swiglu_bf16(
     out y: bf16,
     param n_elems: u32,
 ) {
-    tile_program elements(count = n_elems) {
-        let g = load_tile(gate, 0);
-        let u = load_tile(up, 0);
-        store_tile(y, 0, silu_mul(g, u));
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
+    map idx in 0..n_elems {
+        let g = gate[idx];
+        let u = up[idx];
+        y[idx] = silu(g) * u;
     }
 }
 
@@ -25,15 +20,9 @@ kernel laminar_relu2_bf16(
     out y: bf16,
     param n_elems: u32,
 ) {
-    tile_program elements(count = n_elems) {
-        let xv = load_tile(x, 0);
-        let r = max(0.0, xv);
-        store_tile(y, 0, r * r);
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
+    map idx in 0..n_elems {
+        let r = relu(x[idx]);
+        y[idx] = r * r;
     }
 }
 
@@ -48,17 +37,10 @@ kernel laminar_clipped_swiglu_bf16(
     param limit: f32,
     param up_offset: f32,
 ) {
-    tile_program elements(count = n_elems) {
-        let g_raw = load_tile(gate, 0);
-        let u_raw = load_tile(up, 0);
-        let g = min(max(g_raw, -limit), limit);
-        let u = min(max(u_raw, -limit), limit);
-        store_tile(y, 0, g * sigmoid(alpha * g) * (u + up_offset));
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
+    map idx in 0..n_elems {
+        let g = clamp(gate[idx], -limit, limit);
+        let u = clamp(up[idx], -limit, limit);
+        y[idx] = g * sigmoid(alpha * g) * (u + up_offset);
     }
 }
 
@@ -71,13 +53,8 @@ kernel laminar_situ_bf16(
     param beta: f32,
     param linear_beta: f32,
 ) {
-    tile_program elements(count = n_elems) {
-        let xv = load_tile(x, 0);
-        store_tile(y, 0, xv * sigmoid(beta * xv) + linear_beta * xv);
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
+    map idx in 0..n_elems {
+        let xv = x[idx];
+        y[idx] = fma(xv, sigmoid(beta * xv), linear_beta * xv);
     }
 }

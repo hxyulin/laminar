@@ -460,6 +460,7 @@ impl KernelProgram {
 
         match &self.body {
             KernelBody::TileProgram(tp) => Some(KernelAbi::from_tile_params(&tp.params)),
+            KernelBody::ScalarKernel(s) => Some(KernelAbi::from_tile_params(&s.params)),
             KernelBody::Contract(c) => Some(KernelAbi::from_tile_params(&c.full_cuda_params())),
             KernelBody::TiledGemmDesc(g) => {
                 Some(KernelAbi::from_tile_params(&g.full_cuda_params()))

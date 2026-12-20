@@ -815,6 +815,9 @@ pub enum KernelBody {
     },
     /// Composable Row/Tile Descriptor IR lowering to zero-overhead CUDA, Metal, Vulkan, and CPU code.
     TileProgram(TileProgramSpec),
+    /// First-class inline `.lam` scalar kernel (`map` / `reduce_rows`) lowered directly to
+    /// 4-pass-verified [`BlockIr`](super::block_ir) for CUDA, Metal, Vulkan, Keel, CPU, and FP64 oracle.
+    ScalarKernel(super::scalar_ir::ScalarKernelSpec),
     /// Composable Contraction IR (`DenseGemv`, `GroupedMoeGateUp`, `GroupedMoeDownCombine`, `TiledGemm`)
     /// with pluggable [`crate::dsl::codec::FormatCodec`] and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
     Contract(ContractSpec),
@@ -882,6 +885,7 @@ impl KernelBody {
             Self::MoeRouter { .. } => "moe_router",
             Self::ArgmaxPartials { .. } => "argmax_partials",
             Self::TileProgram(_) => "tile_program",
+            Self::ScalarKernel(_) => "scalar_kernel",
             Self::Contract(_) => "contract",
             Self::TiledGemmDesc(_) => "tiled_gemm_desc",
             Self::Scan(_) => "scan",
@@ -931,6 +935,7 @@ impl KernelBody {
             Self::MoeRouter { .. } | Self::ArgmaxPartials { .. } => QuantEncoding::F32,
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::TileProgram(tp) => tp.primary_encoding(),
+            Self::ScalarKernel(s) => s.primary_encoding(),
             Self::Contract(c) => c.weight_enc,
             Self::TiledGemmDesc(g) => g.weight_enc,
             Self::Scan(s) => s.primary_encoding(),
@@ -1046,6 +1051,9 @@ impl KernelProgram {
         match &self.body {
             KernelBody::TileProgram(tp) => {
                 out.extend(tp.read_only_param_names());
+            }
+            KernelBody::ScalarKernel(s) => {
+                out.extend(s.read_only_param_names());
             }
             KernelBody::Contract(c) => {
                 out.extend(c.read_only_param_names());

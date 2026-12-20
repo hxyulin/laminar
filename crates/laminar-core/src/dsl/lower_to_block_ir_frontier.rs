@@ -19,11 +19,11 @@ use crate::dsl::{
     abi::KernelAbi,
     block_dsl::{
         assign, bid_x, bid_y, block_reduce_max, block_reduce_sum, early_return_if, f32_lit, fma,
-        gdim_x, grid_stride_for, l_add_assign, l_assign, l_fma_assign, l_for_u32, l_if, l_let_f32,
+        grid_stride_for, l_add_assign, l_assign, l_fma_assign, l_for_u32, l_if, l_let_f32,
         l_let_u32, l_let_u64, l_store_bf16, l_store_f32, l_store_shared_f32, l_store_shared_u32,
         l_when, lane_pred, let_f32, let_u32, let_u64, load_bf16, load_f32, load_shared_f32,
-        load_shared_u32, mk_kernel, row_reduce_1d, select, sync_cta, tid_x, u32_lit, u64_lit,
-        uniform_for_u32, uniform_if, var,
+        load_shared_u32, mk_kernel, select, sync_cta, tid_x, u32_lit, u64_lit, uniform_for_u32,
+        uniform_if, var,
     },
     block_ir::{
         AlignProof, BlockExpr, BlockKernel, LaneStmt, LaunchGeometry, MemSpace, ScalarType,
@@ -49,196 +49,9 @@ fn l_store_global_st(
     }
 }
 
-// ============================================================================
-// 1. laminar_layernorm_bf16
-// ============================================================================
-
-/// Builds `BlockKernel` for `laminar_layernorm_bf16`:
-/// `y[r, c] = bf16((x[r, c] - mean) * rsqrt(var + eps) * gamma[c] + (has_bias ? beta[c] : 0))`.
-pub(crate) fn build_layernorm_bf16(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-
-    row_reduce_1d(
-        name,
-        abi,
-        launch,
-        "rows",
-        "dim",
-        vec![SharedAlloc::new(
-            "s_red",
-            ScalarType::F32,
-            threads as usize,
-            0,
-        )],
-        |_row, row_base| {
-            vec![
-                let_f32("sum_x", f32_lit(0.0)),
-                grid_stride_for(
-                    "c",
-                    tid_x(),
-                    var("dim"),
-                    u32_lit(threads),
-                    vec![l_add_assign(
-                        "sum_x",
-                        load_bf16("x", &row_base + var("c").to_u64()),
-                    )],
-                ),
-                block_reduce_sum("total_x", var("sum_x"), "s_red", threads, true),
-                let_f32("mean", var("total_x") / var("dim").to_f32()),
-                let_f32("sum_sq", f32_lit(0.0)),
-                grid_stride_for(
-                    "c",
-                    tid_x(),
-                    var("dim"),
-                    u32_lit(threads),
-                    vec![
-                        l_let_f32(
-                            "dx",
-                            load_bf16("x", &row_base + var("c").to_u64()) - var("mean"),
-                        ),
-                        l_fma_assign("sum_sq", var("dx"), var("dx")),
-                    ],
-                ),
-                block_reduce_sum("total_sq", var("sum_sq"), "s_red", threads, false),
-                let_f32(
-                    "inv_std",
-                    (var("total_sq") / var("dim").to_f32() + var("eps")).rsqrt(),
-                ),
-                grid_stride_for(
-                    "c",
-                    tid_x(),
-                    var("dim"),
-                    u32_lit(threads),
-                    vec![
-                        l_let_f32("xv", load_bf16("x", &row_base + var("c").to_u64())),
-                        l_let_f32("g", load_bf16("gamma", var("c").to_u64())),
-                        l_let_f32(
-                            "out_val",
-                            (var("xv") - var("mean")) * var("inv_std") * var("g"),
-                        ),
-                        l_when(
-                            var("has_bias").ne_val(u32_lit(0)),
-                            vec![l_add_assign(
-                                "out_val",
-                                load_bf16("beta", var("c").to_u64()),
-                            )],
-                        ),
-                        l_store_bf16("y", row_base + var("c").to_u64(), var("out_val")),
-                    ],
-                ),
-            ]
-        },
-    )
-}
-
-// ============================================================================
-// 2. laminar_add_bias_bf16
-// ============================================================================
-
-/// Builds `BlockKernel` for `laminar_add_bias_bf16`:
-/// `y[row, c] = bf16(x[row, c] + bias[c])` (safe both out-of-place and in-place).
-pub(crate) fn build_add_bias_bf16(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-
-    row_reduce_1d(
-        name,
-        abi,
-        launch,
-        "rows",
-        "dim",
-        Vec::new(),
-        |_row, row_base| {
-            vec![grid_stride_for(
-                "c",
-                tid_x(),
-                var("dim"),
-                u32_lit(threads),
-                vec![
-                    l_let_f32("xv", load_bf16("x", &row_base + var("c").to_u64())),
-                    l_let_f32("bv", load_bf16("bias", var("c").to_u64())),
-                    l_store_bf16("y", row_base + var("c").to_u64(), var("xv") + var("bv")),
-                ],
-            )]
-        },
-    )
-}
-
-// ============================================================================
-// 3. laminar_clipped_swiglu_bf16
-// ============================================================================
-
-/// Builds `BlockKernel` for `laminar_clipped_swiglu_bf16`:
-/// `g = clamp(gate, -limit, limit); u = clamp(up, -limit, limit);`
-/// `y = bf16(g * sigmoid(alpha * g) * (u + up_offset))`.
-pub(crate) fn build_clipped_swiglu_bf16(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let idx = bid_x() * u32_lit(threads) + tid_x();
-    let stride = gdim_x() * u32_lit(threads);
-    let neg_limit = -var("limit");
-
-    let body = vec![grid_stride_for(
-        "i",
-        idx,
-        var("n_elems"),
-        stride,
-        vec![
-            l_let_f32("g_raw", load_bf16("gate", var("i").to_u64())),
-            l_let_f32("u_raw", load_bf16("up", var("i").to_u64())),
-            l_let_f32("g", var("g_raw").clamp(neg_limit.clone(), var("limit"))),
-            l_let_f32("u", var("u_raw").clamp(neg_limit, var("limit"))),
-            l_let_f32("sig", (var("alpha") * var("g")).sigmoid()),
-            l_store_bf16(
-                "y",
-                var("i").to_u64(),
-                var("g") * var("sig") * (var("u") + var("up_offset")),
-            ),
-        ],
-    )];
-
-    mk_kernel(name, abi, launch, Vec::new(), body)
-}
-
-// ============================================================================
-// 4. laminar_situ_bf16
-// ============================================================================
-
-/// Builds `BlockKernel` for `laminar_situ_bf16`:
-/// `y[i] = bf16(x[i] * sigmoid(beta * x[i]) + linear_beta * x[i])`.
-pub(crate) fn build_situ_bf16(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let idx = bid_x() * u32_lit(threads) + tid_x();
-    let stride = gdim_x() * u32_lit(threads);
-
-    let body = vec![grid_stride_for(
-        "i",
-        idx,
-        var("n_elems"),
-        stride,
-        vec![
-            l_let_f32("xv", load_bf16("x", var("i").to_u64())),
-            l_let_f32("sig", (var("beta") * var("xv")).sigmoid()),
-            l_store_bf16(
-                "y",
-                var("i").to_u64(),
-                fma(var("xv"), var("sig"), var("linear_beta") * var("xv")),
-            ),
-        ],
-    )];
-
-    mk_kernel(name, abi, launch, Vec::new(), body)
-}
+// (laminar_layernorm_bf16, laminar_add_bias_bf16, laminar_clipped_swiglu_bf16, and
+// laminar_situ_bf16 are defined inline in stdlib/core/*.lam as ScalarKernel `map`/`reduce_rows`
+// and lowered automatically via `scalar_ir::lower_scalar_kernel_to_block_ir`.)
 
 // ============================================================================
 // 5. laminar_moe_router_group_topk

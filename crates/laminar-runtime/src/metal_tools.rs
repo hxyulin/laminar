@@ -954,6 +954,130 @@ fn build_synthetic_metal_launch(
                 check_bytes: out_bytes.min(64 * 1024),
             }))
         }
+        KernelBody::ScalarKernel(sk) => {
+            let width = sk.static_width().unwrap_or(2048);
+            let rows = ctx.batch.max(4);
+            let total_elems = (rows * width).max(4096);
+            let mut buffers = Vec::new();
+            let mut out_buf_idx = 0usize;
+            let mut out_bytes = 64usize;
+            let mut params = Vec::new();
+            let mut seed_idx = 0u32;
+
+            let push_aligned = |dst: &mut Vec<u8>, align: usize, bytes: &[u8]| {
+                while !dst.len().is_multiple_of(align) {
+                    dst.push(0);
+                }
+                dst.extend_from_slice(bytes);
+            };
+
+            for p in &sk.params {
+                match p {
+                    TileParam::Buffer {
+                        name,
+                        encoding,
+                        read_only,
+                        ..
+                    } => {
+                        let elem_bytes = encoding.payload_bits().div_ceil(8).max(1);
+                        let n_elems = match &sk.domain {
+                            laminar_core::dsl::ScalarDomain::Map { .. } => total_elems,
+                            laminar_core::dsl::ScalarDomain::ReduceRows { .. } => rows * width,
+                        };
+                        let buf_bytes = (n_elems * elem_bytes).max(256);
+                        let mut buf = rt.alloc_buffer(buf_bytes)?;
+                        let lower = name.to_ascii_lowercase();
+                        if !*read_only {
+                            out_buf_idx = buffers.len();
+                            out_bytes = buf_bytes;
+                        }
+                        if lower.contains("id")
+                            || matches!(encoding, QuantEncoding::I32 | QuantEncoding::U32)
+                        {
+                            fill_u32_buf(buf.as_bytes_mut(), |i| (i % width.max(1)) as u32);
+                        } else if matches!(encoding, QuantEncoding::F32) {
+                            fill_f32_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 7) % 19) as f32 - 9.0) * 0.05
+                            });
+                        } else if matches!(encoding, QuantEncoding::F16) {
+                            fill_f16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 5) % 17) as f32 - 8.0) * 0.05
+                            });
+                        } else if matches!(encoding, QuantEncoding::Bf16) {
+                            fill_bf16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 11) % 23) as f32 - 11.0) * 0.04
+                            });
+                        } else {
+                            fill_deterministic_bytes(
+                                buf.as_bytes_mut(),
+                                0x600 + u64::from(seed_idx),
+                                0,
+                            );
+                        }
+                        seed_idx += 1;
+                        buffers.push(buf);
+                    }
+                    TileParam::Scalar { name, encoding } => {
+                        let lower = name.to_ascii_lowercase();
+                        let val_usize = match lower.as_str() {
+                            "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" => width,
+                            "rows" | "m" | "num_rows" | "num_tokens" => rows,
+                            "n_elems" | "num_elems" | "count" | "total" | "total_elems" => {
+                                total_elems
+                            }
+                            "pdl_active" => 0,
+                            _ => 1,
+                        };
+                        match encoding {
+                            QuantEncoding::F32 | QuantEncoding::F64 => {
+                                let fv: f32 = if lower.contains("eps") {
+                                    1e-6
+                                } else if lower.contains("scale") {
+                                    0.125
+                                } else {
+                                    1.0
+                                };
+                                push_aligned(&mut params, 4, &fv.to_le_bytes());
+                            }
+                            QuantEncoding::I64 => {
+                                let v = i64::try_from(val_usize).unwrap_or(i64::MAX);
+                                push_aligned(&mut params, 8, &v.to_le_bytes());
+                            }
+                            QuantEncoding::U64 => {
+                                push_aligned(&mut params, 8, &(val_usize as u64).to_le_bytes());
+                            }
+                            QuantEncoding::U32 => {
+                                push_aligned(&mut params, 4, &(val_usize as u32).to_le_bytes());
+                            }
+                            QuantEncoding::U16 => {
+                                push_aligned(&mut params, 2, &(val_usize as u16).to_le_bytes());
+                            }
+                            QuantEncoding::U8 | QuantEncoding::Int8 => {
+                                push_aligned(&mut params, 1, &[val_usize as u8]);
+                            }
+                            _ => {
+                                let v = i32::try_from(val_usize).unwrap_or(i32::MAX);
+                                push_aligned(&mut params, 4, &v.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            let dyn_grid = match &sk.domain {
+                laminar_core::dsl::ScalarDomain::ReduceRows { .. } => [rows as u32, 1, 1],
+                laminar_core::dsl::ScalarDomain::Map { .. } => {
+                    [(total_elems as u32).div_ceil(block[0].max(32)).max(1), 1, 1]
+                }
+            };
+            Ok(Some(MetalSyntheticLaunch {
+                buffers,
+                params,
+                grid: dyn_grid,
+                block,
+                out_buf_idx,
+                check_bytes: out_bytes.min(64 * 1024),
+            }))
+        }
         KernelBody::Contract(spec) => {
             let full_params = spec.full_cuda_params();
             let (m_dim, n_dim, k_dim, top_k_dim) = match spec.geometry {
@@ -1486,7 +1610,7 @@ fn metal_autotune_candidates(
                 }
             }
         }
-        KernelBody::TileProgram(_) => {
+        KernelBody::TileProgram(_) | KernelBody::ScalarKernel(_) => {
             for &threads in &[64u32, 128, 256] {
                 for &vb in &[8u32, 16] {
                     if out.len() >= cfg.top_k {
@@ -1898,6 +2022,19 @@ fn metal_output_is_f32(prog: &KernelProgram) -> bool {
         KernelBody::UtilityDesc(u) => u.output_encoding() == QuantEncoding::F32,
         KernelBody::MoeDesc(m) => m.output_encoding() == QuantEncoding::F32,
         KernelBody::TileProgram(tp) => tp
+            .params
+            .iter()
+            .rev()
+            .find_map(|p| match p {
+                TileParam::Buffer {
+                    encoding,
+                    read_only,
+                    ..
+                } if !*read_only => Some(*encoding == QuantEncoding::F32),
+                _ => None,
+            })
+            .unwrap_or(false),
+        KernelBody::ScalarKernel(sk) => sk
             .params
             .iter()
             .rev()

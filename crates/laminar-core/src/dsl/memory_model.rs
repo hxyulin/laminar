@@ -485,6 +485,10 @@ pub fn verify_program_memory_model(
             let (model, ops) = synthesize_tile_program_memory_model(tp, sched.block_threads);
             model.verify(&ops)
         }
+        KernelBody::ScalarKernel(_) => {
+            // Verified by all 4 BlockIr passes (including Pass 2 barrier synthesis & Pass 4 SMEM epochs).
+            Ok(())
+        }
         KernelBody::Contract(_)
         | KernelBody::Scan(_)
         | KernelBody::AttentionDesc(_)
