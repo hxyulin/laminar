@@ -52,6 +52,11 @@ Axiom is shared with Flux and Keel via `~/.local/bin/keel-lock`:
 
 ## Mandatory Verification Gates
 
+### Fast Iteration vs. Final Push Gate
+To avoid redundant full-workspace rebuilds and repeated remote SSH roundtrips during development:
+- **During iteration (and intermediate subagents)**: run **targeted** checks only (`cargo check -p <crate>` + `cargo test --release -p <crate> --lib <filter>`), keep subagent scopes focused (3–5 tightly-coupled items), and batch remote Talos checks (`nvcc` + `laminar audit` + `cargo test`) into **one single SSH invocation** (`rsync` once, not 5–8 separate `scripts/remote.sh` calls).
+- **Final push / release gate (once before pushing)**: run the full matrix below.
+
 Run all applicable gates before committing or reporting completion:
 
 1. **Formatting & Clippy (`-D warnings`, `clippy::pedantic`)**:
