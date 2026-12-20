@@ -113,8 +113,8 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
     );
     assert_all_47_kernels_verified(&rep_cpu, "cpu");
     assert_eq!(
-        rep_cpu.total, 181,
-        "expected all 181 canonical contract cases across all 95 kernels on CPU"
+        rep_cpu.total, 224,
+        "expected all 224 canonical contract cases across all 105 kernels on CPU"
     );
     for r in &rep_cpu.results {
         assert_eq!(r.nonfinite_count, 0, "NaN in {} (cpu)", r.kernel);

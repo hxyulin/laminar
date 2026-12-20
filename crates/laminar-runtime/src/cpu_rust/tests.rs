@@ -111,12 +111,12 @@ fn simd_dot_and_quant_primitives_match_scalar() {
 }
 
 #[test]
-fn supported_kernels_list_has_95_unique_symbols() {
+fn supported_kernels_list_has_105_unique_symbols() {
     use std::collections::BTreeSet;
     let set: BTreeSet<&str> = RustCpuRuntime::supported_kernels()
         .iter()
         .copied()
         .collect();
-    assert_eq!(set.len(), 95);
-    assert_eq!(RustCpuRuntime::supported_kernels().len(), 95);
+    assert_eq!(set.len(), 105);
+    assert_eq!(RustCpuRuntime::supported_kernels().len(), 105);
 }
