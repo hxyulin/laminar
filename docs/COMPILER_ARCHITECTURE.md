@@ -1,0 +1,110 @@
+# Laminar Compiler Architecture & Codegen Guide
+
+Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents. Read this **before** grepping `crates/laminar-core/src/dsl/`.
+
+---
+
+## 1. End-to-End Compilation Pipeline
+
+```text
+.lam source (stdlib/core/*.lam)
+  └─ lang/{parser,scalar_parser,typecheck,printer}.rs
+       └─ KernelProgram { name, params, body: KernelBody, schedule, pdl, occupancy }
+            │
+            ├──[Path A: BlockIr — 47 canonical kernels + ALL ScalarKernel ops]
+            │     scalar_ir.rs / lower_to_block_ir*.rs (uses block_dsl.rs)
+            │       └─ BlockKernel -> block_passes.rs (4 deterministic safety passes)
+            │            ├─ emit_block_cuda.rs    (CUDA C++, ~850L)
+            │            ├─ emit_block_metal.rs   (Metal MSL 3.1, ~705L)
+            │            ├─ emit_block_vulkan.rs  (Vulkan GLSL 4.60, ~1,200L)
+            │            ├─ emit_block_keel.rs    (Keel SSA IR, ~2,844L)
+            │            └─ eval_block_ir.rs      (Slot-indexed CPU f32 + FP64 oracle)
+            │
+            └──[Path B: Specialized Hardware Emitters — GEMM / MoE / Attention / Scan]
+                  ├─ lower_moe_{cuda,metal}.rs + moe_ir.rs (MoeQuantDecodeSpec)
+                  ├─ lower_tiled_gemm_{cuda,metal}{,_nvfp4}.rs
+                  ├─ lower_attention_{cuda,metal}.rs
+                  ├─ lower_canonical_vulkan.rs
+                  ├─ lower_utility_{cuda,metal}.rs / lower_dflash_{cuda,metal}.rs
+                  └─ cpu_rust/ (f32) + reference_eval/ (FP64)
+```
+
+### `BlockIr` 4-Pass Verifier (`block_passes.rs`)
+1. Type-level barrier legality (`BlockStmt` vs `LaneStmt` — divergent CTA barriers are syntactically unrepresentable).
+2. Deterministic memory-barrier synthesis (`memoryBarrierShared()` / `mem_threadgroup` / `cp.async` waits).
+3. Proof-carrying alignment, quantized access, and Tensor-Core tail guards.
+4. PDL dataflow safety (no mutable global reads before `ACQBULK` / `.CONSTANT` safety).
+
+---
+
+## 2. Canonical Cross-Model Stdlib (`stdlib/core/mod.lam` — 120 Kernels)
+
+All model-agnostic ops live in `stdlib/core/*.lam` (1,698 LOC total) and are registered in `crates/laminar-core/src/dsl/canonical.rs`:
+
+| Submodule | Kernels | Lowering Path |
+| :--- | ---: | :--- |
+| `activation.lam` | 4 | Pure `.lam` `ScalarKernel` (`swiglu`, `relu2`, `clipped_swiglu`, `situ`) |
+| `norm.lam` | 3 | `rmsnorm`, `layernorm` (`ScalarKernel`); `post_norm_add_rmsnorm` (`BlockIr`) |
+| `residual.lam` | 8 | `add_inplace`, `add_bias` (`ScalarKernel`); `mhc_*`, `attn_res_mix`, `gated_stream_inject` (`BlockIr`) |
+| `spatial.lam` | 5 | Pure `.lam` `ScalarKernel` (`conv2d`, `dwconv2d`, `maxpool2d`, `bilinear_resize_add`, `softmax2d_spatial`) |
+| `rope.lam` | 6 | `BlockIr` (QK-norm + RoPE + BF16/NVFP4 KV append, partial interleaved RoPE) |
+| `sampling.lam` | 7 | `BlockIr` (`argmax`, `dflash_{conv_apply,pack_taps,selector_score,topk_vocab}`) + `topk_f32_i32` / `sample_topkp_verify` |
+| `quant.lam` | 9 | `BlockIr` (`quant_act_{nvfp4,fp8_e4m3}`, `quant_pack_nvfp4_b16`) + FWHT & AbsVQ GPU encoders |
+| `ssm.lam` | 5 | `BlockIr` (`conv1d_short`, `delta_rule_step`) + Mamba-2 (`conv1d_silu`, `ssd_scan`, `rmsnorm_gated`) |
+| `attention.lam` | 12 | `BlockIr` (`gqa_attn_sink`, `sparse_kv_attn_sink_{bf16,nvfp4}`, `indexer_score`, `splitk_reduce`) + GQA/SplitK/DFlash |
+| `linear.lam` | 25 | `BlockIr` (`embed_nvfp4`, `gemm_bf16_small_n`, `gemm_fp8_b32_ue8m0_bf16`) + NVFP4/FP8/INT8/BF16 GEMV/GEMM *(note: CUDA BF16 `GemmFp8B32Ue8m0` uses an intentional fast-path in `lower_utility_cuda.rs`)* |
+| `moe.lam` | 36 | `BlockIr` (3 routers) + parameterized `MoeQuantDecodeSpec` (`mxfp4`, `nvfp4`, `absvq4d256`, `absvq4096`, `absvq8d256`, `absvq8d16`, regular + CSR) |
+
+> **Legacy model-specific `.lam` files** (`stdlib/qwen4_*.lam`, `stdlib/mistral5.lam`, `cuda_modules/*.cu`) exist only for older Qwen 4 / Mistral 5 / Inkling 2 paths. **Never** add new generic ops there; put all new ops in `stdlib/core/*.lam`.
+
+---
+
+## 3. `block_dsl.rs` Quick Reference (Exact API Names)
+
+Import from `crate::dsl::block_dsl::*` when writing `BlockIr` builders in Rust:
+- **Operators on `BlockExpr` / `&BlockExpr`**: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, unary `-`, `!`.
+- **Literals & vars**: `var("x")`, `f32_lit(1.0)`, `u32_lit(0)`, `i32_lit(0)`, `u64_lit(0)`, `bool_lit(false)`, `tid_x()`, `bid_x()`, `bdim_x()`, `gdim_x()`. *(There is NO `BlockExpr::LitBool` or `BlockExpr::LitI32` — use `BlockExpr::BoolLit` / `bool_lit` and `i32_lit`.)*
+- **Math & casts**: `.abs()`, `.sqrt()`, `.rsqrt()`, `.exp()`, `.log()`, `.tanh()`, `.sigmoid()`, `.silu()`, `.floor()`, `.ceil()`, `.round_even()`, `.sin()`, `.cos()`, `.max(b)`, `.min(b)`, `.clamp(lo, hi)`, `.pow(e)`, `.bf16_to_f32()`, `.f32_to_bf16()`, `.f16_to_f32()`, `.f32_to_f16()`, `.e4m3_to_f32()`, `.f32_to_e4m3()`, `.e2m1_to_f32()`, `.f32_to_e2m1()`, `.ue8m0_to_f32()`, `.to_u64()`, `.to_u32()`, `.to_i32()`, `.to_f32()`, `.to_u8()`, `.to_u16()`.
+- **Comparisons / select**: `.eq_val(b)`, `.ne_val(b)`, `.lt(b)`, `.le(b)`, `.gt(b)`, `.ge(b)`, `.and(b)`, `.or(b)`, `fma(a, b, c)`, `select(cond, t, e)`.
+- **Memory & statements**: `load_bf16(buf, idx)` (promotes to `f32`), `load_bf16_raw`, `load_f16`, `load_f32`, `load_u32`, `load_i32`, `load_u8`, `load_shared_f32`, `let_f32`, `let_u32`, `let_i32`, `let_u64`, `let_bool`, `l_for_u32`, `l_store_shared_f32`, `warp_reduce_sum`, `warp_reduce_max`, `warp_shfl_xor`.
+- **Kernel combinators**: `elementwise_1d(name, abi, launch, count_param, |idx| ...)`, `row_reduce_1d(...)`, `grid_stride_for(...)`, `mk_kernel(name, abi, launch, shared_allocs, body)`.
+- **`LaunchGeometry` fields**: `block_dim: [u32; 3]`, `grid_expr: GridExpr` *(there is NO `.grid_dim` field!)*.
+- **Formatting helper**: `crate::lang::format_lam` *(there is NO `format_program`)*.
+
+---
+
+## 4. `MoeWeightEnc` & Quantized ABI Layout Table (Read Before Touching MoE!)
+
+Defined in `crates/laminar-core/src/dsl/moe_ir.rs` (`MoeQuantDecodeSpec`):
+
+| `MoeWeightEnc` | `.lam` Keyword | Code ABI | Chunk Layout (`256` weights) | Codebook LUT | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `AbsVq4d256` | `absvq_4d256` | `u8` | `96 B` (`64 B` idx + `32 B` signs) | `256 × 4` u8 (`1 KiB`) | `3.0625 bpw` (`g256`), canonical |
+| `AbsVq4096` | `absvq_4096` | `u8` | `80 B` (packed 12-bit idx + `32 B` signs) | `4096 × 8` u8 (`32 KiB`) | `2.5625 bpw` (`g256`), canonical |
+| `AbsVq8d256` | `absvq_8d256` | `u8` | `64 B` (`32 × [idx_u8, sgn_u8]`) | `256 × 8` u8 (`2 KiB`) | `2.0625 bpw` (`g256`), BF16 SMEM pre-expand |
+| `AbsVq8d16` | `absvq_8d16` | `u8` | `48 B` (`16 B` nibbles + `32 B` signs) | `16 × 8` u8 (`128 B`) | `1.5625 bpw` (`g256`), BF16 SMEM pre-expand |
+| `AbsVq256` | `absvq_256` | **`u16` (LEGACY!)** | `u16` packed codes | `2 KiB` | **Mistral 5 legacy ABI only — NEVER confuse with `AbsVq8d256` (`u8`)!** |
+| `Mxfp4` | `mxfp4` | `u8` | E2M1 + UE8M0 block-32 scales | none | OCP MXFP4 (`4.25 bpw`) |
+| `Nvfp4` / `Nvfp4Pe` | `nvfp4` / `nvfp4_pe` | `u8` | E2M1 + FP8 E4M3 block-16 + F32 `scale2` | none | `Nvfp4Pe` = per-expert `w_gs2[E]` |
+
+---
+
+## 5. Cargo Feature Matrix (100% Additive)
+
+### `laminar-core` (`crates/laminar-core/Cargo.toml`)
+- **Backends**: `backend-cuda`, `backend-metal`, `backend-vulkan`, `backend-cpu-cpp`, `backend-level-zero`, `backend-keel` (`all-backends` bundles all 6). Disabling a backend makes `emit_<backend>` return a clean `Err(...)` instead of breaking compilation.
+- **Subsystems**: `graph` (`graph/`, `cost_model`, `checkpoint`, `nn`, `tensor`), `vision` (`vision`, `vision_l0_cnn`, plus `vision_cpu` / `vision_l0` when paired with their backends), `reference-eval` (`reference_eval/`).
+- **Always compiled** (zero-cycle core): `dtype.rs`, `dsl/scalar_codec.rs`, `dsl/block_ir.rs`, `dsl/scalar_ir.rs`, `dsl/eval_block_ir.rs`, `lang/`.
+- **`default`**: `["all-backends", "graph", "vision", "reference-eval"]`.
+- **Siphon minimal builds**: `siphon-runtime` uses `default-features = false` with **only** `backend-metal` (macOS) or `backend-cuda` (Linux) + opt-in `vulkan`; `siphon-cli` adds `graph`.
+
+### `laminar-runtime` (`crates/laminar-runtime/Cargo.toml`)
+- Features forward 1-to-1: `autotune`, `graph`, `verify` (`laminar-core/reference-eval`), `vulkan` (`ash` + `backend-vulkan`), `level-zero`, `vision-cpu`, `keel`.
+
+---
+
+## 6. Backend & Verification Gotchas
+- **Vulkan GLSL reserved words**: `emit_block_vulkan.rs` escapes GLSL keywords (`input`, `output`, `filter`, `common`, `half`, `short`, `long`) via `glsl_safe_ident` — still avoid using them as `.lam` parameter names if possible.
+- **CUDA `0B` spills**: Test BOTH `sm_120a` AND `sm_89` with `nvcc --cubin -O3 -Xptxas=-v` (`0B` stack, `0B` spill stores/loads). Prototype non-trivial CUDA kernels in `/tmp/laminar_proto_*.cu` on Talos first (~3 s/tweak).
+- **Dynamic test invariants**: Never add hardcoded kernel/contract count assertions (`assert_eq!(len, 120)`); assert set equality (`verified_set == expected`) and `passed_count == total && failed_count == 0`.
+- **Worktree hygiene**: Never edit or stage pre-existing unstaged `crates/laminar-runtime/src/vision_session_l0.rs`.

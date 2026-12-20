@@ -405,7 +405,7 @@ impl KernelLaunchMeta {
 
 /// Emits typed `#[repr(C)]` Rust parameter / Vulkan push-constant structs and compile-time
 /// `size_of` assertions for all programs exposing a [`KernelAbi`] (such as the 57 canonical
-/// kernels in `stdlib/core_ops.lam`).
+/// kernels in `stdlib/core/mod.lam`).
 #[must_use]
 pub fn emit_canonical_rust_param_structs(programs: &[KernelProgram]) -> String {
     let mut out = String::with_capacity(programs.len() * 256);

@@ -1,6 +1,7 @@
 //! Zero-C++ Ahead-of-Time Rust Canonical CPU Kernel Engine (`RustCpuRuntime`).
 //!
-//! Executes all **47** canonical Metal+CPU kernels from `stdlib/core_ops.lam` natively in Rust
+//! Executes all canonical kernels from `stdlib/core/mod.lam` natively in Rust
+//! (`eval_block_ir` for `BlockIr` ops + SIMD/scalar runners for specialized MoE/GEMM/Attention)
 //! with **0 ms startup compile latency** and **zero external C++ compiler (`clang++`/`g++`)
 //! dependencies**.
 //!
@@ -661,7 +662,7 @@ impl RustCpuRuntime {
     }
 
     /// Dispatches one of the 47 canonical kernels over strictly bounded byte slices and typed
-    /// scalars matching `stdlib/core_ops.lam` / `full_cuda_params()` ABI order.
+    /// scalars matching `stdlib/core/mod.lam` / `full_cuda_params()` ABI order.
     #[expect(
         clippy::too_many_lines,
         reason = "Central dispatch table mapping all 78 canonical kernel symbols to their native Rust CPU implementations."

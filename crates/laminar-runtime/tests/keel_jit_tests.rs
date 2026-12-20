@@ -1,5 +1,5 @@
 //! Live in-process `keel-jit` compilation, execution, and FP64 reference-oracle parity tests
-//! for ALL `BlockIr`-lowered canonical kernels (22 `stdlib/core_ops.lam` kernels + Phase 2B
+//! for ALL `BlockIr`-lowered canonical kernels from `stdlib/core/mod.lam` (including spatial ops
 //! Mistral 5 SIMT kernels + generalized F16/FP8 Attention kernels).
 //!
 //! Runs natively on Apple Silicon arm64 (macOS) and Linux x86-64 via `--features keel`.

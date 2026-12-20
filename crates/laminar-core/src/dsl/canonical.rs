@@ -19,7 +19,7 @@ use crate::{
     target::TargetSpec,
 };
 
-/// Canonical names of the 22 generic frontier operators added across `stdlib/core/*.lam`.
+/// Canonical names of the generic frontier operators added across `stdlib/core/*.lam`.
 pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_layernorm_bf16",
     "laminar_add_bias_bf16",
@@ -666,14 +666,14 @@ impl CanonicalBundleSpec {
     }
 }
 
-/// Registry wrapper around `stdlib/core_ops.lam` supporting symbol lookup and alias resolution.
+/// Registry wrapper around `stdlib/core/mod.lam` supporting symbol lookup and alias resolution.
 #[derive(Clone, Debug)]
 pub struct CanonicalOpSet {
     programs: Vec<KernelProgram>,
 }
 
 impl CanonicalOpSet {
-    /// Loads the embedded canonical cross-model kernel library from `stdlib/core_ops.lam`.
+    /// Loads the embedded canonical cross-model kernel library from `stdlib/core/mod.lam`.
     #[must_use]
     pub fn load() -> Self {
         Self {

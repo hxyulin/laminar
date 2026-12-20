@@ -1,6 +1,6 @@
 //! Vulkan 1.3 GLSL 4.60 compute shader lowering (`spirv-val --target-env vulkan1.3`-clean,
 //! vendor-neutral across NVIDIA RTX 5090, AMD RADV wave32/wave64, Intel Iris Xe, and MoltenVK)
-//! for Laminar's canonical declarative decoder descriptors (`stdlib/core_ops.lam`):
+//! for Laminar's canonical declarative decoder descriptors (`stdlib/core/mod.lam`):
 //! - [`UtilitySpec`] (`EmbedQuant`, `Argmax`, `QuantActNvfp4`, `QuantActFp8E4m3`, `QuantActInt8`, `EmbedWideInit`, `GemvFp8`, `LinearInt8Dp4a`)
 //! - [`TiledGemmSpec`] (ModelOpt NVFP4 W4A16/W4A4/W4A8 across `Single`, `DualSwiGlu`, `MultiConcat`, `LmHead`; dense `u32` BF16; strided I/O)
 //! - [`AttentionSpec`] (`QkNormKvAppend` BF16/NVFP4, `GqaAttn`, `GqaSplitk`, `SplitkReduce`, `DflashQkNormKvAppend`, `DflashBlockAttn`, `DsaKvAppend`, `MqaAttn`)

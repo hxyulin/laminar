@@ -1,24 +1,9 @@
-//! Phase 1 Vertical Slice Lowering: Declarative Laminar Kernels -> Verified [`BlockKernel`].
+//! Declarative Laminar Kernels -> 4-Pass Verified [`BlockKernel`].
 //!
-//! Lowers **14 canonical kernels** from `stdlib/core_ops.lam` into Laminar's typed mid-level
-//! `BlockIr` and verifies every kernel through all four deterministic passes
-//! ([`run_block_passes`]) before handing off to the thin backend printers (CUDA, Metal,
-//! Vulkan GLSL 4.60, and Keel SSA IR):
-//!
-//! 1. `laminar_rmsnorm_bf16` (`TileProgram`)
-//! 2. `laminar_post_norm_add_rmsnorm_bf16` (`TileProgram`, dual `BlockReduce` -> Pass 2 trailing barrier)
-//! 3. `laminar_swiglu_bf16` (`TileProgram`)
-//! 4. `laminar_add_inplace_bf16` (`TileProgram`)
-//! 5. `laminar_embed_nvfp4_bf16` (`UtilityDesc::EmbedQuant`, verified `BlockQuantAccess`)
-//! 6. `laminar_argmax_f32` (`UtilityDesc::Argmax`, tree reduction + Pass 2 barrier synthesis)
-//! 7. `laminar_quant_act_nvfp4` (`UtilityDesc::QuantActNvfp4`, Four-Over-Six NVFP4 quantizer)
-//! 8. `laminar_quant_act_fp8_e4m3` (`UtilityDesc::QuantActFp8E4m3`, per-row dynamic FP8)
-//! 9. `laminar_dflash_conv_apply` (`DflashDesc::ConvApply`)
-//! 10. `laminar_dflash_pack_taps` (`DflashDesc::PackTaps`)
-//! 11. `laminar_dflash_selector_score` (`DflashDesc::SelectorScore`, loop `BlockReduce` -> Pass 2 trailing barrier)
-//! 12. `laminar_dflash_topk_vocab` (`DflashDesc::TopkVocab`, 1024-candidate SMEM top-K)
-//! 13. `laminar_moe_router_sigmoid_bias_topk` (`MoeDesc::RouterTopK`, SigmoidBias)
-//! 14. `laminar_moe_router_softmax_topk` (`MoeDesc::RouterTopK`, Softmax)
+//! Lowers `ScalarKernel` (`map` / `reduce_rows` / `for`) and canonical `stdlib/core/mod.lam`
+//! kernels into Laminar's typed mid-level `BlockIr`, verifying every kernel through all four
+//! deterministic passes ([`run_block_passes`]) before handing off to thin backend printers
+//! (CUDA, Metal, Vulkan GLSL 4.60, Keel SSA IR) and `eval_block_ir` (`f32` CPU / `FP64` oracle).
 
 use crate::dsl::{
     abi::{KernelAbi, KernelAbiParam},
