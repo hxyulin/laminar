@@ -262,19 +262,94 @@ impl ScalarCursor<'_> {
         Ok(lhs)
     }
 
+    fn at_adjacent_shift(&self, kind: &TokenKind) -> bool {
+        let cur = self.peek();
+        let next = self.peek_next();
+        &cur.kind == kind
+            && &next.kind == kind
+            && next.span.line == cur.span.line
+            && next.span.col == cur.span.col + 1
+    }
+
     fn parse_cmp(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_add(is_reduce_rows)?;
+        let mut lhs = self.parse_bitor(is_reduce_rows)?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::EqEq => ScalarBinaryOp::Eq,
                 TokenKind::BangEq => ScalarBinaryOp::Ne,
-                TokenKind::Lt => ScalarBinaryOp::Lt,
+                TokenKind::Lt if !self.at_adjacent_shift(&TokenKind::Lt) => ScalarBinaryOp::Lt,
                 TokenKind::Le => ScalarBinaryOp::Le,
-                TokenKind::Gt => ScalarBinaryOp::Gt,
+                TokenKind::Gt if !self.at_adjacent_shift(&TokenKind::Gt) => ScalarBinaryOp::Gt,
                 TokenKind::Ge => ScalarBinaryOp::Ge,
                 _ => break,
             };
             self.bump();
+            let rhs = self.parse_bitor(is_reduce_rows)?;
+            lhs = ScalarExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitor(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
+        let mut lhs = self.parse_bitxor(is_reduce_rows)?;
+        while self.at(&TokenKind::Pipe) {
+            self.bump();
+            let rhs = self.parse_bitxor(is_reduce_rows)?;
+            lhs = ScalarExpr::Binary {
+                op: ScalarBinaryOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
+        let mut lhs = self.parse_bitand(is_reduce_rows)?;
+        while self.at(&TokenKind::Caret) {
+            self.bump();
+            let rhs = self.parse_bitand(is_reduce_rows)?;
+            lhs = ScalarExpr::Binary {
+                op: ScalarBinaryOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
+        let mut lhs = self.parse_shift(is_reduce_rows)?;
+        while self.at(&TokenKind::Amp) {
+            self.bump();
+            let rhs = self.parse_shift(is_reduce_rows)?;
+            lhs = ScalarExpr::Binary {
+                op: ScalarBinaryOp::BitAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
+        let mut lhs = self.parse_add(is_reduce_rows)?;
+        loop {
+            let op = if self.at_adjacent_shift(&TokenKind::Lt) {
+                self.bump();
+                self.bump();
+                ScalarBinaryOp::Shl
+            } else if self.at_adjacent_shift(&TokenKind::Gt) {
+                self.bump();
+                self.bump();
+                ScalarBinaryOp::Shr
+            } else {
+                break;
+            };
             let rhs = self.parse_add(is_reduce_rows)?;
             lhs = ScalarExpr::Binary {
                 op,
@@ -406,6 +481,29 @@ impl ScalarCursor<'_> {
         is_reduce_rows: bool,
     ) -> Result<ScalarExpr, ParseError> {
         self.expect(&TokenKind::LParen)?;
+        if fn_name == "round_to" {
+            let (enc, enc_span) = self.expect_ident("rounding target (`bf16` or `f16`)")?;
+            let op = match enc.as_str() {
+                "bf16" => ScalarUnaryOp::RoundToBf16,
+                "f16" => ScalarUnaryOp::RoundToF16,
+                other => {
+                    return Err(ParseError::new(
+                        enc_span,
+                        format!("`round_to` target must be `bf16` or `f16`, found `{other}`"),
+                    ));
+                }
+            };
+            self.expect(&TokenKind::Comma)?;
+            let inner = self.parse_expr(is_reduce_rows)?;
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            }
+            self.expect(&TokenKind::RParen)?;
+            return Ok(ScalarExpr::Unary {
+                op,
+                expr: Box::new(inner),
+            });
+        }
         let mut args = Vec::new();
         if !self.at(&TokenKind::RParen) {
             loop {

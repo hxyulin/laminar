@@ -19,19 +19,20 @@ use crate::dsl::{
 
 use super::{
     graph_ast::{
-        GraphAttrValue, GraphDef, LamModule, PatternExpr, RewriteDef, RewriteGuard,
-        RewriteParamType,
+        GraphAttrValue, GraphBinSugar, GraphDef, LamModule, PatternExpr, RewriteDef, RewriteGuard,
+        RewriteParamType, TypeAliasDef,
     },
     parser::default_read_only,
     types::TensorType,
 };
 
-/// Formats a complete [`LamModule`] (`mod` + `import` + `prelude` + `kernel` + `graph` + `rewrite` items) as canonical `.lam` source.
+/// Formats a complete [`LamModule`] (`mod` + `import` + `prelude` + `type` + `kernel` + `graph` + `rewrite` items) as canonical `.lam` source.
 #[must_use]
 pub fn format_module(module: &LamModule) -> String {
     if module.mods.is_empty()
         && module.imports.is_empty()
         && module.preludes.is_empty()
+        && module.type_aliases.is_empty()
         && module.kernels.is_empty()
         && module.graphs.is_empty()
         && module.rewrites.is_empty()
@@ -61,6 +62,18 @@ pub fn format_module(module: &LamModule) -> String {
         let _ = writeln!(out, "prelude {} {} {{", prelude.backend, prelude.name);
         let _ = writeln!(out, "    {};", format_raw_string(&prelude.code));
         out.push('}');
+    }
+    if !module.type_aliases.is_empty() {
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        for alias in &module.type_aliases {
+            write_type_alias(&mut out, alias, "");
+        }
+        if out.ends_with('\n') {
+            out.pop();
+        }
     }
     for program in &module.kernels {
         if !first {
@@ -499,6 +512,32 @@ fn write_arg_spec(out: &mut String, arg: &KernelArgSpec) {
     }
 }
 
+fn write_type_alias(out: &mut String, alias: &TypeAliasDef, indent: &str) {
+    let params = if alias.params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", alias.params.join(", "))
+    };
+    let role_prefix = match alias.role {
+        None => "",
+        Some(ArgRole::ActivationIn) => "act ",
+        Some(ArgRole::ReadOnlyWeight) => "weight ",
+        Some(ArgRole::State) => "state ",
+        Some(ArgRole::Metadata) => "meta ",
+        Some(ArgRole::Scratch) => "scratch ",
+        Some(ArgRole::Output) => "out ",
+    };
+    let _ = writeln!(
+        out,
+        "{indent}type {}{params} = {role_prefix}{};",
+        alias.name, alias.target
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Formats graph header, type aliases, inferred/annotated let statements, binary sugar, and return."
+)]
 fn write_graph(out: &mut String, graph: &GraphDef) {
     if !graph.doc.is_empty() {
         let _ = writeln!(out, "#[doc({})]", format_quoted_string(&graph.doc));
@@ -509,10 +548,22 @@ fn write_graph(out: &mut String, graph: &GraphDef) {
         let items: Vec<String> = graph.dim_params.iter().map(ToString::to_string).collect();
         format!("<{}>", items.join(", "))
     };
+    let format_out = |idx: usize, tt: &TensorType| -> String {
+        graph
+            .output_type_refs
+            .get(idx)
+            .and_then(|opt| opt.as_ref())
+            .map_or_else(|| tt.to_string(), ToString::to_string)
+    };
     let ret_str = if graph.outputs.len() == 1 {
-        graph.outputs[0].to_string()
+        format_out(0, &graph.outputs[0])
     } else {
-        let items: Vec<String> = graph.outputs.iter().map(ToString::to_string).collect();
+        let items: Vec<String> = graph
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format_out(i, t))
+            .collect();
         format!("({})", items.join(", "))
     };
     if graph.inputs.is_empty() {
@@ -520,54 +571,84 @@ fn write_graph(out: &mut String, graph: &GraphDef) {
     } else {
         let _ = writeln!(out, "graph {}{generics}(", graph.name);
         for inp in &graph.inputs {
-            let role_prefix = match inp.role {
-                ArgRole::ActivationIn => "",
-                ArgRole::ReadOnlyWeight => "weight ",
-                ArgRole::State => "state ",
-                ArgRole::Metadata => "meta ",
-                ArgRole::Scratch => "scratch ",
-                ArgRole::Output => "out ",
+            let role_prefix = if inp.role_from_alias {
+                ""
+            } else {
+                match inp.role {
+                    ArgRole::ActivationIn => "",
+                    ArgRole::ReadOnlyWeight => "weight ",
+                    ArgRole::State => "state ",
+                    ArgRole::Metadata => "meta ",
+                    ArgRole::Scratch => "scratch ",
+                    ArgRole::Output => "out ",
+                }
             };
-            let _ = writeln!(out, "    {}: {role_prefix}{},", inp.name, inp.ty);
+            let ty_str = inp
+                .type_alias
+                .as_ref()
+                .map_or_else(|| inp.ty.to_string(), ToString::to_string);
+            let _ = writeln!(out, "    {}: {role_prefix}{ty_str},", inp.name);
         }
         let _ = writeln!(out, ") -> {ret_str} {{");
     }
 
+    for alias in &graph.type_aliases {
+        write_type_alias(out, alias, "    ");
+    }
+
     for stmt in &graph.stmts {
-        let lhs = if stmt.bindings.len() == 1 {
-            let (b, ty) = &stmt.bindings[0];
-            match ty {
-                Some(t) => format!("{b}: {t}"),
-                None => b.clone(),
+        let fmt_binding = |idx: usize, (b, ty): &(String, Option<TensorType>)| -> String {
+            if let Some(Some(alias_ref)) = stmt.binding_type_refs.get(idx) {
+                format!("{b}: {alias_ref}")
+            } else if let Some(t) = ty {
+                format!("{b}: {t}")
+            } else {
+                b.clone()
             }
+        };
+        let lhs = if stmt.bindings.len() == 1 {
+            fmt_binding(0, &stmt.bindings[0])
         } else {
             let parts: Vec<String> = stmt
                 .bindings
                 .iter()
-                .map(|(b, ty)| match ty {
-                    Some(t) => format!("{b}: {t}"),
-                    None => b.clone(),
-                })
+                .enumerate()
+                .map(|(i, pair)| fmt_binding(i, pair))
                 .collect();
             format!("({})", parts.join(", "))
         };
-        let mut call_parts: Vec<String> = stmt.args.clone();
-        for (k, v) in &stmt.attrs {
-            let vs = match v {
-                GraphAttrValue::Bool(b) => b.to_string(),
-                GraphAttrValue::Dim(d) => d.to_string(),
-                GraphAttrValue::Float(f) => format_f32(*f as f32),
-                GraphAttrValue::Encoding(e) => e.to_string(),
-                GraphAttrValue::Str(s) => format_quoted_string(s),
+        if let Some(sugar) = stmt.bin_sugar
+            && stmt.args.len() == 2
+            && stmt.attrs.is_empty()
+        {
+            let op_tok = match sugar {
+                GraphBinSugar::Add => "+",
+                GraphBinSugar::Mul => "*",
             };
-            call_parts.push(format!("{k} = {vs}"));
+            let _ = writeln!(
+                out,
+                "    let {lhs} = {} {op_tok} {};",
+                stmt.args[0], stmt.args[1]
+            );
+        } else {
+            let mut call_parts: Vec<String> = stmt.args.clone();
+            for (k, v) in &stmt.attrs {
+                let vs = match v {
+                    GraphAttrValue::Bool(b) => b.to_string(),
+                    GraphAttrValue::Dim(d) => d.to_string(),
+                    GraphAttrValue::Float(f) => format_f32(*f as f32),
+                    GraphAttrValue::Encoding(e) => e.to_string(),
+                    GraphAttrValue::Str(s) => format_quoted_string(s),
+                };
+                call_parts.push(format!("{k} = {vs}"));
+            }
+            let _ = writeln!(
+                out,
+                "    let {lhs} = {}({});",
+                stmt.op,
+                call_parts.join(", ")
+            );
         }
-        let _ = writeln!(
-            out,
-            "    let {lhs} = {}({});",
-            stmt.op,
-            call_parts.join(", ")
-        );
     }
 
     if graph.return_values.len() == 1 {
@@ -1778,25 +1859,38 @@ fn format_scalar_expr(expr: &crate::dsl::ScalarExpr, parent_prec: u8) -> String 
             if let Some(fn_name) = op.fn_name() {
                 format!("{fn_name}({})", format_scalar_expr(inner, 0))
             } else {
-                let prefix = match op {
-                    ScalarUnaryOp::Neg => "-",
-                    ScalarUnaryOp::Not => "!",
+                match op {
+                    ScalarUnaryOp::RoundToBf16 => {
+                        format!("round_to(bf16, {})", format_scalar_expr(inner, 0))
+                    }
+                    ScalarUnaryOp::RoundToF16 => {
+                        format!("round_to(f16, {})", format_scalar_expr(inner, 0))
+                    }
+                    ScalarUnaryOp::Neg | ScalarUnaryOp::Not => {
+                        let prefix = if *op == ScalarUnaryOp::Neg { "-" } else { "!" };
+                        let inner_s = format_scalar_expr(inner, 10);
+                        let s = format!("{prefix}{inner_s}");
+                        if parent_prec > 10 {
+                            format!("({s})")
+                        } else {
+                            s
+                        }
+                    }
                     _ => unreachable!(),
-                };
-                let inner_s = format_scalar_expr(inner, 6);
-                let s = format!("{prefix}{inner_s}");
-                if parent_prec > 6 { format!("({s})") } else { s }
+                }
             }
         }
         ScalarExpr::Binary { op, lhs, rhs } => {
             if let Some(tok) = op.infix_token() {
                 let prec = op.precedence();
                 let left_s = format_scalar_expr(lhs, prec);
-                // Non-associative / right-tight operators (`-`, `/`, `%`, comparisons) parenthesize equal-precedence RHS.
+                // Non-associative / right-tight operators (`-`, `/`, `%`, shifts, comparisons) parenthesize equal-precedence RHS.
                 let right_prec = match op {
                     ScalarBinaryOp::Sub
                     | ScalarBinaryOp::Div
                     | ScalarBinaryOp::Rem
+                    | ScalarBinaryOp::Shl
+                    | ScalarBinaryOp::Shr
                     | ScalarBinaryOp::Eq
                     | ScalarBinaryOp::Ne
                     | ScalarBinaryOp::Lt

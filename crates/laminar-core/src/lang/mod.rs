@@ -18,8 +18,9 @@ use std::{fmt, path::Path};
 
 use crate::dsl::KernelProgram;
 pub use graph_ast::{
-    GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PatternExpr, PreludeDef,
-    RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam, RewriteParamType, RewriteVerifyReport,
+    GraphAttrValue, GraphBinSugar, GraphDef, GraphParam, GraphStmt, GraphTypeRef, LamModule,
+    PatternExpr, PreludeDef, RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam,
+    RewriteParamType, RewriteVerifyReport, TypeAliasDef,
 };
 #[cfg(feature = "graph")]
 pub use typecheck::lower_checked_graph_to_ir;
@@ -1431,5 +1432,231 @@ kernel suite_k1(
             crate::dsl::STDLIB_CORE_SUBMODULE_SOURCES.len()
         );
         assert!(on_disk.kernels.len() >= 63);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compares ergonomic stdlib/graphs.lam against full explicit Tensor/add reference IR plus negative type-safety tests."
+    )]
+    fn graph_ergonomics_type_aliases_let_inference_and_binary_sugar_match_explicit_ir() {
+        use crate::graph::{BackendProfile, DEFAULT_BUFFER_ALIGN, optimize_graph, plan_memory};
+
+        // Original explicit-type + explicit-add() version of stdlib/graphs.lam
+        let explicit_src = r#"
+#[doc("Qwen 4 35B-A3B NVFP4 routed + shared MoE decode block in typed SSA .lam dataflow.")]
+graph qwen4_moe_decode<B: dim = 1, H: dim = 2048, I: dim = 512, E: dim = 256, K: dim = 8>(
+    x: Tensor<[B, H], bf16>,
+    norm_w: weight Tensor<[H], bf16>,
+    router_w: weight Tensor<[E, H], bf16>,
+    gate_up_w: weight Tensor<[E, 2 * I, H], nvfp4>,
+    down_w: weight Tensor<[E, H, I], nvfp4>,
+    shared_gate_w: weight Tensor<[I, H], nvfp4>,
+    shared_up_w: weight Tensor<[I, H], nvfp4>,
+    shared_down_w: weight Tensor<[H, I], nvfp4>,
+) -> Tensor<[B, H], bf16> {
+    let h: Tensor<[B, H], bf16> = rms_norm(x, norm_w, eps = 1e-6, one_plus_weight = true);
+    let (topk_ids, topk_w) = moe_route(h, router_w, norm_topk_prob = true, top_k = K);
+    let routed: Tensor<[B, H], bf16> = moe_experts(h, topk_ids, topk_w, gate_up_w, down_w, top_k = K);
+    let sh_gate: Tensor<[B, I], bf16> = linear(h, shared_gate_w);
+    let sh_up: Tensor<[B, I], bf16> = linear(h, shared_up_w);
+    let sh_mid: Tensor<[B, I], bf16> = silu_mul(sh_gate, sh_up);
+    let sh_out: Tensor<[B, H], bf16> = linear(sh_mid, shared_down_w);
+    let moe_sum: Tensor<[B, H], bf16> = add(routed, sh_out);
+    let out: Tensor<[B, H], bf16> = add(x, moe_sum);
+    return out;
+}
+
+#[doc("Qwen 4 Gated DeltaNet (GDN) recurrent linear-attention + MoE decode layer.")]
+graph qwen4_gdn_layer<B: dim = 1, H: dim = 2048, QKV: dim = 8192, V: dim = 4096, I: dim = 512, E: dim = 256, K: dim = 8>(
+    x: Tensor<[B, H], bf16>,
+    attn_norm_w: weight Tensor<[H], bf16>,
+    in_proj_w: weight Tensor<[QKV, H], nvfp4>,
+    conv_w: weight Tensor<[QKV, 4], bf16>,
+    conv_state: state Tensor<[B, QKV, 4], bf16>,
+    gdn_state: state Tensor<[B, 32, 128, 128], fp8_e4m3>,
+    out_proj_w: weight Tensor<[H, V], nvfp4>,
+    mlp_norm_w: weight Tensor<[H], bf16>,
+    router_w: weight Tensor<[E, H], bf16>,
+    gate_up_w: weight Tensor<[E, 2 * I, H], nvfp4>,
+    down_w: weight Tensor<[E, H, I], nvfp4>,
+) -> Tensor<[B, H], bf16> {
+    let h0: Tensor<[B, H], bf16> = rms_norm(x, attn_norm_w, eps = 1e-6, one_plus_weight = true);
+    let qkv: Tensor<[B, QKV], bf16> = linear(h0, in_proj_w);
+    let conv_out: Tensor<[B, QKV], bf16> = conv1d(qkv, conv_w, conv_state, dilation = 1, kernel_size = 4);
+    let gdn_out: Tensor<[B, V], bf16> = gdn_recurrent(conv_out, gdn_state, head_dim = 128, num_key_heads = 16, num_value_heads = 32, out_dim = V);
+    let attn_proj: Tensor<[B, H], bf16> = linear(gdn_out, out_proj_w);
+    let mid_res: Tensor<[B, H], bf16> = add(x, attn_proj);
+    let h1: Tensor<[B, H], bf16> = rms_norm(mid_res, mlp_norm_w, eps = 1e-6, one_plus_weight = true);
+    let (topk_ids, topk_w) = moe_route(h1, router_w, norm_topk_prob = true, top_k = K);
+    let routed: Tensor<[B, H], bf16> = moe_experts(h1, topk_ids, topk_w, gate_up_w, down_w, top_k = K);
+    let out: Tensor<[B, H], bf16> = add(mid_res, routed);
+    return out;
+}
+
+#[doc("Portable Llama 3 / Qwen 3 dense GQA + SwiGLU decode layer (CUDA, Metal, Vulkan, CPU).")]
+graph llama3_decode_layer<B: dim = 1, H: dim = 4096, KV: dim = 1024, I: dim = 14336, L: dim = 4096>(
+    x: Tensor<[B, H], bf16>,
+    attn_norm_w: weight Tensor<[H], bf16>,
+    q_w: weight Tensor<[H, H], int4_g64>,
+    k_w: weight Tensor<[KV, H], int4_g64>,
+    v_w: weight Tensor<[KV, H], int4_g64>,
+    o_w: weight Tensor<[H, H], int4_g64>,
+    kv_cache: state Tensor<[B, 2, L, KV], f16>,
+    mlp_norm_w: weight Tensor<[H], bf16>,
+    gate_w: weight Tensor<[I, H], int4_g64>,
+    up_w: weight Tensor<[I, H], int4_g64>,
+    down_w: weight Tensor<[H, I], int4_g64>,
+) -> Tensor<[B, H], bf16> {
+    let h0: Tensor<[B, H], bf16> = rms_norm(x, attn_norm_w, eps = 1e-5, one_plus_weight = false);
+    let q: Tensor<[B, H], bf16> = linear(h0, q_w);
+    let k: Tensor<[B, KV], bf16> = linear(h0, k_w);
+    let v: Tensor<[B, KV], bf16> = linear(h0, v_w);
+    let (q_rot, k_rot) = rope(q, k, head_dim = 128, rope_theta = 500000.0);
+    let attn: Tensor<[B, H], bf16> = sdpa(q_rot, k_rot, v, kv_cache, causal = true, head_dim = 128, num_kv_heads = 8, num_q_heads = 32);
+    let attn_out: Tensor<[B, H], bf16> = linear(attn, o_w);
+    let res1: Tensor<[B, H], bf16> = add(x, attn_out);
+    let h1: Tensor<[B, H], bf16> = rms_norm(res1, mlp_norm_w, eps = 1e-5, one_plus_weight = false);
+    let gate: Tensor<[B, I], bf16> = linear(h1, gate_w);
+    let up: Tensor<[B, I], bf16> = linear(h1, up_w);
+    let act: Tensor<[B, I], bf16> = silu_mul(gate, up);
+    let mlp_out: Tensor<[B, H], bf16> = linear(act, down_w);
+    let out: Tensor<[B, H], bf16> = add(res1, mlp_out);
+    return out;
+}
+"#;
+
+        let sugar_src = include_str!("../../../../stdlib/graphs.lam");
+        let explicit_mod = parse_lam_module(explicit_src).expect("parse explicit graphs");
+        let sugar_mod = parse_lam_module(sugar_src).expect("parse stdlib/graphs.lam");
+
+        // Canonical formatting of stdlib/graphs.lam must be strictly idempotent.
+        assert_eq!(format_lam_module(&sugar_mod), sugar_src);
+
+        let exp_checked = typecheck_module(&explicit_mod).expect("typecheck explicit graphs");
+        let sug_checked = typecheck_module(&sugar_mod).expect("typecheck stdlib/graphs.lam");
+        assert_eq!(exp_checked.len(), sug_checked.len());
+
+        for (ec, sc) in exp_checked.iter().zip(sug_checked.iter()) {
+            assert_eq!(ec.env, sc.env, "inferred env mismatch for {}", ec.def.name);
+            let e_ir = lower_checked_graph_to_ir(ec).expect("lower explicit IR");
+            let s_ir = lower_checked_graph_to_ir(sc).expect("lower ergonomic IR");
+            assert_eq!(
+                serde_json::to_value(&e_ir).unwrap(),
+                serde_json::to_value(&s_ir).unwrap(),
+                "lowered ModelGraph IR must be 100% identical for {}",
+                ec.def.name
+            );
+            let e_opt = optimize_graph(&e_ir, &BackendProfile::CudaSm120.caps());
+            let s_opt = optimize_graph(&s_ir, &BackendProfile::CudaSm120.caps());
+            let e_plan = plan_memory(&e_opt.graph, 1, 1, DEFAULT_BUFFER_ALIGN).unwrap();
+            let s_plan = plan_memory(&s_opt.graph, 1, 1, DEFAULT_BUFFER_ALIGN).unwrap();
+            assert_eq!(e_plan.arena_bytes, s_plan.arena_bytes);
+        }
+
+        // Graph-local `type` aliases (non-generic + generic), inline checked assertions, and `*` sugar.
+        let local_src = r"type W<M, K> = weight Tensor<[M, K], nvfp4>;
+
+graph gated_proj<B: dim = 1, H: dim = 512, I: dim = 1024>(
+    x: Tensor<[B, H], bf16>,
+    g_w: W<I, H>,
+    u_w: W<I, H>,
+    d_w: W<H, I>,
+) -> Tensor<[B, H], bf16> {
+    type Act = Tensor<[B, H], bf16>;
+    type Mid<D> = Tensor<[B, D], bf16>;
+    let g: Mid<I> = linear(x, g_w);
+    let u = linear(x, u_w);
+    let prod = g * u;
+    let down: Act = linear(prod, d_w);
+    let out = x + down;
+    return out;
+}
+";
+        let local_mod = parse_lam_module(local_src).expect("parse local_src");
+        assert_eq!(format_lam_module(&local_mod), local_src);
+        let checked_local = typecheck_module(&local_mod).expect("typecheck local_src");
+        let ir_local = lower_checked_graph_to_ir(&checked_local[0]).expect("lower local_src");
+        assert!(
+            ir_local
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, crate::graph::OpKind::Mul))
+        );
+
+        // Negative safety checks:
+        // 1. Undeclared dim inside a `type` alias is rejected (no implicit dims).
+        let bad_undeclared = r"
+type BadAct = Tensor<[B, MissingDim], bf16>;
+graph g<B: dim = 1, H: dim = 64>(x: BadAct) -> BadAct {
+    return x;
+}
+";
+        let m_bad = parse_lam_module(bad_undeclared).expect("parse bad_undeclared");
+        let err = typecheck_module(&m_bad).expect_err("must reject undeclared dim in alias");
+        assert!(err.to_string().contains("MissingDim"), "{err}");
+
+        // 2. Role-bearing alias cannot be used as return type or `let` annotation.
+        let bad_role_ret = r"
+type W<M, K> = weight Tensor<[M, K], nvfp4>;
+graph g<B: dim = 1, H: dim = 64>(x: Tensor<[B, H], bf16>) -> W<B, H> {
+    return x;
+}
+";
+        let err = parse_lam_module(bad_role_ret).expect_err("role alias in return must error");
+        assert!(err.message.contains("cannot carry parameter role"), "{err}");
+
+        // 3. Conflicting explicit role + alias role is rejected.
+        let bad_conflict = r"
+type W<M, K> = weight Tensor<[M, K], nvfp4>;
+graph g<B: dim = 1, H: dim = 64>(w: state W<H, H>) -> Tensor<[B, H], bf16> {
+    return w;
+}
+";
+        let err = parse_lam_module(bad_conflict).expect_err("conflicting role must error");
+        assert!(err.message.contains("conflicting parameter role"), "{err}");
+
+        // 4. Alias arity mismatch is rejected.
+        let bad_arity = r"
+type W<M, K> = weight Tensor<[M, K], nvfp4>;
+graph g<B: dim = 1, H: dim = 64>(w: W<H>) -> Tensor<[B, H], bf16> {
+    return w;
+}
+";
+        let err = parse_lam_module(bad_arity).expect_err("arity mismatch must error");
+        assert!(
+            err.message.contains("expects 2 dimension argument"),
+            "{err}"
+        );
+
+        // 5. Shape mismatch is STILL statically rejected even with omitted `let` annotations.
+        let bad_inferred_add = r"
+graph bad_add<B: dim = 1, H: dim = 64, I: dim = 128>(
+    x: Tensor<[B, H], bf16>,
+    w: weight Tensor<[I, H], nvfp4>,
+) -> Tensor<[B, H], bf16> {
+    let y = linear(x, w);
+    let out = x + y;
+    return out;
+}
+";
+        let m_add = parse_lam_module(bad_inferred_add).expect("parse bad_inferred_add");
+        let err = typecheck_module(&m_add).expect_err("must reject mismatched inferred add");
+        assert!(err.to_string().contains("mismatch"), "{err}");
+
+        // 6. Explicit checked inline assertion `: Alias` catches shape mismatch.
+        let bad_inline_assert = r"
+type Act<B, D> = Tensor<[B, D], bf16>;
+graph bad_assert<B: dim = 1, H: dim = 64, I: dim = 128>(
+    x: Act<B, H>,
+    w: weight Tensor<[I, H], nvfp4>,
+) -> Act<B, I> {
+    let y: Act<B, H> = linear(x, w);
+    return y;
+}
+";
+        let m_as = parse_lam_module(bad_inline_assert).expect("parse bad_inline_assert");
+        let err = typecheck_module(&m_as).expect_err("must reject wrong inline alias assertion");
+        assert!(err.to_string().contains("mismatch"), "{err}");
     }
 }

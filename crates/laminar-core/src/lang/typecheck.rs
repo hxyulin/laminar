@@ -46,8 +46,17 @@ pub struct CheckedGraph {
     pub defaults: BTreeMap<String, u64>,
 }
 
-/// Type-checks every `kernel` and `graph` in a [`LamModule`].
+/// Type-checks every `type` alias, `kernel`, `graph`, and `rewrite` in a [`LamModule`].
 pub fn typecheck_module(module: &LamModule) -> anyhow::Result<Vec<CheckedGraph>> {
+    let mut alias_names = BTreeSet::new();
+    for ta in &module.type_aliases {
+        ensure!(
+            alias_names.insert(ta.name.as_str()),
+            "duplicate top-level `type` alias `{}` in module",
+            ta.name
+        );
+    }
+
     let mut kernel_names = BTreeSet::new();
     for k in &module.kernels {
         ensure!(

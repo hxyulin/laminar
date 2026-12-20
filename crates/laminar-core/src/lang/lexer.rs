@@ -70,6 +70,12 @@ pub enum TokenKind {
     AndAnd,
     /// `||`
     OrOr,
+    /// `&`
+    Amp,
+    /// `|`
+    Pipe,
+    /// `^`
+    Caret,
     /// `->`
     Arrow,
     /// `=>`
@@ -113,6 +119,9 @@ impl TokenKind {
             Self::Ge => "`>=`".to_owned(),
             Self::AndAnd => "`&&`".to_owned(),
             Self::OrOr => "`||`".to_owned(),
+            Self::Amp => "`&`".to_owned(),
+            Self::Pipe => "`|`".to_owned(),
+            Self::Caret => "`^`".to_owned(),
             Self::Arrow => "`->`".to_owned(),
             Self::FatArrow => "`=>`".to_owned(),
             Self::Eof => "end of file".to_owned(),
@@ -368,10 +377,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::AndAnd
                 } else {
-                    return Err(ParseError::new(
-                        span,
-                        "expected `&&` logical AND operator, found single `&`",
-                    ));
+                    TokenKind::Amp
                 }
             }
             '|' => {
@@ -380,11 +386,12 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::OrOr
                 } else {
-                    return Err(ParseError::new(
-                        span,
-                        "expected `||` logical OR operator, found single `|`",
-                    ));
+                    TokenKind::Pipe
                 }
+            }
+            '^' => {
+                self.bump();
+                TokenKind::Caret
             }
             '"' => self.lex_quoted_string(span)?,
             'r' if matches!(self.peek_second(), Some('"' | '#')) => self.lex_raw_string(span)?,

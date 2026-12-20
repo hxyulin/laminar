@@ -3,13 +3,87 @@
 //! Unifies Laminar's low-level `kernel` definitions and high-level [`crate::graph::ModelGraph`]
 //! dataflow pipelines inside a single `.lam` source file.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{ArgRole, KernelProgram, QuantEncoding};
 
 use super::types::{DimExpr, DimParam, TensorType};
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &bool signature."
+)]
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Type reference in a `.lam` `graph` signature, `let` annotation, or `type` alias RHS.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GraphTypeRef {
+    /// Concrete shaped tensor type (`Tensor<[B, H], bf16>`).
+    Tensor(TensorType),
+    /// Named `type` alias instantiation (`Act` or `W<M, K>`).
+    Alias {
+        /// Declared alias name.
+        name: String,
+        /// Symbolic dimension arguments (`<M, K>`), empty for non-generic aliases.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<DimExpr>,
+    },
+}
+
+impl fmt::Display for GraphTypeRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tensor(tt) => write!(f, "{tt}"),
+            Self::Alias { name, args } => {
+                f.write_str(name)?;
+                if !args.is_empty() {
+                    f.write_str("<")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{a}")?;
+                    }
+                    f.write_str(">")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Explicit module-level or graph-local `type` alias declaration:
+/// - `type Act = Tensor<[B, H], bf16>;`
+/// - `type Act<B, D> = Tensor<[B, D], bf16>;`
+/// - `type W<M, K> = weight Tensor<[M, K], nvfp4>;`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeAliasDef {
+    /// Alias identifier.
+    pub name: String,
+    /// Optional generic dimension parameter names (`<M, K>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    /// Optional buffer parameter role (`weight`, `state`, `meta`, `scratch`, `out`, `act`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ArgRole>,
+    /// Target tensor type or chained alias reference.
+    pub target: GraphTypeRef,
+}
+
+/// Surface binary operator sugar in a `.lam` `graph` statement (`a + b` / `a * b`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphBinSugar {
+    /// `lhs + rhs` (desugars to `add(lhs, rhs)`).
+    Add,
+    /// `lhs * rhs` (desugars to `mul(lhs, rhs)`).
+    Mul,
+}
 
 /// A top-level reusable backend prelude block in a `.lam` file:
 ///
@@ -30,7 +104,7 @@ pub struct PreludeDef {
     pub code: String,
 }
 
-/// A parsed `.lam` module containing zero or more `mod`, `import`, `prelude`, `kernel`, `graph`, and `rewrite` definitions.
+/// A parsed `.lam` module containing zero or more `mod`, `import`, `prelude`, `type`, `kernel`, `graph`, and `rewrite` definitions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LamModule {
     /// Top-level `import "<rel_path>";` directives in source order.
@@ -42,6 +116,9 @@ pub struct LamModule {
     /// Named backend prelude blocks in source order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preludes: Vec<PreludeDef>,
+    /// Module-level `type` alias declarations in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_aliases: Vec<TypeAliasDef>,
     /// Kernel definitions in source order.
     pub kernels: Vec<KernelProgram>,
     /// High-level typed SSA dataflow graphs in source order.
@@ -77,8 +154,14 @@ pub struct GraphDef {
     pub dim_params: Vec<DimParam>,
     /// Typed graph inputs (activations, weights, states, or metadata).
     pub inputs: Vec<GraphParam>,
-    /// Typed output signature (1 or more return tensors).
+    /// Typed output signature (1 or more resolved return tensors).
     pub outputs: Vec<TensorType>,
+    /// Optional surface `type` alias references for each output (for lossless formatting).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_type_refs: Vec<Option<GraphTypeRef>>,
+    /// Graph-local `type` alias declarations in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_aliases: Vec<TypeAliasDef>,
     /// Topologically ordered SSA `let` statements.
     pub stmts: Vec<GraphStmt>,
     /// Names of SSA values returned by `return ...;`.
@@ -104,20 +187,31 @@ impl GraphDef {
 pub struct GraphParam {
     /// Parameter name.
     pub name: String,
-    /// Semantic buffer role (`ActivationIn`, `ReadOnlyWeight`, `State`, `Metadata`).
+    /// Resolved semantic buffer role (`ActivationIn`, `ReadOnlyWeight`, `State`, `Metadata`).
     pub role: ArgRole,
-    /// Shaped tensor type (`Tensor<[B, H], bf16>`).
+    /// Resolved shaped tensor type (`Tensor<[B, H], bf16>`).
     pub ty: TensorType,
+    /// Original `type` alias reference when declared via an alias (for lossless formatting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_alias: Option<GraphTypeRef>,
+    /// `true` when `role` was supplied by `type_alias` rather than written explicitly on the parameter.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub role_from_alias: bool,
 }
 
 /// An SSA statement inside a `graph` body:
 /// `let h: Tensor<[B, H], bf16> = rms_norm(x, norm_w, eps = 1e-6);`
+/// `let h = rms_norm(x, norm_w, eps = 1e-6);`
+/// `let out = x + residual;`
 /// or tuple binding:
 /// `let (topk_ids, topk_w) = moe_route(h, router_w, top_k = K);`
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GraphStmt {
-    /// One or more bound SSA output variable names with optional explicit type annotations.
+    /// One or more bound SSA output variable names with optional explicit resolved type annotations.
     pub bindings: Vec<(String, Option<TensorType>)>,
+    /// Optional surface `type` alias references parallel to `bindings` (for lossless formatting).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binding_type_refs: Vec<Option<GraphTypeRef>>,
     /// Operator or kernel call name (`rms_norm`, `linear`, `moe_route`, or a custom `kernel`).
     pub op: String,
     /// Positional tensor variable references passed into the call.
@@ -125,6 +219,9 @@ pub struct GraphStmt {
     /// Named attribute arguments (e.g. `eps = 1e-6`, `top_k = K`, `one_plus_weight = true`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attrs: BTreeMap<String, GraphAttrValue>,
+    /// Optional binary operator surface syntax (`+` / `*`) preserved for canonical formatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_sugar: Option<GraphBinSugar>,
 }
 
 /// Typed attribute literal passed to a `graph` operator invocation.

@@ -44,7 +44,7 @@ All model-agnostic ops live in `stdlib/core/*.lam` (1,698 LOC total) and are reg
 | Submodule | Kernels | Lowering Path |
 | :--- | ---: | :--- |
 | `activation.lam` | 4 | Pure `.lam` `ScalarKernel` (`swiglu`, `relu2`, `clipped_swiglu`, `situ`) |
-| `norm.lam` | 3 | `rmsnorm`, `layernorm` (`ScalarKernel`); `post_norm_add_rmsnorm` (`BlockIr`) |
+| `norm.lam` | 3 | Pure `.lam` `ScalarKernel` (`rmsnorm`, `post_norm_add_rmsnorm`, `layernorm`) |
 | `residual.lam` | 8 | `add_inplace`, `add_bias` (`ScalarKernel`); `mhc_*`, `attn_res_mix`, `gated_stream_inject` (`BlockIr`) |
 | `spatial.lam` | 5 | Pure `.lam` `ScalarKernel` (`conv2d`, `dwconv2d`, `maxpool2d`, `bilinear_resize_add`, `softmax2d_spatial`) |
 | `rope.lam` | 6 | `BlockIr` (QK-norm + RoPE + BF16/NVFP4 KV append, partial interleaved RoPE) |

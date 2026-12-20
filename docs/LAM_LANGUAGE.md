@@ -69,12 +69,16 @@ Element types: `bf16`, `f16`, `f32`, `f64`, `i8`, `u8`, `i16`, `u16`, `i32`, `u3
 - Indexing: `buf[i]` (1D) and `buf[r, c]` (2D row-major `r * cols + c` inside `reduce_rows`).
 
 #### Built-In Functions & Operators in `ScalarKernel`
-- **Arithmetic / Compare / Logic**: `+`, `-`, `*`, `/`, `%`, unary `-`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`.
+- **Arithmetic / Bitwise / Compare / Logic**: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, unary `-`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`.
+  - Precedence (lowest to highest, Rust-style): `||` < `&&` < comparisons (`== != < <= > >=`) < `|` < `^` < `&` < shifts (`<< >>`) < `+ -` < `* / %` < unary (`- !`).
+  - Bitwise & shift operators require integer operands; `>>` is logical on unsigned (`u32`/`u64`) and arithmetic on signed (`i32`/`i64`).
 - **Unary math**: `silu(x)`, `sigmoid(x)`, `gelu(x)`, `relu(x)`, `exp(x)`, `log(x)`, `sqrt(x)`, `rsqrt(x)`, `abs(x)`, `tanh(x)`, `floor(x)`, `ceil(x)`, `sin(x)`, `cos(x)`.
+- **Explicit FP rounding**: `round_to(bf16, x)` (`f32 -> bf16 -> f32`) and `round_to(f16, x)` (`f32 -> f16 -> f32`).
 - **Binary / Ternary math**: `max(a, b)`, `min(a, b)`, `pow(a, b)`, `clamp(x, lo, hi)`, `fma(a, b, c)`, `select(cond, a, b)`.
 - **Casts**: `f32(x)`, `u32(x)`, `i32(x)`.
-- **CTA Row Reductions** (valid inside `reduce_rows`, NOT inside `for`): `sum(expr)`, `max(expr)`, `min(expr)`, `mean(expr)`.
-- **Validation**: assigning to immutable `let` bindings or placing CTA reductions inside `for` loops is rejected at parse/lower time.
+- **CTA Row Reductions** (valid inside `reduce_rows`, NOT inside `for`/`if`): `sum(expr)`, `max(expr)`, `min(expr)`, `mean(expr)`.
+- **Minimal `schedule { ... }`**: optional on `ScalarKernel`; defaults apply cleanly so minimal overrides like `schedule { threads: 128 }` parse and format without boilerplate.
+- **Validation**: assigning to immutable `let` bindings, placing CTA reductions inside `for`/`if`, or referencing a `reduce_rows` column binding across a pass that mutates its source buffer is rejected at parse/lower time.
 
 ---
 
@@ -91,20 +95,29 @@ Used for kernels requiring explicit SMEM tiling, `mma.sync`, CSR routing, FWHT, 
 ---
 
 ## 2. Typed SSA Graph IR (`graph`)
-Used in `stdlib/graphs.lam` for whole-model fusion & static VRAM arena planning:
+Used in `stdlib/graphs.lam` for whole-model fusion & static VRAM arena planning. Symbolic dimension parameters (`<B: dim = 1, H: dim = 4096, ...>`) stay explicit on every `graph` header (no implicit dims or silent broadcasting), while supporting:
+- **Module-level & graph-local `type` aliases**: `type Act<B, D> = Tensor<[B, D], bf16>;`, `type W<M, K> = weight Tensor<[M, K], nvfp4>;`, or graph-local `type Act = Tensor<[B, H], bf16>;`.
+- **Local `let` type inference**: `let h0 = rms_norm(x, attn_norm_w, ...);` infers exact shape & dtype statically; optional `: Tensor<...>` or `: Alias<...>` acts as a checked inline assertion.
+- **Binary operator sugar**: `let out = x + residual;` (`add(x, residual)`) and `let prod = a * b;` (`mul(a, b)`).
+
 ```lam
+type Act<B, D> = Tensor<[B, D], bf16>;
+type NormW<H> = weight Tensor<[H], bf16>;
+type Int4W<M, K> = weight Tensor<[M, K], int4_g64>;
+
 graph llama3_decode_layer<B: dim = 1, H: dim = 4096, KV: dim = 1024, I: dim = 14336, L: dim = 4096>(
-    x: Tensor<[B, H], bf16>,
-    attn_norm_w: weight Tensor<[H], bf16>,
-    q_w: weight Tensor<[H, H], int4_g64>,
+    x: Act<B, H>,
+    attn_norm_w: NormW<H>,
+    q_w: Int4W<H, H>,
     kv_cache: state Tensor<[B, 2, L, KV], f16>,
-) -> Tensor<[B, H], bf16> {
-    let h0: Tensor<[B, H], bf16> = rms_norm(x, attn_norm_w, eps = 1e-5, one_plus_weight = false);
-    let q: Tensor<[B, H], bf16> = linear(h0, q_w);
-    return q;
+) -> Act<B, H> {
+    let h0 = rms_norm(x, attn_norm_w, eps = 1e-5, one_plus_weight = false);
+    let q: Act<B, H> = linear(h0, q_w);
+    let out = x + q;
+    return out;
 }
 ```
-Builtin graph ops: `rms_norm`, `linear`, `add`, `silu_mul`, `rope`, `sdpa`, `conv1d`, `gdn_recurrent`, `moe_route`, `moe_experts`.
+Builtin graph ops: `rms_norm`, `linear`, `add` (`+`), `mul` (`*`), `silu_mul`, `rope`, `sdpa`, `conv1d`, `gdn_recurrent`, `moe_route`, `moe_experts`.
 
 ---
 

@@ -11,14 +11,13 @@ use crate::dsl::{
     block_dsl::{
         assign, bdim_x, bid_x, bid_y, block_reduce_max, block_reduce_sum, early_return_if, f32_lit,
         fma, grid_stride_for, i32_lit, l_add_assign, l_assign, l_fma_assign, l_for, l_for_u32,
-        l_for_u32_unroll, l_if, l_let_bf16, l_let_bool, l_let_f32, l_let_i32, l_let_u8, l_let_u32,
-        l_let_u64, l_local_array, l_store_bf16, l_store_bf16_raw, l_store_f32, l_store_i32,
-        l_store_local, l_store_shared_f32, l_store_shared_i32, l_store_shared_u32, l_store_u8,
-        l_store_u32, l_when, lane_for, lane_pred, let_f32, let_i32, let_u32, let_u64, load_bf16,
-        load_bf16_raw, load_f32, load_local_f32, load_local_u8, load_shared_f32, load_shared_i32,
-        load_shared_u32, load_u32, mk_kernel, row_reduce_1d, select, store_shared_f32,
-        store_shared_u32, sync_cta, tid_x, u32_lit, u64_lit, uniform_for_shr, uniform_for_u32,
-        uniform_if, uniform_when, var,
+        l_for_u32_unroll, l_if, l_let_bool, l_let_f32, l_let_i32, l_let_u8, l_let_u32, l_let_u64,
+        l_local_array, l_store_bf16, l_store_bf16_raw, l_store_f32, l_store_i32, l_store_local,
+        l_store_shared_f32, l_store_shared_i32, l_store_shared_u32, l_store_u8, l_store_u32,
+        l_when, lane_for, lane_pred, let_f32, let_i32, let_u32, let_u64, load_bf16, load_bf16_raw,
+        load_f32, load_local_f32, load_local_u8, load_shared_f32, load_shared_i32, load_shared_u32,
+        load_u32, mk_kernel, select, store_shared_f32, store_shared_u32, sync_cta, tid_x, u32_lit,
+        u64_lit, uniform_for_shr, uniform_for_u32, uniform_if, uniform_when, var,
     },
     block_ir::{
         AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
@@ -182,12 +181,6 @@ pub fn try_lower_to_block_ir(
                 Err(e) => return Some(Err(e)),
             }
         }
-        KernelBody::TileProgram(_) => match sym {
-            "laminar_post_norm_add_rmsnorm_bf16" => {
-                build_post_norm_add_rmsnorm_bf16(sym, abi, launch)
-            }
-            _ => return None,
-        },
         KernelBody::UtilityDesc(u) if u.params.is_empty() => match u.op {
             UtilityOp::EmbedQuant if u.out_enc == QuantEncoding::Bf16 => {
                 build_embed_nvfp4_bf16(sym, abi, launch)
@@ -1139,103 +1132,6 @@ fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         min_blocks_per_sm: sched.occupancy.min_blocks_per_sm,
         cluster_size: u32::from(cluster_size),
     }
-}
-
-// ============================================================================
-// 2. laminar_post_norm_add_rmsnorm_bf16
-// ============================================================================
-
-fn build_post_norm_add_rmsnorm_bf16(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    row_reduce_1d(
-        name,
-        abi,
-        launch,
-        "rows",
-        "dim",
-        vec![SharedAlloc::new(
-            "s_red",
-            ScalarType::F32,
-            threads as usize,
-            0,
-        )],
-        |_row, row_base| {
-            vec![
-                // Stage 1: post-RMSNorm sum of squares on sub_out.
-                let_f32("ss_post", f32_lit(0.0)),
-                grid_stride_for(
-                    "c",
-                    tid_x(),
-                    var("dim"),
-                    u32_lit(threads),
-                    vec![
-                        l_let_f32("sr", load_bf16("sub_out", &row_base + var("c").to_u64())),
-                        l_fma_assign("ss_post", var("sr"), var("sr")),
-                    ],
-                ),
-                // Pass 2 automatically upgrades trailing_barrier = true because s_red is reused below!
-                block_reduce_sum("tot_post", var("ss_post"), "s_red", threads, false),
-                let_f32(
-                    "inv_post",
-                    (var("tot_post") / var("dim").to_f32() + var("post_eps")).rsqrt(),
-                ),
-                // Stage 2: residual = bf16(residual + bf16(sr * inv_post * (1 + w_post))), accumulate ss_next.
-                let_f32("ss_next", f32_lit(0.0)),
-                grid_stride_for(
-                    "c",
-                    tid_x(),
-                    var("dim"),
-                    u32_lit(threads),
-                    vec![
-                        l_let_u64("idx", &row_base + var("c").to_u64()),
-                        l_let_f32("sr", load_bf16("sub_out", var("idx"))),
-                        l_let_f32("wp", load_bf16("w_post", var("c").to_u64())),
-                        l_let_f32(
-                            "post",
-                            (var("sr") * var("inv_post") * (f32_lit(1.0) + var("wp")))
-                                .f32_to_bf16()
-                                .bf16_to_f32(),
-                        ),
-                        l_let_f32("res_old", load_bf16("residual", var("idx"))),
-                        l_let_bf16("r_bf", (var("res_old") + var("post")).f32_to_bf16()),
-                        l_store_bf16_raw("residual", var("idx"), var("r_bf")),
-                        l_let_f32("r_new", var("r_bf").bf16_to_f32()),
-                        l_fma_assign("ss_next", var("r_new"), var("r_new")),
-                    ],
-                ),
-                block_reduce_sum("tot_next", var("ss_next"), "s_red", threads, false),
-                uniform_when(
-                    var("do_next").ne_val(u32_lit(0)),
-                    vec![
-                        let_f32(
-                            "inv_next",
-                            (var("tot_next") / var("dim").to_f32() + var("next_eps")).rsqrt(),
-                        ),
-                        grid_stride_for(
-                            "c",
-                            tid_x(),
-                            var("dim"),
-                            u32_lit(threads),
-                            vec![
-                                l_let_u64("idx", &row_base + var("c").to_u64()),
-                                l_let_f32("rv", load_bf16("residual", var("idx"))),
-                                l_let_f32("wn", load_bf16("w_next", var("c").to_u64())),
-                                l_store_bf16(
-                                    "out_normed",
-                                    var("idx"),
-                                    var("rv") * var("inv_next") * (f32_lit(1.0) + var("wn")),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-            ]
-        },
-    )
 }
 
 // ============================================================================

@@ -27,8 +27,9 @@ use crate::dsl::{
 use super::{
     ParseError, Span,
     graph_ast::{
-        GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PatternExpr, PreludeDef,
-        RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam, RewriteParamType,
+        GraphAttrValue, GraphBinSugar, GraphDef, GraphParam, GraphStmt, GraphTypeRef, LamModule,
+        PatternExpr, PreludeDef, RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam,
+        RewriteParamType, TypeAliasDef,
     },
     lexer::{Token, TokenKind, tokenize},
     types::{DimExpr, DimParam, TensorType},
@@ -50,6 +51,10 @@ pub fn parse_module_unresolved(
     Ok(parse_module_unresolved_with_spans(src, source_file)?.0)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Top-level item dispatcher for mod, import, prelude, type, kernel, graph, and rewrite declarations."
+)]
 fn parse_module_unresolved_with_spans(
     src: &str,
     source_file: Option<&str>,
@@ -122,6 +127,32 @@ fn parse_module_unresolved_with_spans(
                 }
                 module.preludes.push(def);
             }
+            TokenKind::Ident(kw) if kw == "type" => {
+                if attrs.doc.is_some()
+                    || attrs.entry.is_some()
+                    || attrs.op_doc.is_some()
+                    || attrs.pdl.is_some()
+                    || attrs.occupancy.is_some()
+                {
+                    return Err(ParseError::new(
+                        tok.span,
+                        "attributes are not supported on `type` alias declarations",
+                    ));
+                }
+                let scope = parser.module_type_aliases.clone();
+                let alias = parser.parse_type_alias(&scope)?;
+                if parser
+                    .module_type_aliases
+                    .insert(alias.name.clone(), alias.clone())
+                    .is_some()
+                {
+                    return Err(ParseError::new(
+                        tok.span,
+                        format!("duplicate top-level `type` alias `{}`", alias.name),
+                    ));
+                }
+                module.type_aliases.push(alias);
+            }
             TokenKind::Ident(kw) if kw == "kernel" => {
                 let idx = module.kernels.len();
                 module.kernels.push(parser.parse_kernel_with_attrs(attrs)?);
@@ -139,7 +170,7 @@ fn parse_module_unresolved_with_spans(
                 return Err(ParseError::new(
                     tok.span,
                     format!(
-                        "expected `mod`, `import`, `prelude`, `kernel`, `graph`, or `rewrite`, found {}",
+                        "expected `mod`, `import`, `prelude`, `type`, `kernel`, `graph`, or `rewrite`, found {}",
                         tok.kind.describe()
                     ),
                 ));
@@ -245,6 +276,7 @@ pub fn parse_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
         for (idx, span) in spans {
             kernel_use_spans.push((base_idx + idx, span));
         }
+        merged.type_aliases.append(&mut parsed.type_aliases);
         merged.kernels.append(&mut parsed.kernels);
         merged.graphs.append(&mut parsed.graphs);
         merged.rewrites.append(&mut parsed.rewrites);
@@ -378,6 +410,7 @@ impl ImportLoaderState {
         for (idx, span) in spans {
             self.kernel_use_spans.push((base_idx + idx, span));
         }
+        self.merged.type_aliases.append(&mut parsed.type_aliases);
         self.merged.kernels.append(&mut parsed.kernels);
         self.merged.graphs.append(&mut parsed.graphs);
         self.merged.rewrites.append(&mut parsed.rewrites);
@@ -592,6 +625,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     source_file: Option<String>,
+    module_type_aliases: BTreeMap<String, TypeAliasDef>,
 }
 
 #[derive(Default)]
@@ -616,6 +650,7 @@ impl Parser {
             tokens,
             pos: 0,
             source_file,
+            module_type_aliases: BTreeMap::new(),
         }
     }
 
@@ -2267,9 +2302,94 @@ impl Parser {
         Ok(TensorType::new(shape, dtype))
     }
 
+    fn parse_graph_type_ref(&mut self) -> Result<GraphTypeRef, ParseError> {
+        if matches!(&self.peek().kind, TokenKind::Ident(kw) if kw == "Tensor") {
+            return Ok(GraphTypeRef::Tensor(self.parse_tensor_type()?));
+        }
+        let (name, _) = self.expect_ident("tensor type or type alias")?;
+        let mut args = Vec::new();
+        if self.at(&TokenKind::Lt) {
+            self.bump();
+            while !self.at(&TokenKind::Gt) {
+                args.push(self.parse_dim_expr()?);
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Gt)?;
+        }
+        Ok(GraphTypeRef::Alias { name, args })
+    }
+
+    fn parse_type_alias(
+        &mut self,
+        scope_aliases: &BTreeMap<String, TypeAliasDef>,
+    ) -> Result<TypeAliasDef, ParseError> {
+        let _kw = self.expect_keyword("type")?;
+        let (name, name_span) = self.expect_ident("type alias name")?;
+        if name == "Tensor" || is_arg_role_keyword(&name) {
+            return Err(ParseError::new(
+                name_span,
+                format!("cannot name a `type` alias `{name}` (reserved keyword)"),
+            ));
+        }
+        let mut params = Vec::new();
+        if self.at(&TokenKind::Lt) {
+            self.bump();
+            let mut seen_params = BTreeSet::new();
+            while !self.at(&TokenKind::Gt) {
+                let (p, pspan) = self.expect_ident("type alias dimension parameter")?;
+                if !seen_params.insert(p.clone()) {
+                    return Err(ParseError::new(
+                        pspan,
+                        format!("duplicate type alias parameter `{p}` in `type {name}`"),
+                    ));
+                }
+                params.push(p);
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Gt)?;
+        }
+        self.expect(&TokenKind::Eq)?;
+        let role = if matches!(&self.peek().kind, TokenKind::Ident(kw) if is_arg_role_keyword(kw)) {
+            let (rkw, rspan) = self.expect_ident("type alias role")?;
+            Some(parse_arg_role(&rkw, rspan)?)
+        } else {
+            None
+        };
+        let target_span = self.peek().span;
+        let target = self.parse_graph_type_ref()?;
+        self.expect(&TokenKind::Semi)?;
+
+        // Eagerly validate alias RHS resolution (arity, existence, role consistency, cycles).
+        if matches!(target, GraphTypeRef::Alias { .. }) {
+            let mut visiting = vec![name.clone()];
+            let _ = resolve_graph_type_ref_inner(
+                &target,
+                role,
+                scope_aliases,
+                target_span,
+                &mut visiting,
+            )?;
+        }
+
+        Ok(TypeAliasDef {
+            name,
+            params,
+            role,
+            target,
+        })
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "Parses a complete typed SSA dataflow `graph` definition with inputs, outputs, let statements, and return."
+        reason = "Parses a complete typed SSA dataflow `graph` definition with type aliases, inputs, outputs, let statements, and return."
     )]
     fn parse_graph_with_attrs(&mut self, attrs: KernelAttrs) -> Result<GraphDef, ParseError> {
         let graph_span = self.expect_keyword("graph")?;
@@ -2295,18 +2415,33 @@ impl Parser {
         while !self.at(&TokenKind::RParen) {
             let (pname, _) = self.expect_ident("graph parameter name")?;
             self.expect(&TokenKind::Colon)?;
-            let role = match &self.peek().kind {
-                TokenKind::Ident(kw) if kw != "Tensor" => {
-                    let (rkw, rspan) = self.expect_ident("graph parameter role")?;
-                    parse_arg_role(&rkw, rspan)?
-                }
-                _ => ArgRole::ActivationIn,
+            let explicit_role = if matches!(
+                &self.peek().kind,
+                TokenKind::Ident(kw) if is_arg_role_keyword(kw)
+            ) {
+                let (rkw, rspan) = self.expect_ident("graph parameter role")?;
+                Some(parse_arg_role(&rkw, rspan)?)
+            } else {
+                None
             };
-            let ty = self.parse_tensor_type()?;
+            let type_span = self.peek().span;
+            let type_ref = self.parse_graph_type_ref()?;
+            let (resolved_role, ty, role_from_alias) = resolve_graph_type_ref(
+                &type_ref,
+                explicit_role,
+                &self.module_type_aliases,
+                type_span,
+            )?;
+            let type_alias = match type_ref {
+                GraphTypeRef::Tensor(_) => None,
+                other @ GraphTypeRef::Alias { .. } => Some(other),
+            };
             inputs.push(GraphParam {
                 name: pname,
-                role,
+                role: resolved_role.unwrap_or(ArgRole::ActivationIn),
                 ty,
+                type_alias,
+                role_from_alias,
             });
             if self.at(&TokenKind::Comma) {
                 self.bump();
@@ -2318,10 +2453,32 @@ impl Parser {
 
         self.expect(&TokenKind::Arrow)?;
         let mut outputs = Vec::new();
+        let mut output_type_refs = Vec::new();
+        let mut parse_output = |parser: &mut Self| -> Result<(), ParseError> {
+            let type_span = parser.peek().span;
+            let type_ref = parser.parse_graph_type_ref()?;
+            let (resolved_role, ty, _) =
+                resolve_graph_type_ref(&type_ref, None, &parser.module_type_aliases, type_span)?;
+            if let Some(r) = resolved_role {
+                return Err(ParseError::new(
+                    type_span,
+                    format!(
+                        "graph return type cannot carry parameter role `{}`",
+                        arg_role_keyword(r)
+                    ),
+                ));
+            }
+            outputs.push(ty);
+            output_type_refs.push(match type_ref {
+                GraphTypeRef::Tensor(_) => None,
+                other @ GraphTypeRef::Alias { .. } => Some(other),
+            });
+            Ok(())
+        };
         if self.at(&TokenKind::LParen) {
             self.bump();
             while !self.at(&TokenKind::RParen) {
-                outputs.push(self.parse_tensor_type()?);
+                parse_output(self)?;
                 if self.at(&TokenKind::Comma) {
                     self.bump();
                 } else {
@@ -2330,34 +2487,84 @@ impl Parser {
             }
             self.expect(&TokenKind::RParen)?;
         } else {
-            outputs.push(self.parse_tensor_type()?);
+            parse_output(self)?;
+        }
+        if output_type_refs.iter().all(Option::is_none) {
+            output_type_refs.clear();
         }
 
         self.expect(&TokenKind::LBrace)?;
+        let mut graph_aliases = self.module_type_aliases.clone();
+        let mut local_aliases: Vec<TypeAliasDef> = Vec::new();
+        let mut local_alias_names: BTreeSet<String> = BTreeSet::new();
         let mut stmts = Vec::new();
         let mut return_values: Option<Vec<String>> = None;
         while !self.at(&TokenKind::RBrace) {
-            let (kw, kw_span) = self.expect_ident("graph statement (`let` or `return`)")?;
-            match kw.as_str() {
-                "let" => {
+            let tok = self.peek().clone();
+            match &tok.kind {
+                TokenKind::Ident(kw) if kw == "type" => {
                     if return_values.is_some() {
                         return Err(ParseError::new(
-                            kw_span,
+                            tok.span,
+                            "unreachable `type` alias after `return`",
+                        ));
+                    }
+                    let alias = self.parse_type_alias(&graph_aliases)?;
+                    if !local_alias_names.insert(alias.name.clone()) {
+                        return Err(ParseError::new(
+                            tok.span,
+                            format!(
+                                "duplicate local `type` alias `{}` in graph `{name}`",
+                                alias.name
+                            ),
+                        ));
+                    }
+                    graph_aliases.insert(alias.name.clone(), alias.clone());
+                    local_aliases.push(alias);
+                }
+                TokenKind::Ident(kw) if kw == "let" => {
+                    self.bump();
+                    if return_values.is_some() {
+                        return Err(ParseError::new(
+                            tok.span,
                             "unreachable `let` statement after `return`",
                         ));
                     }
                     let mut bindings = Vec::new();
+                    let mut binding_type_refs = Vec::new();
+                    let mut parse_binding = |parser: &mut Self| -> Result<(), ParseError> {
+                        let (bname, _) = parser.expect_ident("binding name")?;
+                        let (ty, tref) = if parser.at(&TokenKind::Colon) {
+                            parser.bump();
+                            let tspan = parser.peek().span;
+                            let tr = parser.parse_graph_type_ref()?;
+                            let (resolved_role, tt, _) =
+                                resolve_graph_type_ref(&tr, None, &graph_aliases, tspan)?;
+                            if let Some(r) = resolved_role {
+                                return Err(ParseError::new(
+                                    tspan,
+                                    format!(
+                                        "`let` binding `{bname}` type annotation cannot carry parameter role `{}`",
+                                        arg_role_keyword(r)
+                                    ),
+                                ));
+                            }
+                            let alias_ref = match tr {
+                                GraphTypeRef::Tensor(_) => None,
+                                other @ GraphTypeRef::Alias { .. } => Some(other),
+                            };
+                            (Some(tt), alias_ref)
+                        } else {
+                            (None, None)
+                        };
+                        bindings.push((bname, ty));
+                        binding_type_refs.push(tref);
+                        Ok(())
+                    };
                     if self.at(&TokenKind::LParen) {
                         self.bump();
                         while !self.at(&TokenKind::RParen) {
-                            let (bname, _) = self.expect_ident("binding name")?;
-                            let ty = if self.at(&TokenKind::Colon) {
-                                self.bump();
-                                Some(self.parse_tensor_type()?)
-                            } else {
-                                None
-                            };
-                            bindings.push((bname, ty));
+                            parse_binding(self)?;
                             if self.at(&TokenKind::Comma) {
                                 self.bump();
                             } else {
@@ -2366,56 +2573,81 @@ impl Parser {
                         }
                         self.expect(&TokenKind::RParen)?;
                     } else {
-                        let (bname, _) = self.expect_ident("binding name")?;
-                        let ty = if self.at(&TokenKind::Colon) {
-                            self.bump();
-                            Some(self.parse_tensor_type()?)
-                        } else {
-                            None
-                        };
-                        bindings.push((bname, ty));
+                        parse_binding(self)?;
+                    }
+                    if binding_type_refs.iter().all(Option::is_none) {
+                        binding_type_refs.clear();
                     }
                     self.expect(&TokenKind::Eq)?;
-                    let (op, _) = self.expect_ident("operator or kernel name")?;
-                    self.expect(&TokenKind::LParen)?;
-                    let mut args = Vec::new();
-                    let mut op_attrs = BTreeMap::new();
-                    while !self.at(&TokenKind::RParen) {
+
+                    let (op, args, op_attrs, bin_sugar) =
                         if matches!(&self.peek().kind, TokenKind::Ident(_))
-                            && self.peek_next().kind == TokenKind::Eq
+                            && matches!(self.peek_next().kind, TokenKind::Plus | TokenKind::Star)
                         {
-                            let (ak, ak_span) = self.expect_ident("attribute key")?;
-                            self.expect(&TokenKind::Eq)?;
-                            let av = self.parse_graph_attr_value()?;
-                            if op_attrs.insert(ak.clone(), av).is_some() {
-                                return Err(ParseError::new(
-                                    ak_span,
-                                    format!("duplicate attribute `{ak}` in call to `{op}`"),
-                                ));
+                            let (lhs, _) = self.expect_ident("left tensor operand")?;
+                            let (sugar, op_name) = if self.at(&TokenKind::Plus) {
+                                self.bump();
+                                (GraphBinSugar::Add, "add")
+                            } else {
+                                self.bump();
+                                (GraphBinSugar::Mul, "mul")
+                            };
+                            let (rhs, _) = self.expect_ident("right tensor operand")?;
+                            self.expect(&TokenKind::Semi)?;
+                            (
+                                op_name.to_owned(),
+                                vec![lhs, rhs],
+                                BTreeMap::new(),
+                                Some(sugar),
+                            )
+                        } else {
+                            let (op, _) = self.expect_ident("operator or kernel name")?;
+                            self.expect(&TokenKind::LParen)?;
+                            let mut args = Vec::new();
+                            let mut op_attrs = BTreeMap::new();
+                            while !self.at(&TokenKind::RParen) {
+                                if matches!(&self.peek().kind, TokenKind::Ident(_))
+                                    && self.peek_next().kind == TokenKind::Eq
+                                {
+                                    let (ak, ak_span) = self.expect_ident("attribute key")?;
+                                    self.expect(&TokenKind::Eq)?;
+                                    let av = self.parse_graph_attr_value()?;
+                                    if op_attrs.insert(ak.clone(), av).is_some() {
+                                        return Err(ParseError::new(
+                                            ak_span,
+                                            format!("duplicate attribute `{ak}` in call to `{op}`"),
+                                        ));
+                                    }
+                                } else {
+                                    let (arg_name, _) =
+                                        self.expect_ident("tensor argument name")?;
+                                    args.push(arg_name);
+                                }
+                                if self.at(&TokenKind::Comma) {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
                             }
-                        } else {
-                            let (arg_name, _) = self.expect_ident("tensor argument name")?;
-                            args.push(arg_name);
-                        }
-                        if self.at(&TokenKind::Comma) {
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.expect(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::Semi)?;
+                            self.expect(&TokenKind::RParen)?;
+                            self.expect(&TokenKind::Semi)?;
+                            (op, args, op_attrs, None)
+                        };
+
                     stmts.push(GraphStmt {
                         bindings,
+                        binding_type_refs,
                         op,
                         args,
                         attrs: op_attrs,
+                        bin_sugar,
                     });
                 }
-                "return" => {
+                TokenKind::Ident(kw) if kw == "return" => {
+                    self.bump();
                     if return_values.is_some() {
                         return Err(ParseError::new(
-                            kw_span,
+                            tok.span,
                             format!("duplicate `return` statement in graph `{name}`"),
                         ));
                     }
@@ -2439,10 +2671,13 @@ impl Parser {
                     self.expect(&TokenKind::Semi)?;
                     return_values = Some(vals);
                 }
-                other => {
+                _ => {
                     return Err(ParseError::new(
-                        kw_span,
-                        format!("unexpected graph statement `{other}`; expected `let` or `return`"),
+                        tok.span,
+                        format!(
+                            "unexpected graph statement {}; expected `type`, `let`, or `return`",
+                            tok.kind.describe()
+                        ),
                     ));
                 }
             }
@@ -2462,6 +2697,8 @@ impl Parser {
             dim_params,
             inputs,
             outputs,
+            output_type_refs,
+            type_aliases: local_aliases,
             stmts,
             return_values,
         })
@@ -8021,6 +8258,115 @@ fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> 
                 "unknown encoding `{other}`; expected `f64`, `f32`, `bf16`, `f16`, `fp8_e4m3`, `int8`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `u8`, `u16`, `i32`, `u32`, `i64`, or `u64`"
             ),
         )),
+    }
+}
+
+fn is_arg_role_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "weight" | "act" | "out" | "scratch" | "state" | "meta"
+    )
+}
+
+const fn arg_role_keyword(role: ArgRole) -> &'static str {
+    match role {
+        ArgRole::ReadOnlyWeight => "weight",
+        ArgRole::ActivationIn => "act",
+        ArgRole::Output => "out",
+        ArgRole::Scratch => "scratch",
+        ArgRole::State => "state",
+        ArgRole::Metadata => "meta",
+    }
+}
+
+fn resolve_graph_type_ref(
+    ty_ref: &GraphTypeRef,
+    explicit_role: Option<ArgRole>,
+    aliases: &BTreeMap<String, TypeAliasDef>,
+    span: Span,
+) -> Result<(Option<ArgRole>, TensorType, bool), ParseError> {
+    let mut visiting = Vec::new();
+    resolve_graph_type_ref_inner(ty_ref, explicit_role, aliases, span, &mut visiting)
+}
+
+fn resolve_graph_type_ref_inner(
+    ty_ref: &GraphTypeRef,
+    explicit_role: Option<ArgRole>,
+    aliases: &BTreeMap<String, TypeAliasDef>,
+    span: Span,
+    visiting: &mut Vec<String>,
+) -> Result<(Option<ArgRole>, TensorType, bool), ParseError> {
+    match ty_ref {
+        GraphTypeRef::Tensor(tt) => Ok((explicit_role, tt.clone(), false)),
+        GraphTypeRef::Alias { name, args } => {
+            if visiting.iter().any(|v| v == name) {
+                return Err(ParseError::new(
+                    span,
+                    format!("cyclic `type` alias reference `{name}`"),
+                ));
+            }
+            let Some(def) = aliases.get(name) else {
+                return Err(ParseError::new(
+                    span,
+                    format!("unknown type alias `{name}`"),
+                ));
+            };
+            if args.len() != def.params.len() {
+                return Err(ParseError::new(
+                    span,
+                    format!(
+                        "type alias `{name}` expects {} dimension argument(s), found {}",
+                        def.params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            visiting.push(name.clone());
+            let (inner_role, inner_tt, _) =
+                resolve_graph_type_ref_inner(&def.target, None, aliases, span, visiting)?;
+            visiting.pop();
+
+            let alias_role = match (def.role, inner_role) {
+                (Some(r1), Some(r2)) if r1 != r2 => {
+                    return Err(ParseError::new(
+                        span,
+                        format!(
+                            "conflicting parameter roles `{}` and `{}` in type alias `{name}`",
+                            arg_role_keyword(r1),
+                            arg_role_keyword(r2)
+                        ),
+                    ));
+                }
+                (r1, r2) => r1.or(r2),
+            };
+
+            let (final_role, role_from_alias) = match (explicit_role, alias_role) {
+                (Some(er), Some(ar)) if er != ar => {
+                    return Err(ParseError::new(
+                        span,
+                        format!(
+                            "conflicting parameter role `{}` with type alias `{name}` (role `{}`)",
+                            arg_role_keyword(er),
+                            arg_role_keyword(ar)
+                        ),
+                    ));
+                }
+                (Some(er), _) => (Some(er), false),
+                (None, Some(ar)) => (Some(ar), true),
+                (None, None) => (None, false),
+            };
+
+            let resolved_tt = if def.params.is_empty() {
+                inner_tt
+            } else {
+                let mut sub = BTreeMap::new();
+                for (p, a) in def.params.iter().zip(args.iter()) {
+                    sub.insert(p.clone(), a.clone());
+                }
+                inner_tt.substitute(&sub)
+            };
+            Ok((final_role, resolved_tt, role_from_alias))
+        }
     }
 }
 

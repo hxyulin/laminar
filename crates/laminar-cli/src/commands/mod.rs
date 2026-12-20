@@ -307,6 +307,7 @@ pub(crate) fn parse_lam_modules(
                 merged.kernels.push(k);
             }
         }
+        merged.type_aliases.append(&mut parsed.type_aliases);
         merged.graphs.append(&mut parsed.graphs);
         merged.rewrites.append(&mut parsed.rewrites);
     }

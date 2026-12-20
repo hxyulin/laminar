@@ -730,6 +730,7 @@ mod tests {
                 imports: module.imports,
                 mods: module.mods,
                 preludes: module.preludes,
+                type_aliases: module.type_aliases,
                 kernels: cuda_kernels,
                 graphs: module.graphs,
                 rewrites: module.rewrites,

@@ -1,80 +1,85 @@
+type Act<B, D> = Tensor<[B, D], bf16>;
+type NormW<H> = weight Tensor<[H], bf16>;
+type Nvfp4W<M, K> = weight Tensor<[M, K], nvfp4>;
+type Int4W<M, K> = weight Tensor<[M, K], int4_g64>;
+
 #[doc("Qwen 4 35B-A3B NVFP4 routed + shared MoE decode block in typed SSA .lam dataflow.")]
 graph qwen4_moe_decode<B: dim = 1, H: dim = 2048, I: dim = 512, E: dim = 256, K: dim = 8>(
-    x: Tensor<[B, H], bf16>,
-    norm_w: weight Tensor<[H], bf16>,
+    x: Act<B, H>,
+    norm_w: NormW<H>,
     router_w: weight Tensor<[E, H], bf16>,
     gate_up_w: weight Tensor<[E, 2 * I, H], nvfp4>,
     down_w: weight Tensor<[E, H, I], nvfp4>,
-    shared_gate_w: weight Tensor<[I, H], nvfp4>,
-    shared_up_w: weight Tensor<[I, H], nvfp4>,
-    shared_down_w: weight Tensor<[H, I], nvfp4>,
-) -> Tensor<[B, H], bf16> {
-    let h: Tensor<[B, H], bf16> = rms_norm(x, norm_w, eps = 1e-6, one_plus_weight = true);
+    shared_gate_w: Nvfp4W<I, H>,
+    shared_up_w: Nvfp4W<I, H>,
+    shared_down_w: Nvfp4W<H, I>,
+) -> Act<B, H> {
+    let h = rms_norm(x, norm_w, eps = 1e-6, one_plus_weight = true);
     let (topk_ids, topk_w) = moe_route(h, router_w, norm_topk_prob = true, top_k = K);
-    let routed: Tensor<[B, H], bf16> = moe_experts(h, topk_ids, topk_w, gate_up_w, down_w, top_k = K);
-    let sh_gate: Tensor<[B, I], bf16> = linear(h, shared_gate_w);
-    let sh_up: Tensor<[B, I], bf16> = linear(h, shared_up_w);
-    let sh_mid: Tensor<[B, I], bf16> = silu_mul(sh_gate, sh_up);
-    let sh_out: Tensor<[B, H], bf16> = linear(sh_mid, shared_down_w);
-    let moe_sum: Tensor<[B, H], bf16> = add(routed, sh_out);
-    let out: Tensor<[B, H], bf16> = add(x, moe_sum);
+    let routed = moe_experts(h, topk_ids, topk_w, gate_up_w, down_w, top_k = K);
+    let sh_gate = linear(h, shared_gate_w);
+    let sh_up = linear(h, shared_up_w);
+    let sh_mid = silu_mul(sh_gate, sh_up);
+    let sh_out = linear(sh_mid, shared_down_w);
+    let moe_sum = routed + sh_out;
+    let out = x + moe_sum;
     return out;
 }
 
 #[doc("Qwen 4 Gated DeltaNet (GDN) recurrent linear-attention + MoE decode layer.")]
 graph qwen4_gdn_layer<B: dim = 1, H: dim = 2048, QKV: dim = 8192, V: dim = 4096, I: dim = 512, E: dim = 256, K: dim = 8>(
-    x: Tensor<[B, H], bf16>,
-    attn_norm_w: weight Tensor<[H], bf16>,
-    in_proj_w: weight Tensor<[QKV, H], nvfp4>,
+    x: Act<B, H>,
+    attn_norm_w: NormW<H>,
+    in_proj_w: Nvfp4W<QKV, H>,
     conv_w: weight Tensor<[QKV, 4], bf16>,
     conv_state: state Tensor<[B, QKV, 4], bf16>,
     gdn_state: state Tensor<[B, 32, 128, 128], fp8_e4m3>,
-    out_proj_w: weight Tensor<[H, V], nvfp4>,
-    mlp_norm_w: weight Tensor<[H], bf16>,
+    out_proj_w: Nvfp4W<H, V>,
+    mlp_norm_w: NormW<H>,
     router_w: weight Tensor<[E, H], bf16>,
     gate_up_w: weight Tensor<[E, 2 * I, H], nvfp4>,
     down_w: weight Tensor<[E, H, I], nvfp4>,
-) -> Tensor<[B, H], bf16> {
-    let h0: Tensor<[B, H], bf16> = rms_norm(x, attn_norm_w, eps = 1e-6, one_plus_weight = true);
-    let qkv: Tensor<[B, QKV], bf16> = linear(h0, in_proj_w);
-    let conv_out: Tensor<[B, QKV], bf16> = conv1d(qkv, conv_w, conv_state, dilation = 1, kernel_size = 4);
-    let gdn_out: Tensor<[B, V], bf16> = gdn_recurrent(conv_out, gdn_state, head_dim = 128, num_key_heads = 16, num_value_heads = 32, out_dim = V);
-    let attn_proj: Tensor<[B, H], bf16> = linear(gdn_out, out_proj_w);
-    let mid_res: Tensor<[B, H], bf16> = add(x, attn_proj);
-    let h1: Tensor<[B, H], bf16> = rms_norm(mid_res, mlp_norm_w, eps = 1e-6, one_plus_weight = true);
+) -> Act<B, H> {
+    let h0 = rms_norm(x, attn_norm_w, eps = 1e-6, one_plus_weight = true);
+    let qkv = linear(h0, in_proj_w);
+    let conv_out = conv1d(qkv, conv_w, conv_state, dilation = 1, kernel_size = 4);
+    let gdn_out = gdn_recurrent(conv_out, gdn_state, head_dim = 128, num_key_heads = 16, num_value_heads = 32, out_dim = V);
+    let attn_proj = linear(gdn_out, out_proj_w);
+    let mid_res = x + attn_proj;
+    let h1 = rms_norm(mid_res, mlp_norm_w, eps = 1e-6, one_plus_weight = true);
     let (topk_ids, topk_w) = moe_route(h1, router_w, norm_topk_prob = true, top_k = K);
-    let routed: Tensor<[B, H], bf16> = moe_experts(h1, topk_ids, topk_w, gate_up_w, down_w, top_k = K);
-    let out: Tensor<[B, H], bf16> = add(mid_res, routed);
+    let routed = moe_experts(h1, topk_ids, topk_w, gate_up_w, down_w, top_k = K);
+    let out = mid_res + routed;
     return out;
 }
 
 #[doc("Portable Llama 3 / Qwen 3 dense GQA + SwiGLU decode layer (CUDA, Metal, Vulkan, CPU).")]
 graph llama3_decode_layer<B: dim = 1, H: dim = 4096, KV: dim = 1024, I: dim = 14336, L: dim = 4096>(
-    x: Tensor<[B, H], bf16>,
-    attn_norm_w: weight Tensor<[H], bf16>,
-    q_w: weight Tensor<[H, H], int4_g64>,
-    k_w: weight Tensor<[KV, H], int4_g64>,
-    v_w: weight Tensor<[KV, H], int4_g64>,
-    o_w: weight Tensor<[H, H], int4_g64>,
+    x: Act<B, H>,
+    attn_norm_w: NormW<H>,
+    q_w: Int4W<H, H>,
+    k_w: Int4W<KV, H>,
+    v_w: Int4W<KV, H>,
+    o_w: Int4W<H, H>,
     kv_cache: state Tensor<[B, 2, L, KV], f16>,
-    mlp_norm_w: weight Tensor<[H], bf16>,
-    gate_w: weight Tensor<[I, H], int4_g64>,
-    up_w: weight Tensor<[I, H], int4_g64>,
-    down_w: weight Tensor<[H, I], int4_g64>,
-) -> Tensor<[B, H], bf16> {
-    let h0: Tensor<[B, H], bf16> = rms_norm(x, attn_norm_w, eps = 1e-5, one_plus_weight = false);
-    let q: Tensor<[B, H], bf16> = linear(h0, q_w);
-    let k: Tensor<[B, KV], bf16> = linear(h0, k_w);
-    let v: Tensor<[B, KV], bf16> = linear(h0, v_w);
+    mlp_norm_w: NormW<H>,
+    gate_w: Int4W<I, H>,
+    up_w: Int4W<I, H>,
+    down_w: Int4W<H, I>,
+) -> Act<B, H> {
+    let h0 = rms_norm(x, attn_norm_w, eps = 1e-5, one_plus_weight = false);
+    let q = linear(h0, q_w);
+    let k = linear(h0, k_w);
+    let v = linear(h0, v_w);
     let (q_rot, k_rot) = rope(q, k, head_dim = 128, rope_theta = 500000.0);
-    let attn: Tensor<[B, H], bf16> = sdpa(q_rot, k_rot, v, kv_cache, causal = true, head_dim = 128, num_kv_heads = 8, num_q_heads = 32);
-    let attn_out: Tensor<[B, H], bf16> = linear(attn, o_w);
-    let res1: Tensor<[B, H], bf16> = add(x, attn_out);
-    let h1: Tensor<[B, H], bf16> = rms_norm(res1, mlp_norm_w, eps = 1e-5, one_plus_weight = false);
-    let gate: Tensor<[B, I], bf16> = linear(h1, gate_w);
-    let up: Tensor<[B, I], bf16> = linear(h1, up_w);
-    let act: Tensor<[B, I], bf16> = silu_mul(gate, up);
-    let mlp_out: Tensor<[B, H], bf16> = linear(act, down_w);
-    let out: Tensor<[B, H], bf16> = add(res1, mlp_out);
+    let attn = sdpa(q_rot, k_rot, v, kv_cache, causal = true, head_dim = 128, num_kv_heads = 8, num_q_heads = 32);
+    let attn_out = linear(attn, o_w);
+    let res1 = x + attn_out;
+    let h1 = rms_norm(res1, mlp_norm_w, eps = 1e-5, one_plus_weight = false);
+    let gate = linear(h1, gate_w);
+    let up = linear(h1, up_w);
+    let act = silu_mul(gate, up);
+    let mlp_out = linear(act, down_w);
+    let out = res1 + mlp_out;
     return out;
 }

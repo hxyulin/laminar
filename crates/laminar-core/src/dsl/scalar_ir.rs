@@ -22,7 +22,7 @@ use crate::dsl::{
         bid_x, block_reduce, early_return_if, f32_lit, fma, gdim_x, grid_stride_for, i32_lit,
         l_add_assign, l_assign, l_fma_assign, l_for_u32, l_if, l_let, l_store_bf16, l_store_f16,
         l_store_global, lane_pred, let_u32, let_u64, load_bf16, load_f16, load_global, mk_kernel,
-        row_reduce_1d, select, tid_x, u32_lit, var,
+        row_reduce_1d, select, tid_x, u32_lit, uniform_if, var,
     },
     block_ir::{
         BlockBinaryOp, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType, LaneStmt,
@@ -148,14 +148,18 @@ pub enum ScalarUnaryOp {
     CastU32,
     /// Explicit cast to `i32`.
     CastI32,
+    /// Explicit round-trip quantization `f32 -> bf16 -> f32` (`round_to(bf16, x)`).
+    RoundToBf16,
+    /// Explicit round-trip quantization `f32 -> f16 -> f32` (`round_to(f16, x)`).
+    RoundToF16,
 }
 
 impl ScalarUnaryOp {
-    /// Canonical `.lam` function name for function-style unary ops (`None` for prefix `-`/`!`).
+    /// Canonical `.lam` function name for function-style unary ops (`None` for prefix `-`/`!` and `round_to`).
     #[must_use]
     pub const fn fn_name(self) -> Option<&'static str> {
         match self {
-            Self::Neg | Self::Not => None,
+            Self::Neg | Self::Not | Self::RoundToBf16 | Self::RoundToF16 => None,
             Self::Silu => Some("silu"),
             Self::Sigmoid => Some("sigmoid"),
             Self::Gelu => Some("gelu"),
@@ -213,6 +217,16 @@ pub enum ScalarBinaryOp {
     And,
     /// Logical OR (`||`).
     Or,
+    /// Bitwise AND (`&`).
+    BitAnd,
+    /// Bitwise OR (`|`).
+    BitOr,
+    /// Bitwise XOR (`^`).
+    BitXor,
+    /// Bitwise left shift (`<<`).
+    Shl,
+    /// Bitwise right shift (`>>`, logical on unsigned, arithmetic on signed).
+    Shr,
 }
 
 impl ScalarBinaryOp {
@@ -233,6 +247,11 @@ impl ScalarBinaryOp {
             Self::Ge => Some(">="),
             Self::And => Some("&&"),
             Self::Or => Some("||"),
+            Self::BitAnd => Some("&"),
+            Self::BitOr => Some("|"),
+            Self::BitXor => Some("^"),
+            Self::Shl => Some("<<"),
+            Self::Shr => Some(">>"),
             Self::Max | Self::Min | Self::Pow => None,
         }
     }
@@ -244,9 +263,13 @@ impl ScalarBinaryOp {
             Self::Or => 1,
             Self::And => 2,
             Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge => 3,
-            Self::Add | Self::Sub => 4,
-            Self::Mul | Self::Div | Self::Rem => 5,
-            Self::Max | Self::Min | Self::Pow => 10,
+            Self::BitOr => 4,
+            Self::BitXor => 5,
+            Self::BitAnd => 6,
+            Self::Shl | Self::Shr => 7,
+            Self::Add | Self::Sub => 8,
+            Self::Mul | Self::Div | Self::Rem => 9,
+            Self::Max | Self::Min | Self::Pow => 12,
         }
     }
 }
@@ -924,11 +947,15 @@ fn lower_reduce_rows(
     let mut cta_body: Vec<BlockStmt> = Vec::new();
     let mut col_defs: Vec<(String, ScalarExpr)> = Vec::new();
     let mut col_def_names: HashSet<String> = HashSet::new();
+    let mut stale_col_defs: HashSet<String> = HashSet::new();
     let mut pending_col_stmts: Vec<ScalarStmt> = Vec::new();
+    let mut pending_written_bufs: HashSet<String> = HashSet::new();
     let mut next_red_id = 0usize;
     let mut remaining_reductions = total_reductions;
 
     let flush_pending_col = |pending: &mut Vec<ScalarStmt>,
+                             pending_written: &mut HashSet<String>,
+                             stale: &mut HashSet<String>,
                              cta_body: &mut Vec<BlockStmt>,
                              col_defs: &[(String, ScalarExpr)],
                              ctx: &mut LowerCtx|
@@ -937,7 +964,9 @@ fn lower_reduce_rows(
             return Ok(());
         }
         let stmts = std::mem::take(pending);
+        let written = std::mem::take(pending_written);
         let needed = collect_needed_col_defs_stmts(&stmts, col_defs);
+        check_not_stale(&needed, stale)?;
         let saved_types = ctx.var_types.clone();
         let mut lane_body = Vec::new();
         for (def_name, def_expr) in &needed {
@@ -956,6 +985,7 @@ fn lower_reduce_rows(
             u32_lit(threads),
             lane_body,
         ));
+        mark_stale_col_defs_for_writes(col_defs, &written, stale);
         Ok(())
     };
 
@@ -964,7 +994,14 @@ fn lower_reduce_rows(
 
         // Hoist any CTA-wide reductions inside this statement in post-order.
         if count_reductions_stmt(&stmt) > 0 {
-            flush_pending_col(&mut pending_col_stmts, &mut cta_body, &col_defs, ctx)?;
+            flush_pending_col(
+                &mut pending_col_stmts,
+                &mut pending_written_bufs,
+                &mut stale_col_defs,
+                &mut cta_body,
+                &col_defs,
+                ctx,
+            )?;
             let mut extracted: Vec<(ScalarReduceOp, ScalarExpr, String)> = Vec::new();
             hoist_reductions_in_stmt(&mut stmt, cols_bound, &mut next_red_id, &mut extracted);
 
@@ -984,6 +1021,7 @@ fn lower_reduce_rows(
                 });
 
                 let needed = collect_needed_col_defs_expr(&arg_expr, &col_defs);
+                check_not_stale(&needed, &stale_col_defs)?;
                 let saved_types = ctx.var_types.clone();
                 let mut lane_body = Vec::new();
                 for (def_name, def_expr) in &needed {
@@ -1051,12 +1089,34 @@ fn lower_reduce_rows(
                 expr,
             } => {
                 if expr_depends_on_col(&expr, col_var, &col_def_names) {
+                    if !pending_written_bufs.is_empty() {
+                        let mut loaded = HashSet::new();
+                        collect_loaded_bufs_expr(&expr, &mut loaded);
+                        if loaded.iter().any(|b| pending_written_bufs.contains(b)) {
+                            flush_pending_col(
+                                &mut pending_col_stmts,
+                                &mut pending_written_bufs,
+                                &mut stale_col_defs,
+                                &mut cta_body,
+                                &col_defs,
+                                ctx,
+                            )?;
+                        }
+                    }
                     let ty = ctx.infer_expr_type(&expr)?;
                     ctx.var_types.insert(var_name.clone(), ty);
                     col_def_names.insert(var_name.clone());
+                    stale_col_defs.remove(&var_name);
                     col_defs.push((var_name, expr));
                 } else {
-                    flush_pending_col(&mut pending_col_stmts, &mut cta_body, &col_defs, ctx)?;
+                    flush_pending_col(
+                        &mut pending_col_stmts,
+                        &mut pending_written_bufs,
+                        &mut stale_col_defs,
+                        &mut cta_body,
+                        &col_defs,
+                        ctx,
+                    )?;
                     let (be, ty) = ctx.lower_expr_cta(&expr, &mut cta_body)?;
                     cta_body.push(BlockStmt::Let {
                         name: var_name.clone(),
@@ -1074,18 +1134,87 @@ fn lower_reduce_rows(
                 && !expr_depends_on_col(value, col_var, &col_def_names) =>
             {
                 // Row-uniform scalar store (e.g. `row_out[r] = sum(x[r, c]);`): emit once on thread 0.
-                flush_pending_col(&mut pending_col_stmts, &mut cta_body, &col_defs, ctx)?;
+                flush_pending_col(
+                    &mut pending_col_stmts,
+                    &mut pending_written_bufs,
+                    &mut stale_col_defs,
+                    &mut cta_body,
+                    &col_defs,
+                    ctx,
+                )?;
                 let mut lane_body = Vec::new();
                 ctx.lower_store_lane(buf, index, value, &mut lane_body)?;
                 cta_body.push(lane_pred(tid_x().eq_val(u32_lit(0)), lane_body));
             }
+            ScalarStmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } if !expr_depends_on_col(&cond, col_var, &col_def_names) => {
+                // CTA-uniform branch (e.g. `if do_next != 0 { out_normed[r, c] = ...; }`):
+                // hoist outside the column grid-stride loop so disabled branches skip the loop.
+                flush_pending_col(
+                    &mut pending_col_stmts,
+                    &mut pending_written_bufs,
+                    &mut stale_col_defs,
+                    &mut cta_body,
+                    &col_defs,
+                    ctx,
+                )?;
+                let (cond_e, cond_t) = ctx.lower_expr_cta(&cond, &mut cta_body)?;
+                ensure!(
+                    cond_t == ScalarType::Bool,
+                    "`if` condition must be boolean, got {cond_t:?}"
+                );
+                let mut branch_written = HashSet::new();
+                let mut lower_branch = |bstmts: &[ScalarStmt]| -> anyhow::Result<Vec<BlockStmt>> {
+                    if bstmts.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    for s in bstmts {
+                        collect_written_bufs_stmt(s, &mut branch_written);
+                    }
+                    let needed = collect_needed_col_defs_stmts(bstmts, &col_defs);
+                    check_not_stale(&needed, &stale_col_defs)?;
+                    let saved_types = ctx.var_types.clone();
+                    let mut lane_body = Vec::new();
+                    for (def_name, def_expr) in &needed {
+                        let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
+                        lane_body.push(l_let(def_name, ty, be));
+                        ctx.var_types.insert(def_name.clone(), ty);
+                    }
+                    for s in bstmts {
+                        ctx.lower_lane_stmt(s, &mut lane_body)?;
+                    }
+                    ctx.var_types = saved_types;
+                    Ok(vec![grid_stride_for(
+                        col_var,
+                        tid_x(),
+                        cols_bound.to_block_u32(),
+                        u32_lit(threads),
+                        lane_body,
+                    )])
+                };
+                let then_cta = lower_branch(&then_stmts)?;
+                let else_cta = lower_branch(&else_stmts)?;
+                cta_body.push(uniform_if(cond_e, then_cta, else_cta));
+                mark_stale_col_defs_for_writes(&col_defs, &branch_written, &mut stale_col_defs);
+            }
             other => {
+                collect_written_bufs_stmt(&other, &mut pending_written_bufs);
                 pending_col_stmts.push(other);
             }
         }
     }
 
-    flush_pending_col(&mut pending_col_stmts, &mut cta_body, &col_defs, ctx)?;
+    flush_pending_col(
+        &mut pending_col_stmts,
+        &mut pending_written_bufs,
+        &mut stale_col_defs,
+        &mut cta_body,
+        &col_defs,
+        ctx,
+    )?;
 
     if use_row_reduce_combinator
         && let (ScalarBound::Param(rows_p), ScalarBound::Param(cols_p)) = (rows_bound, cols_bound)
@@ -1223,6 +1352,20 @@ impl LowerCtx {
                     | ScalarBinaryOp::And
                     | ScalarBinaryOp::Or => ScalarType::Bool,
                     ScalarBinaryOp::Pow => ScalarType::F32,
+                    ScalarBinaryOp::BitAnd | ScalarBinaryOp::BitOr | ScalarBinaryOp::BitXor => {
+                        ensure!(
+                            lt.is_int() && rt.is_int(),
+                            "bitwise operator requires integer operands, got {lt:?} and {rt:?}"
+                        );
+                        common_numeric_type(lt, rt)
+                    }
+                    ScalarBinaryOp::Shl | ScalarBinaryOp::Shr => {
+                        ensure!(
+                            lt.is_int() && rt.is_int(),
+                            "shift operator requires integer operands, got {lt:?} and {rt:?}"
+                        );
+                        shift_lhs_type(lt)
+                    }
                     _ => common_numeric_type(lt, rt),
                 })
             }
@@ -1715,7 +1858,28 @@ fn lower_unary_op(
         ScalarUnaryOp::CastF32 => (coerce_expr(expr, ty, ScalarType::F32)?, ScalarType::F32),
         ScalarUnaryOp::CastU32 => (coerce_expr(expr, ty, ScalarType::U32)?, ScalarType::U32),
         ScalarUnaryOp::CastI32 => (coerce_expr(expr, ty, ScalarType::I32)?, ScalarType::I32),
+        ScalarUnaryOp::RoundToBf16 => (
+            coerce_expr(expr, ty, ScalarType::F32)?
+                .f32_to_bf16()
+                .bf16_to_f32(),
+            ScalarType::F32,
+        ),
+        ScalarUnaryOp::RoundToF16 => (
+            coerce_expr(expr, ty, ScalarType::F32)?
+                .f32_to_f16()
+                .f16_to_f32(),
+            ScalarType::F32,
+        ),
     })
+}
+
+const fn shift_lhs_type(lt: ScalarType) -> ScalarType {
+    match lt {
+        ScalarType::I64 => ScalarType::I64,
+        ScalarType::U64 => ScalarType::U64,
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 => ScalarType::I32,
+        _ => ScalarType::U32,
+    }
 }
 
 fn lower_binary_op(
@@ -1737,6 +1901,39 @@ fn lower_binary_op(
                 BlockBinaryOp::Or
             };
             Ok((lhs.bin(bop, rhs), ScalarType::Bool))
+        }
+        ScalarBinaryOp::BitAnd | ScalarBinaryOp::BitOr | ScalarBinaryOp::BitXor => {
+            ensure!(
+                lt.is_int() && rt.is_int(),
+                "bitwise operator `{}` requires integer operands, got {lt:?} and {rt:?}",
+                op.infix_token().unwrap_or("?")
+            );
+            let ty = common_numeric_type(lt, rt);
+            let l = coerce_expr(lhs, lt, ty)?;
+            let r = coerce_expr(rhs, rt, ty)?;
+            let bop = match op {
+                ScalarBinaryOp::BitAnd => BlockBinaryOp::BitAnd,
+                ScalarBinaryOp::BitOr => BlockBinaryOp::BitOr,
+                ScalarBinaryOp::BitXor => BlockBinaryOp::BitXor,
+                _ => unreachable!(),
+            };
+            Ok((l.bin(bop, r), ty))
+        }
+        ScalarBinaryOp::Shl | ScalarBinaryOp::Shr => {
+            ensure!(
+                lt.is_int() && rt.is_int(),
+                "shift operator `{}` requires integer operands, got {lt:?} and {rt:?}",
+                op.infix_token().unwrap_or("?")
+            );
+            let ty = shift_lhs_type(lt);
+            let l = coerce_expr(lhs, lt, ty)?;
+            let r = coerce_expr(rhs, rt, ty)?;
+            let bop = if op == ScalarBinaryOp::Shl {
+                BlockBinaryOp::Shl
+            } else {
+                BlockBinaryOp::Shr
+            };
+            Ok((l.bin(bop, r), ty))
         }
         ScalarBinaryOp::Eq
         | ScalarBinaryOp::Ne
@@ -1820,6 +2017,9 @@ fn coerce_expr(expr: BlockExpr, from: ScalarType, to: ScalarType) -> anyhow::Res
         (BlockExpr::IntLit(n, _), ScalarType::F32) => return Ok(f32_lit(*n as f32)),
         (BlockExpr::UIntLit(n, _), ScalarType::I32) => {
             return Ok(i32_lit((*n as u32).cast_signed()));
+        }
+        (BlockExpr::UIntLit(n, _), ScalarType::I64) => {
+            return Ok(BlockExpr::IntLit((*n).cast_signed(), ScalarType::I64));
         }
         (BlockExpr::UIntLit(n, _), ScalarType::U64) => return Ok(BlockExpr::u64_lit(*n)),
         _ => {}
@@ -2155,6 +2355,105 @@ fn resolve_transitive_col_defs(
         .filter(|&(i, _)| keep[i])
         .map(|(_, def)| def.clone())
         .collect()
+}
+
+fn collect_loaded_bufs_expr(expr: &ScalarExpr, out: &mut HashSet<String>) {
+    match expr {
+        ScalarExpr::Float(_) | ScalarExpr::Int(_) | ScalarExpr::Bool(_) | ScalarExpr::Var(_) => {}
+        ScalarExpr::Load { buf, index } => {
+            out.insert(buf.clone());
+            match index {
+                ScalarIndex::Idx1(e) => collect_loaded_bufs_expr(e, out),
+                ScalarIndex::Idx2(r, c) => {
+                    collect_loaded_bufs_expr(r, out);
+                    collect_loaded_bufs_expr(c, out);
+                }
+            }
+        }
+        ScalarExpr::Unary { expr, .. } | ScalarExpr::Reduce { expr, .. } => {
+            collect_loaded_bufs_expr(expr, out);
+        }
+        ScalarExpr::Binary { lhs, rhs, .. } => {
+            collect_loaded_bufs_expr(lhs, out);
+            collect_loaded_bufs_expr(rhs, out);
+        }
+        ScalarExpr::Clamp { x, lo, hi } => {
+            collect_loaded_bufs_expr(x, out);
+            collect_loaded_bufs_expr(lo, out);
+            collect_loaded_bufs_expr(hi, out);
+        }
+        ScalarExpr::Fma { a, b, c } => {
+            collect_loaded_bufs_expr(a, out);
+            collect_loaded_bufs_expr(b, out);
+            collect_loaded_bufs_expr(c, out);
+        }
+        ScalarExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            collect_loaded_bufs_expr(cond, out);
+            collect_loaded_bufs_expr(then_val, out);
+            collect_loaded_bufs_expr(else_val, out);
+        }
+    }
+}
+
+fn collect_written_bufs_stmt(stmt: &ScalarStmt, out: &mut HashSet<String>) {
+    match stmt {
+        ScalarStmt::Store { buf, .. } => {
+            out.insert(buf.clone());
+        }
+        ScalarStmt::If {
+            then_stmts,
+            else_stmts,
+            ..
+        } => {
+            for s in then_stmts {
+                collect_written_bufs_stmt(s, out);
+            }
+            for s in else_stmts {
+                collect_written_bufs_stmt(s, out);
+            }
+        }
+        ScalarStmt::For { body, .. } => {
+            for s in body {
+                collect_written_bufs_stmt(s, out);
+            }
+        }
+        ScalarStmt::Let { .. } | ScalarStmt::LetMut { .. } | ScalarStmt::Assign { .. } => {}
+    }
+}
+
+fn mark_stale_col_defs_for_writes(
+    col_defs: &[(String, ScalarExpr)],
+    written_bufs: &HashSet<String>,
+    stale: &mut HashSet<String>,
+) {
+    if written_bufs.is_empty() {
+        return;
+    }
+    for (name, expr) in col_defs {
+        let mut loaded = HashSet::new();
+        collect_loaded_bufs_expr(expr, &mut loaded);
+        let mut vars = HashSet::new();
+        collect_free_vars_expr(expr, &mut vars);
+        if loaded.iter().any(|b| written_bufs.contains(b)) || vars.iter().any(|v| stale.contains(v))
+        {
+            stale.insert(name.clone());
+        }
+    }
+}
+
+fn check_not_stale(needed: &[(String, ScalarExpr)], stale: &HashSet<String>) -> anyhow::Result<()> {
+    for (name, _) in needed {
+        if stale.contains(name) {
+            bail!(
+                "column binding `{name}` depends on a buffer mutated by an earlier pass in `reduce_rows`; reload from the mutated buffer (e.g. `let v = buf[r, c];`) after storing"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn collect_needed_col_defs_expr(
@@ -2959,5 +3258,361 @@ kernel bad_for_reduce(act x: f32, out y: f32, param rows: u32, param cols: u32) 
                 "bilinear_resize_add max_err={max_err:.3e} >= 1e-5"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies bitwise operators, signed/unsigned shifts, round_to(bf16/f16), and minimal schedule across all backends."
+    )]
+    fn bitwise_ops_round_to_and_minimal_schedule_roundtrip_and_eval_exactly() {
+        let bit_lam = r"
+kernel custom_bitops_u32(
+    act a: u32,
+    act b: u32,
+    out y: u32,
+    param n: u32,
+) {
+    map idx in 0..n {
+        let av = a[idx];
+        let bv = b[idx];
+        let low = av & 255 | (bv & 15) << 8;
+        let xored = low ^ bv >> 4;
+        if idx & 3 == 0 {
+            y[idx] = xored ^ 170;
+        } else {
+            y[idx] = xored;
+        }
+    }
+
+    schedule {
+        threads: 128,
+    }
+}
+";
+        let prog = parse_lam_single(bit_lam).expect("parse custom_bitops_u32");
+        let formatted = format_program(&prog);
+        assert!(
+            formatted.contains("schedule {\n        threads: 128,\n    }"),
+            "minimal schedule must format without boilerplate:\n{formatted}"
+        );
+        assert!(
+            !formatted.contains("split_k:") && !formatted.contains("mma:"),
+            "minimal schedule must omit default fields:\n{formatted}"
+        );
+        let reparsed = parse_lam_single(&formatted).expect("reparse custom_bitops_u32");
+        assert_eq!(prog, reparsed);
+
+        let (bk, report) = try_lower_to_block_ir(&prog)
+            .expect("lower bitops")
+            .expect("verify bitops");
+        assert_eq!(report.verified_backends.len(), 4);
+
+        let mut cu = String::new();
+        emit_block_kernel_cuda(&mut cu, &bk, false, false);
+        let mut msl = String::new();
+        emit_block_kernel_metal(&mut msl, &bk);
+        let mut glsl = String::new();
+        emit_block_kernel_vulkan(&mut glsl, &bk);
+        let keel = emit_block_kernel_keel(&bk, &report);
+        assert!(keel.contains("and ") && keel.contains("xor ") && keel.contains("ushr "));
+        assert!(verify_lowered_source(LoweredBackend::Cuda, "custom_bitops_u32", &cu).passed);
+        assert!(verify_lowered_source(LoweredBackend::Metal, "custom_bitops_u32", &msl).passed);
+        assert!(verify_lowered_source(LoweredBackend::Vulkan, "custom_bitops_u32", &glsl).passed);
+
+        let n = 64u32;
+        let a_vals: Vec<u32> = (0..n).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+        let b_vals: Vec<u32> = (0..n)
+            .map(|i| i.wrapping_mul(2_246_822_519) ^ 0x55AA)
+            .collect();
+        let mut a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut y_bytes = vec![0u8; (n as usize) * 4];
+        eval_block_ir(
+            &bk,
+            &mut [&mut a_bytes, &mut b_bytes, &mut y_bytes],
+            &[EvalScalar::U32(n)],
+            [1, 1, 1],
+            [128, 1, 1],
+            EvalPrecision::F32,
+        )
+        .expect("eval bitops u32");
+        for i in 0..n as usize {
+            let av = a_vals[i];
+            let bv = b_vals[i];
+            let low = (av & 0xff) | ((bv & 0x0f) << 8);
+            let mut xored = low ^ (bv >> 4);
+            if i.is_multiple_of(4) {
+                xored ^= 0xaa;
+            }
+            let got = u32::from_le_bytes(y_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+            assert_eq!(got, xored, "bitops mismatch at {i}");
+        }
+
+        // Signed arithmetic right shift (`i32 >> u32`) must preserve sign bit across Keel & eval_block_ir.
+        let sshift_lam = r"
+kernel custom_signed_shr(
+    act x: i32,
+    out y: i32,
+    param n: u32,
+) {
+    map idx in 0..n {
+        y[idx] = x[idx] >> 2;
+    }
+}
+";
+        let sp = parse_lam_single(sshift_lam).expect("parse signed shr");
+        let (sbk, srep) = try_lower_to_block_ir(&sp).unwrap().unwrap();
+        let skeel = emit_block_kernel_keel(&sbk, &srep);
+        assert!(
+            skeel.contains("sshr "),
+            "signed i32 >> 2 must emit arithmetic sshr in Keel:\n{skeel}"
+        );
+        let in_i32: [i32; 4] = [-16, -1, 16, -100];
+        let mut signed_in: Vec<u8> = in_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut signed_out = vec![0u8; 16];
+        eval_block_ir(
+            &sbk,
+            &mut [&mut signed_in, &mut signed_out],
+            &[EvalScalar::U32(4)],
+            [1, 1, 1],
+            [256, 1, 1],
+            EvalPrecision::F32,
+        )
+        .unwrap();
+        for (i, &xv) in in_i32.iter().enumerate() {
+            let got = i32::from_le_bytes(signed_out[i * 4..(i + 1) * 4].try_into().unwrap());
+            assert_eq!(got, xv >> 2, "signed shr mismatch at {i}");
+        }
+
+        // Reject bitwise op on float operands.
+        let bad_float_bit = r"
+kernel bad_float_bit(act x: f32, out y: f32, param n: u32) {
+    map idx in 0..n {
+        y[idx] = x[idx] & 1;
+    }
+}
+";
+        let bad_p = parse_lam_single(bad_float_bit).expect("parse bad_float_bit");
+        let err = try_lower_to_block_ir(&bad_p)
+            .unwrap()
+            .expect_err("float bitwise op must fail lowering");
+        assert!(err.to_string().contains("integer operands"), "{err}");
+
+        // `round_to(bf16, ...)` and `round_to(f16, ...)` round-trip, emit, and match exact codec rounding.
+        let round_lam = r"
+kernel custom_round_to_f32(
+    act x: f32,
+    out y_bf16: f32,
+    out y_f16: f32,
+    param n: u32,
+) {
+    map idx in 0..n {
+        let v = x[idx];
+        y_bf16[idx] = round_to(bf16, v);
+        y_f16[idx] = round_to(f16, v);
+    }
+}
+";
+        let rp = parse_lam_single(round_lam).expect("parse round_to");
+        let rfmt = format_program(&rp);
+        assert_eq!(rp, parse_lam_single(&rfmt).expect("reparse round_to"));
+        let (rbk, rrep) = try_lower_to_block_ir(&rp).unwrap().unwrap();
+        let mut r_cu = String::new();
+        emit_block_kernel_cuda(&mut r_cu, &rbk, false, false);
+        assert!(verify_lowered_source(LoweredBackend::Cuda, "custom_round_to_f32", &r_cu).passed);
+        let mut r_msl = String::new();
+        emit_block_kernel_metal(&mut r_msl, &rbk);
+        assert!(verify_lowered_source(LoweredBackend::Metal, "custom_round_to_f32", &r_msl).passed);
+        let mut r_vk = String::new();
+        emit_block_kernel_vulkan(&mut r_vk, &rbk);
+        assert!(verify_lowered_source(LoweredBackend::Vulkan, "custom_round_to_f32", &r_vk).passed);
+        let _ = emit_block_kernel_keel(&rbk, &rrep);
+
+        let xs: [f32; 4] = [1.234_567_9, -0.333_333_34, 42.125, 0.000_123_456];
+        let mut x_bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bf16_buf = vec![0u8; 16];
+        let mut half_buf = vec![0u8; 16];
+        eval_block_ir(
+            &rbk,
+            &mut [&mut x_bytes, &mut bf16_buf, &mut half_buf],
+            &[EvalScalar::U32(4)],
+            [1, 1, 1],
+            [256, 1, 1],
+            EvalPrecision::F32,
+        )
+        .unwrap();
+        for (i, &xv) in xs.iter().enumerate() {
+            let got_bf = f32::from_le_bytes(bf16_buf[i * 4..(i + 1) * 4].try_into().unwrap());
+            let got_f16 = f32::from_le_bytes(half_buf[i * 4..(i + 1) * 4].try_into().unwrap());
+            let exp_bf = bf16_to_f64(f64_to_bf16(f64::from(xv))) as f32;
+            let exp_f16 = f16_to_f64(f64_to_f16(f64::from(xv))) as f32;
+            assert_eq!(got_bf.to_bits(), exp_bf.to_bits(), "round_to(bf16) at {i}");
+            assert_eq!(got_f16.to_bits(), exp_f16.to_bits(), "round_to(f16) at {i}");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies migrated laminar_post_norm_add_rmsnorm_bf16 against an independent f64 oracle for do_next=0/1 and stale-def rejection."
+    )]
+    fn post_norm_add_rmsnorm_bf16_scalar_kernel_matches_independent_f64_oracle() {
+        let prog = crate::dsl::canonical_core_programs()
+            .into_iter()
+            .find(|k| k.name == "laminar_post_norm_add_rmsnorm_bf16")
+            .expect("canonical laminar_post_norm_add_rmsnorm_bf16");
+        assert!(
+            matches!(prog.body, KernelBody::ScalarKernel(_)),
+            "laminar_post_norm_add_rmsnorm_bf16 should be a pure .lam ScalarKernel"
+        );
+        let (bk, report) = try_lower_to_block_ir(&prog).unwrap().unwrap();
+        assert_eq!(report.verified_backends.len(), 4);
+        let mut cu = String::new();
+        emit_block_kernel_cuda(&mut cu, &bk, false, false);
+        assert!(
+            verify_lowered_source(
+                LoweredBackend::Cuda,
+                "laminar_post_norm_add_rmsnorm_bf16",
+                &cu
+            )
+            .passed
+        );
+        let mut msl = String::new();
+        emit_block_kernel_metal(&mut msl, &bk);
+        assert!(
+            verify_lowered_source(
+                LoweredBackend::Metal,
+                "laminar_post_norm_add_rmsnorm_bf16",
+                &msl
+            )
+            .passed
+        );
+        let mut vk = String::new();
+        emit_block_kernel_vulkan(&mut vk, &bk);
+        assert!(
+            verify_lowered_source(
+                LoweredBackend::Vulkan,
+                "laminar_post_norm_add_rmsnorm_bf16",
+                &vk
+            )
+            .passed
+        );
+        let _ = emit_block_kernel_keel(&bk, &report);
+
+        let (rows, dim) = (3usize, 130usize);
+        let (post_eps, next_eps) = (1e-6_f32, 1e-5_f32);
+        let mk_bf16 = |n: usize, seed: f64| -> Vec<u16> {
+            (0..n)
+                .map(|i| f64_to_bf16(((i as f64) * 0.13 + seed).sin() * 1.25))
+                .collect()
+        };
+
+        let init_res = mk_bf16(rows * dim, 1.0);
+        let sub_out = mk_bf16(rows * dim, 2.0);
+        let w_post = mk_bf16(dim, 3.0);
+        let w_next = mk_bf16(dim, 4.0);
+
+        for do_next in [0u32, 1u32] {
+            // Independent mathematical f64 reference (no circular call to BlockIr).
+            let mut exp_res = init_res.clone();
+            let sentinel = 0x3F80_u16;
+            let mut exp_out = vec![sentinel; rows * dim];
+            for r in 0..rows {
+                let ss_post: f64 = (0..dim)
+                    .map(|c| {
+                        let v = bf16_to_f64(sub_out[r * dim + c]);
+                        v * v
+                    })
+                    .sum();
+                let inv_post = 1.0 / (ss_post / (dim as f64) + f64::from(post_eps)).sqrt();
+                let mut ss_next = 0.0_f64;
+                for c in 0..dim {
+                    let sr = bf16_to_f64(sub_out[r * dim + c]);
+                    let wp = bf16_to_f64(w_post[c]);
+                    let post = bf16_to_f64(f64_to_bf16(sr * inv_post * (1.0 + wp)));
+                    let r_new_u16 = f64_to_bf16(bf16_to_f64(exp_res[r * dim + c]) + post);
+                    exp_res[r * dim + c] = r_new_u16;
+                    let rv = bf16_to_f64(r_new_u16);
+                    ss_next += rv * rv;
+                }
+                if do_next != 0 {
+                    let inv_next = 1.0 / (ss_next / (dim as f64) + f64::from(next_eps)).sqrt();
+                    for c in 0..dim {
+                        let rv = bf16_to_f64(exp_res[r * dim + c]);
+                        let wn = bf16_to_f64(w_next[c]);
+                        exp_out[r * dim + c] = f64_to_bf16(rv * inv_next * (1.0 + wn));
+                    }
+                }
+            }
+
+            let mut rb = bf16_bytes(&init_res);
+            let mut sb = bf16_bytes(&sub_out);
+            let mut wpb = bf16_bytes(&w_post);
+            let mut wnb = bf16_bytes(&w_next);
+            let mut ob = bf16_bytes(&vec![sentinel; rows * dim]);
+            eval_block_ir(
+                &bk,
+                &mut [&mut rb, &mut sb, &mut wpb, &mut wnb, &mut ob],
+                &[
+                    EvalScalar::F32(post_eps),
+                    EvalScalar::F32(next_eps),
+                    EvalScalar::U32(dim as u32),
+                    EvalScalar::U32(rows as u32),
+                    EvalScalar::U32(do_next),
+                ],
+                [rows as u32, 1, 1],
+                [256, 1, 1],
+                EvalPrecision::F32,
+            )
+            .expect("eval post_norm_add_rmsnorm_bf16");
+
+            let got_res = bytes_to_u16(&rb);
+            let got_out = bytes_to_u16(&ob);
+            let res_err = got_res
+                .iter()
+                .zip(&exp_res)
+                .map(|(&a, &b)| (bf16_to_f64(a) - bf16_to_f64(b)).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(res_err < 2e-2, "do_next={do_next} res_err={res_err}");
+            if do_next == 0 {
+                assert_eq!(
+                    got_out, exp_out,
+                    "out_normed must remain untouched when do_next=0"
+                );
+            } else {
+                let out_err = got_out
+                    .iter()
+                    .zip(&exp_out)
+                    .map(|(&a, &b)| (bf16_to_f64(a) - bf16_to_f64(b)).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(out_err < 2e-2, "do_next=1 out_err={out_err}");
+            }
+        }
+
+        // Verify stale `col_def` after buffer mutation is rejected instead of silently re-reading.
+        let stale_lam = r"
+kernel bad_stale_col_def(
+    state buf: f32,
+    out y: f32,
+    param rows: u32,
+    param cols: u32,
+) {
+    reduce_rows r in 0..rows, c in 0..cols {
+        let v = buf[r, c] + 1.0;
+        buf[r, c] = v;
+        let s = sum(v);
+        y[r, c] = v / s;
+    }
+}
+";
+        let sp = parse_lam_single(stale_lam).expect("parse stale_lam");
+        let err = try_lower_to_block_ir(&sp)
+            .unwrap()
+            .expect_err("referencing stale col_def after store must fail");
+        assert!(
+            err.to_string().contains("mutated by an earlier pass"),
+            "{err}"
+        );
     }
 }
