@@ -156,6 +156,7 @@ impl TargetSpec {
     pub const PRESET_IDS: &'static [&'static str] = &[
         "rtx5090",
         "rtxpro6000",
+        "dgx-spark",
         "h200-sxm",
         "h100-sxm",
         "rtx4090",
@@ -203,6 +204,7 @@ impl TargetSpec {
             TargetArch::CudaSm89 => "rtx4090",
             TargetArch::CudaSm90a => "h100-sxm",
             TargetArch::CudaSm120a => "rtx5090",
+            TargetArch::CudaSm121a => "dgx-spark",
             TargetArch::Metal => "metal-m5-max",
             TargetArch::VulkanCoopMat => "rx7900xtx",
             TargetArch::LevelZero => "nuc-iris-xe",
@@ -273,6 +275,32 @@ impl TargetSpec {
                 cpu_ddr_bw_gbs: 120.0,
                 cpu_l3_bytes: 128 * MIB,
                 cpu_simd: CpuSimdKind::Avx512Bf16,
+            }),
+            "dgx-spark" | "dgx_spark" | "spark" | "gb10" | "sm121" | "sm121a" | "sm_121a"
+            | "cuda-sm121a" => Some(Self {
+                id: "dgx-spark".to_owned(),
+                name: "NVIDIA DGX Spark GB10 (Blackwell sm_121a)".to_owned(),
+                arch: TargetArch::CudaSm121a,
+                sm_count: 48,
+                l2_bytes: 24 * MIB,
+                max_smem_per_block: 99 * KIB,
+                reg_file_per_sm: 65_536,
+                subgroup_size: 32,
+                pdl_overlap: true,
+                native_fp4_mma: true,
+                native_fp8_mma: true,
+                cp_async: true,
+                tma: true,
+                unified_memory: true,
+                cooperative_matrix: false,
+                vram_gib: 128.0,
+                usable_vram_gib: 115.0,
+                hbm_bw_gbs: 273.0,
+                pcie_bw_gbs: 273.0,
+                host_ram_gib: 128.0,
+                cpu_ddr_bw_gbs: 273.0,
+                cpu_l3_bytes: 16 * MIB,
+                cpu_simd: CpuSimdKind::Neon,
             }),
             "h200-sxm" | "h200" => Some(Self {
                 id: "h200-sxm".to_owned(),
@@ -934,7 +962,7 @@ impl TargetSpec {
     #[must_use]
     pub const fn backend_profile(&self) -> BackendProfile {
         match self.arch {
-            TargetArch::CudaSm120a => BackendProfile::CudaSm120,
+            TargetArch::CudaSm120a | TargetArch::CudaSm121a => BackendProfile::CudaSm120,
             TargetArch::CudaSm90a => BackendProfile::CudaSm90,
             TargetArch::CudaSm89 => BackendProfile::CudaSm89,
             TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
@@ -1242,7 +1270,9 @@ fn detect_local_host() -> DetectedHostReport {
         let name = parts.next().unwrap_or("NVIDIA GPU").trim().to_owned();
         let vram_mib: Option<f64> = parts.next().and_then(|s| s.trim().parse().ok());
         let lower = name.to_ascii_lowercase();
-        let preset_id = if lower.contains("5090") {
+        let preset_id = if lower.contains("gb10") || lower.contains("dgx spark") {
+            "dgx-spark"
+        } else if lower.contains("5090") {
             "rtx5090"
         } else if lower.contains("5080") {
             "rtx5080"
@@ -1280,6 +1310,11 @@ fn detect_local_host() -> DetectedHostReport {
             && mib > 512.0
         {
             target = target.with_vram_gib(mib / 1024.0);
+        } else if target.unified_memory
+            && let Some(ram) = host_ram_gib
+            && ram > 1.0
+        {
+            target = target.with_vram_gib(ram);
         }
         if let Some(ram) = host_ram_gib
             && ram > 1.0
@@ -1418,7 +1453,7 @@ mod tests {
     fn all_presets_load_validate_and_roundtrip_json() {
         let presets = TargetSpec::presets();
         assert_eq!(presets.len(), TargetSpec::PRESET_IDS.len());
-        assert_eq!(presets.len(), 28);
+        assert_eq!(presets.len(), 29);
 
         for spec in &presets {
             spec.validate().expect("preset must validate");
@@ -1480,5 +1515,55 @@ mod tests {
         let sim16 = t5090.with_vram_gib(16.0);
         assert!((sim16.vram_gib - 16.0).abs() < 1e-6);
         assert!((sim16.usable_vram_gib - 15.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dgx_spark_gb10_preset_aliases_and_capabilities() {
+        let spark = TargetSpec::from_preset("dgx-spark").expect("dgx-spark preset");
+        assert_eq!(spark.id, "dgx-spark");
+        assert_eq!(spark.arch, TargetArch::CudaSm121a);
+        assert_eq!(spark.arch.as_str(), "cuda-sm121a");
+        assert_eq!(spark.arch.cuda_sm_num(), Some(121));
+        assert_eq!(spark.arch.cuda_arch_flag(), Some("sm_121a"));
+        assert!(spark.arch.is_cuda());
+        assert!(spark.arch.has_ampere_isa());
+        assert!(spark.arch.has_fp8_mma());
+        assert!(spark.arch.has_hopper_isa());
+        assert!(spark.arch.has_blackwell_fp4());
+        assert!(!spark.arch.supports_cluster16());
+        assert!(TargetArch::CudaSm120a.supports_cluster16());
+        assert_eq!(spark.sm_count, 48);
+        assert_eq!(spark.max_smem_per_block, 99 * 1024);
+        assert!(spark.pdl_overlap && spark.native_fp4_mma && spark.native_fp8_mma);
+        assert!(spark.cp_async && spark.tma && spark.unified_memory);
+        assert!((spark.vram_gib - 128.0).abs() < 1e-6);
+        assert!((spark.usable_vram_gib - 115.0).abs() < 1e-6);
+        assert!((spark.hbm_bw_gbs - 273.0).abs() < 1e-6);
+        assert!((spark.pcie_bw_gbs - 273.0).abs() < 1e-6);
+        assert!((spark.host_ram_gib - 128.0).abs() < 1e-6);
+        assert!((spark.cpu_ddr_bw_gbs - 273.0).abs() < 1e-6);
+        assert_eq!(spark.cpu_simd, CpuSimdKind::Neon);
+        assert_eq!(spark.backend_profile(), BackendProfile::CudaSm120);
+        spark.validate().expect("dgx-spark must validate");
+
+        for alias in [
+            "dgx_spark",
+            "spark",
+            "gb10",
+            "sm121",
+            "sm121a",
+            "sm_121a",
+            "cuda-sm121a",
+        ] {
+            let from_alias = TargetSpec::from_preset(alias)
+                .unwrap_or_else(|| panic!("alias {alias:?} must resolve to dgx-spark"));
+            assert_eq!(from_alias, spark, "alias {alias:?} mismatch");
+        }
+
+        assert_eq!(TargetSpec::for_arch(TargetArch::CudaSm121a), spark);
+
+        let json = serde_json::to_string(&spark).expect("serialize dgx-spark");
+        let roundtrip: TargetSpec = serde_json::from_str(&json).expect("deserialize dgx-spark");
+        assert_eq!(roundtrip, spark);
     }
 }

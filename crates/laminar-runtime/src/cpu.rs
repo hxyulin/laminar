@@ -144,11 +144,13 @@ impl CpuSimdRuntime {
                     cmd.arg(flag);
                 }
             }
-            // Enable host SIMD extensions (e.g., AVX-VNNI on Raptor Lake-P, Apple Silicon NEON)
+            // Enable host SIMD extensions (e.g., AVX-VNNI on Raptor Lake-P, Apple Silicon / Grace ARM64 NEON)
             // when compiling for the local machine without an explicit -march/-mcpu override.
             if !has_march_or_mcpu {
-                if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                    && self.arch == TargetArch::CpuNeon
+                if cfg!(all(
+                    any(target_os = "macos", target_os = "linux"),
+                    target_arch = "aarch64"
+                )) && self.arch == TargetArch::CpuNeon
                 {
                     cmd.arg("-mcpu=native");
                 } else if cfg!(all(target_os = "linux", target_arch = "x86_64"))

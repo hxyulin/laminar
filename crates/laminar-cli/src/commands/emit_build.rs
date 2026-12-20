@@ -359,7 +359,9 @@ pub(crate) fn run_check_with_options(
             Some(TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon) => {
                 graph::BackendProfile::CpuSimd
             }
-            Some(TargetArch::CudaSm120a) | None => graph::BackendProfile::CudaSm120,
+            Some(TargetArch::CudaSm120a | TargetArch::CudaSm121a) | None => {
+                graph::BackendProfile::CudaSm120
+            }
         };
         for cg in &checked_graphs {
             let ir = lower_checked_graph_to_ir(cg)?;

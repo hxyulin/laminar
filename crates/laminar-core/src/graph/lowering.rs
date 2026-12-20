@@ -82,7 +82,8 @@ impl FromStr for BackendProfile {
 
     fn from_str(s: &str) -> anyhow::Result<Self> {
         match s {
-            "cuda-sm120" | "sm120" | "sm_120a" | "cuda" => Ok(Self::CudaSm120),
+            "cuda-sm120" | "sm120" | "sm_120a" | "cuda-sm121" | "cuda-sm121a" | "sm121"
+            | "sm121a" | "sm_121a" | "gb10" | "dgx-spark" | "cuda" => Ok(Self::CudaSm120),
             "cuda-sm90" | "cuda-sm90a" | "sm90" | "sm90a" | "sm_90a" => Ok(Self::CudaSm90),
             "cuda-sm89" | "sm89" | "sm_89" => Ok(Self::CudaSm89),
             "cuda-sm80" | "cuda-sm86" | "sm80" | "sm86" | "sm_80" | "sm_86" => Ok(Self::CudaSm80),

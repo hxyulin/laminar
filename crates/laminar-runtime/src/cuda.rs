@@ -238,18 +238,35 @@ impl NvrtcApi {
         if let Ok(explicit) = std::env::var("LAMINAR_NVRTC") {
             candidates.push(explicit);
         }
-        if let Some(nvcc) = find_nvcc()
-            && let Some(root) = nvcc.parent().and_then(Path::parent)
-        {
-            for libdir in ["lib64", "lib"] {
+        let mut push_nvrtc_from_root = |root: &Path| {
+            for libdir in [
+                "lib64",
+                "lib",
+                "targets/sbsa-linux/lib",
+                "targets/x86_64-linux/lib",
+            ] {
                 for soname in ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12"] {
                     let p = root.join(libdir).join(soname);
                     if p.is_file() {
-                        candidates.push(p.to_string_lossy().into_owned());
+                        let s = p.to_string_lossy().into_owned();
+                        if !candidates.contains(&s) {
+                            candidates.push(s);
+                        }
                     }
                 }
             }
+        };
+        if let Some(nvcc) = find_nvcc()
+            && let Some(root) = nvcc.parent().and_then(Path::parent)
+        {
+            push_nvrtc_from_root(root);
         }
+        for env_key in ["CUDA_HOME", "CUDA_PATH", "CONDA_PREFIX"] {
+            if let Ok(root) = std::env::var(env_key) {
+                push_nvrtc_from_root(Path::new(&root));
+            }
+        }
+        push_nvrtc_from_root(Path::new("/usr/local/cuda"));
         for soname in ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12"] {
             candidates.push(soname.to_owned());
         }
@@ -335,21 +352,29 @@ pub fn find_cuda_include_dirs() -> Vec<PathBuf> {
             dirs.push(p);
         }
     };
+    let mut push_root_includes = |root: &Path| {
+        for sub in [
+            "include",
+            "include/cccl",
+            "targets/sbsa-linux/include",
+            "targets/sbsa-linux/include/cccl",
+            "targets/x86_64-linux/include",
+            "targets/x86_64-linux/include/cccl",
+        ] {
+            push_if_dir(root.join(sub));
+        }
+    };
     if let Some(nvcc) = find_nvcc()
         && let Some(root) = nvcc.parent().and_then(Path::parent)
     {
-        push_if_dir(root.join("include"));
-        push_if_dir(root.join("targets/x86_64-linux/include"));
-        push_if_dir(root.join("targets/sbsa-linux/include"));
+        push_root_includes(root);
     }
     for env_key in ["CUDA_HOME", "CUDA_PATH", "CONDA_PREFIX"] {
         if let Ok(root) = std::env::var(env_key) {
-            let r = PathBuf::from(root);
-            push_if_dir(r.join("include"));
-            push_if_dir(r.join("targets/x86_64-linux/include"));
+            push_root_includes(Path::new(&root));
         }
     }
-    push_if_dir(PathBuf::from("/usr/local/cuda/include"));
+    push_root_includes(Path::new("/usr/local/cuda"));
     dirs
 }
 

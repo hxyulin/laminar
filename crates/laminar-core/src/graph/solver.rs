@@ -1039,8 +1039,8 @@ fn format_decode_bw_factor(target: &TargetSpec, desc: &SolverFormatDescriptor) -
             0.78
         };
     }
-    // On 1.79 TB/s Blackwell GDDR7, HINT4XL dp4a+WHT ALU trims ~16% off expert DRAM efficiency;
-    // on Ada/Ampere GDDR6X it is fully DRAM-bound.
+    // On 1.79 TB/s Blackwell GDDR7 (sm_120a), HINT4XL dp4a+WHT ALU trims ~16% off expert DRAM
+    // efficiency; on GB10 LPDDR5X (sm_121a, 273 GB/s) and Ada/Ampere GDDR6X it is fully DRAM-bound.
     if desc.is_custom_quant("hint4xl") && target.arch == TargetArch::CudaSm120a {
         0.84
     } else if desc.is_fp4() && target.arch == TargetArch::CudaSm120a {
@@ -1073,7 +1073,7 @@ fn gpu_bw_efficiency(
     // empirical sustained STREAM bandwidth in `TargetSpec`, whereas `rtx3090` (936.2 GB/s) stores
     // datasheet peak (~93.5% sustained GDDR6X), accounted for via the arch factor below.
     let arch_sustained = match target.arch {
-        TargetArch::CudaSm120a | TargetArch::CudaSm90a => 0.94,
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => 0.94,
         TargetArch::CudaSm89 | TargetArch::CudaSm80 => 0.92,
         TargetArch::CudaSm86 => 0.88,
         TargetArch::CudaSm75 => 0.84,
@@ -1096,7 +1096,7 @@ fn format_prefill_eff_tflops(
     let is_fp8 = desc.is_fp8();
 
     let (peak, mfu) = match target.arch {
-        TargetArch::CudaSm120a => {
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a => {
             if is_fp4 && target.native_fp4_mma {
                 (
                     peak_tflops_for(target, MmaInst::CudaMxf4Nvf4Sm120),

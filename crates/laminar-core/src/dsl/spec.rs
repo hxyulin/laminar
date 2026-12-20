@@ -1184,7 +1184,8 @@ impl KernelProgram {
             | TargetArch::CudaSm86
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
-            | TargetArch::CudaSm120a => lower_cuda::emit_cuda(self, arch),
+            | TargetArch::CudaSm120a
+            | TargetArch::CudaSm121a => lower_cuda::emit_cuda(self, arch),
             TargetArch::Metal => lower_metal::emit_metal(self),
             TargetArch::VulkanCoopMat => lower_vulkan::emit_vulkan(self),
             TargetArch::LevelZero => super::lower_level_zero::emit_level_zero(

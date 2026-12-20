@@ -310,6 +310,40 @@ mod tests {
         assert!(!adapted.schedule.pdl.enabled);
         assert_eq!(adapted.schedule.load_policy, LoadPolicy::CpAsync);
         assert_eq!(adapted.schedule.reduce_scope, ReduceScope::Block);
+
+        // DGX Spark GB10 (sm_121a) keeps PDL/TMA/FP4 MMA and portable clusters <= 8,
+        // rejects non-portable cluster16, and adapts cluster16 cleanly to cluster8.
+        for alias in [
+            "cuda-sm121a",
+            "cuda-sm121",
+            "sm_121a",
+            "sm121a",
+            "sm_121",
+            "sm121",
+            "gb10",
+            "dgx-spark",
+        ] {
+            assert_eq!(
+                alias.parse::<TargetArch>().expect("parse sm121a alias"),
+                TargetArch::CudaSm121a
+            );
+        }
+        full_blackwell
+            .validate(TargetArch::CudaSm121a)
+            .expect("cluster8 + TMA + FP4 + PDL must validate on sm_121a");
+        full_blackwell.schedule.reduce_scope = ReduceScope::Cluster { size: 16 };
+        assert!(full_blackwell.validate(TargetArch::CudaSm121a).is_err());
+        let adapted_spark = full_blackwell.adapted_for(TargetArch::CudaSm121a);
+        adapted_spark
+            .validate(TargetArch::CudaSm121a)
+            .expect("adapted sm_121a schedule must validate cleanly");
+        assert!(adapted_spark.schedule.pdl.enabled);
+        assert_eq!(adapted_spark.schedule.load_policy, LoadPolicy::TmaBulk);
+        assert_eq!(adapted_spark.schedule.mma, MmaInst::CudaMxf4Nvf4Sm120);
+        assert_eq!(
+            adapted_spark.schedule.reduce_scope,
+            ReduceScope::Cluster { size: 8 }
+        );
     }
 
     #[test]
@@ -433,6 +467,7 @@ mod tests {
         let targets = [
             TargetArch::CudaSm89,
             TargetArch::CudaSm120a,
+            TargetArch::CudaSm121a,
             TargetArch::Metal,
             TargetArch::VulkanCoopMat,
             TargetArch::CpuNeon,
@@ -464,7 +499,7 @@ mod tests {
                         assert!(emitted.source.contains("__launch_bounds__"));
                         assert!(emitted.source.contains("extern \"C\" __global__"));
                     }
-                    TargetArch::CudaSm120a => {
+                    TargetArch::CudaSm120a | TargetArch::CudaSm121a => {
                         assert!(emitted.source.contains("cvt.rn.f16x2.e2m1x2"));
                         assert!(
                             emitted

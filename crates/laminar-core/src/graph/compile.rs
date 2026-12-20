@@ -578,7 +578,8 @@ pub const fn block_quant_for_target(dtype: DType, arch: TargetArch) -> BlockQuan
             | TargetArch::CudaSm86
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
-            | TargetArch::CudaSm120a => BlockQuantSpec::q4_g32(),
+            | TargetArch::CudaSm120a
+            | TargetArch::CudaSm121a => BlockQuantSpec::q4_g32(),
         },
         DType::Fp8E4m3 => BlockQuantSpec::fp8(),
         DType::Int8 => BlockQuantSpec::int8(),
@@ -671,7 +672,8 @@ pub fn compile_model_graph(
         | TargetArch::CudaSm86
         | TargetArch::CudaSm89
         | TargetArch::CudaSm90a
-        | TargetArch::CudaSm120a => "cuda",
+        | TargetArch::CudaSm120a
+        | TargetArch::CudaSm121a => "cuda",
         TargetArch::Metal => "metal",
         TargetArch::VulkanCoopMat => "vulkan",
         TargetArch::LevelZero => "level_zero",
@@ -891,7 +893,7 @@ fn build_weight_layout_plan(
         TargetArch::Metal | TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
             DType::Int4
         }
-        TargetArch::CudaSm120a => DType::Nvfp4,
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a => DType::Nvfp4,
         TargetArch::CudaSm90a
         | TargetArch::CudaSm89
         | TargetArch::VulkanCoopMat
@@ -1117,7 +1119,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
         KernelBody::QuantGemv { .. } | KernelBody::SwiGluFused { .. } => {
             let (threads, rows_per_warp, load_policy, stages, preload_stages) = match target.arch {
                 TargetArch::Metal => (256, 2, LoadPolicy::CachedCa, 2, 1),
-                TargetArch::CudaSm120a | TargetArch::CudaSm90a => {
+                TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => {
                     (128, 2, LoadPolicy::EvictFirstL2, 2, 2)
                 }
                 TargetArch::CudaSm89 | TargetArch::CudaSm86 | TargetArch::CudaSm80 => {
@@ -1180,6 +1182,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     3,
                 ),
                 TargetArch::CudaSm120a
+                | TargetArch::CudaSm121a
                 | TargetArch::CudaSm89
                 | TargetArch::CudaSm86
                 | TargetArch::CudaSm80 => (

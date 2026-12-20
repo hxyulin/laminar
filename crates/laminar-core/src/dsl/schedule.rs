@@ -21,7 +21,7 @@ pub const CUDA_SM75_MAX_SMEM_BYTES: usize = 64 * 1024;
 /// Maximum dynamic shared memory per CTA on NVIDIA Ampere Datacenter (`sm_80`, A100, 163 KiB).
 pub const CUDA_SM80_MAX_SMEM_BYTES: usize = 163 * 1024;
 
-/// Maximum dynamic shared memory per CTA on NVIDIA Ampere/Ada/Blackwell consumer SKUs (`sm_86`/`sm_89`/`sm_120a`, 99 KiB).
+/// Maximum dynamic shared memory per CTA on NVIDIA Ampere/Ada/Blackwell consumer/desktop SKUs (`sm_86`/`sm_89`/`sm_120a`/`sm_121a`, 99 KiB).
 pub const CUDA_MAX_SMEM_BYTES: usize = 99 * 1024;
 
 /// Maximum dynamic shared memory per CTA on NVIDIA Hopper (`sm_90a`, H100/H200, 227 KiB).
@@ -49,6 +49,8 @@ pub enum TargetArch {
     CudaSm90a,
     /// NVIDIA Blackwell (`sm_120a`, RTX 50-series / RTX PRO Blackwell): PDL, TMA, clusters, FP4/FP8 MMA.
     CudaSm120a,
+    /// NVIDIA Blackwell GB10 (`sm_121a`, DGX Spark, 48 SMs, unified LPDDR5X): PDL, TMA, portable clusters (<=8), FP4/FP8 MMA, no cluster16.
+    CudaSm121a,
     /// Apple Silicon Metal 3.x (`simdgroup_matrix` + `simd_sum`).
     Metal,
     /// Vulkan 1.3 / GLSL 4.60 (`GL_KHR_shader_subgroup_arithmetic` + `GL_KHR_cooperative_matrix`).
@@ -65,13 +67,14 @@ pub enum TargetArch {
 
 impl TargetArch {
     /// All supported target architectures in canonical order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::CudaSm75,
         Self::CudaSm80,
         Self::CudaSm86,
         Self::CudaSm89,
         Self::CudaSm90a,
         Self::CudaSm120a,
+        Self::CudaSm121a,
         Self::Metal,
         Self::VulkanCoopMat,
         Self::LevelZero,
@@ -90,6 +93,7 @@ impl TargetArch {
             Self::CudaSm89 => "cuda-sm89",
             Self::CudaSm90a => "cuda-sm90a",
             Self::CudaSm120a => "cuda-sm120a",
+            Self::CudaSm121a => "cuda-sm121a",
             Self::Metal => "metal",
             Self::VulkanCoopMat => "vulkan",
             Self::LevelZero => "level-zero",
@@ -110,10 +114,11 @@ impl TargetArch {
                 | Self::CudaSm89
                 | Self::CudaSm90a
                 | Self::CudaSm120a
+                | Self::CudaSm121a
         )
     }
 
-    /// Numeric CUDA compute capability (`75`, `80`, `86`, `89`, `90`, `120`), if CUDA.
+    /// Numeric CUDA compute capability (`75`, `80`, `86`, `89`, `90`, `120`, `121`), if CUDA.
     #[must_use]
     pub const fn cuda_sm_num(self) -> Option<u32> {
         match self {
@@ -123,6 +128,7 @@ impl TargetArch {
             Self::CudaSm89 => Some(89),
             Self::CudaSm90a => Some(90),
             Self::CudaSm120a => Some(120),
+            Self::CudaSm121a => Some(121),
             _ => None,
         }
     }
@@ -137,6 +143,7 @@ impl TargetArch {
             Self::CudaSm89 => Some("sm_89"),
             Self::CudaSm90a => Some("sm_90a"),
             Self::CudaSm120a => Some("sm_120a"),
+            Self::CudaSm121a => Some("sm_121a"),
             _ => None,
         }
     }
@@ -146,20 +153,28 @@ impl TargetArch {
     pub const fn has_ampere_isa(self) -> bool {
         matches!(
             self,
-            Self::CudaSm80 | Self::CudaSm86 | Self::CudaSm89 | Self::CudaSm90a | Self::CudaSm120a
+            Self::CudaSm80
+                | Self::CudaSm86
+                | Self::CudaSm89
+                | Self::CudaSm90a
+                | Self::CudaSm120a
+                | Self::CudaSm121a
         )
     }
 
     /// Returns `true` if this CUDA architecture supports native FP8 Tensor Cores (`sm_89+`).
     #[must_use]
     pub const fn has_fp8_mma(self) -> bool {
-        matches!(self, Self::CudaSm89 | Self::CudaSm90a | Self::CudaSm120a)
+        matches!(
+            self,
+            Self::CudaSm89 | Self::CudaSm90a | Self::CudaSm120a | Self::CudaSm121a
+        )
     }
 
     /// Returns `true` if this CUDA architecture supports PDL, TMA, and thread-block clusters (`sm_90a+`).
     #[must_use]
     pub const fn has_hopper_isa(self) -> bool {
-        matches!(self, Self::CudaSm90a | Self::CudaSm120a)
+        matches!(self, Self::CudaSm90a | Self::CudaSm120a | Self::CudaSm121a)
     }
 
     /// Returns `true` if this CUDA architecture supports Hopper WGMMA (`sm_90a`).
@@ -168,9 +183,17 @@ impl TargetArch {
         matches!(self, Self::CudaSm90a)
     }
 
-    /// Returns `true` if this CUDA architecture supports Blackwell block-scaled FP4/MXFP8 MMA (`sm_120a`).
+    /// Returns `true` if this CUDA architecture supports Blackwell block-scaled FP4/MXFP8 MMA (`sm_120a`/`sm_121a`).
     #[must_use]
     pub const fn has_blackwell_fp4(self) -> bool {
+        matches!(self, Self::CudaSm120a | Self::CudaSm121a)
+    }
+
+    /// Returns `true` if this CUDA architecture supports non-portable 16-CTA clusters (`SIPHON_CLUSTER16`).
+    ///
+    /// True for GB202 (`sm_120a`, 16 SMs/GPC) and false for GB10 (`sm_121a`, 48 SMs) and all other architectures.
+    #[must_use]
+    pub const fn supports_cluster16(self) -> bool {
         matches!(self, Self::CudaSm120a)
     }
 
@@ -186,7 +209,9 @@ impl TargetArch {
         match self {
             Self::CudaSm75 => Some(CUDA_SM75_MAX_SMEM_BYTES),
             Self::CudaSm80 => Some(CUDA_SM80_MAX_SMEM_BYTES),
-            Self::CudaSm86 | Self::CudaSm89 | Self::CudaSm120a => Some(CUDA_MAX_SMEM_BYTES),
+            Self::CudaSm86 | Self::CudaSm89 | Self::CudaSm120a | Self::CudaSm121a => {
+                Some(CUDA_MAX_SMEM_BYTES)
+            }
             Self::CudaSm90a => Some(CUDA_SM90_MAX_SMEM_BYTES),
             Self::Metal => Some(METAL_MAX_SMEM_BYTES),
             Self::VulkanCoopMat | Self::LevelZero => Some(VULKAN_MAX_SMEM_BYTES),
@@ -232,6 +257,8 @@ impl FromStr for TargetArch {
             "cuda-sm120a" | "cuda-sm120" | "sm_120a" | "sm120a" | "blackwell" => {
                 Ok(Self::CudaSm120a)
             }
+            "cuda-sm121a" | "cuda-sm121" | "sm_121a" | "sm121a" | "sm_121" | "sm121" | "gb10"
+            | "dgx-spark" => Ok(Self::CudaSm121a),
             "metal" | "msl" => Ok(Self::Metal),
             "vulkan" | "vulkan-coopmat" | "glsl" => Ok(Self::VulkanCoopMat),
             "level-zero" | "level_zero" | "levelzero" | "l0" | "opencl" => Ok(Self::LevelZero),
@@ -239,7 +266,7 @@ impl FromStr for TargetArch {
             "cpu-avx2" | "avx2" => Ok(Self::CpuAvx2),
             "cpu-neon" | "neon" => Ok(Self::CpuNeon),
             other => bail!(
-                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, level-zero, cpu-avx512, cpu-avx2, cpu-neon"
+                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, cuda-sm121a, metal, vulkan, level-zero, cpu-avx512, cpu-avx2, cpu-neon"
             ),
         }
     }
@@ -1041,7 +1068,7 @@ impl TileSchedule {
                     );
                 }
             }
-            TargetArch::CudaSm120a => {
+            TargetArch::CudaSm120a | TargetArch::CudaSm121a => {
                 ensure!(
                     !matches!(
                         self.mma,
@@ -1054,13 +1081,14 @@ impl TileSchedule {
                             | MmaInst::CpuAvx512Fma32x6
                             | MmaInst::CpuNeonFma8x4
                     ),
-                    "MmaInst::{:?} is not a CUDA MMA instruction for cuda-sm120a",
+                    "MmaInst::{:?} is not a CUDA MMA instruction for {arch}",
                     self.mma
                 );
                 if let ReduceScope::Cluster { size } = self.reduce_scope {
+                    let max_cluster = if arch.supports_cluster16() { 16 } else { 8 };
                     ensure!(
-                        (2..=16).contains(&size) && size.is_power_of_two(),
-                        "cluster size ({size}) on cuda-sm120a must be a power of two in 2..=16"
+                        (2..=max_cluster).contains(&size) && size.is_power_of_two(),
+                        "cluster size ({size}) on {arch} must be a power of two in 2..={max_cluster}"
                     );
                 }
             }
@@ -1405,9 +1433,13 @@ impl TileSchedule {
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 s.clamp_smem_for_limit(body, arch, CUDA_SM90_MAX_SMEM_BYTES);
             }
-            TargetArch::CudaSm120a => {
+            TargetArch::CudaSm120a | TargetArch::CudaSm121a => {
                 if let ReduceScope::Cluster { size } = s.reduce_scope {
-                    let clamped = size.clamp(2, 16).next_power_of_two().min(16);
+                    let max_cluster = if arch.supports_cluster16() { 16 } else { 8 };
+                    let clamped = size
+                        .clamp(2, max_cluster)
+                        .next_power_of_two()
+                        .min(max_cluster);
                     s.reduce_scope = ReduceScope::Cluster { size: clamped };
                 }
                 if matches!(

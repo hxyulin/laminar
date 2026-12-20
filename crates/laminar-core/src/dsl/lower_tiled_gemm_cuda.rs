@@ -155,7 +155,10 @@ pub fn emit_tiled_gemm_desc_cuda(
         && spec.weight_enc == QuantEncoding::Fp8E4m3
         && matches!(
             arch,
-            TargetArch::CudaSm89 | TargetArch::CudaSm90a | TargetArch::CudaSm120a
+            TargetArch::CudaSm89
+                | TargetArch::CudaSm90a
+                | TargetArch::CudaSm120a
+                | TargetArch::CudaSm121a
         );
     let is_8bit_tc = is_int8_tc || is_fp8_tc;
     let bk = if is_8bit_tc {

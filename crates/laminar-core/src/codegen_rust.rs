@@ -74,7 +74,7 @@ pub fn emit_rust_bindings(
     }
 
     let profile = match arch {
-        TargetArch::CudaSm120a => BackendProfile::CudaSm120,
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a => BackendProfile::CudaSm120,
         TargetArch::CudaSm90a => BackendProfile::CudaSm90,
         TargetArch::CudaSm89 => BackendProfile::CudaSm89,
         TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
@@ -216,7 +216,7 @@ fn emit_cuda_host_module(
         let emitted = k.adapted_for(arch).emit(arch)?;
         let field = rust_ident(&k.name);
         let fn_name = format!("launch_{field}");
-        let pdl = k.schedule.pdl.enabled && arch == TargetArch::CudaSm120a;
+        let pdl = k.schedule.pdl.enabled && arch.has_hopper_isa();
         let block_x = emitted.launch_block[0];
         let block_y = emitted.launch_block[1];
         let block_z = emitted.launch_block[2];

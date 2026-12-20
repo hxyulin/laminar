@@ -624,6 +624,44 @@ mod tests {
     }
 
     #[test]
+    fn canonical_decoder_and_bundle_emit_for_dgx_spark_sm121a() {
+        let spec = CanonicalBundleSpec::full();
+        let cuda_sm121 = emit_canonical_decoder_cuda_source(&spec, TargetArch::CudaSm121a)
+            .expect("emit full canonical CUDA sm_121a bundle");
+
+        assert!(
+            cuda_sm121.contains("#define SIPHON_CUDA_SM 121"),
+            "sm_121a bundle must set SIPHON_CUDA_SM 121"
+        );
+        assert!(
+            cuda_sm121.contains("#define SIPHON_CLUSTER16 0"),
+            "sm_121a bundle must default SIPHON_CLUSTER16 to 0"
+        );
+        assert!(
+            cuda_sm121.contains("cvt.rn.f16x2.e2m1x2"),
+            "sm_121a bundle must use Blackwell native FP4 decode"
+        );
+        for &name in CANONICAL_CORE_KERNEL_NAMES {
+            assert!(
+                cuda_sm121.contains(&format!("void {name}(")),
+                "canonical CUDA sm_121a bundle missing `void {name}(`"
+            );
+        }
+
+        let progs = canonical_core_programs();
+        let bundle =
+            emit_cuda_bundle(&progs, TargetArch::CudaSm121a).expect("emit_cuda_bundle sm_121a");
+        assert!(bundle.contains("cvt.rn.f16x2.e2m1x2"));
+        assert!(bundle.contains("#define SIPHON_CLUSTER16 0"));
+        for &name in CANONICAL_CORE_KERNEL_NAMES {
+            assert!(
+                bundle.contains(&format!("void {name}(")),
+                "emit_cuda_bundle sm_121a missing `void {name}(`"
+            );
+        }
+    }
+
+    #[test]
     fn canonical_opset_resolves_canonical_names_directly_with_zero_legacy_aliases() {
         let opset = CanonicalOpSet::load();
         assert_eq!(opset.programs().len(), CANONICAL_CORE_KERNEL_NAMES.len());

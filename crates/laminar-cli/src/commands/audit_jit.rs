@@ -291,7 +291,10 @@ pub(crate) fn audit_single_cu_file(
         flags.push(format!("-DSIPHON_SM89={}", u8::from(is_sm89)));
     }
     if !flags.iter().any(|f| f.starts_with("-DSIPHON_CLUSTER16")) {
-        flags.push(format!("-DSIPHON_CLUSTER16={}", u8::from(!is_sm89)));
+        flags.push(format!(
+            "-DSIPHON_CLUSTER16={}",
+            u8::from(target.arch.supports_cluster16())
+        ));
     }
     let preprocessed =
         laminar_runtime::preprocess_cuda_source(cu_path, target.arch, &inc_dirs, &flags).ok();
@@ -361,7 +364,10 @@ pub(crate) fn run_jit(
         if !json {
             eprintln!("applied recipe `{applied_id}` for target `{}`", target.id);
         }
-    } else if adapt || (arch.is_cuda() && !arch.has_hopper_isa()) || arch == TargetArch::Metal {
+    } else if adapt
+        || (arch.is_cuda() && (!arch.has_hopper_isa() || arch == TargetArch::CudaSm121a))
+        || arch == TargetArch::Metal
+    {
         program = program.adapted_for(arch);
     }
     program.validate(arch)?;
@@ -491,7 +497,10 @@ pub(crate) fn run_jit(
         .iter()
         .any(|f| f.starts_with("-DSIPHON_CLUSTER16"))
     {
-        extra_flags.push(format!("-DSIPHON_CLUSTER16={}", u8::from(!is_sm89)));
+        extra_flags.push(format!(
+            "-DSIPHON_CLUSTER16={}",
+            u8::from(arch.supports_cluster16())
+        ));
     }
 
     let artifacts = laminar_runtime::compile_cuda_jit_pipeline_with_flags(

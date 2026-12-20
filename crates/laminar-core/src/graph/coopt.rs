@@ -381,7 +381,7 @@ fn default_coopt_build_options(cfg: &ModelConfig, target: &TargetSpec) -> GraphB
             opts.kv_dtype = DType::Fp8E4m3;
             opts.quantize_activations = false;
         }
-        TargetArch::CudaSm120a => {
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a => {
             let is_dense = match cfg {
                 ModelConfig::Transformer(_, _) => true,
                 ModelConfig::Qwen4Moe(q) => q.num_experts == 0 || q.hc_count <= 1,
@@ -1697,6 +1697,7 @@ const fn default_mma_for(target: &TargetSpec) -> MmaInst {
     match target.arch {
         TargetArch::CudaSm90a => MmaInst::CudaWgmmaSm90,
         TargetArch::CudaSm120a
+        | TargetArch::CudaSm121a
         | TargetArch::CudaSm89
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80 => MmaInst::CudaM16n8k16Bf16,
@@ -2167,7 +2168,9 @@ fn discover_concurrent_groups(
 ) -> (Vec<ConcurrentGroup>, Vec<CoOptOpportunity>) {
     let mechanism = match target.arch {
         TargetArch::Metal => "MTLDispatchTypeConcurrent",
-        TargetArch::CudaSm120a | TargetArch::CudaSm90a => "CUDA PDL + dual-stream",
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => {
+            "CUDA PDL + dual-stream"
+        }
         TargetArch::CudaSm89
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80
@@ -2812,8 +2815,8 @@ pub fn apply_coopt_rewrites(
     current = next;
     vertical_fusions += c_add_rms;
 
-    // 4. Vertical RmsNorm+CastQuant (Blackwell sm_120a native FP8/MXFP8 activation quantization).
-    if target.arch == TargetArch::CudaSm120a {
+    // 4. Vertical RmsNorm+CastQuant (Blackwell sm_120a / sm_121a native FP8/MXFP8 activation quantization).
+    if target.arch.has_blackwell_fp4() {
         let (next, c_rms_q) = rewrite_rmsnorm_quant(&current, &mut rewrites);
         current = next;
         vertical_fusions += c_rms_q;
@@ -3356,7 +3359,9 @@ fn assign_concurrent_streams(
     let (_, producers, _) = build_use_def(graph);
     let mechanism = match target.arch {
         TargetArch::Metal => "MTLDispatchTypeConcurrent",
-        TargetArch::CudaSm120a | TargetArch::CudaSm90a => "CUDA PDL + dual-stream",
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => {
+            "CUDA PDL + dual-stream"
+        }
         TargetArch::CudaSm89
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80

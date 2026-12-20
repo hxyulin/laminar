@@ -94,7 +94,8 @@ pub unsafe extern "C" fn laminar_rt_emit_kernel_json(
         "cuda-sm86" | "sm_86" => TargetArch::CudaSm86,
         "cuda-sm89" | "sm_89" => TargetArch::CudaSm89,
         "cuda-sm90" | "cuda-sm90a" | "sm_90" | "sm_90a" => TargetArch::CudaSm90a,
-        "cuda-sm120" | "sm_120a" | "cuda" => TargetArch::CudaSm120a,
+        "cuda-sm120" | "cuda-sm120a" | "sm_120a" | "cuda" => TargetArch::CudaSm120a,
+        "cuda-sm121" | "cuda-sm121a" | "sm_121a" | "sm_121" => TargetArch::CudaSm121a,
         "metal" => TargetArch::Metal,
         "vulkan" => TargetArch::VulkanCoopMat,
         "level-zero" | "level_zero" | "l0" => TargetArch::LevelZero,
@@ -280,7 +281,8 @@ pub unsafe extern "C" fn laminar_rt_cuda_compile_cubin(
         "sm_86" | "cuda-sm86" => TargetArch::CudaSm86,
         "sm_89" | "cuda-sm89" => TargetArch::CudaSm89,
         "sm_90" | "sm_90a" | "cuda-sm90" | "cuda-sm90a" => TargetArch::CudaSm90a,
-        "sm_120a" | "cuda-sm120" => TargetArch::CudaSm120a,
+        "sm_120a" | "cuda-sm120" | "cuda-sm120a" => TargetArch::CudaSm120a,
+        "sm_121a" | "sm_121" | "cuda-sm121" | "cuda-sm121a" => TargetArch::CudaSm121a,
         other => return err_json(&format!("unsupported CUDA arch {other:?}")),
     };
     let cache = match KernelCache::default_dir() {
