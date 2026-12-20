@@ -903,10 +903,14 @@ impl MoeSpec {
             MoeOp::ExpertGateUp => {
                 if matches!(self.weight_enc, MoeWeightEnc::AbsVq4d256) {
                     if matches!(self.batch_mode, MoeBatchMode::Csr) {
-                        256 * 4 + 4 * 256 * 4 + 4 * 24 * 16 * 2 + 4 * 16 * 2 * 2 + 8 * 4 + 8 * 8
+                        256 * 4 + 12 * 32 * 16 + 4 * 24 * 16 * 2 + 4 * 16 * 2 * 2 + 6 * 4 + 6 * 8
                     } else {
-                        256 * 4 + 4 * 256 * 4 + 4 * 24 * 16 * 2 + 4 * 16 * 2 * 2
+                        256 * 4 + 2 * 4 * 32 * 16 + 4 * 24 * 16 * 2 + 4 * 16 * 2 * 2
                     }
+                } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
+                    && matches!(self.batch_mode, MoeBatchMode::Csr)
+                {
+                    4 * 6 * 4 + 4 * 6 * 8
                 } else {
                     0
                 }
@@ -915,15 +919,19 @@ impl MoeSpec {
                 if matches!(self.weight_enc, MoeWeightEnc::AbsVq4d256) {
                     if matches!(self.batch_mode, MoeBatchMode::Csr) {
                         256 * 4
-                            + 4 * 256 * 4
-                            + 4 * 24 * 16
-                            + 4 * 16 * 2
+                            + 12 * 32 * 16
+                            + 4 * 30 * 16
+                            + 4 * 20 * 2
                             + 4 * 8 * 4
-                            + 8 * 4 * 2
-                            + 8 * 8
+                            + 4 * 4 * 2
+                            + 4 * 8
                     } else {
-                        256 * 4 + 4 * 256 * 4 + 4 * 24 * 16 + 4 * 16 * 2
+                        256 * 4 + 12 * 32 * 16 + 4 * 30 * 16 + 4 * 20 * 2
                     }
+                } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
+                    && matches!(self.batch_mode, MoeBatchMode::Csr)
+                {
+                    4 * 8 * 4 + 4 * 6 * 4 * 2 + 4 * 6 * 8
                 } else if matches!(self.batch_mode, MoeBatchMode::Csr) {
                     4 * 8 * 4
                 } else {
