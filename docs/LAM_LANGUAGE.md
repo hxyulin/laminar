@@ -7,9 +7,9 @@ Dense specification of the `.lam` kernel DSL, graph IR, and `laminar` CLI. Prefe
 ## 1. Two Kernel Styles (Prefer Style 1 Whenever Possible)
 
 ### Style 1 — Inline `ScalarKernel` (`map` / `reduce_rows`) — **Zero Rust Codegen**
-Automatically derives `KernelAbi` from parameters, lowers to `BlockIr` (passes 1–4), and compiles to **CUDA, Metal, Vulkan GLSL 4.60, Keel JIT, Level Zero OpenCL-C, `RustCpu` (`f32`), and automatic `FP64` parity oracle**.
+Automatically derives `KernelAbi` from parameters, lowers to `BlockIr` (passes 1–4), and compiles to **CUDA, Metal, Vulkan GLSL 4.60, Keel JIT, Level Zero OpenCL-C, CPU C++20 SIMD, `RustCpu` (`f32`), and automatic `FP64` parity oracle**.
 
-**1D Elementwise / Spatial `map`** (supports `let`, `let mut`, `for`, `if / else if / else`):
+**1D Elementwise / Spatial `map`** (supports `let`, `let mut`, `for`, `if / else if / else`, and arbitrary `ScalarBound::Expr` bounds like `0..rows * cols`):
 ```lam
 kernel custom_geglu_bf16(
     act gate: bf16,
@@ -35,7 +35,7 @@ map idx in 0..total_out {
 }
 ```
 
-**2D Row-Wise CTA `reduce_rows`** (supports zero-, single-, or multi-pass CTA reductions):
+**2D / 3D Grouped Row-Wise `reduce_rows`** (supports zero-, single-, or multi-pass CTA or warp reductions, `once { ... }` single-leader blocks, `grid_rows` / `grid_groups` launch-grid bounds, and `schedule { reduce: warp }`):
 ```lam
 kernel custom_softmax_f32(
     act x: f32,
@@ -52,42 +52,61 @@ kernel custom_softmax_f32(
     }
 }
 ```
+Grouped 2D grid form (`reduce_rows g in 0..G, r in 0..R, c in 0..C`, mapping `g` to `blockIdx.y` and `r` to `blockIdx.x`, or `grid_groups` / `grid_rows` for launch-grid dimensions) and single-leader writes (`once { ... }` executes on `tid_x == 0` in `reduce: block` mode or `lane == 0` in `reduce: warp` mode):
+```lam
+reduce_rows g in 0..num_tokens, r in 0..n_heads, c in 0..head_dim {
+    let v = x[g * n_heads * head_dim + r * head_dim + c];
+    let amax = max(abs(v));
+    let sc = max(amax * 2.232143e-3, 1e-12);
+    q[(start_pos + g) * n_heads * head_dim + r * head_dim + c] = v / sc;
+    once {
+        scales[(start_pos + g) * n_heads + r] = sc;
+    }
+}
+schedule {
+    threads: 32,
+    reduce: warp,
+}
+```
 
 #### Parameter Roles & Types
 | Role | Meaning | Mutability |
 | :--- | :--- | :--- |
 | `act` / `weight` | Read-only global buffer (`*const T`) | Immutable (PDL-safe) |
+| `meta` | Read-only metadata / index buffer (`*const T`, e.g. `meta token_ids: u32`) | Immutable (PDL-safe) |
 | `out` / `state` | Read-write global buffer (`*mut T`) | Mutable |
 | `param` | Scalar launch argument passed by value | Scalar (`u32`, `i32`, `u64`, `i64`, `f32`, `f64`) |
 
 Element types: `bf16`, `f16`, `f32`, `f64`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `fp8_e4m3`, `nvfp4`, `mxfp8`, `int4_g64`, `int4_g32`.
 
 #### Automatic Type Promotion in `ScalarKernel`
-- Loading from `bf16` or `f16` buffers automatically promotes to `f32` (`bf16_to_f32` / `f16_to_f32`).
-- Storing an `f32` expression into a `bf16` or `f16` buffer automatically narrows (`f32_to_bf16` / `f32_to_f16`).
-- Mixing `u32`/`i32` with `f32` (e.g. `sum(xv * xv) / dim`) promotes integers to `f32`.
+- Loading from `bf16`, `f16`, or `fp8_e4m3` buffers automatically promotes to `f32` (`bf16_to_f32` / `f16_to_f32` / `e4m3_to_f32`).
+- Storing an `f32` expression into a `bf16`, `f16`, or `fp8_e4m3` buffer automatically narrows (`f32_to_bf16` / `f32_to_f16` / `f32_to_e4m3`).
+- Mixing integer types (`u32`/`i32`/`u64`/`i64`) with `f32` (e.g. `sum(xv * xv) / dim`) promotes integers to `f32`.
 - Indexing: `buf[i]` (1D) and `buf[r, c]` (2D row-major `r * cols + c` inside `reduce_rows`).
 
 #### Built-In Functions & Operators in `ScalarKernel`
 - **Arithmetic / Bitwise / Compare / Logic**: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, unary `-`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`.
   - Precedence (lowest to highest, Rust-style): `||` < `&&` < comparisons (`== != < <= > >=`) < `|` < `^` < `&` < shifts (`<< >>`) < `+ -` < `* / %` < unary (`- !`).
   - Bitwise & shift operators require integer operands; `>>` is logical on unsigned (`u32`/`u64`) and arithmetic on signed (`i32`/`i64`).
-- **Unary math**: `silu(x)`, `sigmoid(x)`, `gelu(x)`, `relu(x)`, `exp(x)`, `log(x)`, `sqrt(x)`, `rsqrt(x)`, `abs(x)`, `tanh(x)`, `floor(x)`, `ceil(x)`, `sin(x)`, `cos(x)`.
+- **Unary math**: `silu(x)`, `sigmoid(x)`, `gelu(x)`, `relu(x)`, `relu2(x)`, `erf(x)`, `sign(x)`, `exp(x)`, `log(x)`, `sqrt(x)`, `rsqrt(x)`, `abs(x)`, `tanh(x)`, `floor(x)`, `ceil(x)`, `sin(x)`, `cos(x)`.
 - **Explicit FP rounding**: `round_to(bf16, x)` (`f32 -> bf16 -> f32`) and `round_to(f16, x)` (`f32 -> f16 -> f32`).
 - **Binary / Ternary math**: `max(a, b)`, `min(a, b)`, `pow(a, b)`, `clamp(x, lo, hi)`, `fma(a, b, c)`, `select(cond, a, b)`.
-- **Casts**: `f32(x)`, `u32(x)`, `i32(x)`.
-- **CTA Row Reductions** (valid inside `reduce_rows`, NOT inside `for`/`if`): `sum(expr)`, `max(expr)`, `min(expr)`, `mean(expr)`.
-- **Minimal `schedule { ... }`**: optional on `ScalarKernel`; defaults apply cleanly so minimal overrides like `schedule { threads: 128 }` parse and format without boilerplate.
+- **Casts**: `f32(x)`, `u32(x)`, `i32(x)`, `u64(x)`, `i64(x)`.
+- **Bounds**: `0..N` supports integer literals, `param` names, `grid_rows` (`gridDim.x`), `grid_groups` (`gridDim.y`), and general integer expressions (`ScalarBound::Expr`, e.g. `0..rows * cols`).
+- **CTA / Warp Row Reductions** (valid inside `reduce_rows`, NOT inside `for`/`if`): `sum(expr)`, `max(expr)`, `min(expr)`, `mean(expr)`.
+- **Single-leader block**: `once { ... }` inside `reduce_rows` runs scalar epilogue stores once per row (cannot be nested inside `if`, `for`, or another `once`).
+- **Minimal `schedule { ... }`**: optional on `ScalarKernel`; supports `threads`, `tile`, `unroll`, `vec_bytes`, and `reduce: block | warp`.
 - **Validation**: assigning to immutable `let` bindings, placing CTA reductions inside `for`/`if`, or referencing a `reduce_rows` column binding across a pass that mutates its source buffer is rejected at parse/lower time.
 
 ---
 
 ### Style 2 — Hardware-Scheduled Descriptors (Tensor Core GEMM, MoE, FlashAttention, Scan)
 Used for kernels requiring explicit SMEM tiling, `mma.sync`, CSR routing, FWHT, or pipelined `uint4` loads (`stdlib/core/{linear,moe,attention,rope,quant,sampling,ssm}.lam`):
-- `moe_desc(...)`, `tiled_gemm_desc(...)`, `attention_desc(...)`, `utility_desc(...)`, `scan_desc(...)`, `dflash_desc(...)`, `contract_desc(...)`.
+- `moe_desc(...)`, `tiled_gemm(...)`, `attention_desc(...)`, `utility_desc(...)`, `scan ...(...)`, `dflash_desc(...)`, `contract ...(...)`.
 - Optional attributes: `#[doc("...")]`, `#[occupancy(min_blocks = N, max_spills = 0)]`, `#[pdl(enabled = true, wait_after_preload = true, trigger = early_stage(0))]`.
 - Optional `schedule { threads: 256, tile: (1, 1, 256), unroll: 4, reduce: block, ... }`.
-- Legacy forms still parsed for backwards compatibility: `tile_program rows(...)` (being retired in favor of `ScalarKernel`) and `op ...;` (legacy `qwen4_*.lam`).
+- Legacy `op ...;` form is still parsed for older `stdlib/qwen4_*.lam` files.
 
 ### Modules & Imports
 `stdlib/core/mod.lam` composes submodules via `mod activation; mod attention; ...; mod spatial; mod ssm;`.

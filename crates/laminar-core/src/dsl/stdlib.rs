@@ -73,14 +73,6 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../stdlib/qwen4_wave3a.lam"),
     ),
     (
-        "qwen4_sm89_dense.lam",
-        include_str!("../../../../stdlib/qwen4_sm89_dense.lam"),
-    ),
-    (
-        "inkling2_decode.lam",
-        include_str!("../../../../stdlib/inkling2_decode.lam"),
-    ),
-    (
         "qwen4_misc_vision.lam",
         include_str!("../../../../stdlib/qwen4_misc_vision.lam"),
     ),
@@ -207,7 +199,9 @@ pub fn embedded_stdlib_vfs_lookup(path: &str) -> Option<&'static str> {
     None
 }
 
-/// Canonical names of all 34 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernels.
+/// Canonical names of all 46 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernels
+/// (38 Mistral 5-specific kernels from `stdlib/mistral5.lam` + 8 canonical `laminar_*` kernels
+/// pulled directly from `stdlib/core/{moe,quant}.lam`).
 pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_embed_wide_init",
     "ml5_wide_residual_op",
@@ -233,20 +227,16 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_dsa_mqa_attention",
     "ml5_dsa_mqa_attention_nvfp4",
     "ml5_clamped_relu2_inplace",
-    "ml5_moe_sigmoid_bias_topk",
-    "ml5_moe_mxfp4_w1_act",
-    "ml5_moe_mxfp4_w2_combine",
-    "ml5_moe_nvfp4_w1_act",
-    "ml5_moe_nvfp4_w2_combine",
-    "ml5_moe_absvq4d256_w1_act",
-    "ml5_moe_absvq4d256_w2_combine",
+    "laminar_moe_router_sigmoid_bias_topk",
+    "laminar_moe_mxfp4_w1_act",
+    "laminar_moe_mxfp4_w2_combine",
+    "laminar_moe_nvfp4_w1_act",
+    "laminar_moe_nvfp4_w2_combine",
+    "laminar_moe_absvq4d256_w2_combine",
     "ml5_moe_absvq8d16_w1_act",
-    "ml5_moe_absvq8d16_w2_combine",
-    "ml5_moe_absvq256_w1_act",
-    "ml5_moe_absvq256_w2_combine",
     "ml5_moe_absvq4096_w1_act",
-    "ml5_moe_absvq4096_w2_combine",
-    "ml5_fwht256_bf16_to_f32",
+    "laminar_moe_absvq4096_w2_combine",
+    "laminar_fwht256_bf16_to_f32",
     "ml5_moe_absvq4d256_w1_act_rot",
     "ml5_moe_absvq8d16_w2_combine_rot",
     "ml5_moe_absvq256_w1_act_rot",
@@ -870,8 +860,8 @@ pub fn stdlib_qwen4_experts_down_combine_nvfp4_decode() -> KernelProgram {
         .expect("embedded stdlib_qwen4_experts_down_combine_nvfp4_decode")
 }
 
-/// Returns all 50 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs
-/// from `stdlib/mistral5.lam` in canonical order.
+/// Returns all unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs
+/// (`stdlib/mistral5.lam` + canonical `stdlib/core/` ops) in canonical order.
 #[must_use]
 pub fn mistral5_suite_programs() -> Vec<KernelProgram> {
     MISTRAL5_KERNEL_NAMES
@@ -918,7 +908,7 @@ mod tests {
     #[test]
     fn mistral5_suite_emits_metal_and_cuda_bundles() {
         let progs = mistral5_suite_programs();
-        assert_eq!(progs.len(), 50);
+        assert_eq!(progs.len(), MISTRAL5_KERNEL_NAMES.len());
 
         let metal_src = emit_metal_bundle(&progs).expect("emit Mistral 5 Metal bundle");
         let cuda_sm120 =

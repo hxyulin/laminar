@@ -82,6 +82,9 @@ pub fn emit_block_kernel_cuda(
         let sname = cuda_safe_ident(&alloc.name);
         let _ = writeln!(out, "    __shared__ {ty} {sname}[{}];", alloc.count);
     }
+    if block_stmts_has_block_reduce(&kernel.body) {
+        let _ = writeln!(out, "    __shared__ float _laminar_br_out;");
+    }
 
     let mut ctx = CudaPrinter {
         var_types,
@@ -98,6 +101,19 @@ struct CudaPrinter {
     var_types: BTreeMap<String, ScalarType>,
     reduce_id: usize,
     pdl_enabled: bool,
+}
+
+fn block_stmts_has_block_reduce(stmts: &[BlockStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        BlockStmt::BlockReduce { .. } => true,
+        BlockStmt::UniformIf {
+            then_body,
+            else_body,
+            ..
+        } => block_stmts_has_block_reduce(then_body) || block_stmts_has_block_reduce(else_body),
+        BlockStmt::UniformFor { body, .. } => block_stmts_has_block_reduce(body),
+        _ => false,
+    })
 }
 
 impl CudaPrinter {
@@ -304,10 +320,10 @@ impl CudaPrinter {
                         out,
                         "{pad}    #pragma unroll\n{pad}    for (uint32_t _rw_{rid} = 0u; _rw_{rid} < {warps}u; ++_rw_{rid}) {comb};"
                     );
-                    let _ = writeln!(out, "{pad}    {sscr}[0] = _rtot_{rid};");
+                    let _ = writeln!(out, "{pad}    _laminar_br_out = _rtot_{rid};");
                     let _ = writeln!(out, "{pad}}}");
                     let _ = writeln!(out, "{pad}__syncthreads();");
-                    let _ = writeln!(out, "{pad}float {sdst} = {sscr}[0];");
+                    let _ = writeln!(out, "{pad}float {sdst} = _laminar_br_out;");
                     if *trailing_barrier {
                         let _ = writeln!(out, "{pad}__syncthreads();");
                     }

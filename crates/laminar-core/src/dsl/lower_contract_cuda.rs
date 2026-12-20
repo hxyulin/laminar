@@ -181,7 +181,7 @@ pub fn emit_contract_cuda(
             };
             let _ = writeln!(
                 out,
-                "\n{attrs}extern \"C\" __global__ void {sym}(\n    {sig}\n) {{\n\
+                "\nextern \"C\" __global__ {attrs}\nvoid {sym}(\n    {sig}\n) {{\n\
                      const int oc = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);\n\
                      const int row = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);\n\
                      if (oc >= out_ch || row >= out_h * out_w) return;\n\

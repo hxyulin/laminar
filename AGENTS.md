@@ -7,7 +7,7 @@
 - **Siphon owns**: safetensors weight loading, KV/GDN cache pools, continuous batching, speculative decoding (MTP/DFlash), and HTTP serving. Keep Laminar free of runtime serving/HTTP/safetensors I/O dependencies.
 
 **Read These Dense Docs First (Before Grepping `dsl/` or `lang/`)**:
-- `docs/COMPILER_ARCHITECTURE.md`: pipeline map, `stdlib/core/*.lam` index, `block_dsl` exact API, `MoeWeightEnc` ABI table (legacy `u16` vs canonical `u8`), Cargo feature matrix, and backend gotchas.
+- `docs/COMPILER_ARCHITECTURE.md`: pipeline map, `stdlib/core/*.lam` index, `block_dsl` exact API, `MoeWeightEnc` ABI table, Cargo feature matrix, and backend gotchas.
 - `docs/LAM_LANGUAGE.md`: complete `.lam` syntax (`map` / `reduce_rows` / `for` / `graph` / descriptors), type promotions, builtins, and verified `laminar` CLI subcommands.
 - `docs/ADDING_A_KERNEL.md`: step-by-step cookbook for pure-`.lam` `ScalarKernel` vs hardware-scheduled kernels.
 

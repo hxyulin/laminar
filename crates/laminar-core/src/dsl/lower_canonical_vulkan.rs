@@ -2886,7 +2886,7 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                          }}"
                     );
                 }
-                enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+                enc if enc.is_absvq() => {
                     let q = enc.quant_decode_spec().expect("absvq decode spec");
                     let ch_bytes = q.chunk_bytes;
                     let lane_body = vk_absvq_gate_up_lane_body(q, "ln", "0.0625");
@@ -2999,7 +2999,7 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                      }}"
                 );
             }
-            enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+            enc if enc.is_absvq() => {
                 let q = enc.quant_decode_spec().expect("absvq decode spec");
                 let ch_bytes = q.chunk_bytes;
                 let lane_body = vk_absvq_w2_lane_body(q, "ln", "0.0625");
@@ -3237,7 +3237,7 @@ fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
                  }}"
             );
         }
-        enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+        enc if enc.is_absvq() => {
             let q = enc.quant_decode_spec().expect("absvq decode spec");
             let ch_bytes = q.chunk_bytes;
             let lane_body = vk_absvq_gate_up_lane_body(q, "lane", "xmul");
@@ -3376,7 +3376,7 @@ fn emit_vk_moe_w2_combine_csr(out: &mut String, spec: &MoeSpec) {
                  }}"
             );
         }
-        enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+        enc if enc.is_absvq() => {
             let q = enc.quant_decode_spec().expect("absvq decode spec");
             let ch_bytes = q.chunk_bytes;
             let lane_body = vk_absvq_w2_lane_body(q, "lane", "xmul");

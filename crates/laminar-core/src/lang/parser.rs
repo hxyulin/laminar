@@ -7602,7 +7602,6 @@ impl Parser {
                         "nvfp4" => MoeWeightEnc::Nvfp4,
                         "nvfp4_pe" => MoeWeightEnc::Nvfp4Pe,
                         "int8" => MoeWeightEnc::Int8,
-                        "absvq_256" => MoeWeightEnc::AbsVq256,
                         "absvq_8d256" => MoeWeightEnc::AbsVq8d256,
                         "absvq_4096" => MoeWeightEnc::AbsVq4096,
                         "absvq_4d256" => MoeWeightEnc::AbsVq4d256,

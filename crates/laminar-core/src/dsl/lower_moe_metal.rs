@@ -66,57 +66,32 @@ fn metal_absvq_single_matvec_body(
     } else {
         ""
     };
-    if q.is_u16_codes {
-        format!(
-            "    uint row_codes = {in_dim} >> 3u;\n\
-             uint row_scales = {in_dim} >> p.group_shift;\n\
-             ulong expert_row = ulong(expert_id) * ulong({out_dim}) + ulong(out_n);\n\
-             device const ushort* q_ptr = {w_q} + expert_row * ulong(row_codes);\n\
-             device const half* s_ptr = {w_s} + expert_row * ulong(row_scales);\n\
-             device const bfloat* x_ptr = {x_buf} + {row_expr} * ulong({in_dim});\n\
-             float acc = 0.0f;\n\
-             for (uint c0 = 0u; c0 < {in_dim}; c0 += 256u) {{\n\
-                 bfloat4 x0 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u);\n\
-                 bfloat4 x1 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u + 4u);\n\
-                 float x[8] = {{ float(x0.x), float(x0.y), float(x0.z), float(x0.w), float(x1.x), float(x1.y), float(x1.z), float(x1.w) }};\n\
-                 laminar_moe_metal::fwht256_simd(x, lane);\n\
-                 ushort code = q_ptr[(c0 >> 3u) + lane];\n\
-                 uint idx = uint(code & 0xffu);\n\
-                 uint sgn = uint(code >> 8u);\n\
-                 uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
-                 float sc64 = float(s_ptr[s_idx]) * 0.015625f;\n\
-                 acc += laminar_moe_metal::absvq_dot8(cb_u8, idx, sgn, sc64, x);\n\
-             }}\n\
-             acc = simd_sum(acc);"
-        )
-    } else {
-        let extract = q.metal_extract_absvq_chunk("ch_q", "");
-        let dot = metal_absvq_dot_call(q, "", "sc64", "x");
-        format!(
-            "    uint n_chunks = {in_dim} >> 8u;\n\
-             uint row_bytes = n_chunks * {ch_b}u;\n\
-             uint row_scales = {in_dim} >> p.group_shift;\n\
-             ulong expert_row = ulong(expert_id) * ulong({out_dim}) + ulong(out_n);\n\
-             device const uchar* q_ptr = {w_q} + expert_row * ulong(row_bytes);\n\
-             device const half* s_ptr = {w_s} + expert_row * ulong(row_scales);\n\
-             device const bfloat* x_ptr = {x_buf} + {row_expr} * ulong({in_dim});\n\
-             {pair_decls}\
-             float acc = 0.0f;\n\
-             for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                 uint c0 = ch << 8u;\n\
-                 bfloat4 x0 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u);\n\
-                 bfloat4 x1 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u + 4u);\n\
-                 float x[8] = {{ float(x0.x), float(x0.y), float(x0.z), float(x0.w), float(x1.x), float(x1.y), float(x1.z), float(x1.w) }};\n\
-                 laminar_moe_metal::fwht256_simd(x, lane);\n\
-                 device const uchar* ch_q = q_ptr + ulong(ch) * {ch_b}ul;\n\
-                 {extract}\n\
-                 uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
-                 float sc64 = float(s_ptr[s_idx]) * 0.015625f;\n\
-                 acc += {dot};\n\
-             }}\n\
-             acc = simd_sum(acc);"
-        )
-    }
+    let extract = q.metal_extract_absvq_chunk("ch_q", "");
+    let dot = metal_absvq_dot_call(q, "", "sc64", "x");
+    format!(
+        "    uint n_chunks = {in_dim} >> 8u;\n\
+         uint row_bytes = n_chunks * {ch_b}u;\n\
+         uint row_scales = {in_dim} >> p.group_shift;\n\
+         ulong expert_row = ulong(expert_id) * ulong({out_dim}) + ulong(out_n);\n\
+         device const uchar* q_ptr = {w_q} + expert_row * ulong(row_bytes);\n\
+         device const half* s_ptr = {w_s} + expert_row * ulong(row_scales);\n\
+         device const bfloat* x_ptr = {x_buf} + {row_expr} * ulong({in_dim});\n\
+         {pair_decls}\
+         float acc = 0.0f;\n\
+         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
+             uint c0 = ch << 8u;\n\
+             bfloat4 x0 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u);\n\
+             bfloat4 x1 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u + 4u);\n\
+             float x[8] = {{ float(x0.x), float(x0.y), float(x0.z), float(x0.w), float(x1.x), float(x1.y), float(x1.z), float(x1.w) }};\n\
+             laminar_moe_metal::fwht256_simd(x, lane);\n\
+             device const uchar* ch_q = q_ptr + ulong(ch) * {ch_b}ul;\n\
+             {extract}\n\
+             uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
+             float sc64 = float(s_ptr[s_idx]) * 0.015625f;\n\
+             acc += {dot};\n\
+         }}\n\
+         acc = simd_sum(acc);"
+    )
 }
 
 /// Emits shared self-contained Metal helper functions for `MoeDesc` kernels.
@@ -628,7 +603,7 @@ fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &
     acc_g = simd_sum(acc_g);
     acc_u = simd_sum(acc_u);"
             .to_owned(),
-        enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+        enc if enc.is_absvq() => {
             let q = enc.quant_decode_spec().expect("absvq decode spec");
             let ch_b = q.chunk_bytes;
             let pair_decls = if enc == MoeWeightEnc::AbsVq4096 {
@@ -809,74 +784,44 @@ fn emit_expert_w2_combine_metal(
         }
         enc if enc.is_absvq() => {
             let q = enc.quant_decode_spec().expect("absvq decode spec");
-            if q.is_u16_codes {
-                r"    uint row_codes = p.hidden_dim >> 3u;
-    uint row_scales = p.hidden_dim >> p.group_shift;
-    float total = 0.0f;
-    for (uint slot = 0u; slot < p.topk; ++slot) {
-        ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);
-        uint expert_id = topk_ids[slot_idx];
-        float weight = topk_weights[slot_idx];
-        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
-        device const ushort* q_ptr = w2_q + expert_row * ulong(row_codes);
-        device const half* s_ptr = w2_s + expert_row * ulong(row_scales);
-        device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);
-        float acc = 0.0f;
-        for (uint c0 = 0u; c0 < p.hidden_dim; c0 += 256u) {
-            bfloat4 h0 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u);
-            bfloat4 h1 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u + 4u);
-            float x[8] = { float(h0.x), float(h0.y), float(h0.z), float(h0.w), float(h1.x), float(h1.y), float(h1.z), float(h1.w) };
-            laminar_moe_metal::fwht256_simd(x, lane);
-            ushort code = q_ptr[(c0 >> 3u) + lane];
-            uint idx = uint(code & 0xffu);
-            uint sgn = uint(code >> 8u);
-            uint s_idx = (c0 + lane * 8u) >> p.group_shift;
-            float sc64 = float(s_ptr[s_idx]) * 0.015625f;
-            acc += laminar_moe_metal::absvq_dot8(cb_u8, idx, sgn, sc64, x);
-        }
-        total = fma(acc, weight, total);
-    }"
-                    .to_owned()
+            let ch_b = q.chunk_bytes;
+            let pair_decls = if enc == MoeWeightEnc::AbsVq4096 {
+                "    uint pair_off = (lane >> 1u) * 3u;\n    bool odd_lane = (lane & 1u) != 0u;\n"
             } else {
-                let ch_b = q.chunk_bytes;
-                let pair_decls = if enc == MoeWeightEnc::AbsVq4096 {
-                    "    uint pair_off = (lane >> 1u) * 3u;\n    bool odd_lane = (lane & 1u) != 0u;\n"
-                } else {
-                    ""
-                };
-                let extract = q.metal_extract_absvq_chunk("ch_q", "");
-                let dot = metal_absvq_dot_call(q, "", "sc64", "x");
-                format!(
-                    "    uint n_chunks = p.hidden_dim >> 8u;\n\
-                     uint row_bytes = n_chunks * {ch_b}u;\n\
-                     uint row_scales = p.hidden_dim >> p.group_shift;\n\
-                     {pair_decls}\
-                     float total = 0.0f;\n\
-                     for (uint slot = 0u; slot < p.topk; ++slot) {{\n\
-                         ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);\n\
-                         uint expert_id = topk_ids[slot_idx];\n\
-                         float weight = topk_weights[slot_idx];\n\
-                         ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);\n\
-                         device const uchar* q_ptr = w2_q + expert_row * ulong(row_bytes);\n\
-                         device const half* s_ptr = w2_s + expert_row * ulong(row_scales);\n\
-                         device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);\n\
-                         float acc = 0.0f;\n\
-                         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                             uint c0 = ch << 8u;\n\
-                             bfloat4 h0 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u);\n\
-                             bfloat4 h1 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u + 4u);\n\
-                             float x[8] = {{ float(h0.x), float(h0.y), float(h0.z), float(h0.w), float(h1.x), float(h1.y), float(h1.z), float(h1.w) }};\n\
-                             laminar_moe_metal::fwht256_simd(x, lane);\n\
-                             device const uchar* ch_q = q_ptr + ulong(ch) * {ch_b}ul;\n\
-                             {extract}\n\
-                             uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
-                             float sc64 = float(s_ptr[s_idx]) * 0.015625f;\n\
-                             acc += {dot};\n\
-                         }}\n\
-                         total = fma(acc, weight, total);\n\
-                     }}"
-                )
-            }
+                ""
+            };
+            let extract = q.metal_extract_absvq_chunk("ch_q", "");
+            let dot = metal_absvq_dot_call(q, "", "sc64", "x");
+            format!(
+                "    uint n_chunks = p.hidden_dim >> 8u;\n\
+                 uint row_bytes = n_chunks * {ch_b}u;\n\
+                 uint row_scales = p.hidden_dim >> p.group_shift;\n\
+                 {pair_decls}\
+                 float total = 0.0f;\n\
+                 for (uint slot = 0u; slot < p.topk; ++slot) {{\n\
+                     ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);\n\
+                     uint expert_id = topk_ids[slot_idx];\n\
+                     float weight = topk_weights[slot_idx];\n\
+                     ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);\n\
+                     device const uchar* q_ptr = w2_q + expert_row * ulong(row_bytes);\n\
+                     device const half* s_ptr = w2_s + expert_row * ulong(row_scales);\n\
+                     device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);\n\
+                     float acc = 0.0f;\n\
+                     for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
+                         uint c0 = ch << 8u;\n\
+                         bfloat4 h0 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u);\n\
+                         bfloat4 h1 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u + 4u);\n\
+                         float x[8] = {{ float(h0.x), float(h0.y), float(h0.z), float(h0.w), float(h1.x), float(h1.y), float(h1.z), float(h1.w) }};\n\
+                         laminar_moe_metal::fwht256_simd(x, lane);\n\
+                         device const uchar* ch_q = q_ptr + ulong(ch) * {ch_b}ul;\n\
+                         {extract}\n\
+                         uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
+                         float sc64 = float(s_ptr[s_idx]) * 0.015625f;\n\
+                         acc += {dot};\n\
+                     }}\n\
+                     total = fma(acc, weight, total);\n\
+                 }}"
+            )
         }
         MoeWeightEnc::Bf16
         | MoeWeightEnc::Fp8E4m3

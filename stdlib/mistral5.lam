@@ -497,52 +497,6 @@ kernel ml5_clamped_relu2_inplace(
     }
 }
 
-#[doc("Mistral 5 MoE sigmoid + load-balancing bias top-k routing (512 experts, top-10, deterministic tie-breaking).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_sigmoid_bias_topk {
-    moe_desc(
-        op = router_topk,
-    );
-}
-
-#[doc("Mistral 5 fused OCP MXFP4 routed expert W1 + clamped squared-ReLU (512 experts, 768 -> 4096).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_mxfp4_w1_act {
-    moe_desc(
-        op = expert_w1_act,
-        weight = mxfp4,
-        activation = clamped_relu2,
-    );
-}
-
-#[doc("Mistral 5 fused OCP MXFP4 routed expert W2 + weighted combine across all top-k slots (4096 -> 768).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_mxfp4_w2_combine {
-    moe_desc(
-        op = expert_down_combine,
-        weight = mxfp4,
-    );
-}
-
-#[doc("Mistral 5 fused AbsVQ-8D-256 (2.125 bpw, uint16 codes + F16 g64/g128 scales + 2 KB LUT) routed expert W1 + clamped squared-ReLU.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq256_w1_act {
-    moe_desc(
-        op = expert_w1_act,
-        weight = absvq_256,
-        activation = clamped_relu2,
-    );
-}
-
-#[doc("Mistral 5 fused AbsVQ-8D-256 (2.125 bpw, uint16 codes + F16 g64/g128 scales + 2 KB LUT) routed expert W2 + weighted combine.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq256_w2_combine {
-    moe_desc(
-        op = expert_down_combine,
-        weight = absvq_256,
-    );
-}
-
 #[doc("Mistral 5 fused AbsVQ-8D-4096 (2.5625/2.625 bpw, 80B/256w 12-bit idx + 8-bit signs + F16 g128/g256 scales + 32 KB LUT) routed expert W1 + clamped squared-ReLU.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_moe_absvq4096_w1_act {
@@ -553,34 +507,6 @@ kernel ml5_moe_absvq4096_w1_act {
     );
 }
 
-#[doc("Mistral 5 fused AbsVQ-8D-4096 (2.5625/2.625 bpw, 80B/256w 12-bit idx + 8-bit signs + F16 g128/g256 scales + 32 KB LUT) routed expert W2 + weighted combine.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq4096_w2_combine {
-    moe_desc(
-        op = expert_down_combine,
-        weight = absvq_4096,
-    );
-}
-
-#[doc("Mistral 5 fused AbsVQ-4D-256 (3.0625/3.125 bpw, 96B/256w: 64B u8 idxs + 32B signs + F16 g128/g256 scales + 1 KB LUT) routed expert W1 + clamped squared-ReLU.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq4d256_w1_act {
-    moe_desc(
-        op = expert_w1_act,
-        weight = absvq_4d256,
-        activation = clamped_relu2,
-    );
-}
-
-#[doc("Mistral 5 fused AbsVQ-4D-256 (3.0625/3.125 bpw, 96B/256w + F16 g128/g256 scales + 1 KB LUT) routed expert W2 + weighted combine.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq4d256_w2_combine {
-    moe_desc(
-        op = expert_down_combine,
-        weight = absvq_4d256,
-    );
-}
-
 #[doc("Mistral 5 fused AbsVQ-8D-16 (1.5625/1.625 bpw, 48B/256w: 16B nibbles + 32B signs + F16 g128/g256 scales + 128 B LUT) routed expert W1 + clamped squared-ReLU.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_moe_absvq8d16_w1_act {
@@ -588,42 +514,6 @@ kernel ml5_moe_absvq8d16_w1_act {
         op = expert_w1_act,
         weight = absvq_8d16,
         activation = clamped_relu2,
-    );
-}
-
-#[doc("Mistral 5 fused AbsVQ-8D-16 (1.5625/1.625 bpw, 48B/256w + F16 g128/g256 scales + 128 B LUT) routed expert W2 + weighted combine.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq8d16_w2_combine {
-    moe_desc(
-        op = expert_down_combine,
-        weight = absvq_8d16,
-    );
-}
-
-#[doc("Mistral 5 fused NVFP4 (E2M1 + block-16 UE4M3 scales + global_scale) routed expert W1 + clamped squared-ReLU.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_nvfp4_w1_act {
-    moe_desc(
-        op = expert_w1_act,
-        weight = nvfp4,
-        activation = clamped_relu2,
-    );
-}
-
-#[doc("Mistral 5 fused NVFP4 (E2M1 + block-16 UE4M3 scales + global_scale) routed expert W2 + weighted combine.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_nvfp4_w2_combine {
-    moe_desc(
-        op = expert_down_combine,
-        weight = nvfp4,
-    );
-}
-
-#[doc("Mistral 5 batched 256-point Fast Walsh-Hadamard Transform (BF16 -> F32, 1 warp per 256-chunk).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_fwht256_bf16_to_f32 {
-    utility_desc(
-        op = fwht256_bf16_to_f32,
     );
 }
 

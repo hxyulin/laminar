@@ -4,7 +4,7 @@
 //! routed expert W1/Gate+Up projection with fused activation (`ExpertW1Act`, `ExpertGateUp`:
 //! `ClampedRelu2`, `SwiGlu`), and routed expert W2 down-projection + weighted combine
 //! (`ExpertDownCombine`) across quantization encodings (`Bf16`, `Fp8E4m3`, `Mxfp8`, `Mxfp4`,
-//! `Nvfp4`, `Int8`, `AbsVq256`, `AbsVq4096`, `AbsVq4d256`, `AbsVq8d16`).
+//! `Nvfp4`, `Int8`, `AbsVq8d256`, `AbsVq4096`, `AbsVq4d256`, `AbsVq8d16`).
 //!
 //! Lowers to zero-spill CUDA (`sm_120a` / `sm_89`) and Apple Silicon Metal (MSL 3.1/4.0) while
 //! preserving exact C/CUDA/Metal symbol names and parameter ABIs.
@@ -106,8 +106,6 @@ pub enum MoeWeightEnc {
     Nvfp4Pe,
     /// Symmetric INT8 expert weights.
     Int8,
-    /// AbsVQ-8D-256 legacy (uint16 codes + F16 group scales + 2 KB u8 LUT + FWHT-256).
-    AbsVq256,
     /// AbsVQ-8D-256 canonical (64 B/256w u8 codes: 32 x [idx_u8, sgn_u8] + F16 scales + 2 KB LUT + FWHT-256).
     AbsVq8d256,
     /// AbsVQ-8D-4096 (80 B/256w packed 12-bit idx + 8-bit signs + F16 scales + 32 KB LUT + FWHT-256).
@@ -131,7 +129,6 @@ impl MoeWeightEnc {
             Self::Nvfp4 => "nvfp4",
             Self::Nvfp4Pe => "nvfp4_pe",
             Self::Int8 => "int8",
-            Self::AbsVq256 => "absvq_256",
             Self::AbsVq8d256 => "absvq_8d256",
             Self::AbsVq4096 => "absvq_4096",
             Self::AbsVq4d256 => "absvq_4d256",
@@ -150,7 +147,6 @@ impl MoeWeightEnc {
             Self::Mxfp4
             | Self::Nvfp4
             | Self::Nvfp4Pe
-            | Self::AbsVq256
             | Self::AbsVq8d256
             | Self::AbsVq4096
             | Self::AbsVq4d256
@@ -163,16 +159,12 @@ impl MoeWeightEnc {
     pub const fn is_absvq(self) -> bool {
         matches!(
             self,
-            Self::AbsVq256
-                | Self::AbsVq8d256
-                | Self::AbsVq4096
-                | Self::AbsVq4d256
-                | Self::AbsVq8d16
+            Self::AbsVq8d256 | Self::AbsVq4096 | Self::AbsVq4d256 | Self::AbsVq8d16
         )
     }
 
     /// Returns the shared [`MoeQuantDecodeSpec`] for quantized MoE encodings
-    /// (`AbsVq4d256`, `AbsVq4096`, `AbsVq8d256`, `AbsVq8d16`, `AbsVq256`, `Mxfp4`, `Nvfp4`,
+    /// (`AbsVq4d256`, `AbsVq4096`, `AbsVq8d256`, `AbsVq8d16`, `Mxfp4`, `Nvfp4`,
     /// `Nvfp4Pe`), or `None` for dense / non-block formats.
     #[cfg(any(
         feature = "backend-cuda",
@@ -186,7 +178,7 @@ impl MoeWeightEnc {
 }
 
 /// Compact per-encoding schedule & bit-layout specification shared across CUDA, Metal, and
-/// Vulkan MoE codegen for AbsVQ (`4d256`, `4096`, `8d256`, `8d16`, `256`) and E2M1 block
+/// Vulkan MoE codegen for AbsVQ (`4d256`, `4096`, `8d256`, `8d16`) and E2M1 block
 /// (`Mxfp4`, `Nvfp4`, `Nvfp4Pe`) formats.
 #[cfg(any(
     feature = "backend-cuda",
@@ -204,8 +196,6 @@ pub(crate) struct MoeQuantDecodeSpec {
     pub(crate) cb_entries: u32,
     /// True for 4D codebook (2 indices per 8-element lane); false for 8D codebook.
     pub(crate) is_4d: bool,
-    /// True for legacy `AbsVq256` (`uint16_t*` code buffer instead of `uint8_t*`).
-    pub(crate) is_u16_codes: bool,
     /// True when the CUDA SMEM codebook + pipelined `uint4` streaming schedule applies.
     pub(crate) has_smem_lut_pipeline: bool,
     /// Number of `float4` entries in Metal threadgroup codebook LUT (`256`, `512`, `32`).
@@ -229,7 +219,6 @@ impl MoeQuantDecodeSpec {
                 u4_per_chunk: 6,
                 cb_entries: 256,
                 is_4d: true,
-                is_u16_codes: false,
                 has_smem_lut_pipeline: true,
                 metal_tg_cb_f4: 256,
                 e2m1_block_shift: 0,
@@ -240,7 +229,6 @@ impl MoeQuantDecodeSpec {
                 u4_per_chunk: 5,
                 cb_entries: 4096,
                 is_4d: false,
-                is_u16_codes: false,
                 has_smem_lut_pipeline: false,
                 metal_tg_cb_f4: 0,
                 e2m1_block_shift: 0,
@@ -251,7 +239,6 @@ impl MoeQuantDecodeSpec {
                 u4_per_chunk: 4,
                 cb_entries: 256,
                 is_4d: false,
-                is_u16_codes: false,
                 has_smem_lut_pipeline: true,
                 metal_tg_cb_f4: 512,
                 e2m1_block_shift: 0,
@@ -262,20 +249,8 @@ impl MoeQuantDecodeSpec {
                 u4_per_chunk: 3,
                 cb_entries: 16,
                 is_4d: false,
-                is_u16_codes: false,
                 has_smem_lut_pipeline: true,
                 metal_tg_cb_f4: 32,
-                e2m1_block_shift: 0,
-            }),
-            MoeWeightEnc::AbsVq256 => Some(Self {
-                enc,
-                chunk_bytes: 64,
-                u4_per_chunk: 4,
-                cb_entries: 256,
-                is_4d: false,
-                is_u16_codes: true,
-                has_smem_lut_pipeline: false,
-                metal_tg_cb_f4: 0,
                 e2m1_block_shift: 0,
             }),
             MoeWeightEnc::Mxfp4 => Some(Self {
@@ -284,7 +259,6 @@ impl MoeQuantDecodeSpec {
                 u4_per_chunk: 0,
                 cb_entries: 0,
                 is_4d: false,
-                is_u16_codes: false,
                 has_smem_lut_pipeline: false,
                 metal_tg_cb_f4: 0,
                 e2m1_block_shift: 5,
@@ -295,7 +269,6 @@ impl MoeQuantDecodeSpec {
                 u4_per_chunk: 0,
                 cb_entries: 0,
                 is_4d: false,
-                is_u16_codes: false,
                 has_smem_lut_pipeline: false,
                 metal_tg_cb_f4: 0,
                 e2m1_block_shift: 4,
@@ -635,26 +608,6 @@ impl MoeSpec {
                             true,
                         ));
                     }
-                    MoeWeightEnc::AbsVq256 => {
-                        params.push(buf(
-                            "w1_q",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::U16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "w1_s",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::F16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "cb_u8",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::U8,
-                            true,
-                        ));
-                    }
                     MoeWeightEnc::AbsVq4096
                     | MoeWeightEnc::AbsVq4d256
                     | MoeWeightEnc::AbsVq8d256
@@ -848,38 +801,6 @@ impl MoeSpec {
                             true,
                         ));
                     }
-                    MoeWeightEnc::AbsVq256 => {
-                        params.push(buf(
-                            "w_gate_q",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::U16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "w_gate_s",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::F16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "w_up_q",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::U16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "w_up_s",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::F16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "cb_u8",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::U8,
-                            true,
-                        ));
-                    }
                     _ => {
                         params.push(buf(
                             "w_gate",
@@ -983,26 +904,6 @@ impl MoeSpec {
                             "w_gs2",
                             ArgRole::ReadOnlyWeight,
                             QuantEncoding::F32,
-                            true,
-                        ));
-                    }
-                    MoeWeightEnc::AbsVq256 => {
-                        params.push(buf(
-                            "w2_q",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::U16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "w2_s",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::F16,
-                            true,
-                        ));
-                        params.push(buf(
-                            "cb_u8",
-                            ArgRole::ReadOnlyWeight,
-                            QuantEncoding::U8,
                             true,
                         ));
                     }
@@ -1235,7 +1136,7 @@ impl MoeSpec {
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
                 let tk = match self.weight_enc {
                     MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => 512,
-                    MoeWeightEnc::Mxfp4 | MoeWeightEnc::AbsVq256 | MoeWeightEnc::AbsVq4096
+                    MoeWeightEnc::Mxfp4 | MoeWeightEnc::AbsVq4096
                         if matches!(self.op, MoeOp::ExpertDownCombine) =>
                     {
                         512

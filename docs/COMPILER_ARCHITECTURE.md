@@ -11,16 +11,19 @@ Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents
   └─ lang/{parser,scalar_parser,typecheck,printer}.rs
        └─ KernelProgram { name, params, body: KernelBody, schedule, pdl, occupancy }
             │
-            ├──[Path A: BlockIr — 47 canonical kernels + ALL ScalarKernel ops]
-            │     scalar_ir.rs / lower_to_block_ir*.rs (uses block_dsl.rs)
+            ├──[Path A: BlockIr — 49 canonical kernels + ALL ScalarKernel ops]
+            │     scalar_ir.rs / lower_to_block_ir*.rs (uses block_dsl.rs, scalar_helpers.rs)
             │       └─ BlockKernel -> block_passes.rs (4 deterministic safety passes)
-            │            ├─ emit_block_cuda.rs    (CUDA C++, ~850L)
-            │            ├─ emit_block_metal.rs   (Metal MSL 3.1, ~705L)
-            │            ├─ emit_block_vulkan.rs  (Vulkan GLSL 4.60, ~1,200L)
-            │            ├─ emit_block_keel.rs    (Keel SSA IR, ~2,844L)
+            │            ├─ emit_block_cuda.rs    (CUDA C++, ~905L)
+            │            ├─ emit_block_metal.rs   (Metal MSL 3.1, ~740L)
+            │            ├─ emit_block_vulkan.rs  (Vulkan GLSL 4.60, ~1,210L)
+            │            ├─ emit_block_l0.rs      (Intel Level Zero OpenCL-C, ~650L)
+            │            ├─ emit_block_cpu.rs     (CPU C++20 SIMD, ~850L)
+            │            ├─ emit_block_keel.rs    (Keel SSA IR, ~2,850L)
             │            └─ eval_block_ir.rs      (Slot-indexed CPU f32 + FP64 oracle)
             │
-            └──[Path B: Specialized Hardware Emitters — GEMM / MoE / Attention / Scan]
+            └──[Path B: Specialized Hardware Emitters — GEMM / MoE / Attention / Scan / Contract]
+                  ├─ epilogue_expr.rs (shared composable epilogue AST across Contract & Scan)
                   ├─ lower_moe_{cuda,metal}.rs + moe_ir.rs (MoeQuantDecodeSpec)
                   ├─ lower_tiled_gemm_{cuda,metal}{,_nvfp4}.rs
                   ├─ lower_attention_{cuda,metal}.rs
@@ -39,7 +42,7 @@ Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents
 
 ## 2. Canonical Cross-Model Stdlib (`stdlib/core/mod.lam` — 120 Kernels)
 
-All model-agnostic ops live in `stdlib/core/*.lam` (1,698 LOC total) and are registered in `crates/laminar-core/src/dsl/canonical.rs`:
+All model-agnostic ops live in `stdlib/core/*.lam` (1,523 LOC total) and are registered in `crates/laminar-core/src/dsl/canonical.rs`:
 
 | Submodule | Kernels | Lowering Path |
 | :--- | ---: | :--- |
@@ -49,13 +52,13 @@ All model-agnostic ops live in `stdlib/core/*.lam` (1,698 LOC total) and are reg
 | `spatial.lam` | 5 | Pure `.lam` `ScalarKernel` (`conv2d`, `dwconv2d`, `maxpool2d`, `bilinear_resize_add`, `softmax2d_spatial`) |
 | `rope.lam` | 6 | `BlockIr` (QK-norm + RoPE + BF16/NVFP4 KV append, partial interleaved RoPE) |
 | `sampling.lam` | 7 | `BlockIr` (`argmax`, `dflash_{conv_apply,pack_taps,selector_score,topk_vocab}`) + `topk_f32_i32` / `sample_topkp_verify` |
-| `quant.lam` | 9 | `BlockIr` (`quant_act_{nvfp4,fp8_e4m3}`, `quant_pack_nvfp4_b16`) + FWHT & AbsVQ GPU encoders |
+| `quant.lam` | 9 | `BlockIr` (`quant_act_{nvfp4,fp8_e4m3}`, `quant_pack_nvfp4_b16`, `fwht256_{bf16_to_f32,bf16}`) + AbsVQ GPU encoders |
 | `ssm.lam` | 5 | `BlockIr` (`conv1d_short`, `delta_rule_step`) + Mamba-2 (`conv1d_silu`, `ssd_scan`, `rmsnorm_gated`) |
 | `attention.lam` | 12 | `BlockIr` (`gqa_attn_sink`, `sparse_kv_attn_sink_{bf16,nvfp4}`, `indexer_score`, `splitk_reduce`) + GQA/SplitK/DFlash |
 | `linear.lam` | 25 | `BlockIr` (`embed_nvfp4`, `gemm_bf16_small_n`, `gemm_fp8_b32_ue8m0_bf16`) + NVFP4/FP8/INT8/BF16 GEMV/GEMM *(note: CUDA BF16 `GemmFp8B32Ue8m0` uses an intentional fast-path in `lower_utility_cuda.rs`)* |
 | `moe.lam` | 36 | `BlockIr` (3 routers) + parameterized `MoeQuantDecodeSpec` (`mxfp4`, `nvfp4`, `absvq4d256`, `absvq4096`, `absvq8d256`, `absvq8d16`, regular + CSR) |
 
-> **Legacy model-specific `.lam` files** (`stdlib/qwen4_*.lam`, `stdlib/mistral5.lam`, `cuda_modules/*.cu`) exist only for older Qwen 4 / Mistral 5 / Inkling 2 paths. **Never** add new generic ops there; put all new ops in `stdlib/core/*.lam`.
+> **Model-specific `.lam` files** (`stdlib/qwen4_*.lam`, `stdlib/mistral5.lam`, `cuda_modules/*.cu`) hold only model-specific ops that do not share a canonical ABI (e.g., `mistral5.lam` defines 38 Mistral 5-specific kernels while `MISTRAL5_KERNEL_NAMES` pulls 8 shared MoE/FWHT kernels directly from `stdlib/core/{moe,quant}.lam`). **Never** add new generic ops there; put all new ops in `stdlib/core/*.lam`.
 
 ---
 
@@ -83,7 +86,6 @@ Defined in `crates/laminar-core/src/dsl/moe_ir.rs` (`MoeQuantDecodeSpec`):
 | `AbsVq4096` | `absvq_4096` | `u8` | `80 B` (packed 12-bit idx + `32 B` signs) | `4096 × 8` u8 (`32 KiB`) | `2.5625 bpw` (`g256`), canonical |
 | `AbsVq8d256` | `absvq_8d256` | `u8` | `64 B` (`32 × [idx_u8, sgn_u8]`) | `256 × 8` u8 (`2 KiB`) | `2.0625 bpw` (`g256`), BF16 SMEM pre-expand |
 | `AbsVq8d16` | `absvq_8d16` | `u8` | `48 B` (`16 B` nibbles + `32 B` signs) | `16 × 8` u8 (`128 B`) | `1.5625 bpw` (`g256`), BF16 SMEM pre-expand |
-| `AbsVq256` | `absvq_256` | **`u16` (LEGACY!)** | `u16` packed codes | `2 KiB` | **Mistral 5 legacy ABI only — NEVER confuse with `AbsVq8d256` (`u8`)!** |
 | `Mxfp4` | `mxfp4` | `u8` | E2M1 + UE8M0 block-32 scales | none | OCP MXFP4 (`4.25 bpw`) |
 | `Nvfp4` / `Nvfp4Pe` | `nvfp4` / `nvfp4_pe` | `u8` | E2M1 + FP8 E4M3 block-16 + F32 `scale2` | none | `Nvfp4Pe` = per-expert `w_gs2[E]` |
 
