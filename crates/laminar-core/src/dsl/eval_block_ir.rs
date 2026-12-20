@@ -2959,12 +2959,18 @@ pub fn canonical_block_launch(
         "laminar_post_norm_add_rmsnorm_bf16" | "laminar_embed_nvfp4_bf16" => {
             Some(([u(3)?, 1, 1], [256, 1, 1]))
         }
-        // 1D elementwise 256-thread grids (scalars[0] = n_elems)
+        // 1D elementwise & 2D/4D spatial 256-thread grids (scalars[0] = n_elems / total_out)
         "laminar_swiglu_bf16"
         | "laminar_relu2_bf16"
         | "laminar_clipped_swiglu_bf16"
         | "laminar_situ_bf16"
-        | "laminar_add_inplace_bf16" => Some(([u(0)?.div_ceil(256), 1, 1], [256, 1, 1])),
+        | "laminar_add_inplace_bf16"
+        | "laminar_conv2d_nchw_f32"
+        | "laminar_dwconv2d_nchw_f32"
+        | "laminar_maxpool2d_nchw_f32"
+        | "laminar_bilinear_resize_add_nchw_f32" => {
+            Some(([u(0)?.div_ceil(256), 1, 1], [256, 1, 1]))
+        }
         // Row/head-per-CTA (scalars[1] = rows / n_heads)
         "laminar_add_bias_bf16" | "laminar_delta_rule_step_bf16" => {
             Some(([u(1)?, 1, 1], [256, 1, 1]))
@@ -2976,7 +2982,8 @@ pub fn canonical_block_launch(
         | "laminar_quant_act_fp8_e4m3"
         | "laminar_dflash_topk_vocab"
         | "laminar_moe_router_softmax_topk"
-        | "laminar_moe_router_group_topk" => Some(([u(0)?, 1, 1], [256, 1, 1])),
+        | "laminar_moe_router_group_topk"
+        | "laminar_softmax2d_spatial_f32" => Some(([u(0)?, 1, 1], [256, 1, 1])),
         // 64-thread row-per-CTA
         "laminar_mhc_sinkhorn_f32" | "laminar_quant_pack_nvfp4_b16_bf16" => {
             Some(([u(0)?, 1, 1], [64, 1, 1]))

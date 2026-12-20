@@ -138,33 +138,61 @@ impl ScalarCursor<'_> {
     fn parse_stmt(&mut self, is_reduce_rows: bool) -> Result<ScalarStmt, ParseError> {
         if self.at_ident("let") {
             self.bump();
+            let is_mut = if self.at_ident("mut") {
+                self.bump();
+                true
+            } else {
+                false
+            };
             let (name, _) = self.expect_ident("local variable name")?;
             self.expect(&TokenKind::Eq)?;
             let expr = self.parse_expr(is_reduce_rows)?;
             self.expect(&TokenKind::Semi)?;
-            return Ok(ScalarStmt::Let { name, expr });
+            return Ok(if is_mut {
+                ScalarStmt::LetMut { name, expr }
+            } else {
+                ScalarStmt::Let { name, expr }
+            });
         }
 
         if self.at_ident("if") {
             return self.parse_if_stmt(is_reduce_rows);
         }
 
-        // Buffer store: `buf[idx] = expr;` or `buf[r, c] = expr;`
-        let (buf, span) =
-            self.expect_ident("statement (`let`, `if`, or buffer store `buf[...] = ...`)")?;
+        if self.at_ident("for") {
+            self.bump();
+            let (var, _) = self.expect_ident("loop index variable")?;
+            self.expect_keyword("in")?;
+            let bound = self.parse_zero_to_bound()?;
+            let body = self.parse_block_stmts(is_reduce_rows)?;
+            return Ok(ScalarStmt::For { var, bound, body });
+        }
+
+        // Mutable variable assignment `name = expr;` or buffer store `buf[...] = expr;`
+        let (ident, span) = self.expect_ident(
+            "statement (`let`, `for`, `if`, variable assignment `x = ...`, or buffer store `buf[...] = ...`)",
+        )?;
+        if self.at(&TokenKind::Eq) {
+            self.bump();
+            let expr = self.parse_expr(is_reduce_rows)?;
+            self.expect(&TokenKind::Semi)?;
+            return Ok(ScalarStmt::Assign { name: ident, expr });
+        }
         if !self.at(&TokenKind::LBracket) {
             return Err(ParseError::new(
                 span,
-                format!(
-                    "expected `[` for buffer store `{buf}[...] = ...`, or `let`/`if` statement"
-                ),
+                format!("expected `=` for assignment or `[` for buffer store after `{ident}`"),
             ));
         }
         let index = self.parse_index(is_reduce_rows)?;
         self.expect(&TokenKind::Eq)?;
         let value = self.parse_expr(is_reduce_rows)?;
         self.expect(&TokenKind::Semi)?;
-        Ok(ScalarStmt::Store { buf, index, value })
+        Ok(ScalarStmt::Store {
+            buf: ident,
+            index,
+            value,
+        })
     }
 
     fn parse_if_stmt(&mut self, is_reduce_rows: bool) -> Result<ScalarStmt, ParseError> {

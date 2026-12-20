@@ -2,6 +2,14 @@
 //! GPUs (e.g. Intel NUC Iris Xe Gen12 Xe-LP without `VK_KHR_cooperative_matrix`), and
 //! independent FP64 CPU reference implementations for numerical parity verification.
 //!
+//! **Unified core spatial operators**: Generic portable 2D/4D spatial ML operators
+//! (`laminar_conv2d_nchw_f32`, `laminar_dwconv2d_nchw_f32`, `laminar_maxpool2d_nchw_f32`,
+//! `laminar_bilinear_resize_add_nchw_f32`, `laminar_softmax2d_spatial_f32`) now live directly in
+//! Laminar's core `BlockIr` (`stdlib/core/spatial.lam`) and compile across CUDA, Metal, Vulkan,
+//! Keel, Level Zero, and pure-Rust CPU/FP64 without requiring the `vision` Cargo feature.
+//! This legacy `vision` module remains 100% backwards-compatible for specialized Intel Iris Xe
+//! Vulkan / `fsv16` / Winograd / VA-API callers.
+//!
 //! Covers the full folded `PatchKeypointNet` two-stage keypoint refiner pipeline:
 //! 1. [`VisionKernelSpec::Conv2d3x3Fused`] — fused 3x3 (or 1x1) Conv2D + bias + optional
 //!    residual add + optional ReLU with SLM input-halo tiling and 4-channel vector blocking.

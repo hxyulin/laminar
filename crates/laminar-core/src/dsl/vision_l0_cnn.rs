@@ -1,5 +1,13 @@
 //! Large-CNN Intel Iris Xe (Gen12 Xe-LP / Gen12.2) Level Zero OpenCL-C → SPIR-V kernel suite.
 //!
+//! **Unified core spatial operators**: Generic portable 2D/4D spatial ML operators
+//! (`laminar_conv2d_nchw_f32`, `laminar_dwconv2d_nchw_f32`, `laminar_maxpool2d_nchw_f32`,
+//! `laminar_bilinear_resize_add_nchw_f32`, `laminar_softmax2d_spatial_f32`) now live directly in
+//! Laminar's core `BlockIr` (`stdlib/core/spatial.lam`) and compile across CUDA, Metal, Vulkan,
+//! Keel, Level Zero, and pure-Rust CPU/FP64 without requiring the `vision` Cargo feature.
+//! This module remains 100% backwards-compatible for Intel Iris Xe Level Zero `fsv16`/`osv16_isv16`
+//! CNN callers and FP64 cross-parity verification.
+//!
 //! Designed for full stock `yolo11.onnx` and `yolo26e2e_pose.onnx` (`640×640`) execution inside a
 //! single pre-recorded `LevelZeroGraph` backed by a static USM activation arena:
 //! - [`L0VisionSpec::Conv2dFused`]: `osv16_isv16` weights (`intel_sub_group_block_read_us4`),

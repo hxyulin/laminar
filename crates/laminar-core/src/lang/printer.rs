@@ -1861,6 +1861,16 @@ fn write_scalar_stmts(out: &mut String, stmts: &[crate::dsl::ScalarStmt], indent
             ScalarStmt::Let { name, expr } => {
                 let _ = writeln!(out, "{indent}let {name} = {};", format_scalar_expr(expr, 0));
             }
+            ScalarStmt::LetMut { name, expr } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}let mut {name} = {};",
+                    format_scalar_expr(expr, 0)
+                );
+            }
+            ScalarStmt::Assign { name, expr } => {
+                let _ = writeln!(out, "{indent}{name} = {};", format_scalar_expr(expr, 0));
+            }
             ScalarStmt::Store { buf, index, value } => {
                 let _ = writeln!(
                     out,
@@ -1879,11 +1889,26 @@ fn write_scalar_stmts(out: &mut String, stmts: &[crate::dsl::ScalarStmt], indent
                 write_scalar_stmts(out, then_stmts, &inner);
                 if else_stmts.is_empty() {
                     let _ = writeln!(out, "{indent}}}");
+                } else if let [ScalarStmt::If { .. }] = else_stmts.as_slice() {
+                    let mut tmp = String::new();
+                    write_scalar_stmts(&mut tmp, else_stmts, indent);
+                    let trimmed = tmp.strip_prefix(indent).unwrap_or(&tmp);
+                    let _ = write!(out, "{indent}}} else {trimmed}");
                 } else {
                     let _ = writeln!(out, "{indent}}} else {{");
                     write_scalar_stmts(out, else_stmts, &inner);
                     let _ = writeln!(out, "{indent}}}");
                 }
+            }
+            ScalarStmt::For { var, bound, body } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}for {var} in 0..{} {{",
+                    format_scalar_bound(bound)
+                );
+                let inner = format!("{indent}    ");
+                write_scalar_stmts(out, body, &inner);
+                let _ = writeln!(out, "{indent}}}");
             }
         }
     }

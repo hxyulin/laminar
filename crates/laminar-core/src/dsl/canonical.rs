@@ -57,7 +57,19 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_absvq8d16_w2_combine_csr",
 ];
 
-/// Canonical names of all 115 model-agnostic declarative kernels in `stdlib/core/mod.lam`.
+/// Canonical names of the 5 generic 2D/4D spatial ML operators in `stdlib/core/spatial.lam`.
+///
+/// Available on all backends (CUDA, Metal, Vulkan, Keel, Level Zero, pure-Rust CPU + FP64 oracle)
+/// via core `BlockIr` without requiring the legacy `vision` feature.
+pub const CANONICAL_SPATIAL_KERNEL_NAMES: &[&str] = &[
+    "laminar_conv2d_nchw_f32",
+    "laminar_dwconv2d_nchw_f32",
+    "laminar_maxpool2d_nchw_f32",
+    "laminar_bilinear_resize_add_nchw_f32",
+    "laminar_softmax2d_spatial_f32",
+];
+
+/// Canonical names of all 120 model-agnostic declarative kernels in `stdlib/core/mod.lam`.
 pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     // Elementwise, norms, residuals, and utilities (27)
     "laminar_rmsnorm_bf16",
@@ -182,6 +194,12 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_dflash_selector_score",
     "laminar_dflash_pack_taps",
     "laminar_sample_topkp_dflash_f32",
+    // Generic 2D/4D Spatial ML Operators (5 — stdlib/core/spatial.lam, zero `vision` feature required)
+    "laminar_conv2d_nchw_f32",
+    "laminar_dwconv2d_nchw_f32",
+    "laminar_maxpool2d_nchw_f32",
+    "laminar_bilinear_resize_add_nchw_f32",
+    "laminar_softmax2d_spatial_f32",
 ];
 
 /// Weight precision family requested for a canonical decoder bundle.
@@ -624,6 +642,9 @@ impl CanonicalBundleSpec {
             for &name in CANONICAL_FRONTIER_KERNEL_NAMES {
                 selected.insert(name);
             }
+            for &name in CANONICAL_SPATIAL_KERNEL_NAMES {
+                selected.insert(name);
+            }
         }
 
         if self.include_dflash {
@@ -673,7 +694,7 @@ impl CanonicalOpSet {
     }
 }
 
-/// Returns all 63 canonical model-agnostic [`KernelProgram`]s from `stdlib/core_ops.lam`.
+/// Returns all canonical model-agnostic [`KernelProgram`]s from `stdlib/core/mod.lam`.
 #[must_use]
 pub fn canonical_core_programs() -> Vec<KernelProgram> {
     CANONICAL_CORE_KERNEL_NAMES
@@ -681,6 +702,18 @@ pub fn canonical_core_programs() -> Vec<KernelProgram> {
         .map(|&name| {
             embedded_program(name)
                 .unwrap_or_else(|| panic!("missing embedded canonical kernel `{name}`"))
+        })
+        .collect()
+}
+
+/// Returns the 5 generic 2D/4D spatial ML [`KernelProgram`]s from `stdlib/core/spatial.lam`.
+#[must_use]
+pub fn canonical_spatial_programs() -> Vec<KernelProgram> {
+    CANONICAL_SPATIAL_KERNEL_NAMES
+        .iter()
+        .map(|&name| {
+            embedded_program(name)
+                .unwrap_or_else(|| panic!("missing embedded canonical spatial kernel `{name}`"))
         })
         .collect()
 }

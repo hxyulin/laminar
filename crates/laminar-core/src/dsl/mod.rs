@@ -136,12 +136,12 @@ pub use block_passes::{
 };
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use canonical::{
-    CANONICAL_CORE_KERNEL_NAMES, CANONICAL_FRONTIER_KERNEL_NAMES, CanonicalAttentionKind,
-    CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind, CanonicalOpSet,
-    CanonicalWeightPrecision, DecoderKernelRequirements, canonical_core_programs,
-    emit_canonical_decoder_cuda_source, emit_canonical_decoder_level_zero_source,
-    emit_canonical_decoder_metal_source, emit_canonical_decoder_vulkan_shaders,
-    select_canonical_decoder_programs,
+    CANONICAL_CORE_KERNEL_NAMES, CANONICAL_FRONTIER_KERNEL_NAMES, CANONICAL_SPATIAL_KERNEL_NAMES,
+    CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind,
+    CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements, canonical_core_programs,
+    canonical_spatial_programs, emit_canonical_decoder_cuda_source,
+    emit_canonical_decoder_level_zero_source, emit_canonical_decoder_metal_source,
+    emit_canonical_decoder_vulkan_shaders, select_canonical_decoder_programs,
 };
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use codec_proofs::{
@@ -178,8 +178,8 @@ pub use lower_level_zero::{
 };
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
-    BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, apply_schedule_transforms,
-    try_lower_to_block_ir,
+    BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES,
+    apply_schedule_transforms, try_lower_to_block_ir,
 };
 pub use lowered_verifier::{
     LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,

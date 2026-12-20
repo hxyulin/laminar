@@ -1426,7 +1426,10 @@ kernel suite_k1(
         let core_mod =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/core/mod.lam");
         let on_disk = parse_lam_module_with_imports(&core_mod).expect("load stdlib/core/mod.lam");
-        assert_eq!(on_disk.mods.len(), 10);
+        assert_eq!(
+            on_disk.mods.len(),
+            crate::dsl::STDLIB_CORE_SUBMODULE_SOURCES.len()
+        );
         assert!(on_disk.kernels.len() >= 63);
     }
 }

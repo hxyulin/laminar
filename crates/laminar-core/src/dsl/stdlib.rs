@@ -184,6 +184,10 @@ pub const STDLIB_CORE_SUBMODULE_SOURCES: &[(&str, &str)] = &[
         "core/sampling.lam",
         include_str!("../../../../stdlib/core/sampling.lam"),
     ),
+    (
+        "core/spatial.lam",
+        include_str!("../../../../stdlib/core/spatial.lam"),
+    ),
 ];
 
 /// Embedded virtual filesystem lookup across all `stdlib/` `.lam` files and `stdlib/core/*.lam`

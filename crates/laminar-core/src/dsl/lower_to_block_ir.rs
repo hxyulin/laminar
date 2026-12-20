@@ -109,9 +109,18 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 20] = [
     "laminar_quant_pack_nvfp4_b16_bf16",
 ];
 
-/// All 42 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 20 Frontier Ops).
-pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 42] = [
+/// All 5 generic 2D/4D spatial ML operators from `stdlib/core/spatial.lam` lowered through `BlockIr`.
+pub const BLOCK_IR_SPATIAL_KERNEL_NAMES: [&str; 5] = [
+    "laminar_conv2d_nchw_f32",
+    "laminar_dwconv2d_nchw_f32",
+    "laminar_maxpool2d_nchw_f32",
+    "laminar_bilinear_resize_add_nchw_f32",
+    "laminar_softmax2d_spatial_f32",
+];
+
+/// All 47 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 20 Frontier Ops + 5 Spatial Ops).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 47] = [
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -154,6 +163,11 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 42] = [
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
     "laminar_qk_norm_kv_append_nvfp4_batched",
+    "laminar_conv2d_nchw_f32",
+    "laminar_dwconv2d_nchw_f32",
+    "laminar_maxpool2d_nchw_f32",
+    "laminar_bilinear_resize_add_nchw_f32",
+    "laminar_softmax2d_spatial_f32",
 ];
 
 /// Attempts to lower `program` into a 4-pass-verified [`BlockKernel`].

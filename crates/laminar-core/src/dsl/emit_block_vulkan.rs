@@ -1076,10 +1076,17 @@ fn glsl_safe_ident(name: &str) -> String {
         "packed" => "packed_buf".to_owned(),
         "out" => "out_buf".to_owned(),
         "in" => "in_buf".to_owned(),
+        "input" => "input_buf".to_owned(),
+        "output" => "output_buf".to_owned(),
+        "filter" => "filter_buf".to_owned(),
         "shared" => "shared_buf".to_owned(),
         "buffer" => "buf_data".to_owned(),
         "sample" => "sample_buf".to_owned(),
         "active" => "active_v".to_owned(),
+        "common" => "common_v".to_owned(),
+        "half" => "half_v".to_owned(),
+        "short" => "short_v".to_owned(),
+        "long" => "long_v".to_owned(),
         other => other.replace("__", "_t_"),
     }
 }

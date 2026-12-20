@@ -8,8 +8,8 @@
 
 use laminar_core::dsl::{
     AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec,
-    BLOCK_IR_CANONICAL_KERNEL_NAMES, KernelBuilder, KernelProgram, NormWeightMode, OutputGateKind,
-    PosEncKind, QkNormKind, QuantEncoding, canonical_core_programs,
+    BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES, KernelBuilder, KernelProgram,
+    NormWeightMode, OutputGateKind, PosEncKind, QkNormKind, QuantEncoding, canonical_core_programs,
     reference_eval::{
         MoeRouterInput, bf16_to_f64, dequant_nvfp4_block16, f64_to_bf16, fp8_e4m3_to_f64,
         ref_add_inplace_bf16, ref_argmax_f32, ref_dflash_conv_apply, ref_dflash_pack_taps,
@@ -1089,7 +1089,247 @@ fn keel_jit_live_all_22_canonical_block_ir_kernels_fp64_parity() {
         );
     }
 
-    assert_eq!(parity_rows.len(), BLOCK_IR_CANONICAL_KERNEL_NAMES.len());
+    // 23–27. Generic 2D/4D spatial ML kernels (stdlib/core/spatial.lam)
+    {
+        use laminar_core::dsl::{EvalPrecision, EvalScalar, eval_canonical_block_ir};
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let f32_err_bytes = |got_b: &[u8], exp_b: &[u8]| -> (f64, f64) {
+            let mut max_abs = 0.0_f64;
+            let mut sq_err = 0.0_f64;
+            let mut sq_ref = 0.0_f64;
+            for (g, e) in got_b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(exp_b.as_chunks::<4>().0)
+            {
+                let gv = f64::from(f32::from_le_bytes(*g));
+                let ev = f64::from(f32::from_le_bytes(*e));
+                let d = (gv - ev).abs();
+                max_abs = max_abs.max(d);
+                sq_err += d * d;
+                sq_ref += ev * ev;
+            }
+            (max_abs, (sq_err / sq_ref.max(1e-12)).sqrt())
+        };
+
+        // laminar_conv2d_nchw_f32
+        {
+            let (n, ci, co, hi, wi, k, s, p) = (
+                1usize, 3usize, 4usize, 5usize, 6usize, 3usize, 1usize, 1usize,
+            );
+            let (ho, wo) = ((hi + 2 * p - k) / s + 1, (wi + 2 * p - k) / s + 1);
+            let tot = n * co * ho * wo;
+            let inp: Vec<f32> = (0..n * ci * hi * wi)
+                .map(|i| ((i as f32) * 0.13).sin())
+                .collect();
+            let wt: Vec<f32> = (0..co * ci * k * k)
+                .map(|i| ((i as f32) * 0.17).cos() * 0.5)
+                .collect();
+            let bi: Vec<f32> = (0..co).map(|i| (i as f32) * 0.1 - 0.15).collect();
+            let mut bin = f32_bytes(&inp);
+            let mut bw = f32_bytes(&wt);
+            let mut bb = f32_bytes(&bi);
+            let mut bout = vec![0u8; tot * 4];
+            let mut bref = vec![0u8; tot * 4];
+            let es = [
+                EvalScalar::U32(tot as u32),
+                EvalScalar::U32(ci as u32),
+                EvalScalar::U32(hi as u32),
+                EvalScalar::U32(wi as u32),
+                EvalScalar::U32(co as u32),
+                EvalScalar::U32(ho as u32),
+                EvalScalar::U32(wo as u32),
+                EvalScalar::U32(k as u32),
+                EvalScalar::U32(k as u32),
+                EvalScalar::U32(s as u32),
+                EvalScalar::U32(s as u32),
+                EvalScalar::U32(p as u32),
+                EvalScalar::U32(p as u32),
+                EvalScalar::U32(2),
+            ];
+            eval_canonical_block_ir(
+                "laminar_conv2d_nchw_f32",
+                &mut [&mut bin, &mut bw, &mut bb, &mut bref],
+                &es,
+                EvalPrecision::F64,
+            )
+            .unwrap();
+            let ks: Vec<KeelScalar> = es.iter().map(|&x| KeelScalar::U32(x.as_u32())).collect();
+            rt.launch(
+                "laminar_conv2d_nchw_f32",
+                &mut [&mut bin, &mut bw, &mut bb, &mut bout],
+                &ks,
+                [(tot as u32).div_ceil(256), 1, 1],
+            )
+            .unwrap();
+            let (ma, rl) = f32_err_bytes(&bout, &bref);
+            record("laminar_conv2d_nchw_f32", ma, rl, 1e-4, 1e-4);
+        }
+
+        // laminar_dwconv2d_nchw_f32
+        {
+            let (n, c, hi, wi, k, s, p) = (1usize, 4usize, 5usize, 6usize, 3usize, 1usize, 1usize);
+            let (ho, wo) = (hi, wi);
+            let tot = n * c * ho * wo;
+            let inp: Vec<f32> = (0..tot).map(|i| ((i as f32) * 0.11).sin()).collect();
+            let wt: Vec<f32> = (0..c * k * k)
+                .map(|i| ((i as f32) * 0.19).cos() * 0.5)
+                .collect();
+            let bi: Vec<f32> = (0..c).map(|i| (i as f32) * 0.05).collect();
+            let mut bin = f32_bytes(&inp);
+            let mut bw = f32_bytes(&wt);
+            let mut bb = f32_bytes(&bi);
+            let mut bout = vec![0u8; tot * 4];
+            let mut bref = vec![0u8; tot * 4];
+            let es = [
+                EvalScalar::U32(tot as u32),
+                EvalScalar::U32(c as u32),
+                EvalScalar::U32(hi as u32),
+                EvalScalar::U32(wi as u32),
+                EvalScalar::U32(ho as u32),
+                EvalScalar::U32(wo as u32),
+                EvalScalar::U32(k as u32),
+                EvalScalar::U32(k as u32),
+                EvalScalar::U32(s as u32),
+                EvalScalar::U32(s as u32),
+                EvalScalar::U32(p as u32),
+                EvalScalar::U32(p as u32),
+                EvalScalar::U32(1),
+            ];
+            eval_canonical_block_ir(
+                "laminar_dwconv2d_nchw_f32",
+                &mut [&mut bin, &mut bw, &mut bb, &mut bref],
+                &es,
+                EvalPrecision::F64,
+            )
+            .unwrap();
+            let ks: Vec<KeelScalar> = es.iter().map(|&x| KeelScalar::U32(x.as_u32())).collect();
+            rt.launch(
+                "laminar_dwconv2d_nchw_f32",
+                &mut [&mut bin, &mut bw, &mut bb, &mut bout],
+                &ks,
+                [(tot as u32).div_ceil(256), 1, 1],
+            )
+            .unwrap();
+            let (ma, rl) = f32_err_bytes(&bout, &bref);
+            record("laminar_dwconv2d_nchw_f32", ma, rl, 1e-4, 1e-4);
+        }
+
+        // laminar_maxpool2d_nchw_f32
+        {
+            let (n, c, hi, wi, k, s, p) = (1usize, 4usize, 6usize, 8usize, 2usize, 2usize, 0usize);
+            let (ho, wo) = (hi / 2, wi / 2);
+            let tot = n * c * ho * wo;
+            let inp: Vec<f32> = (0..n * c * hi * wi)
+                .map(|i| ((i as f32) * 0.23).sin() * 2.0)
+                .collect();
+            let mut bin = f32_bytes(&inp);
+            let mut bout = vec![0u8; tot * 4];
+            let mut bref = vec![0u8; tot * 4];
+            let es = [
+                EvalScalar::U32(tot as u32),
+                EvalScalar::U32(hi as u32),
+                EvalScalar::U32(wi as u32),
+                EvalScalar::U32(ho as u32),
+                EvalScalar::U32(wo as u32),
+                EvalScalar::U32(k as u32),
+                EvalScalar::U32(k as u32),
+                EvalScalar::U32(s as u32),
+                EvalScalar::U32(s as u32),
+                EvalScalar::U32(p as u32),
+                EvalScalar::U32(p as u32),
+            ];
+            eval_canonical_block_ir(
+                "laminar_maxpool2d_nchw_f32",
+                &mut [&mut bin, &mut bref],
+                &es,
+                EvalPrecision::F64,
+            )
+            .unwrap();
+            let ks: Vec<KeelScalar> = es.iter().map(|&x| KeelScalar::U32(x.as_u32())).collect();
+            rt.launch(
+                "laminar_maxpool2d_nchw_f32",
+                &mut [&mut bin, &mut bout],
+                &ks,
+                [(tot as u32).div_ceil(256), 1, 1],
+            )
+            .unwrap();
+            let (ma, rl) = f32_err_bytes(&bout, &bref);
+            record("laminar_maxpool2d_nchw_f32", ma, rl, 1e-5, 1e-5);
+        }
+
+        // laminar_bilinear_resize_add_nchw_f32
+        {
+            let (n, c, hi, wi, ho, wo) = (1usize, 3usize, 4usize, 5usize, 8usize, 10usize);
+            let tot = n * c * ho * wo;
+            let inp: Vec<f32> = (0..n * c * hi * wi)
+                .map(|i| ((i as f32) * 0.15).sin())
+                .collect();
+            let skip: Vec<f32> = (0..tot).map(|i| ((i as f32) * 0.07).cos() * 0.5).collect();
+            let mut bin = f32_bytes(&inp);
+            let mut bsk = f32_bytes(&skip);
+            let mut bout = vec![0u8; tot * 4];
+            let mut bref = vec![0u8; tot * 4];
+            let es = [
+                EvalScalar::U32(tot as u32),
+                EvalScalar::U32(hi as u32),
+                EvalScalar::U32(wi as u32),
+                EvalScalar::U32(ho as u32),
+                EvalScalar::U32(wo as u32),
+                EvalScalar::U32(1),
+                EvalScalar::U32(0),
+            ];
+            eval_canonical_block_ir(
+                "laminar_bilinear_resize_add_nchw_f32",
+                &mut [&mut bin, &mut bsk, &mut bref],
+                &es,
+                EvalPrecision::F64,
+            )
+            .unwrap();
+            let ks: Vec<KeelScalar> = es.iter().map(|&x| KeelScalar::U32(x.as_u32())).collect();
+            rt.launch(
+                "laminar_bilinear_resize_add_nchw_f32",
+                &mut [&mut bin, &mut bsk, &mut bout],
+                &ks,
+                [(tot as u32).div_ceil(256), 1, 1],
+            )
+            .unwrap();
+            let (ma, rl) = f32_err_bytes(&bout, &bref);
+            record("laminar_bilinear_resize_add_nchw_f32", ma, rl, 1e-4, 1e-4);
+        }
+
+        // laminar_softmax2d_spatial_f32
+        {
+            let (rows, hw) = (4usize, 64usize);
+            let tot = rows * hw;
+            let inp: Vec<f32> = (0..tot).map(|i| ((i as f32) * 0.21).sin() * 3.0).collect();
+            let mut bin = f32_bytes(&inp);
+            let mut bout = vec![0u8; tot * 4];
+            let mut bref = vec![0u8; tot * 4];
+            let es = [EvalScalar::U32(rows as u32), EvalScalar::U32(hw as u32)];
+            eval_canonical_block_ir(
+                "laminar_softmax2d_spatial_f32",
+                &mut [&mut bin, &mut bref],
+                &es,
+                EvalPrecision::F64,
+            )
+            .unwrap();
+            let ks = [KeelScalar::U32(rows as u32), KeelScalar::U32(hw as u32)];
+            rt.launch(
+                "laminar_softmax2d_spatial_f32",
+                &mut [&mut bin, &mut bout],
+                &ks,
+                [rows as u32, 1, 1],
+            )
+            .unwrap();
+            let (ma, rl) = f32_err_bytes(&bout, &bref);
+            record("laminar_softmax2d_spatial_f32", ma, rl, 1e-4, 1e-4);
+        }
+    }
+
+    assert_eq!(parity_rows.len(), 22 + BLOCK_IR_SPATIAL_KERNEL_NAMES.len());
 
     let mut totals: Vec<f64> = stats.iter().map(|s| s.total_ms).collect();
     totals.sort_by(f64::total_cmp);

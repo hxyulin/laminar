@@ -8,3 +8,4 @@ mod moe;
 mod ssm;
 mod residual;
 mod sampling;
+mod spatial;

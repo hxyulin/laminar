@@ -55,6 +55,7 @@ mod gemm;
 mod mamba_dflash;
 mod moe;
 mod norm_elem;
+mod spatial;
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +64,7 @@ use gemm::verify_gemm_suite;
 use mamba_dflash::{verify_dflash_suite, verify_mamba_suite};
 use moe::verify_moe_suite;
 use norm_elem::verify_norm_suite;
+use spatial::verify_spatial_suite;
 
 /// Default guard canary tail appended after every logical GPU input and output buffer (4 KiB).
 pub const DEFAULT_GUARD_CANARY_BYTES: usize = 4096;
@@ -242,6 +244,8 @@ pub enum VerifySuiteFilter {
     Mamba,
     /// Generic frontier canonical ops (layernorm, add_bias, clipped_swiglu, situ, group_topk, attn_res, mhc, conv1d_short, delta_rule, gqa_sink).
     Frontier,
+    /// Generic 2D/4D spatial ML ops (`conv2d`, `dwconv2d`, `maxpool2d`, `bilinear_resize_add`, `softmax2d_spatial`).
+    Spatial,
 }
 
 impl VerifySuiteFilter {
@@ -256,8 +260,9 @@ impl VerifySuiteFilter {
             "dflash" | "spec" | "draft" => Ok(Self::Dflash),
             "mamba" | "mamba2" | "ssm" => Ok(Self::Mamba),
             "frontier" => Ok(Self::Frontier),
+            "spatial" | "vision" | "conv2d" => Ok(Self::Spatial),
             other => bail!(
-                "unknown verify suite `{other}` (expected: all, norm, gemm, attn, moe, dflash, mamba, frontier)"
+                "unknown verify suite `{other}` (expected: all, norm, gemm, attn, moe, dflash, mamba, frontier, spatial)"
             ),
         }
     }
@@ -288,6 +293,10 @@ impl VerifySuiteFilter {
 
     const fn includes_frontier(self) -> bool {
         matches!(self, Self::All | Self::Frontier)
+    }
+
+    const fn includes_spatial(self) -> bool {
+        matches!(self, Self::All | Self::Spatial)
     }
 }
 
@@ -611,7 +620,7 @@ impl GuardedBufArg {
         }
     }
 
-    fn input_f32(vals: &[f32]) -> Self {
+    pub(super) fn input_f32(vals: &[f32]) -> Self {
         Self {
             initial_bytes: f32_slice_to_bytes(vals),
             canary: GuardCanaryPattern::F32QNaN,
@@ -627,7 +636,7 @@ impl GuardedBufArg {
         }
     }
 
-    fn output_f32(elems: usize) -> Self {
+    pub(super) fn output_f32(elems: usize) -> Self {
         Self {
             initial_bytes: vec![0u8; elems * 4],
             canary: GuardCanaryPattern::F32QNaN,
@@ -845,6 +854,12 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_dflash_selector_score",
     "laminar_dflash_pack_taps",
     "laminar_sample_topkp_dflash_f32",
+    // Generic 2D/4D Spatial ML Operators (5 — stdlib/core/spatial.lam)
+    "laminar_conv2d_nchw_f32",
+    "laminar_dwconv2d_nchw_f32",
+    "laminar_maxpool2d_nchw_f32",
+    "laminar_bilinear_resize_add_nchw_f32",
+    "laminar_softmax2d_spatial_f32",
 ];
 
 fn select_verified_programs() -> Vec<KernelProgram> {
@@ -1602,6 +1617,9 @@ pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyRe
     }
     if cfg.suite.includes_frontier() {
         verify_frontier_suite(&mut exec, cfg, &mut results)?;
+    }
+    if cfg.suite.includes_spatial() {
+        verify_spatial_suite(&mut exec, cfg, &mut results)?;
     }
     if !cfg.lam_files.is_empty() {
         verify_extra_lam_files(&cfg.lam_files, &target, &mut results)?;
