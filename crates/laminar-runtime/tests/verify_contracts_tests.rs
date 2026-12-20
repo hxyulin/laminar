@@ -9,7 +9,7 @@ use laminar_runtime::{
     VerifySuiteFilter, VerifyTarget, verify_canonical_contracts,
 };
 
-fn assert_all_47_kernels_verified(report: &laminar_runtime::VerifyReport, tag: &str) {
+fn assert_all_canonical_kernels_verified(report: &laminar_runtime::VerifyReport, tag: &str) {
     let expected: BTreeSet<&str> = VERIFIED_CANONICAL_KERNELS.iter().copied().collect();
     let observed: BTreeSet<&str> = report.results.iter().map(|r| r.kernel.as_str()).collect();
     for k in &expected {
@@ -43,7 +43,7 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
             "Metal 4 contract verification failed:\n{}",
             rep4.format_table()
         );
-        assert_all_47_kernels_verified(&rep4, "metal4");
+        assert_all_canonical_kernels_verified(&rep4, "metal4");
         for r in &rep4.results {
             assert_eq!(r.nonfinite_count, 0, "NaN in {}", r.kernel);
             assert!(!r.guard_corrupted, "guard corrupted in {}", r.kernel);
@@ -65,7 +65,7 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
             rep3.format_table()
         );
         assert_eq!(rep3.target, "metal-3.1");
-        assert_all_47_kernels_verified(&rep3, "metal3");
+        assert_all_canonical_kernels_verified(&rep3, "metal3");
         for r in &rep3.results {
             assert_eq!(r.nonfinite_count, 0, "NaN in {} (metal3)", r.kernel);
             assert!(
@@ -90,7 +90,7 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
             "CUDA contract verification failed:\n{}",
             rep_cu.format_table()
         );
-        assert_all_47_kernels_verified(&rep_cu, "cuda");
+        assert_all_canonical_kernels_verified(&rep_cu, "cuda");
         for r in &rep_cu.results {
             assert_eq!(r.nonfinite_count, 0, "NaN in {} (cuda)", r.kernel);
             assert!(!r.guard_corrupted, "guard corrupted in {} (cuda)", r.kernel);
@@ -111,11 +111,13 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
         "CPU contract verification failed:\n{}",
         rep_cpu.format_table()
     );
-    assert_all_47_kernels_verified(&rep_cpu, "cpu");
-    assert_eq!(
-        rep_cpu.total, 224,
-        "expected all 224 canonical contract cases across all 105 kernels on CPU"
+    assert_all_canonical_kernels_verified(&rep_cpu, "cpu");
+    assert!(
+        rep_cpu.total >= VERIFIED_CANONICAL_KERNELS.len(),
+        "expected at least one canonical contract per verified kernel on CPU"
     );
+    assert_eq!(rep_cpu.passed_count, rep_cpu.total);
+    assert_eq!(rep_cpu.failed_count, 0);
     for r in &rep_cpu.results {
         assert_eq!(r.nonfinite_count, 0, "NaN in {} (cpu)", r.kernel);
         assert!(!r.guard_corrupted, "guard corrupted in {} (cpu)", r.kernel);

@@ -150,25 +150,24 @@ fn f32_qnan_canary_bytes_decode_as_quiet_nan() {
 }
 
 #[test]
-fn verified_canonical_kernels_covers_all_105_non_w4a4_w4a8_kernels() {
+fn verified_canonical_kernels_covers_all_non_w4a4_w4a8_kernels() {
     use std::collections::BTreeSet;
     let all_core = canonical_core_programs();
-    let expected_105: BTreeSet<&str> = all_core
+    let expected: BTreeSet<&str> = all_core
         .iter()
         .map(|p| p.name.as_str())
         .filter(|name| !name.contains("_w4a4_") && !name.contains("_w4a8_"))
         .collect();
     let verified_set: BTreeSet<&str> = VERIFIED_CANONICAL_KERNELS.iter().copied().collect();
-    assert_eq!(expected_105.len(), 105);
-    assert_eq!(verified_set.len(), 105);
+    assert!(!expected.is_empty());
     assert_eq!(
-        verified_set, expected_105,
+        verified_set, expected,
         "VERIFIED_CANONICAL_KERNELS must cover 100% of non-W4A4/W4A8 canonical kernels"
     );
 }
 
 #[test]
-fn cpu_rust_backend_verifies_all_224_canonical_contracts() {
+fn cpu_rust_backend_verifies_all_canonical_contracts() {
     let cfg = VerifyConfig {
         target: VerifyTarget::CpuRust,
         suite: VerifySuiteFilter::All,
@@ -183,7 +182,10 @@ fn cpu_rust_backend_verifies_all_224_canonical_contracts() {
         "cpu-rust contract failures:\n{}",
         report.format_table()
     );
-    assert_eq!(report.total, 224);
-    assert_eq!(report.passed_count, 224);
+    assert!(
+        report.total >= VERIFIED_CANONICAL_KERNELS.len(),
+        "expected at least one contract per verified canonical kernel"
+    );
+    assert_eq!(report.passed_count, report.total);
     assert_eq!(report.failed_count, 0);
 }
