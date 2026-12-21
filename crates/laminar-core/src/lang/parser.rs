@@ -7259,6 +7259,9 @@ impl Parser {
                         "ldlq_chunk_absvq4096" => UtilityOp::LdlqChunkAbsvq4096,
                         "ldlq_chunk_absvq8d256" => UtilityOp::LdlqChunkAbsvq8d256,
                         "ldlq_chunk_absvq8d16" => UtilityOp::LdlqChunkAbsvq8d16,
+                        "ldlq_chunk_qtip_v2_k3" => UtilityOp::LdlqChunkQtipV2K3,
+                        "ldlq_chunk_qtip_v2_k4" => UtilityOp::LdlqChunkQtipV2K4,
+                        "ldlq_chunk_qtip_v2_k5" => UtilityOp::LdlqChunkQtipV2K5,
                         "ldlq_cross_chunk_gemm_f32" => UtilityOp::LdlqCrossChunkGemmF32,
                         "fwht256_bf16_to_f32" => UtilityOp::Fwht256Bf16ToF32,
                         "fwht256_bf16" => UtilityOp::Fwht256Bf16,
@@ -7298,6 +7301,9 @@ impl Parser {
             | UtilityOp::LdlqChunkAbsvq4096
             | UtilityOp::LdlqChunkAbsvq8d256
             | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
             UtilityOp::EmbedQuant
             | UtilityOp::QuantNvfp4ToAbsvq4d256
@@ -7354,7 +7360,10 @@ impl Parser {
             | UtilityOp::LdlqChunkAbsvq4d256
             | UtilityOp::LdlqChunkAbsvq4096
             | UtilityOp::LdlqChunkAbsvq8d256
-            | UtilityOp::LdlqChunkAbsvq8d16 => QuantEncoding::Nvfp4,
+            | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
             UtilityOp::EmbedWideInit
@@ -7427,6 +7436,9 @@ impl Parser {
                         "absvq_4096" => MoeWeightEnc::AbsVq4096,
                         "absvq_4d256" => MoeWeightEnc::AbsVq4d256,
                         "absvq_8d16" => MoeWeightEnc::AbsVq8d16,
+                        "qtip_v2_k3" => MoeWeightEnc::QtipV2K3,
+                        "qtip_v2_k4" => MoeWeightEnc::QtipV2K4,
+                        "qtip_v2_k5" => MoeWeightEnc::QtipV2K5,
                         other => {
                             return Err(ParseError::new(
                                 sp,

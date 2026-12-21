@@ -63,6 +63,9 @@ pub mod lower_metal;
 pub mod lower_moe_cuda;
 #[cfg(feature = "backend-metal")]
 pub mod lower_moe_metal;
+mod lower_qtip_cuda;
+#[cfg(feature = "backend-metal")]
+mod lower_qtip_metal;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_scan_cuda;
 #[cfg(feature = "backend-cuda")]
@@ -188,6 +191,7 @@ pub use lower_level_zero::{
     emit_level_zero_conv2d_fsv16, level_zero_contract_conv2d_dispatch,
     level_zero_conv2d_fsv16_dispatch, level_zero_conv2d_fsv16_tile,
 };
+pub use lower_qtip_cuda::QTIP_GAUSS_LUT_256_F16_BITS;
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
     BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES,
@@ -234,8 +238,9 @@ pub use reference_eval::{
     ref_moe_mxfp4_gate_up_swiglu, ref_moe_mxfp4_gate_up_swiglu_csr, ref_moe_mxfp4_w1_act,
     ref_moe_mxfp4_w2_combine, ref_moe_mxfp4_w2_combine_csr, ref_moe_nvfp4_pe_gate_up_swiglu,
     ref_moe_nvfp4_pe_gate_up_swiglu_csr, ref_moe_nvfp4_pe_w2_combine,
-    ref_moe_nvfp4_pe_w2_combine_csr, ref_moe_nvfp4_w2_combine, ref_moe_router_group_topk,
-    ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
+    ref_moe_nvfp4_pe_w2_combine_csr, ref_moe_nvfp4_w2_combine, ref_moe_qtip_v2_gate_up_swiglu_csr,
+    ref_moe_qtip_v2_w2_combine_csr, ref_moe_router_group_topk, ref_moe_router_topk,
+    ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
     ref_qk_norm_kv_append_nvfp4_batched, ref_qk_norm_rope_kv_append_bf16,
     ref_qk_norm_rope_kv_append_bf16_batched, ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4,
     ref_quant_nvfp4_to_absvq4d256, ref_quant_nvfp4_to_absvq8d16, ref_quant_nvfp4_to_absvq8d256,

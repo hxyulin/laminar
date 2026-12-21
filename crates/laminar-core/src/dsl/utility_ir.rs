@@ -91,6 +91,12 @@ pub enum UtilityOp {
     LdlqChunkAbsvq8d256,
     /// GPU Hybrid LDLQ Block-8 `AbsVQ-8D-16` chunk encoder (`48 B / 256w` + `f16` scales, FP16 Tensor Core `m16n8k8`).
     LdlqChunkAbsvq8d16,
+    /// GPU Hybrid LDLQ 64-state QTIP V=2 (`K=3`, `48 B / 256w`, `1.5625 bpw` + `f16` scales) Per-State Viterbi-LDLQ chunk encoder.
+    LdlqChunkQtipV2K3,
+    /// GPU Hybrid LDLQ 64-state QTIP V=2 (`K=4`, `64 B / 256w`, `2.0625 bpw` + `f16` scales) Per-State Viterbi-LDLQ chunk encoder.
+    LdlqChunkQtipV2K4,
+    /// GPU Hybrid LDLQ 64-state QTIP V=2 (`K=5`, `80 B / 256w`, `2.5625 bpw` + `f16` scales) Per-State Viterbi-LDLQ chunk encoder.
+    LdlqChunkQtipV2K5,
     /// GPU Hybrid LDLQ cross-chunk SGEMM `r_cross[0..rows, 0..b0] += e_orig[0..rows, 0..256] @ l_off[256, 0..b0]`.
     LdlqCrossChunkGemmF32,
     /// Batched 256-point normalized Fast Walsh-Hadamard Transform (`BF16 -> F32`, 1 warp per 256-chunk).
@@ -136,6 +142,9 @@ impl UtilityOp {
             Self::LdlqChunkAbsvq4096 => "ldlq_chunk_absvq4096",
             Self::LdlqChunkAbsvq8d256 => "ldlq_chunk_absvq8d256",
             Self::LdlqChunkAbsvq8d16 => "ldlq_chunk_absvq8d16",
+            Self::LdlqChunkQtipV2K3 => "ldlq_chunk_qtip_v2_k3",
+            Self::LdlqChunkQtipV2K4 => "ldlq_chunk_qtip_v2_k4",
+            Self::LdlqChunkQtipV2K5 => "ldlq_chunk_qtip_v2_k5",
             Self::LdlqCrossChunkGemmF32 => "ldlq_cross_chunk_gemm_f32",
             Self::Fwht256Bf16ToF32 => "fwht256_bf16_to_f32",
             Self::Fwht256Bf16 => "fwht256_bf16",
@@ -204,6 +213,9 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkAbsvq4096
             | UtilityOp::LdlqChunkAbsvq8d256
             | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqCrossChunkGemmF32
             | UtilityOp::Fwht256Bf16ToF32
             | UtilityOp::Fwht256Bf16 => self.in_enc,
@@ -247,7 +259,10 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkAbsvq4d256
             | UtilityOp::LdlqChunkAbsvq4096
             | UtilityOp::LdlqChunkAbsvq8d256
-            | UtilityOp::LdlqChunkAbsvq8d16 => QuantEncoding::U8,
+            | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         }
     }
@@ -606,6 +621,36 @@ impl UtilitySpec {
                 scl("in_dim", QuantEncoding::U32),
                 scl("chunk_idx", QuantEncoding::U32),
             ],
+            UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5 => vec![
+                buf("w_orig", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("r_cross", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf(
+                    "l_256_all",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf(
+                    "l_inv_all",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf(
+                    "factor_idx",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::U32,
+                    true,
+                ),
+                buf("codes_out", ArgRole::Output, QuantEncoding::U8, false),
+                buf("scales_out", ArgRole::Output, QuantEncoding::F16, false),
+                buf("e_orig_out", ArgRole::Output, QuantEncoding::F32, false),
+                scl("rows", QuantEncoding::U32),
+                scl("in_dim", QuantEncoding::U32),
+                scl("chunk_idx", QuantEncoding::U32),
+            ],
             UtilityOp::LdlqCrossChunkGemmF32 => vec![
                 buf("e_orig", ArgRole::ActivationIn, QuantEncoding::F32, true),
                 buf("l_off", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
@@ -657,6 +702,9 @@ impl UtilitySpec {
             UtilityOp::LdlqChunkAbsvq4d256 => 40_608,
             UtilityOp::LdlqChunkAbsvq4096 => 45_984,
             UtilityOp::LdlqChunkAbsvq8d256 | UtilityOp::LdlqChunkAbsvq8d16 => 37_024,
+            UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5 => 26_468,
             UtilityOp::LdlqCrossChunkGemmF32 => 8_448,
             UtilityOp::LdlqDequantFwht256Nvfp4
             | UtilityOp::QuantActInt8
@@ -703,6 +751,9 @@ impl UtilitySpec {
                 | UtilityOp::LdlqChunkAbsvq4096
                 | UtilityOp::LdlqChunkAbsvq8d256
                 | UtilityOp::LdlqChunkAbsvq8d16
+                | UtilityOp::LdlqChunkQtipV2K3
+                | UtilityOp::LdlqChunkQtipV2K4
+                | UtilityOp::LdlqChunkQtipV2K5
                 | UtilityOp::LdlqCrossChunkGemmF32
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
@@ -740,8 +791,17 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkAbsvq4d256
             | UtilityOp::LdlqChunkAbsvq4096
             | UtilityOp::LdlqChunkAbsvq8d256
-            | UtilityOp::LdlqChunkAbsvq8d16 => 128,
+            | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5 => 128,
             _ => 256,
+        };
+        let min_blocks_per_sm = match self.op {
+            UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5 => 3,
+            _ => 2,
         };
         let reduce_scope = match self.op {
             UtilityOp::Fwht256Bf16ToF32 | UtilityOp::Fwht256Bf16 => ReduceScope::Warp,
@@ -763,7 +823,7 @@ impl UtilitySpec {
             mma: MmaInst::None,
             pdl: PdlPolicy::disabled(),
             occupancy: OccupancyContract {
-                min_blocks_per_sm: 2,
+                min_blocks_per_sm,
                 max_registers: None,
                 max_spills: 0,
                 max_dynamic_smem: 0,
@@ -854,6 +914,9 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkAbsvq4096
             | UtilityOp::LdlqChunkAbsvq8d256
             | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqChunkQtipV2K3
+            | UtilityOp::LdlqChunkQtipV2K4
+            | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqCrossChunkGemmF32 => {}
         }
         Ok(())

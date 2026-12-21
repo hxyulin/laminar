@@ -81,6 +81,14 @@ fn emit_needed_metal_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_moe_metal::emit_moe_metal_prelude(out);
     }
+    if programs.iter().any(|p| {
+        matches!(
+            p.body,
+            KernelBody::MoeDesc(ref m) if m.weight_enc.is_qtip_v2()
+        )
+    }) {
+        super::lower_qtip_metal::emit_qtip_v2_decode_helpers_metal(out);
+    }
     if programs
         .iter()
         .any(|p| matches!(p.body, KernelBody::DflashDesc(_)))

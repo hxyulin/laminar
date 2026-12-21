@@ -1575,6 +1575,9 @@ fn emit_expert_w2_combine_cuda(
         | MoeWeightEnc::AbsVq4d256
         | MoeWeightEnc::AbsVq8d256
         | MoeWeightEnc::AbsVq8d16 => unreachable!("handled by pipelined fast path above"),
+        MoeWeightEnc::QtipV2K3 | MoeWeightEnc::QtipV2K4 | MoeWeightEnc::QtipV2K5 => {
+            unreachable!("QTIP V=2 MoE uses CSR batch_mode")
+        }
     };
 
     let _ = writeln!(
@@ -2146,6 +2149,17 @@ fn emit_expert_gate_up_csr_cuda(
     sig: &str,
     attrs: &str,
 ) -> [u32; 3] {
+    if let Some(k_bits) = spec.weight_enc.qtip_v2_k_bits() {
+        return super::lower_qtip_cuda::emit_qtip_v2_moe_gate_up_swiglu_csr_cuda(
+            out,
+            sym,
+            k_bits,
+            sig,
+            "",
+            spec.intermediate_dim,
+            spec.top_k,
+        );
+    }
     if let Some(q) = spec
         .weight_enc
         .quant_decode_spec()
@@ -2772,6 +2786,9 @@ fn emit_expert_gate_up_csr_cuda(
         | MoeWeightEnc::AbsVq4d256
         | MoeWeightEnc::AbsVq8d256
         | MoeWeightEnc::AbsVq8d16 => unreachable!("handled by pipelined CSR fast path above"),
+        MoeWeightEnc::QtipV2K3 | MoeWeightEnc::QtipV2K4 | MoeWeightEnc::QtipV2K5 => {
+            unreachable!("handled by QTIP V=2 CSR fast path above")
+        }
         MoeWeightEnc::AbsVq4096 => {
             r"    const uint32_t n_chunks = hidden_dim >> 8u;
     const uint32_t row_bytes = n_chunks * 80u;
@@ -2935,6 +2952,17 @@ fn emit_expert_w2_combine_csr_cuda(
     attrs: &str,
     is_sm89: bool,
 ) -> [u32; 3] {
+    if let Some(k_bits) = spec.weight_enc.qtip_v2_k_bits() {
+        return super::lower_qtip_cuda::emit_qtip_v2_moe_down_combine_csr_cuda(
+            out,
+            sym,
+            k_bits,
+            sig,
+            "",
+            spec.hidden_dim,
+            is_sm89,
+        );
+    }
     if let Some(q) = spec
         .weight_enc
         .quant_decode_spec()
@@ -3651,6 +3679,9 @@ fn emit_expert_w2_combine_csr_cuda(
         | MoeWeightEnc::AbsVq4d256
         | MoeWeightEnc::AbsVq8d256
         | MoeWeightEnc::AbsVq8d16 => unreachable!("handled by pipelined CSR fast path above"),
+        MoeWeightEnc::QtipV2K3 | MoeWeightEnc::QtipV2K4 | MoeWeightEnc::QtipV2K5 => {
+            unreachable!("handled by QTIP V=2 CSR fast path above")
+        }
         MoeWeightEnc::AbsVq4096 => {
             r"    const uint32_t n_chunks = hidden_dim >> 8u;
     const uint32_t row_bytes = n_chunks * 80u;

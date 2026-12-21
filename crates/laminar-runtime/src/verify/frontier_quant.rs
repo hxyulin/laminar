@@ -1,15 +1,16 @@
 //! Frontier top-k, quantizer, INT8 GEMV, and AbsVQ-8D MoE verification suite (cases 37..52).
 
 use laminar_core::dsl::reference_eval::{
-    bf16_to_f64, dequant_nvfp4_block16, f64_to_bf16, ref_dequant_absvq4d256_f64,
+    bf16_to_f64, dequant_nvfp4_block16, f64_to_bf16, f64_to_f16, ref_dequant_absvq4d256_f64,
     ref_dequant_absvq8d16_f64, ref_dequant_absvq8d256_f64, ref_dequant_absvq4096_f64,
     ref_gemv_int8_rowwise_f32, ref_moe_absvq8d16_gate_up_swiglu,
     ref_moe_absvq8d16_gate_up_swiglu_csr, ref_moe_absvq8d16_w2_combine,
     ref_moe_absvq8d16_w2_combine_csr, ref_moe_absvq8d256_gate_up_swiglu,
     ref_moe_absvq8d256_gate_up_swiglu_csr, ref_moe_absvq8d256_w2_combine,
-    ref_moe_absvq8d256_w2_combine_csr, ref_moe_csr_group_u32, ref_quant_nvfp4_to_absvq4d256,
-    ref_quant_nvfp4_to_absvq8d16, ref_quant_nvfp4_to_absvq8d256, ref_quant_nvfp4_to_absvq4096,
-    ref_quant_pack_nvfp4_b16_bf16, ref_sparse_kv_attn_sink_nvfp4, ref_topk_f32_i32,
+    ref_moe_absvq8d256_w2_combine_csr, ref_moe_csr_group_u32, ref_moe_qtip_v2_gate_up_swiglu_csr,
+    ref_moe_qtip_v2_w2_combine_csr, ref_quant_nvfp4_to_absvq4d256, ref_quant_nvfp4_to_absvq8d16,
+    ref_quant_nvfp4_to_absvq8d256, ref_quant_nvfp4_to_absvq4096, ref_quant_pack_nvfp4_b16_bf16,
+    ref_sparse_kv_attn_sink_nvfp4, ref_topk_f32_i32,
 };
 
 use crate::parity::TestInputSuite;
@@ -1331,6 +1332,221 @@ pub(super) fn verify_frontier_quant_suite(
                             },
                         ));
                     }
+                }
+            }
+        }
+    }
+
+    // 53-58. Canonical QTIP V=2 (K in {3, 4, 5}, S=6, 512 B Gaussian LUT) CSR MoE kernels.
+    let u16_to_bytes = |s: &[u16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let dummy_cb = vec![0u8; 16];
+    for &(k_bits, gu_csr_sym, w2_csr_sym) in &[
+        (
+            3u32,
+            "laminar_moe_qtip_v2_k3_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k3_w2_combine_csr",
+        ),
+        (
+            4u32,
+            "laminar_moe_qtip_v2_k4_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k4_w2_combine_csr",
+        ),
+        (
+            5u32,
+            "laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k5_w2_combine_csr",
+        ),
+    ] {
+        if !cfg.matches_kernel(gu_csr_sym) && !cfg.matches_kernel(w2_csr_sym) {
+            continue;
+        }
+        let ch_bytes = 16 * (k_bits as usize);
+        let synth_qtip =
+            |rows: usize, k: usize, group_shift: usize, seed: u64| -> (Vec<u8>, Vec<u16>) {
+                let mut st = seed;
+                let mut next_u8 = || -> u8 {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    (st & 0xFF) as u8
+                };
+                let q: Vec<u8> = (0..rows * (k / 256) * ch_bytes)
+                    .map(|_| next_u8())
+                    .collect();
+                let s: Vec<u16> = (0..rows * (k >> group_shift))
+                    .map(|i| f64_to_f16(0.05 + 0.01 * ((i % 7) as f64)))
+                    .collect();
+                (q, s)
+            };
+        for &(dim_tag, hidden_dim, inter_dim, latent_dim, group_shift) in &[
+            ("h256_n13_g256", 256usize, 13usize, 13usize, 8usize),
+            ("h2304_n5_g128", 2304usize, 5usize, 5usize, 7usize),
+        ] {
+            let x: Vec<u16> = (0..csr_num_tokens * hidden_dim)
+                .map(|i| f64_to_bf16(((i * 19 + 5) % 41) as f64 * 0.03 - 0.6))
+                .collect();
+            let eh: Vec<u16> = (0..csr_num_tokens * csr_topk * hidden_dim)
+                .map(|i| f64_to_bf16(((i * 23 + 3) % 37) as f64 * 0.03 - 0.55))
+                .collect();
+            let (w_gate_q, w_gate_s) = synth_qtip(
+                csr_num_experts * inter_dim,
+                hidden_dim,
+                group_shift,
+                0xA100_u64.wrapping_add(u64::from(k_bits) * 97 + hidden_dim as u64),
+            );
+            let (w_up_q, w_up_s) = synth_qtip(
+                csr_num_experts * inter_dim,
+                hidden_dim,
+                group_shift,
+                0xB200_u64.wrapping_add(u64::from(k_bits) * 97 + hidden_dim as u64),
+            );
+            let (w2_q, w2_s) = synth_qtip(
+                csr_num_experts * latent_dim,
+                hidden_dim,
+                group_shift,
+                0xC300_u64.wrapping_add(u64::from(k_bits) * 97 + hidden_dim as u64),
+            );
+            for &(rot_tag, pre_rot) in &[("csr_rot0", 0u32), ("csr_prerot1", 1u32)] {
+                let case_name = format!("{dim_tag}_{rot_tag}");
+                if cfg.matches_kernel(gu_csr_sym) {
+                    let expected_gu: Vec<f64> = ref_moe_qtip_v2_gate_up_swiglu_csr(
+                        &x,
+                        &csr_ue,
+                        &csr_off,
+                        &csr_sts,
+                        csr_nu as usize,
+                        &w_gate_q,
+                        &w_gate_s,
+                        &w_up_q,
+                        &w_up_s,
+                        csr_num_tokens,
+                        csr_topk,
+                        hidden_dim,
+                        inter_dim,
+                        k_bits,
+                        group_shift as u32,
+                        7.0_f32,
+                        pre_rot != 0,
+                    )
+                    .into_iter()
+                    .map(bf16_to_f64)
+                    .collect();
+                    let bufs_gu = vec![
+                        GuardedBufArg::input_bf16(&x),
+                        GuardedBufArg::input_u32(&csr_ue),
+                        GuardedBufArg::input_u32(&csr_off),
+                        GuardedBufArg::input_u32(&csr_sts),
+                        GuardedBufArg::input_u32(&csr_nu_vec),
+                        GuardedBufArg::input_u8(w_gate_q.clone()),
+                        GuardedBufArg::input_u8(u16_to_bytes(&w_gate_s)),
+                        GuardedBufArg::input_u8(w_up_q.clone()),
+                        GuardedBufArg::input_u8(u16_to_bytes(&w_up_s)),
+                        GuardedBufArg::input_u8(dummy_cb.clone()),
+                        GuardedBufArg::output_bf16(csr_num_tokens * csr_topk * inter_dim),
+                    ];
+                    let steps_gu = vec![DispatchStep {
+                        symbol: gu_csr_sym,
+                        buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                        scalars: vec![
+                            ScalarArg::U32(csr_num_tokens as u32),
+                            ScalarArg::U32(csr_topk as u32),
+                            ScalarArg::U32(hidden_dim as u32),
+                            ScalarArg::U32(inter_dim as u32),
+                            ScalarArg::U32(group_shift as u32),
+                            ScalarArg::F32(7.0),
+                            ScalarArg::U32(pre_rot),
+                        ],
+                        grid: [(inter_dim as u32).div_ceil(4), csr_max_unique, 1],
+                        block: [128, 1, 1],
+                    }];
+                    let out_gu = exec.run_guarded_twice(&bufs_gu, &steps_gu, guard)?;
+                    results.push(evaluate_output_contract(
+                        gu_csr_sym,
+                        &case_name,
+                        VerifyInputSuite::PartialTileAndRingWrap,
+                        &backend,
+                        OutputElemFormat::Bf16,
+                        &expected_gu,
+                        &out_gu.run1[10],
+                        &out_gu.run2[10],
+                        out_gu.guard_corrupted,
+                        &VerifyContract {
+                            max_abs_err: 0.25,
+                            max_rel_l2_err: 1.5e-2,
+                            guard_canary_bytes: guard,
+                            ..VerifyContract::default()
+                        },
+                    ));
+                }
+                if cfg.matches_kernel(w2_csr_sym) {
+                    let expected_w2: Vec<f64> = ref_moe_qtip_v2_w2_combine_csr(
+                        &eh,
+                        &csr_weights,
+                        &csr_ue,
+                        &csr_off,
+                        &csr_sts,
+                        csr_nu as usize,
+                        &w2_q,
+                        &w2_s,
+                        csr_num_tokens,
+                        csr_topk,
+                        latent_dim,
+                        hidden_dim,
+                        k_bits,
+                        group_shift as u32,
+                        pre_rot != 0,
+                    )
+                    .into_iter()
+                    .map(bf16_to_f64)
+                    .collect();
+                    let bufs_w2 = vec![
+                        GuardedBufArg::input_bf16(&eh),
+                        GuardedBufArg::input_f32(&csr_weights),
+                        GuardedBufArg::input_u32(&csr_ue),
+                        GuardedBufArg::input_u32(&csr_off),
+                        GuardedBufArg::input_u32(&csr_sts),
+                        GuardedBufArg::input_u32(&csr_nu_vec),
+                        GuardedBufArg::input_u8(w2_q.clone()),
+                        GuardedBufArg::input_u8(u16_to_bytes(&w2_s)),
+                        GuardedBufArg::input_u8(dummy_cb.clone()),
+                        GuardedBufArg::output_bf16(csr_num_tokens * latent_dim),
+                    ];
+                    let steps_w2 = vec![DispatchStep {
+                        symbol: w2_csr_sym,
+                        buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                        scalars: vec![
+                            ScalarArg::U32(csr_num_tokens as u32),
+                            ScalarArg::U32(csr_topk as u32),
+                            ScalarArg::U32(latent_dim as u32),
+                            ScalarArg::U32(hidden_dim as u32),
+                            ScalarArg::U32(group_shift as u32),
+                            ScalarArg::U32(pre_rot),
+                        ],
+                        grid: [
+                            (latent_dim as u32).div_ceil(4),
+                            (csr_num_tokens as u32).div_ceil(8),
+                            1,
+                        ],
+                        block: [128, 1, 1],
+                    }];
+                    let out_w2 = exec.run_guarded_twice(&bufs_w2, &steps_w2, guard)?;
+                    results.push(evaluate_output_contract(
+                        w2_csr_sym,
+                        &case_name,
+                        VerifyInputSuite::PartialTileAndRingWrap,
+                        &backend,
+                        OutputElemFormat::Bf16,
+                        &expected_w2,
+                        &out_w2.run1[9],
+                        &out_w2.run2[9],
+                        out_w2.guard_corrupted,
+                        &VerifyContract {
+                            max_abs_err: 0.12,
+                            max_rel_l2_err: 1.5e-2,
+                            guard_canary_bytes: guard,
+                            ..VerifyContract::default()
+                        },
+                    ));
                 }
             }
         }

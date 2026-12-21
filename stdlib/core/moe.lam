@@ -349,3 +349,66 @@ kernel laminar_moe_absvq8d16_w2_combine_csr {
         batch_mode = csr,
     );
 }
+
+#[doc("Canonical CSR multi-token weight-reuse QTIP V=2 K=3 (1.5625 bpw, 48 B/chunk, 512 B Gaussian LUT) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_qtip_v2_k3_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = qtip_v2_k3,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse QTIP V=2 K=3 (1.5625 bpw, 48 B/chunk, 512 B Gaussian LUT) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_qtip_v2_k3_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = qtip_v2_k3,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse QTIP V=2 K=4 (2.0625 bpw, 64 B/chunk, 512 B Gaussian LUT) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_qtip_v2_k4_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = qtip_v2_k4,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse QTIP V=2 K=4 (2.0625 bpw, 64 B/chunk, 512 B Gaussian LUT) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_qtip_v2_k4_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = qtip_v2_k4,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse QTIP V=2 K=5 (2.5625 bpw, 80 B/chunk, 512 B Gaussian LUT) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_qtip_v2_k5_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = qtip_v2_k5,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse QTIP V=2 K=5 (2.5625 bpw, 80 B/chunk, 512 B Gaussian LUT) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_qtip_v2_k5_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = qtip_v2_k5,
+        batch_mode = csr,
+    );
+}

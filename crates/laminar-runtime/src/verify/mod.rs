@@ -862,6 +862,12 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_absvq8d16_w2_combine",
     "laminar_moe_absvq8d16_gate_up_swiglu_csr",
     "laminar_moe_absvq8d16_w2_combine_csr",
+    "laminar_moe_qtip_v2_k3_gate_up_swiglu_csr",
+    "laminar_moe_qtip_v2_k3_w2_combine_csr",
+    "laminar_moe_qtip_v2_k4_gate_up_swiglu_csr",
+    "laminar_moe_qtip_v2_k4_w2_combine_csr",
+    "laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
+    "laminar_moe_qtip_v2_k5_w2_combine_csr",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",

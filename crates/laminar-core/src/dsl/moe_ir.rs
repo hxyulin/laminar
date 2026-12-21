@@ -114,6 +114,12 @@ pub enum MoeWeightEnc {
     AbsVq4d256,
     /// AbsVQ-8D-16 (48 B/256w 16 B nibbles + 32 B signs + F16 scales + 128 B LUT + FWHT-256).
     AbsVq8d16,
+    /// QTIP V=2 (`PAIR1`, `S=6`, `K=3`, `48 B/256w`, `1.5625 bpw` + F16 scales + 512 B Gaussian LUT + FWHT-256).
+    QtipV2K3,
+    /// QTIP V=2 (`PAIR1`, `S=6`, `K=4`, `64 B/256w`, `2.0625 bpw` + F16 scales + 512 B Gaussian LUT + FWHT-256).
+    QtipV2K4,
+    /// QTIP V=2 (`PAIR1`, `S=6`, `K=5`, `80 B/256w`, `2.5625 bpw` + F16 scales + 512 B Gaussian LUT + FWHT-256).
+    QtipV2K5,
 }
 
 impl MoeWeightEnc {
@@ -133,6 +139,9 @@ impl MoeWeightEnc {
             Self::AbsVq4096 => "absvq_4096",
             Self::AbsVq4d256 => "absvq_4d256",
             Self::AbsVq8d16 => "absvq_8d16",
+            Self::QtipV2K3 => "qtip_v2_k3",
+            Self::QtipV2K4 => "qtip_v2_k4",
+            Self::QtipV2K5 => "qtip_v2_k5",
         }
     }
 
@@ -150,7 +159,10 @@ impl MoeWeightEnc {
             | Self::AbsVq8d256
             | Self::AbsVq4096
             | Self::AbsVq4d256
-            | Self::AbsVq8d16 => QuantEncoding::Nvfp4,
+            | Self::AbsVq8d16
+            | Self::QtipV2K3
+            | Self::QtipV2K4
+            | Self::QtipV2K5 => QuantEncoding::Nvfp4,
         }
     }
 
@@ -161,6 +173,23 @@ impl MoeWeightEnc {
             self,
             Self::AbsVq8d256 | Self::AbsVq4096 | Self::AbsVq4d256 | Self::AbsVq8d16
         )
+    }
+
+    /// Returns `true` for QTIP V=2 (`PAIR1`, `S=6`) bitshift trellis encodings.
+    #[must_use]
+    pub const fn is_qtip_v2(self) -> bool {
+        matches!(self, Self::QtipV2K3 | Self::QtipV2K4 | Self::QtipV2K5)
+    }
+
+    /// Returns the `K` input bit width (`3`, `4`, or `5`) for QTIP V=2 encodings.
+    #[must_use]
+    pub const fn qtip_v2_k_bits(self) -> Option<u32> {
+        match self {
+            Self::QtipV2K3 => Some(3),
+            Self::QtipV2K4 => Some(4),
+            Self::QtipV2K5 => Some(5),
+            _ => None,
+        }
     }
 
     /// Returns the shared [`MoeQuantDecodeSpec`] for quantized MoE encodings
@@ -611,7 +640,10 @@ impl MoeSpec {
                     MoeWeightEnc::AbsVq4096
                     | MoeWeightEnc::AbsVq4d256
                     | MoeWeightEnc::AbsVq8d256
-                    | MoeWeightEnc::AbsVq8d16 => {
+                    | MoeWeightEnc::AbsVq8d16
+                    | MoeWeightEnc::QtipV2K3
+                    | MoeWeightEnc::QtipV2K4
+                    | MoeWeightEnc::QtipV2K5 => {
                         params.push(buf(
                             "w1_q",
                             ArgRole::ReadOnlyWeight,
@@ -662,7 +694,7 @@ impl MoeSpec {
                 if self.weight_enc == MoeWeightEnc::Nvfp4 {
                     params.push(scl("global_scale", QuantEncoding::F32));
                 }
-                if self.weight_enc.is_absvq() {
+                if self.weight_enc.is_absvq() || self.weight_enc.is_qtip_v2() {
                     params.push(scl("group_shift", QuantEncoding::U32));
                 }
                 if self.activation == MoeActivation::ClampedRelu2 {
@@ -769,7 +801,10 @@ impl MoeSpec {
                     MoeWeightEnc::AbsVq4d256
                     | MoeWeightEnc::AbsVq4096
                     | MoeWeightEnc::AbsVq8d256
-                    | MoeWeightEnc::AbsVq8d16 => {
+                    | MoeWeightEnc::AbsVq8d16
+                    | MoeWeightEnc::QtipV2K3
+                    | MoeWeightEnc::QtipV2K4
+                    | MoeWeightEnc::QtipV2K5 => {
                         params.push(buf(
                             "w_gate_q",
                             ArgRole::ReadOnlyWeight,
@@ -825,13 +860,15 @@ impl MoeSpec {
                     params.push(scl("gs2_gate", QuantEncoding::F32));
                     params.push(scl("gs2_up", QuantEncoding::F32));
                 }
-                if self.weight_enc.is_absvq() {
+                if self.weight_enc.is_absvq() || self.weight_enc.is_qtip_v2() {
                     params.push(scl("group_shift", QuantEncoding::U32));
                 }
                 if self.activation == MoeActivation::ClampedSwiGlu {
                     params.push(scl("swiglu_limit", QuantEncoding::F32));
                 }
-                if self.batch_mode == MoeBatchMode::Csr && self.weight_enc.is_absvq() {
+                if self.batch_mode == MoeBatchMode::Csr
+                    && (self.weight_enc.is_absvq() || self.weight_enc.is_qtip_v2())
+                {
                     params.push(scl("pre_rotated", QuantEncoding::U32));
                 }
                 params
@@ -910,7 +947,10 @@ impl MoeSpec {
                     MoeWeightEnc::AbsVq4096
                     | MoeWeightEnc::AbsVq4d256
                     | MoeWeightEnc::AbsVq8d256
-                    | MoeWeightEnc::AbsVq8d16 => {
+                    | MoeWeightEnc::AbsVq8d16
+                    | MoeWeightEnc::QtipV2K3
+                    | MoeWeightEnc::QtipV2K4
+                    | MoeWeightEnc::QtipV2K5 => {
                         params.push(buf(
                             "w2_q",
                             ArgRole::ReadOnlyWeight,
@@ -961,7 +1001,7 @@ impl MoeSpec {
                 if self.weight_enc == MoeWeightEnc::Nvfp4 {
                     params.push(scl("global_scale", QuantEncoding::F32));
                 }
-                if self.weight_enc.is_absvq() {
+                if self.weight_enc.is_absvq() || self.weight_enc.is_qtip_v2() {
                     params.push(scl("group_shift", QuantEncoding::U32));
                     if self.batch_mode == MoeBatchMode::Csr {
                         params.push(scl("pre_rotated", QuantEncoding::U32));
@@ -1054,6 +1094,12 @@ impl MoeSpec {
                     } else {
                         16 * 16 + 10 * 32 * 16 + 4 * 30 * 16 * 2 + 4 * 32 * 2 * 2
                     }
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K3) {
+                    10_824
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K4) {
+                    11_848
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K5) {
+                    11_592
                 } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
                     && matches!(self.batch_mode, MoeBatchMode::Csr)
                 {
@@ -1099,6 +1145,12 @@ impl MoeSpec {
                     } else {
                         16 * 16 + 12 * 32 * 16 + 4 * 30 * 16 + 4 * 32 * 2
                     }
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K3) {
+                    9_152
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K4) {
+                    9_664
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K5) {
+                    9_536
                 } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
                     && matches!(self.batch_mode, MoeBatchMode::Csr)
                 {

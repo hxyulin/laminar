@@ -170,6 +170,18 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_moe_cuda::emit_moe_cuda_prelude(out);
     }
+    if programs.iter().any(|p| match &p.body {
+        KernelBody::UtilityDesc(u) => matches!(
+            u.op,
+            super::utility_ir::UtilityOp::LdlqChunkQtipV2K3
+                | super::utility_ir::UtilityOp::LdlqChunkQtipV2K4
+                | super::utility_ir::UtilityOp::LdlqChunkQtipV2K5
+        ),
+        KernelBody::MoeDesc(m) => m.weight_enc.is_qtip_v2(),
+        _ => false,
+    }) {
+        super::lower_qtip_cuda::emit_qtip_v2_decode_helpers_cuda(out);
+    }
     if programs.iter().any(|p| {
         matches!(
             p.body,

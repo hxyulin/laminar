@@ -2418,6 +2418,9 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::LdlqChunkAbsvq4096
         | UtilityOp::LdlqChunkAbsvq8d256
         | UtilityOp::LdlqChunkAbsvq8d16
+        | UtilityOp::LdlqChunkQtipV2K3
+        | UtilityOp::LdlqChunkQtipV2K4
+        | UtilityOp::LdlqChunkQtipV2K5
         | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
         UtilityOp::EmbedQuant
         | UtilityOp::QuantNvfp4ToAbsvq4d256
@@ -2474,7 +2477,10 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::LdlqChunkAbsvq4d256
         | UtilityOp::LdlqChunkAbsvq4096
         | UtilityOp::LdlqChunkAbsvq8d256
-        | UtilityOp::LdlqChunkAbsvq8d16 => QuantEncoding::Nvfp4,
+        | UtilityOp::LdlqChunkAbsvq8d16
+        | UtilityOp::LdlqChunkQtipV2K3
+        | UtilityOp::LdlqChunkQtipV2K4
+        | UtilityOp::LdlqChunkQtipV2K5 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         UtilityOp::EmbedWideInit

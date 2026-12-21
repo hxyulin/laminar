@@ -1644,5 +1644,14 @@ pub fn emit_utility_desc_cuda(
         | UtilityOp::LdlqCrossChunkGemmF32 => {
             super::lower_utility_ldlq_cuda::emit_ldlq_utility_cuda(out, sym, spec.op, &attrs, &sig)
         }
+        UtilityOp::LdlqChunkQtipV2K3 => {
+            super::lower_qtip_cuda::emit_qtip_v2_ldlq_chunk_cuda(out, sym, 3, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkQtipV2K4 => {
+            super::lower_qtip_cuda::emit_qtip_v2_ldlq_chunk_cuda(out, sym, 4, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkQtipV2K5 => {
+            super::lower_qtip_cuda::emit_qtip_v2_ldlq_chunk_cuda(out, sym, 5, &attrs, &sig)
+        }
     }
 }
