@@ -1,7 +1,7 @@
 //! Independent Pure-Rust `f64` Reference Semantics Engine for Laminar's Declarative IR.
 //!
 //! Provides crystal-clear, hardware-independent `f64` golden reference evaluators for Laminar's
-//! canonical operations (`TileProgram`, `TiledGemmDesc`, `AttentionDesc`, `MoeDesc`, `Scan`,
+//! canonical operations (`ScalarKernel`, `TiledGemmDesc`, `AttentionDesc`, `MoeDesc`, `Scan`,
 //! `UtilityDesc`), paired with exact IEEE-754 / OCP bit-level conversion helpers for:
 //! - `BF16` (round-to-nearest-even)
 //! - `F16` (IEEE binary16 round-to-nearest-even)

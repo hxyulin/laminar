@@ -185,7 +185,6 @@ pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_level_zero::{
     emit_level_zero_conv2d_fsv16, level_zero_contract_conv2d_dispatch,
     level_zero_conv2d_fsv16_dispatch, level_zero_conv2d_fsv16_tile,
-    level_zero_tile_program_dispatch,
 };
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,

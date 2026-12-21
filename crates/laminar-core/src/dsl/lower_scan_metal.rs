@@ -3,7 +3,7 @@
 //!
 //! Lowers causal / dilated 1D convolutions (`Sequential`, `Parallel`, `UpdateStateOnly`,
 //! `VerifyHistory`) and first-order linear state-decay recurrences into register-resident
-//! MSL 3.1 compute kernels with inline [`TileExpr`] epilogue DAGs.
+//! MSL 3.1 compute kernels with inline [`crate::dsl::epilogue_expr::TileExpr`] epilogue DAGs.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

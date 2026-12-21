@@ -192,7 +192,7 @@ pub fn ref_embed_nvfp4_bf16(
     bytes_to_u16(&yb)
 }
 
-/// Input specification for [`ref_moe_router_topk`].
+/// Input specification for [`super::ref_moe_router_topk`].
 pub enum MoeRouterInput<'a> {
     /// Sigmoid + load-balancing bias top-K router (`laminar_moe_router_sigmoid_bias_topk`).
     SigmoidBias {
@@ -214,7 +214,7 @@ pub enum MoeRouterInput<'a> {
     },
 }
 
-/// Output of [`ref_moe_router_topk`].
+/// Output of [`super::ref_moe_router_topk`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct MoeRouterOutput {
     /// Selected expert IDs `[num_tokens, topk]`.
@@ -223,7 +223,7 @@ pub struct MoeRouterOutput {
     pub topk_weights: Vec<f32>,
 }
 
-/// Input specification for [`ref_moe_expert_nvfp4`] supporting both `SwiGlu` and `ClampedRelu2`.
+/// Input specification for [`super::ref_moe_expert_nvfp4`] supporting both `SwiGlu` and `ClampedRelu2`.
 pub enum MoeExpertNvfp4Input<'a> {
     /// Routed expert Gate + Up + SwiGLU (`laminar_moe_nvfp4_gate_up_swiglu`).
     SwiGlu {

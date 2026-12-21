@@ -544,7 +544,7 @@ fn infer_stmt_types(
             Ok(vec![TensorType::new(batch_dims, QuantEncoding::U32)])
         }
         other => {
-            // Look up a custom or tile_program kernel in the same module so graphs can invoke `.lam` kernels directly!
+            // Look up a custom or declarative kernel in the same module so graphs can invoke `.lam` kernels directly!
             if let Some(kernel) = kernels.iter().find(|k| k.name == other) {
                 let kernel_args: Option<Vec<crate::dsl::KernelArgSpec>> = kernel
                     .kernel_abi()

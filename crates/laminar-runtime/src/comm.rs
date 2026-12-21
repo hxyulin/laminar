@@ -1,5 +1,5 @@
 //! Pluggable collective communication backend (`CommBackend`), deterministic multi-rank
-//! [`InProcessRingComm`], and dynamic `libnccl.so.2` [`NcclComm`] loader.
+//! [`InProcessRingComm`], and dynamic `libnccl.so.2` `NcclComm` loader.
 
 use std::{
     ffi::c_void,
@@ -10,7 +10,7 @@ use anyhow::{Context as _, bail, ensure};
 
 use crate::dynlib::DynLib;
 
-/// Collective reduction operation for [`CommBackend::all_reduce`] and [`CommBackend::reduce_scatter`].
+/// Collective reduction operation for [`CommBackend::all_reduce_f32`] and [`CommBackend::reduce_scatter_f32`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommOp {
     /// Elementwise sum across ranks.

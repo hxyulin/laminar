@@ -642,7 +642,7 @@ kernel laminar_vision_mlp_linear(
 }
 
 /// Emits the reusable multi-threaded C++20 CPU SIMD vision kernel library (`AVX2 + FMA + AVX-VNNI`
-/// on x86_64 Linux, `NEON` on ARM64 macOS/Linux) ready for [`CpuSimdRuntime::compile_emitted`].
+/// on x86_64 Linux, `NEON` on ARM64 macOS/Linux) ready for `CpuSimdRuntime::compile_emitted`.
 #[must_use]
 pub fn emit_cpu_vision_library(arch: TargetArch) -> EmittedKernelSource {
     let compile_flags = if cfg!(target_os = "macos") {

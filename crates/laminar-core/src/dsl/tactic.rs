@@ -5,7 +5,7 @@
 //! 1. Declare the semantic kernel and hard invariants (zero spills, register cap, SMEM cap,
 //!    minimum SM occupancy, PDL safety, read-only pointer roles).
 //! 2. Attach multiple distinct optimization ideas / implementations ([`KernelTactic`]), each
-//!    with its own schedule, [`TuneSpace`], target constraints, or inline PTX/CUDA kernel.
+//!    with its own schedule, [`crate::dsl::TuneSpace`], target constraints, or inline PTX/CUDA kernel.
 //! 3. Expand all legal tactics for a [`TargetSpec`], JIT-compile to PTX/CUBIN, gate every
 //!    candidate through the PTX + SASS auditor, empirically benchmark survivors, and persist
 //!    the winning tactic in the timing/recipe cache.
@@ -343,7 +343,7 @@ impl KernelContract {
         format_lam_file(&progs)
     }
 
-    /// Populates rich hardware-aware optimization tactics for [`KernelBody::TileProgram`] and
+    /// Populates rich hardware-aware optimization tactics for [`KernelBody::ScalarKernel`] and
     /// [`KernelBody::Contract`] (as well as structured decode/GEMM kernels) tailored to `target`.
     ///
     /// Preserves any already-registered tactics and appends the auto-generated tactics so
@@ -365,7 +365,7 @@ impl KernelContract {
     #[must_use]
     #[expect(
         clippy::too_many_lines,
-        reason = "Builds rich hardware-aware TileProgram and Contract tactic families for CUDA and Metal."
+        reason = "Builds rich hardware-aware ScalarKernel and Contract tactic families for CUDA and Metal."
     )]
     pub fn auto_tactics_for(baseline: &KernelProgram, target: &TargetSpec) -> Vec<KernelTactic> {
         let mut clean = baseline.adapted_for(target.arch);

@@ -54,13 +54,25 @@ const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC: ZeStructureType = 0x0e;
 const ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC: ZeStructureType = 0x0f;
 const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: ZeStructureType = 0x15;
 const ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC: ZeStructureType = 0x16;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+)]
 const ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES: ZeStructureType = 0x17;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+)]
 const ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC: ZeStructureType = 0x18;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+)]
 const ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMPORT_FD: ZeStructureType = 0x19;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+)]
 const ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD: ZeStructureType = 0x1a;
 const ZE_STRUCTURE_TYPE_MODULE_DESC: ZeStructureType = 0x1b;
 const ZE_STRUCTURE_TYPE_KERNEL_DESC: ZeStructureType = 0x1d;
@@ -204,7 +216,6 @@ struct ZeDeviceExternalMemoryProperties {
 }
 
 #[repr(C)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct ZeMemoryAllocationProperties {
     stype: ZeStructureType,
     p_next: *mut c_void,
@@ -214,7 +225,10 @@ struct ZeMemoryAllocationProperties {
 }
 
 #[repr(C)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+)]
 struct ZeExternalMemoryExportDesc {
     stype: ZeStructureType,
     p_next: *const c_void,
@@ -222,7 +236,10 @@ struct ZeExternalMemoryExportDesc {
 }
 
 #[repr(C)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+)]
 struct ZeExternalMemoryImportFd {
     stype: ZeStructureType,
     p_next: *const c_void,
@@ -231,7 +248,10 @@ struct ZeExternalMemoryImportFd {
 }
 
 #[repr(C)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+)]
 struct ZeExternalMemoryExportFd {
     stype: ZeStructureType,
     p_next: *mut c_void,
@@ -399,9 +419,15 @@ struct ZeFns {
     ze_command_list_append_write_global_timestamp: PfnZeCommandListAppendWriteGlobalTimestamp,
     ze_mem_alloc_host: PfnZeMemAllocHost,
     ze_mem_alloc_shared: PfnZeMemAllocShared,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+    )]
     ze_mem_alloc_device: Option<PfnZeMemAllocDevice>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "Linux DMA-BUF Level Zero FFI item")
+    )]
     ze_mem_get_alloc_properties: Option<PfnZeMemGetAllocProperties>,
     ze_device_get_external_memory_properties: Option<PfnZeDeviceGetExternalMemoryProperties>,
     ze_mem_free: PfnZeMemFree,

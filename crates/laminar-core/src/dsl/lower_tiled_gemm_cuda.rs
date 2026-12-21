@@ -6,7 +6,7 @@
 //!   native INT8 `s8.s8.s32` and FP8 `e4m3.e4m3.f32`)
 //! - 2-stage / 3-stage `cp.async` pipelining with bank-conflict-free SMEM swizzle/padding
 //! - Strict PDL `__restrict__` hygiene and `pdl_wait()` / `pdl_trigger()` ordering
-//! - Inline [`TileExpr`] epilogue DAG evaluated directly on MMA accumulator registers
+//! - Inline [`crate::dsl::epilogue_expr::TileExpr`] epilogue DAG evaluated directly on MMA accumulator registers
 //! - Guaranteed 0 register spills and 0 B local stack frame on `sm_120a` and `sm_89`
 
 use std::collections::BTreeMap;

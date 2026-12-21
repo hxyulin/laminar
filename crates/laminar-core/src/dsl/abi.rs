@@ -1,7 +1,7 @@
 //! Strongly-typed Kernel ABI, launch metadata, and Rust parameter struct code generation.
 //!
 //! Eliminates untyped `(c_type, name)` scalar tuples and duplicated ABI conversion logic across
-//! all 8 declarative IR structs (`TileProgramSpec`, `ContractSpec`, `TiledGemmSpec`, `ScanSpec`,
+//! all 8 declarative IR structs (`ScalarKernelSpec`, `ContractSpec`, `TiledGemmSpec`, `ScanSpec`,
 //! `AttentionSpec`, `DflashSpec`, `UtilitySpec`, `MoeSpec`), `codegen_rust`, `typecheck`, and
 //! `laminar-runtime`'s Vulkan/Metal verifiers.
 

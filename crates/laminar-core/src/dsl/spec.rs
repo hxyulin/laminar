@@ -815,13 +815,13 @@ pub enum KernelBody {
     /// 4-pass-verified [`BlockIr`](super::block_ir) for CUDA, Metal, Vulkan, Keel, CPU, and FP64 oracle.
     ScalarKernel(super::scalar_ir::ScalarKernelSpec),
     /// Composable Contraction IR (`DenseGemv`, `GroupedMoeGateUp`, `GroupedMoeDownCombine`, `TiledGemm`)
-    /// with pluggable [`crate::dsl::codec::FormatCodec`] and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
+    /// with pluggable [`crate::dsl::codec::FormatCodec`] and shared [`crate::dsl::epilogue_expr::TileExpr`] epilogue DAG.
     Contract(ContractSpec),
     /// Composable Tensor Core / `simdgroup_matrix` Tiled GEMM IR with pluggable [`crate::dsl::codec::FormatCodec`]
-    /// and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
+    /// and shared [`crate::dsl::epilogue_expr::TileExpr`] epilogue DAG.
     TiledGemmDesc(TiledGemmSpec),
     /// Composable Causal / Dilated Conv1D & Linear-Recurrence Scan IR with exact C ABI preservation
-    /// and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
+    /// and shared [`crate::dsl::epilogue_expr::TileExpr`] epilogue DAG.
     Scan(ScanSpec),
     /// Composable Attention IR (`QkNormKvAppend`, `GqaAttn`, `GqaSplitk`, `SplitkReduce`,
     /// `DsaKvAppend`, `MqaAttn`) lowering to zero-spill CUDA Tensor Core FlashDecoding and

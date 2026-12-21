@@ -9,7 +9,7 @@ set -euo pipefail
 
 mode=sync
 use_pixi=0
-pixi_manifest="${LAMINAR_PIXI_MANIFEST:-/home/hxyulin/dev/siphon-mirrors/bw-opt/pixi.toml}"
+pixi_manifest="${LAMINAR_PIXI_MANIFEST:-/home/hxyulin/dev/siphon-cleanup-verify/pixi.toml}"
 lockfile=""
 
 while [ $# -gt 0 ]; do

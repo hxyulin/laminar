@@ -43,11 +43,11 @@ Axiom is shared with Flux and Keel via `~/.local/bin/keel-lock`:
 - **If running manual `ssh` commands**:
   - Always pipe into **`ssh -o BatchMode=yes hxyulin_talos 'bash -s' <<'EOF'`** (remote login shell may be `fish`).
   - Export `PATH="$HOME/.pixi/bin:$HOME/.cargo/bin:$PATH"`.
-  - CUDA tools (`nvcc`, `nsys`, `ncu`) live in Siphon's pixi env: `pixi run --manifest-path /home/hxyulin/dev/siphon-mirrors/bw-opt/pixi.toml <cmd>`.
+  - CUDA tools (`nvcc`, `nsys`, `ncu`) live in Siphon's pixi env: `pixi run --manifest-path /home/hxyulin/dev/siphon-cleanup-verify/pixi.toml <cmd>`.
   - Vulkan tools on Talos: `/usr/bin/glslc` and `spirv-val`.
   - Always serialize live GPU workloads with `flock /tmp/gpu.lock ...`.
   - Siphon release binary & Qwen 4 checkpoint on Talos:
-    - Mirror: `/home/hxyulin/dev/siphon-mirrors/bw-opt`
+    - Mirror: `/home/hxyulin/dev/siphon-cleanup-verify`
     - Model: `/home/hxyulin/models/qwen4-35b-a3b-nvfp4`
     - Runtime JIT override env var: `SIPHON_JIT_DIR=<bundle_dir>` (flagship flags: `--weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp8 --indexer fp8`).
 - **Never copy or symlink `.pixi/` between directories.** Always exclude `/target`, `/.git`, `.venv`, and `__pycache__` when syncing.

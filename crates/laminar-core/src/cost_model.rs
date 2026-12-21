@@ -1,5 +1,5 @@
 //! Analytical GPU/CPU roofline, wave-quantization, occupancy, and launch-latency cost model
-//! plus automatic schedule search ([`auto_schedule`]) over [`TuneSpace`].
+//! plus automatic schedule search ([`auto_schedule`]) over [`crate::dsl::TuneSpace`].
 //!
 //! Models physical execution across NVIDIA Blackwell (`sm_120a`), NVIDIA Ada (`sm_89`),
 //! Apple Silicon Metal (`metal-m5-max`), Vulkan cooperative-matrix GPUs, and host CPU SIMD
@@ -2045,7 +2045,7 @@ fn wave_advice_for_body(body: &KernelBody, target: &TargetSpec) -> String {
     }
 }
 
-/// Applies a [`TuneSpace`] parameter assignment onto a cloned [`KernelProgram`].
+/// Applies a [`crate::dsl::TuneSpace`] parameter assignment onto a cloned [`KernelProgram`].
 #[must_use]
 #[expect(
     clippy::too_many_lines,

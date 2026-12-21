@@ -3,7 +3,7 @@
 //!
 //! Lowers composable tiled GEMM descriptors into threadgroup-staged 8x8 `simdgroup_matrix`
 //! (`simdgroup_float8x8`) matrix multiply-accumulate kernels supporting BF16, F16, FP8 E4M3,
-//! MXFP8, NVFP4, INT8, and F32 operands via [`FormatCodec`] plus inline [`TileExpr`] epilogue DAGs.
+//! MXFP8, NVFP4, INT8, and F32 operands via [`crate::dsl::codec::FormatCodec`] plus inline [`crate::dsl::epilogue_expr::TileExpr`] epilogue DAGs.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

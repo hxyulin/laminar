@@ -1,8 +1,7 @@
 //! Lightweight shared epilogue, parameter, and index expression AST.
 //!
-//! Extracted from `tile_ir.rs` so `contract_ir`, `scan_ir`, `tiled_gemm_ir`, `abi`,
-//! `lower_contract_*`, `lower_scan_*`, `lower_cpu`, and `reference_eval` can depend on these
-//! shared types independently of the legacy `TileProgramSpec` lowering stack.
+//! Shared by `scalar_ir`, `contract_ir`, `scan_ir`, `tiled_gemm_ir`, `abi`,
+//! `lower_contract_*`, `lower_scan_*`, `lower_cpu`, and `reference_eval`.
 
 use std::collections::BTreeSet;
 

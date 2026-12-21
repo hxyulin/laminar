@@ -120,7 +120,7 @@ __device__ void store_bf16x4(__nv_bfloat16* p, const float (&v)[kVec]) {
 
 }  // namespace
 
-// `rms_norm_bf16_2304` is emitted declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
+// `rms_norm_bf16_2304` is emitted declaratively from Laminar ScalarKernel IR in `cuda_modules/mod.rs`.
 
 // Fused weighted RMSNorm -> MXFP8 / NVFP4 quantization for 2304-wide BF16 rows. Rounds each
 // normalized value to BF16 first (optionally storing `out` if non-null), then quantizes
@@ -205,7 +205,7 @@ rms_norm_quant_bf16_2304(const __nv_bfloat16* x, const __nv_bfloat16* __restrict
 }
 
 // `unweighted_rms_norm_bf16_f32_2304` and `unweighted_rms_norm_bf16_bf16_2304` are emitted
-// declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
+// declaratively from Laminar ScalarKernel IR in `cuda_modules/mod.rs`.
 
 // ---------------------------------------------------------------------------
 // Fused multi-row attention post-processing kernels. They keep MLX's summation

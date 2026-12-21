@@ -932,7 +932,7 @@ impl Parser {
 
         while !self.at(&TokenKind::RBrace) {
             let (kw, kw_span) = self.expect_ident(
-                "kernel member (`op`, `tile_program`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`)",
+                "kernel member (`op`, `map`, `reduce_rows`, `contract`, `tiled_gemm`, `scan`, `*_desc`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`)",
             )?;
             match kw.as_str() {
                 "op" => {
@@ -1141,7 +1141,7 @@ impl Parser {
                     return Err(ParseError::new(
                         kw_span,
                         format!(
-                            "unexpected kernel member `{other}`; expected `op`, `tile_program`, `contract`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
+                            "unexpected kernel member `{other}`; expected `op`, `map`, `reduce_rows`, `contract`, `tiled_gemm`, `scan`, `*_desc`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
                         ),
                     ));
                 }
@@ -1159,36 +1159,12 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `tiled_gemm` with `op`, `tile_program`, `contract`, `scan`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `tiled_gemm` with `op`, `contract`, `scan`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
-            let mut extra_params = Vec::with_capacity(raw_order.len());
-            let mut ai = 0usize;
-            let mut si = 0usize;
-            for &is_arg in &raw_order {
-                if is_arg {
-                    let a = &args[ai];
-                    extra_params.push(TileParam::Buffer {
-                        name: a.name.clone(),
-                        role: a.role,
-                        encoding: a.encoding,
-                        read_only: a.read_only,
-                        layout: a.layout,
-                        shape: a.shape.clone(),
-                    });
-                    ai += 1;
-                } else {
-                    let (ty, pname) = &scalar_params[si];
-                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                    extra_params.push(TileParam::Scalar {
-                        name: pname.clone(),
-                        encoding: enc,
-                    });
-                    si += 1;
-                }
-            }
-            spec.extra_params = extra_params;
+            spec.extra_params =
+                collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             let schedule = if let Some((sched, _, _)) = schedule_parsed {
                 sched
             } else {
@@ -1221,36 +1197,11 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `scan` with `op`, `tile_program`, `contract`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `scan` with `op`, `contract`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
-            let mut scan_params = Vec::with_capacity(raw_order.len());
-            let mut ai = 0usize;
-            let mut si = 0usize;
-            for &is_arg in &raw_order {
-                if is_arg {
-                    let a = &args[ai];
-                    scan_params.push(TileParam::Buffer {
-                        name: a.name.clone(),
-                        role: a.role,
-                        encoding: a.encoding,
-                        read_only: a.read_only,
-                        layout: a.layout,
-                        shape: a.shape.clone(),
-                    });
-                    ai += 1;
-                } else {
-                    let (ty, pname) = &scalar_params[si];
-                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                    scan_params.push(TileParam::Scalar {
-                        name: pname.clone(),
-                        encoding: enc,
-                    });
-                    si += 1;
-                }
-            }
-            spec.params = scan_params;
+            spec.params = collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             let schedule = if let Some((sched, _, _)) = schedule_parsed {
                 sched
             } else {
@@ -1284,37 +1235,12 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `attention_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `attention_desc` with `op`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
             if !raw_order.is_empty() {
-                let mut attn_params = Vec::with_capacity(raw_order.len());
-                let mut ai = 0usize;
-                let mut si = 0usize;
-                for &is_arg in &raw_order {
-                    if is_arg {
-                        let a = &args[ai];
-                        attn_params.push(TileParam::Buffer {
-                            name: a.name.clone(),
-                            role: a.role,
-                            encoding: a.encoding,
-                            read_only: a.read_only,
-                            layout: a.layout,
-                            shape: a.shape.clone(),
-                        });
-                        ai += 1;
-                    } else {
-                        let (ty, pname) = &scalar_params[si];
-                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                        attn_params.push(TileParam::Scalar {
-                            name: pname.clone(),
-                            encoding: enc,
-                        });
-                        si += 1;
-                    }
-                }
-                spec.params = attn_params;
+                spec.params = collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             }
             let schedule = if let Some((sched, _, _)) = schedule_parsed {
                 sched
@@ -1349,37 +1275,12 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `dflash_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `dflash_desc` with `op`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
             if !raw_order.is_empty() {
-                let mut params_vec = Vec::with_capacity(raw_order.len());
-                let mut ai = 0usize;
-                let mut si = 0usize;
-                for &is_arg in &raw_order {
-                    if is_arg {
-                        let a = &args[ai];
-                        params_vec.push(TileParam::Buffer {
-                            name: a.name.clone(),
-                            role: a.role,
-                            encoding: a.encoding,
-                            read_only: a.read_only,
-                            layout: a.layout,
-                            shape: a.shape.clone(),
-                        });
-                        ai += 1;
-                    } else {
-                        let (ty, pname) = &scalar_params[si];
-                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                        params_vec.push(TileParam::Scalar {
-                            name: pname.clone(),
-                            encoding: enc,
-                        });
-                        si += 1;
-                    }
-                }
-                spec.params = params_vec;
+                spec.params = collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             }
             let schedule = if let Some((sched, _, _)) = schedule_parsed {
                 sched
@@ -1414,37 +1315,12 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `utility_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `utility_desc` with `op`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
             if !raw_order.is_empty() {
-                let mut params_vec = Vec::with_capacity(raw_order.len());
-                let mut ai = 0usize;
-                let mut si = 0usize;
-                for &is_arg in &raw_order {
-                    if is_arg {
-                        let a = &args[ai];
-                        params_vec.push(TileParam::Buffer {
-                            name: a.name.clone(),
-                            role: a.role,
-                            encoding: a.encoding,
-                            read_only: a.read_only,
-                            layout: a.layout,
-                            shape: a.shape.clone(),
-                        });
-                        ai += 1;
-                    } else {
-                        let (ty, pname) = &scalar_params[si];
-                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                        params_vec.push(TileParam::Scalar {
-                            name: pname.clone(),
-                            encoding: enc,
-                        });
-                        si += 1;
-                    }
-                }
-                spec.params = params_vec;
+                spec.params = collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             }
             let schedule = if let Some((sched, _, _)) = schedule_parsed {
                 sched
@@ -1479,37 +1355,12 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `moe_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `moe_desc` with `op`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
             if !raw_order.is_empty() {
-                let mut params_vec = Vec::with_capacity(raw_order.len());
-                let mut ai = 0usize;
-                let mut si = 0usize;
-                for &is_arg in &raw_order {
-                    if is_arg {
-                        let a = &args[ai];
-                        params_vec.push(TileParam::Buffer {
-                            name: a.name.clone(),
-                            role: a.role,
-                            encoding: a.encoding,
-                            read_only: a.read_only,
-                            layout: a.layout,
-                            shape: a.shape.clone(),
-                        });
-                        ai += 1;
-                    } else {
-                        let (ty, pname) = &scalar_params[si];
-                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                        params_vec.push(TileParam::Scalar {
-                            name: pname.clone(),
-                            encoding: enc,
-                        });
-                        si += 1;
-                    }
-                }
-                spec.params = params_vec;
+                spec.params = collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             }
             let schedule = if let Some((sched, _, _)) = schedule_parsed {
                 sched
@@ -1539,36 +1390,12 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `contract` with `op`, `tile_program`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `contract` with `op`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
-            let mut extra_params = Vec::with_capacity(raw_order.len());
-            let mut ai = 0usize;
-            let mut si = 0usize;
-            for &is_arg in &raw_order {
-                if is_arg {
-                    let a = &args[ai];
-                    extra_params.push(TileParam::Buffer {
-                        name: a.name.clone(),
-                        role: a.role,
-                        encoding: a.encoding,
-                        read_only: a.read_only,
-                        layout: a.layout,
-                        shape: a.shape.clone(),
-                    });
-                    ai += 1;
-                } else {
-                    let (ty, pname) = &scalar_params[si];
-                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                    extra_params.push(TileParam::Scalar {
-                        name: pname.clone(),
-                        encoding: enc,
-                    });
-                    si += 1;
-                }
-            }
-            spec.extra_params = extra_params;
+            spec.extra_params =
+                collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             let schedule = if let Some((sched, _, _)) = schedule_parsed {
                 sched
             } else {
@@ -1593,35 +1420,11 @@ impl Parser {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
-                        "kernel `{name}` cannot combine `map`/`reduce_rows` with `op`, `tile_program`, `uses`, or `intrinsic` blocks"
+                        "kernel `{name}` cannot combine `map`/`reduce_rows` with `op`, `uses`, or `intrinsic` blocks"
                     ),
                 ));
             }
-            let mut tile_params = Vec::with_capacity(raw_order.len());
-            let mut ai = 0usize;
-            let mut si = 0usize;
-            for &is_arg in &raw_order {
-                if is_arg {
-                    let a = &args[ai];
-                    tile_params.push(TileParam::Buffer {
-                        name: a.name.clone(),
-                        role: a.role,
-                        encoding: a.encoding,
-                        read_only: a.read_only,
-                        layout: a.layout,
-                        shape: a.shape.clone(),
-                    });
-                    ai += 1;
-                } else {
-                    let (ty, pname) = &scalar_params[si];
-                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                    tile_params.push(TileParam::Scalar {
-                        name: pname.clone(),
-                        encoding: enc,
-                    });
-                    si += 1;
-                }
-            }
+            let tile_params = collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
             let spec = ScalarKernelSpec {
                 params: tile_params,
                 domain,
@@ -6331,7 +6134,7 @@ impl Parser {
                         other => {
                             return Err(ParseError::new(
                                 tok.span,
-                                format!("unknown tile_program intrinsic `{other}(...)`"),
+                                format!("unknown epilogue intrinsic `{other}(...)`"),
                             ));
                         }
                     };
@@ -7928,7 +7731,41 @@ fn c_scalar_to_quant_encoding(ty: &str, span: Span) -> Result<QuantEncoding, Par
         "uint16_t" | "u16" => Ok(QuantEncoding::U16),
         other => Err(ParseError::new(
             span,
-            format!("unsupported TileProgram scalar parameter type `{other}`"),
+            format!("unsupported kernel scalar parameter type `{other}`"),
         )),
     }
+}
+
+fn collect_tile_params(
+    raw_order: &[bool],
+    args: &[KernelArgSpec],
+    scalar_params: &[(String, String)],
+    span: Span,
+) -> Result<Vec<TileParam>, ParseError> {
+    let mut params = Vec::with_capacity(raw_order.len());
+    let mut ai = 0usize;
+    let mut si = 0usize;
+    for &is_arg in raw_order {
+        if is_arg {
+            let a = &args[ai];
+            params.push(TileParam::Buffer {
+                name: a.name.clone(),
+                role: a.role,
+                encoding: a.encoding,
+                read_only: a.read_only,
+                layout: a.layout,
+                shape: a.shape.clone(),
+            });
+            ai += 1;
+        } else {
+            let (ty, pname) = &scalar_params[si];
+            let enc = c_scalar_to_quant_encoding(ty, span)?;
+            params.push(TileParam::Scalar {
+                name: pname.clone(),
+                encoding: enc,
+            });
+            si += 1;
+        }
+    }
+    Ok(params)
 }

@@ -1,5 +1,5 @@
 //! Intel Level Zero (`libze_loader.so.1`) OpenCL-C 2.0 → SPIR-V lowerer for declarative
-//! `.lam` [`KernelProgram`]s (`Contract(Conv2d)` and `TileProgram`).
+//! `.lam` [`KernelProgram`]s (`Contract(Conv2d)`, `ScalarKernel`, and canonical descriptors).
 //!
 //! Lowers portable `stdlib/vision.lam` kernels natively onto Intel Gen12.2 Iris Xe (`96 EU`,
 //! `intel_reqd_sub_group_size(16)`, `cl_intel_subgroups`, hardware `dot_4x8packed_us_int` `dp4a`,
@@ -392,14 +392,7 @@ pub fn level_zero_contract_conv2d_dispatch(
     ([gx, gy, gz], [16, sg_y, 1])
 }
 
-/// Returns `(group_count [gx, gy, gz], group_size [lx, ly, lz])` for dispatching a Level Zero
-/// `TileProgram` kernel across `rows` rows (1 SIMD16 subgroup per row).
-#[must_use]
-pub fn level_zero_tile_program_dispatch(rows: usize) -> ([u32; 3], [u32; 3]) {
-    ([rows.max(1) as u32, 1, 1], [16, 1, 1])
-}
-
-/// Lowers a declarative [`KernelProgram`] (`Contract(Conv2d)` or `TileProgram`) into Intel Level
+/// Lowers a declarative [`KernelProgram`] (`Contract(Conv2d)`, `ScalarKernel`, or canonical descriptor) into Intel Level
 /// Zero OpenCL-C 2.0 source targeting `target` (e.g. `nuc-iris-xe`), ready for
 /// `compile_opencl_to_spirv` / `LevelZeroRuntime::compile_opencl_module`.
 pub fn emit_level_zero(

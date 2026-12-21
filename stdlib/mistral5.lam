@@ -6,7 +6,7 @@ kernel ml5_embed_wide_init {
     );
 }
 
-#[doc("Mistral 5 wide residual stream fused optional write + 1 or 2 read-mix RMSNorms (declarative TileProgram, single-pass register-resident float4 at dim=3072).")]
+#[doc("Mistral 5 wide residual stream fused optional write + 1 or 2 read-mix RMSNorms (declarative ScalarKernel, single-pass register-resident float4 at dim=3072).")]
 #[occupancy(min_blocks = 1, max_spills = 0)]
 kernel ml5_wide_residual_op(
     state streams: f32,

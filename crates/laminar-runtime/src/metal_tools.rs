@@ -1408,7 +1408,7 @@ fn build_synthetic_metal_launch(
 /// Generates candidate `(program, params, is_default)` schedules for Metal autotuning.
 #[expect(
     clippy::too_many_lines,
-    reason = "Generates Apple Silicon schedule sweeps across all structured, TileProgram, and Contract bodies."
+    reason = "Generates Apple Silicon schedule sweeps across all structured, ScalarKernel, and Contract bodies."
 )]
 fn metal_autotune_candidates(
     program: &KernelProgram,

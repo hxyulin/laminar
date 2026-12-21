@@ -1,7 +1,7 @@
 //! Declarative machine-specific kernel recipes and user override layer.
 //!
 //! Maps `(target_id | arch, kernel_name, op, weight_enc, shape_bucket)` to partial
-//! [`Schedule`] and [`OccupancyContract`] overrides so a single `.lam` kernel source can
+//! [`crate::dsl::TileSchedule`] and [`crate::dsl::OccupancyContract`] overrides so a single `.lam` kernel source can
 //! deploy optimal schedules on every GPU (RTX 2080 Ti / Titan RTX, RTX 3090, A100, RTX 4090,
 //! H100/H200, RTX 5090, Apple M1–M5 Metal, AMD RDNA3/4 Vulkan) while letting users layer
 //! custom machine-specific JSON override files on top without editing kernel code.

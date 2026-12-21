@@ -60,7 +60,7 @@ embedding_bf16_2304(const int32_t* ids, const __nv_bfloat16* table, __nv_bfloat1
     *reinterpret_cast<uint4*>(out + size_t(blockIdx.x) * kHidden + col) = row;
 }
 
-// `attention_gate_bf16` is emitted declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
+// `attention_gate_bf16` is emitted declaratively from Laminar ScalarKernel IR in `cuda_modules/mod.rs`.
 
 // Fused `attention_gate_bf16` + dense FP8 activation quantization: computes
 // `y = bf16(f32(attn) * sigmoid(f32(gate)))` and immediately quantizes directly from
@@ -150,7 +150,7 @@ attention_gate_quant_mxfp8(const __nv_bfloat16* attn, const __nv_bfloat16* gate,
 }
 #endif
 
-// `log_scale_bf16` is emitted declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
+// `log_scale_bf16` is emitted declaratively from Laminar ScalarKernel IR in `cuda_modules/mod.rs`.
 
 // out[l, c] = tanh(f32(logits[l, c]) / cap) * cap for the first out_width of in_width
 // columns, dropping the padded vocabulary entries as `Model.__call__` does.

@@ -1,8 +1,9 @@
 //! Typed Mid-Level Tile/Block IR (`BlockIr`) for Laminar.
 //!
 //! `BlockIr` sits between Laminar's high-level declarative operator descriptors
-//! (`TileProgramSpec`, `UtilitySpec`, `DflashSpec`, `MoeSpec`, ...) and thin backend printers
-//! (CUDA C++, Apple Metal MSL, Vulkan GLSL 4.60, and Keel SSA IR).
+//! (`ScalarKernelSpec`, `UtilitySpec`, `DflashSpec`, `MoeSpec`, ...) and thin backend printers
+//! (CUDA C++, Apple Metal MSL, Vulkan GLSL 4.60, Intel Level Zero OpenCL-C, C++20 CPU SIMD,
+//! and Keel SSA IR).
 //!
 //! ## Key Structural Safety Invariants
 //!
@@ -35,7 +36,7 @@ use crate::dsl::{
     spec::QuantEncoding,
 };
 
-/// Scalar primitive types supported in [`BlockIr`].
+/// Scalar primitive types supported in `BlockIr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScalarType {
@@ -126,7 +127,7 @@ impl ScalarType {
     }
 }
 
-/// Value or container type in [`BlockIr`].
+/// Value or container type in `BlockIr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockType {
@@ -294,7 +295,7 @@ impl Default for SynthesizedBarrier {
     }
 }
 
-/// Structured synchronization operation in [`BlockIr`].
+/// Structured synchronization operation in `BlockIr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SyncOp {
     /// Barrier execution scope.
@@ -702,7 +703,7 @@ pub enum ForStep {
     Shr(u32),
 }
 
-/// Pure or memory-reading value expression in [`BlockIr`].
+/// Pure or memory-reading value expression in `BlockIr`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockExpr {

@@ -127,7 +127,7 @@ pub fn format_programs(programs: &[KernelProgram]) -> String {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Formats kernel attributes and dispatches TileProgram, Contract, Custom, and standard op bodies."
+    reason = "Formats kernel attributes and dispatches ScalarKernel, Contract, Custom, and standard op bodies."
 )]
 fn write_program(out: &mut String, program: &KernelProgram) {
     if !program.description.is_empty() {
