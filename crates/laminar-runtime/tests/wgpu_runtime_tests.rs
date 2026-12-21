@@ -150,7 +150,7 @@ fn wgpu_live_compiles_all_llm_shaders_and_matches_fp64_parity() {
     rt.dispatch_once(
         &mv_pipe,
         &[&shard_buf, &x_mv_buf, &y_mv_buf, &mv_params],
-        [(m as u32).div_ceil(2), 1, 1],
+        [(m as u32).div_ceil(16), 1, 1],
     );
     let gpu_y = bytes_to_f32(&rt.read_buffer_blocking(&y_mv_buf, (m * 4) as u64).unwrap());
     let max_mv_err = ref_y

@@ -30,9 +30,11 @@ pub struct WebGpuLlmShaderSet {
     pub x0_skip: &'static str,
     /// Parameterless RMSNorm (`eps = 1e-6`) with 256-thread workgroup reduction.
     pub rmsnorm: &'static str,
-    /// Workgroup-parallel `Q4_0` group-32 matrix-vector product (`2` output rows / 64 threads).
+    /// Workgroup-parallel `Q4_0` group-32 matrix-vector product (`8` output rows / 256 threads, `x_tile` SMEM + `vec4` dot).
     pub q4_0_matvec: &'static str,
-    /// Workgroup-parallel `Q8_0` group-32 matrix-vector product (`2` output rows / 64 threads).
+    /// Fused `Q4_0` group-32 matrix-vector product with epilogue (`0`=store, `1`=ReLU², `2`=residual `alpha*y`).
+    pub q4_0_matvec_fused: &'static str,
+    /// Workgroup-parallel `Q8_0` group-32 matrix-vector product (`8` output rows / 256 threads, `x_tile` SMEM + `vec4` dot).
     pub q8_0_matvec: &'static str,
     /// Fused half-split RoPE + per-head QK-Norm + Layer-0 `v0` capture / Value-Residual + KV write.
     pub rope_qknorm_vres_kv: &'static str,
@@ -42,22 +44,26 @@ pub struct WebGpuLlmShaderSet {
     pub relu2: &'static str,
     /// In-place `x[i] += alpha * y[i]`.
     pub scale_add: &'static str,
+    /// Single-workgroup `argmax` over `logits[vocab_size]` -> 1 `u32` (4-byte readback for greedy decode).
+    pub argmax_f32: &'static str,
 }
 
 impl WebGpuLlmShaderSet {
     /// Iterates `(name, wgsl_source)` over every shader in the bundle (for `naga` validation / caching).
     #[must_use]
-    pub const fn all(&self) -> [(&'static str, &'static str); 9] {
+    pub const fn all(&self) -> [(&'static str, &'static str); 11] {
         [
             ("wte_lookup_q8_0", self.wte_lookup_q8_0),
             ("x0_skip", self.x0_skip),
             ("rmsnorm", self.rmsnorm),
             ("q4_0_matvec", self.q4_0_matvec),
+            ("q4_0_matvec_fused", self.q4_0_matvec_fused),
             ("q8_0_matvec", self.q8_0_matvec),
             ("rope_qknorm_vres_kv", self.rope_qknorm_vres_kv),
             ("gqa_decode_attn_gate", self.gqa_decode_attn_gate),
             ("relu2", self.relu2),
             ("scale_add", self.scale_add),
+            ("argmax_f32", self.argmax_f32),
         ]
     }
 }
@@ -70,11 +76,13 @@ pub const fn emit_webgpu_llm_shaders() -> WebGpuLlmShaderSet {
         x0_skip: WGSL_X0_SKIP,
         rmsnorm: WGSL_RMSNORM,
         q4_0_matvec: WGSL_Q4_0_MATVEC,
+        q4_0_matvec_fused: WGSL_Q4_0_MATVEC_FUSED,
         q8_0_matvec: WGSL_Q8_0_MATVEC,
         rope_qknorm_vres_kv: WGSL_ROPE_QKNORM_VRES_KV,
         gqa_decode_attn_gate: WGSL_GQA_DECODE_ATTN_GATE,
         relu2: WGSL_RELU2,
         scale_add: WGSL_SCALE_ADD,
+        argmax_f32: WGSL_ARGMAX_F32,
     }
 }
 
@@ -267,61 +275,189 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
-var<workgroup> smem: array<f32, 64>;
+// 16 output rows per 128-thread workgroup (8 lanes/row) with 1280-element x_tile in SMEM (5 KiB).
+// 1280 divides 1280 (1 tile) and 5120 (4 tiles) with 100% lane utilization and 16x x reuse.
+var<workgroup> x_tile: array<vec4<f32>, 320>;
+var<workgroup> smem: array<f32, 128>;
 
-// 2 output rows per 64-thread workgroup (32 lanes per row, 1 group = 32 weights = 4 u32 words).
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let tid: u32 = lid.x;
-    let row_sub: u32 = tid >> 5u;
-    let lane: u32 = tid & 31u;
-    let row: u32 = wid.x * 2u + row_sub;
+    let row_sub: u32 = tid >> 3u;
+    let lane: u32 = tid & 7u;
+    let row: u32 = wid.x * 16u + row_sub;
+    let valid_row: bool = row < params.m;
+    let q_row_base: u32 = params.q_u32_off + row * (params.k >> 3u);
+    let s_row_base: u32 = params.s_u32_off + row * (params.k >> 6u);
 
     var acc: f32 = 0.0;
-    if (row < params.m) {
-        let num_groups: u32 = params.k >> 5u;
-        let q_row_base: u32 = params.q_u32_off + row * (params.k >> 3u);
-        let s_row_base: u32 = params.s_u32_off + row * (params.k >> 6u);
-
-        for (var g: u32 = lane; g < num_groups; g += 32u) {
-            let s_pair: vec2<f32> = unpack2x16float(shard[s_row_base + (g >> 1u)]);
-            let scale: f32 = select(s_pair.x, s_pair.y, (g & 1u) != 0u);
-            let q_base: u32 = q_row_base + g * 4u;
-            let x_base: u32 = g * 32u;
-
-            var g_acc: f32 = 0.0;
-            for (var w: u32 = 0u; w < 4u; w += 1u) {
-                let p: u32 = shard[q_base + w];
-                let xb: u32 = x_base + w * 8u;
-                g_acc += (f32(p & 0xFu) - 8.0) * x[xb + 0u];
-                g_acc += (f32((p >> 4u) & 0xFu) - 8.0) * x[xb + 1u];
-                g_acc += (f32((p >> 8u) & 0xFu) - 8.0) * x[xb + 2u];
-                g_acc += (f32((p >> 12u) & 0xFu) - 8.0) * x[xb + 3u];
-                g_acc += (f32((p >> 16u) & 0xFu) - 8.0) * x[xb + 4u];
-                g_acc += (f32((p >> 20u) & 0xFu) - 8.0) * x[xb + 5u];
-                g_acc += (f32((p >> 24u) & 0xFu) - 8.0) * x[xb + 6u];
-                g_acc += (f32((p >> 28u) & 0xFu) - 8.0) * x[xb + 7u];
-            }
-            acc += g_acc * scale;
+    for (var k_base: u32 = 0u; k_base < params.k; k_base += 1280u) {
+        let tile_k: u32 = min(1280u, params.k - k_base);
+        let tile_v4: u32 = tile_k >> 2u;
+        for (var i: u32 = tid; i < tile_v4; i += 128u) {
+            let xb: u32 = k_base + i * 4u;
+            x_tile[i] = vec4<f32>(x[xb], x[xb + 1u], x[xb + 2u], x[xb + 3u]);
         }
+        workgroupBarrier();
+
+        let tile_groups: u32 = tile_k >> 5u;
+        let g_base: u32 = k_base >> 5u;
+        if (valid_row) {
+            for (var lg: u32 = lane; lg < tile_groups; lg += 8u) {
+                let g: u32 = g_base + lg;
+                let s_pair: vec2<f32> = unpack2x16float(shard[s_row_base + (g >> 1u)]);
+                let scale: f32 = select(s_pair.x, s_pair.y, (g & 1u) != 0u);
+                let qb: u32 = q_row_base + g * 4u;
+                let x_g: u32 = lg * 8u;
+
+                var g_acc: f32 = 0.0;
+                var x_sum: f32 = 0.0;
+                for (var w: u32 = 0u; w < 4u; w += 1u) {
+                    let p: u32 = shard[qb + w];
+                    let xv0: vec4<f32> = x_tile[x_g + w * 2u];
+                    let xv1: vec4<f32> = x_tile[x_g + w * 2u + 1u];
+                    let wv0: vec4<f32> = vec4<f32>(
+                        f32(p & 0xFu),
+                        f32((p >> 4u) & 0xFu),
+                        f32((p >> 8u) & 0xFu),
+                        f32((p >> 12u) & 0xFu),
+                    );
+                    let wv1: vec4<f32> = vec4<f32>(
+                        f32((p >> 16u) & 0xFu),
+                        f32((p >> 20u) & 0xFu),
+                        f32((p >> 24u) & 0xFu),
+                        f32((p >> 28u) & 0xFu),
+                    );
+                    g_acc += dot(wv0, xv0) + dot(wv1, xv1);
+                    let xs: vec4<f32> = xv0 + xv1;
+                    x_sum += (xs.x + xs.y) + (xs.z + xs.w);
+                }
+                acc += (g_acc - 8.0 * x_sum) * scale;
+            }
+        }
+        workgroupBarrier();
     }
 
     smem[tid] = acc;
     workgroupBarrier();
 
-    let base: u32 = row_sub * 32u;
-    for (var s: u32 = 16u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            smem[base + lane] += smem[base + lane + s];
+    let base: u32 = row_sub * 8u;
+    if (lane < 4u) { smem[base + lane] += smem[base + lane + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { smem[base + lane] += smem[base + lane + 2u]; }
+    workgroupBarrier();
+    if (lane == 0u && valid_row) {
+        y[row] = smem[base] + smem[base + 1u];
+    }
+}
+";
+
+const WGSL_Q4_0_MATVEC_FUSED: &str = r"
+struct Params {
+    m: u32,
+    k: u32,
+    q_u32_off: u32,
+    s_u32_off: u32,
+    epilogue_mode: u32,
+    _pad0: u32,
+    _pad1: u32,
+    alpha: f32,
+};
+
+@group(0) @binding(0) var<storage, read> shard: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+// 16 output rows per 128-thread workgroup (8 lanes/row) with 5 KiB x_tile SMEM + fused epilogue:
+//   epilogue_mode == 0u: y[row] = val
+//   epilogue_mode == 1u: y[row] = max(val, 0.0)^2 (ReLU^2)
+//   epilogue_mode == 2u: y[row] += params.alpha * val (residual branch-scale add)
+var<workgroup> x_tile: array<vec4<f32>, 320>;
+var<workgroup> smem: array<f32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let tid: u32 = lid.x;
+    let row_sub: u32 = tid >> 3u;
+    let lane: u32 = tid & 7u;
+    let row: u32 = wid.x * 16u + row_sub;
+    let valid_row: bool = row < params.m;
+    let q_row_base: u32 = params.q_u32_off + row * (params.k >> 3u);
+    let s_row_base: u32 = params.s_u32_off + row * (params.k >> 6u);
+
+    var acc: f32 = 0.0;
+    for (var k_base: u32 = 0u; k_base < params.k; k_base += 1280u) {
+        let tile_k: u32 = min(1280u, params.k - k_base);
+        let tile_v4: u32 = tile_k >> 2u;
+        for (var i: u32 = tid; i < tile_v4; i += 128u) {
+            let xb: u32 = k_base + i * 4u;
+            x_tile[i] = vec4<f32>(x[xb], x[xb + 1u], x[xb + 2u], x[xb + 3u]);
+        }
+        workgroupBarrier();
+
+        let tile_groups: u32 = tile_k >> 5u;
+        let g_base: u32 = k_base >> 5u;
+        if (valid_row) {
+            for (var lg: u32 = lane; lg < tile_groups; lg += 8u) {
+                let g: u32 = g_base + lg;
+                let s_pair: vec2<f32> = unpack2x16float(shard[s_row_base + (g >> 1u)]);
+                let scale: f32 = select(s_pair.x, s_pair.y, (g & 1u) != 0u);
+                let qb: u32 = q_row_base + g * 4u;
+                let x_g: u32 = lg * 8u;
+
+                var g_acc: f32 = 0.0;
+                var x_sum: f32 = 0.0;
+                for (var w: u32 = 0u; w < 4u; w += 1u) {
+                    let p: u32 = shard[qb + w];
+                    let xv0: vec4<f32> = x_tile[x_g + w * 2u];
+                    let xv1: vec4<f32> = x_tile[x_g + w * 2u + 1u];
+                    let wv0: vec4<f32> = vec4<f32>(
+                        f32(p & 0xFu),
+                        f32((p >> 4u) & 0xFu),
+                        f32((p >> 8u) & 0xFu),
+                        f32((p >> 12u) & 0xFu),
+                    );
+                    let wv1: vec4<f32> = vec4<f32>(
+                        f32((p >> 16u) & 0xFu),
+                        f32((p >> 20u) & 0xFu),
+                        f32((p >> 24u) & 0xFu),
+                        f32((p >> 28u) & 0xFu),
+                    );
+                    g_acc += dot(wv0, xv0) + dot(wv1, xv1);
+                    let xs: vec4<f32> = xv0 + xv1;
+                    x_sum += (xs.x + xs.y) + (xs.z + xs.w);
+                }
+                acc += (g_acc - 8.0 * x_sum) * scale;
+            }
         }
         workgroupBarrier();
     }
 
-    if (lane == 0u && row < params.m) {
-        y[row] = smem[base];
+    smem[tid] = acc;
+    workgroupBarrier();
+
+    let base: u32 = row_sub * 8u;
+    if (lane < 4u) { smem[base + lane] += smem[base + lane + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { smem[base + lane] += smem[base + lane + 2u]; }
+    workgroupBarrier();
+    if (lane == 0u && valid_row) {
+        let val: f32 = smem[base] + smem[base + 1u];
+        if (params.epilogue_mode == 1u) {
+            let r: f32 = max(val, 0.0);
+            y[row] = r * r;
+        } else if (params.epilogue_mode == 2u) {
+            y[row] += params.alpha * val;
+        } else {
+            y[row] = val;
+        }
     }
 }
 ";
@@ -339,57 +475,70 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
-var<workgroup> smem: array<f32, 64>;
+// 16 output rows per 128-thread workgroup (8 lanes/row) with 5 KiB x_tile SMEM (16x x reuse!).
+var<workgroup> x_tile: array<vec4<f32>, 320>;
+var<workgroup> smem: array<f32, 128>;
 
-// 2 output rows per 64-thread workgroup (32 lanes per row, 1 group = 32 weights = 8 u32 words).
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let tid: u32 = lid.x;
-    let row_sub: u32 = tid >> 5u;
-    let lane: u32 = tid & 31u;
-    let row: u32 = wid.x * 2u + row_sub;
+    let row_sub: u32 = tid >> 3u;
+    let lane: u32 = tid & 7u;
+    let row: u32 = wid.x * 16u + row_sub;
+    let valid_row: bool = row < params.m;
+    let q_row_base: u32 = params.q_u32_off + row * (params.k >> 2u);
+    let s_row_base: u32 = params.s_u32_off + row * (params.k >> 6u);
 
     var acc: f32 = 0.0;
-    if (row < params.m) {
-        let num_groups: u32 = params.k >> 5u;
-        let q_row_base: u32 = params.q_u32_off + row * (params.k >> 2u);
-        let s_row_base: u32 = params.s_u32_off + row * (params.k >> 6u);
-
-        for (var g: u32 = lane; g < num_groups; g += 32u) {
-            let s_pair: vec2<f32> = unpack2x16float(shard[s_row_base + (g >> 1u)]);
-            let scale: f32 = select(s_pair.x, s_pair.y, (g & 1u) != 0u);
-            let q_base: u32 = q_row_base + g * 8u;
-            let x_base: u32 = g * 32u;
-
-            var g_acc: f32 = 0.0;
-            for (var w: u32 = 0u; w < 8u; w += 1u) {
-                let p: i32 = bitcast<i32>(shard[q_base + w]);
-                let xb: u32 = x_base + w * 4u;
-                g_acc += f32(extractBits(p, 0u, 8u)) * x[xb + 0u];
-                g_acc += f32(extractBits(p, 8u, 8u)) * x[xb + 1u];
-                g_acc += f32(extractBits(p, 16u, 8u)) * x[xb + 2u];
-                g_acc += f32(extractBits(p, 24u, 8u)) * x[xb + 3u];
-            }
-            acc += g_acc * scale;
+    for (var k_base: u32 = 0u; k_base < params.k; k_base += 1280u) {
+        let tile_k: u32 = min(1280u, params.k - k_base);
+        let tile_v4: u32 = tile_k >> 2u;
+        for (var i: u32 = tid; i < tile_v4; i += 128u) {
+            let xb: u32 = k_base + i * 4u;
+            x_tile[i] = vec4<f32>(x[xb], x[xb + 1u], x[xb + 2u], x[xb + 3u]);
         }
+        workgroupBarrier();
+
+        let tile_groups: u32 = tile_k >> 5u;
+        let g_base: u32 = k_base >> 5u;
+        if (valid_row) {
+            for (var lg: u32 = lane; lg < tile_groups; lg += 8u) {
+                let g: u32 = g_base + lg;
+                let s_pair: vec2<f32> = unpack2x16float(shard[s_row_base + (g >> 1u)]);
+                let scale: f32 = select(s_pair.x, s_pair.y, (g & 1u) != 0u);
+                let qb: u32 = q_row_base + g * 8u;
+                let x_g: u32 = lg * 8u;
+
+                var g_acc: f32 = 0.0;
+                for (var w: u32 = 0u; w < 8u; w += 1u) {
+                    let p: i32 = bitcast<i32>(shard[qb + w]);
+                    let wv: vec4<f32> = vec4<f32>(
+                        f32(extractBits(p, 0u, 8u)),
+                        f32(extractBits(p, 8u, 8u)),
+                        f32(extractBits(p, 16u, 8u)),
+                        f32(extractBits(p, 24u, 8u)),
+                    );
+                    g_acc += dot(wv, x_tile[x_g + w]);
+                }
+                acc += g_acc * scale;
+            }
+        }
+        workgroupBarrier();
     }
 
     smem[tid] = acc;
     workgroupBarrier();
 
-    let base: u32 = row_sub * 32u;
-    for (var s: u32 = 16u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            smem[base + lane] += smem[base + lane + s];
-        }
-        workgroupBarrier();
-    }
-
-    if (lane == 0u && row < params.m) {
-        y[row] = smem[base];
+    let base: u32 = row_sub * 8u;
+    if (lane < 4u) { smem[base + lane] += smem[base + lane + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { smem[base + lane] += smem[base + lane + 2u]; }
+    workgroupBarrier();
+    if (lane == 0u && valid_row) {
+        y[row] = smem[base] + smem[base + 1u];
     }
 }
 ";
@@ -504,15 +653,18 @@ struct Params {
 @group(0) @binding(6) var<uniform> params: Params;
 
 var<workgroup> smem: array<f32, 64>;
+var<workgroup> q_smem: array<f32, 64>;
+var<workgroup> probs: array<f32, 64>;
 
 // Grid = [n_head, 1, 1], workgroup = [64, 1, 1] (head_dim == 64).
+// 64-token tiled online FlashAttention: 64 threads score 64 cached tokens in parallel per tile!
 @compute @workgroup_size(64, 1, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let h: u32 = wid.x;
-    let d: u32 = lid.x;
+    let tid: u32 = lid.x;
     let hd: u32 = params.head_dim;
     let gqa_ratio: u32 = params.n_head / params.n_kv_head;
     let kv_h: u32 = h / gqa_ratio;
@@ -520,52 +672,91 @@ fn main(
     // 1. Compute per-head AttnGate: 2 * sigmoid(dot(c_gate[h], h_norm))
     let g_row_off: u32 = params.gate_f32_off + h * params.n_embd;
     var g_dot: f32 = 0.0;
-    for (var i: u32 = d; i < params.n_embd; i += 64u) {
+    for (var i: u32 = tid; i < params.n_embd; i += 64u) {
         g_dot += shard0_f32[g_row_off + i] * h_norm[i];
     }
-    smem[d] = g_dot;
+    smem[tid] = g_dot;
+    let sm_scale: f32 = inverseSqrt(f32(hd));
+    q_smem[tid] = qkv[h * hd + tid] * sm_scale;
     workgroupBarrier();
     for (var s: u32 = 32u; s > 0u; s >>= 1u) {
-        if (d < s) {
-            smem[d] += smem[d + s];
+        if (tid < s) {
+            smem[tid] += smem[tid + s];
         }
         workgroupBarrier();
     }
     let gate: f32 = 2.0 / (1.0 + exp(-smem[0]));
     workgroupBarrier();
 
-    // 2. Single-pass online softmax GQA causal attention over t in [0..=pos]
-    let sm_scale: f32 = inverseSqrt(f32(hd));
-    let q_d: f32 = qkv[h * hd + d] * sm_scale;
+    // 2. 64-token tiled online softmax GQA causal attention over t in [0..=pos]
     let layer_base: u32 = params.layer * params.max_seq * params.n_kv_head * hd;
     let kv_stride: u32 = params.n_kv_head * hd;
-    let head_off: u32 = kv_h * hd + d;
+    let head_base: u32 = kv_h * hd;
+    let total_t: u32 = params.pos + 1u;
 
     var m_i: f32 = -1e30;
     var l_i: f32 = 0.0;
     var acc_d: f32 = 0.0;
 
-    for (var t: u32 = 0u; t <= params.pos; t += 1u) {
-        let kv_idx: u32 = layer_base + t * kv_stride + head_off;
-        smem[d] = q_d * k_cache[kv_idx];
+    for (var t_base: u32 = 0u; t_base < total_t; t_base += 64u) {
+        let t: u32 = t_base + tid;
+        var score: f32 = -1e30;
+        if (t < total_t) {
+            let k_off: u32 = layer_base + t * kv_stride + head_base;
+            var s_acc: f32 = 0.0;
+            for (var j: u32 = 0u; j < hd; j += 4u) {
+                let qv: vec4<f32> = vec4<f32>(q_smem[j], q_smem[j + 1u], q_smem[j + 2u], q_smem[j + 3u]);
+                let kv: vec4<f32> = vec4<f32>(
+                    k_cache[k_off + j],
+                    k_cache[k_off + j + 1u],
+                    k_cache[k_off + j + 2u],
+                    k_cache[k_off + j + 3u],
+                );
+                s_acc += dot(qv, kv);
+            }
+            score = s_acc;
+        }
+        smem[tid] = score;
         workgroupBarrier();
+
+        // Tile max reduction
         for (var s: u32 = 32u; s > 0u; s >>= 1u) {
-            if (d < s) {
-                smem[d] += smem[d + s];
+            if (tid < s) {
+                smem[tid] = max(smem[tid], smem[tid + s]);
             }
             workgroupBarrier();
         }
-        let score: f32 = smem[0];
-        let m_new: f32 = max(m_i, score);
+        let tile_max: f32 = smem[0];
+        let m_new: f32 = max(m_i, tile_max);
         let alpha: f32 = exp(m_i - m_new);
-        let p: f32 = exp(score - m_new);
-        l_i = l_i * alpha + p;
-        acc_d = acc_d * alpha + p * v_cache[kv_idx];
+        let p_t: f32 = select(0.0, exp(score - m_new), t < total_t);
+        probs[tid] = p_t;
+        smem[tid] = p_t;
+        workgroupBarrier();
+
+        // Tile sum reduction
+        for (var s: u32 = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                smem[tid] += smem[tid + s];
+            }
+            workgroupBarrier();
+        }
+        let tile_sum: f32 = smem[0];
+        l_i = l_i * alpha + tile_sum;
         m_i = m_new;
+
+        // Each thread `tid` accumulates output dim `d = tid` across active tokens in this tile
+        let tile_len: u32 = min(64u, total_t - t_base);
+        var tile_v: f32 = 0.0;
+        let v_base: u32 = layer_base + t_base * kv_stride + head_base + tid;
+        for (var k: u32 = 0u; k < tile_len; k += 1u) {
+            tile_v += probs[k] * v_cache[v_base + k * kv_stride];
+        }
+        acc_d = acc_d * alpha + tile_v;
         workgroupBarrier();
     }
 
-    out[h * hd + d] = (acc_d / l_i) * gate;
+    out[h * hd + tid] = (acc_d / l_i) * gate;
 }
 ";
 
@@ -607,6 +798,52 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i: u32 = gid.x;
     if (i < params.dim) {
         x[i] += params.alpha * y[i];
+    }
+}
+";
+
+const WGSL_ARGMAX_F32: &str = r"
+struct Params {
+    n: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_idx: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+var<workgroup> best_v: array<f32, 256>;
+var<workgroup> best_i: array<u32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid: u32 = lid.x;
+    var lv: f32 = -1e38;
+    var li: u32 = 0u;
+    for (var i: u32 = tid; i < params.n; i += 256u) {
+        let v: f32 = logits[i];
+        if (v > lv) {
+            lv = v;
+            li = i;
+        }
+    }
+    best_v[tid] = lv;
+    best_i[tid] = li;
+    workgroupBarrier();
+
+    for (var s: u32 = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (best_v[tid + s] > best_v[tid]) {
+                best_v[tid] = best_v[tid + s];
+                best_i[tid] = best_i[tid + s];
+            }
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        out_idx[0] = best_i[0];
     }
 }
 ";
