@@ -83,6 +83,8 @@ mod lower_to_block_ir_frontier_ext;
 mod lower_to_block_ir_phase2b;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_utility_cuda;
+#[cfg(feature = "backend-cuda")]
+mod lower_utility_ldlq_cuda;
 #[cfg(feature = "backend-metal")]
 pub mod lower_utility_metal;
 #[cfg(feature = "backend-vulkan")]

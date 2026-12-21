@@ -2411,12 +2411,20 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
     out.push_str("    utility_desc(\n");
     let _ = writeln!(out, "        op = {},", util.op.keyword());
     let default_in = match util.op {
-        UtilityOp::Argmax | UtilityOp::MhcSinkhorn | UtilityOp::TopkF32I32 => QuantEncoding::F32,
+        UtilityOp::Argmax
+        | UtilityOp::MhcSinkhorn
+        | UtilityOp::TopkF32I32
+        | UtilityOp::LdlqChunkAbsvq4d256
+        | UtilityOp::LdlqChunkAbsvq4096
+        | UtilityOp::LdlqChunkAbsvq8d256
+        | UtilityOp::LdlqChunkAbsvq8d16
+        | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
         UtilityOp::EmbedQuant
         | UtilityOp::QuantNvfp4ToAbsvq4d256
         | UtilityOp::QuantNvfp4ToAbsvq4096
         | UtilityOp::QuantNvfp4ToAbsvq8d256
-        | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
+        | UtilityOp::QuantNvfp4ToAbsvq8d16
+        | UtilityOp::LdlqDequantFwht256Nvfp4 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActNvfp4
         | UtilityOp::QuantActFp8E4m3
         | UtilityOp::QuantActInt8
@@ -2462,12 +2470,18 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::QuantNvfp4ToAbsvq4d256
         | UtilityOp::QuantNvfp4ToAbsvq4096
         | UtilityOp::QuantNvfp4ToAbsvq8d256
-        | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
+        | UtilityOp::QuantNvfp4ToAbsvq8d16
+        | UtilityOp::LdlqChunkAbsvq4d256
+        | UtilityOp::LdlqChunkAbsvq4096
+        | UtilityOp::LdlqChunkAbsvq8d256
+        | UtilityOp::LdlqChunkAbsvq8d16 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         UtilityOp::EmbedWideInit
         | UtilityOp::MhcSinkhorn
         | UtilityOp::GemvInt8RowwiseF32
+        | UtilityOp::LdlqDequantFwht256Nvfp4
+        | UtilityOp::LdlqCrossChunkGemmF32
         | UtilityOp::Fwht256Bf16ToF32 => QuantEncoding::F32,
     };
     if util.in_enc != default_in {

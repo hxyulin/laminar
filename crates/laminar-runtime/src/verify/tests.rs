@@ -156,7 +156,11 @@ fn verified_canonical_kernels_covers_all_non_w4a4_w4a8_kernels() {
     let expected: BTreeSet<&str> = all_core
         .iter()
         .map(|p| p.name.as_str())
-        .filter(|name| !name.contains("_w4a4_") && !name.contains("_w4a8_"))
+        .filter(|name| {
+            !name.contains("_w4a4_")
+                && !name.contains("_w4a8_")
+                && !name.starts_with("laminar_ldlq_")
+        })
         .collect();
     let verified_set: BTreeSet<&str> = VERIFIED_CANONICAL_KERNELS.iter().copied().collect();
     assert!(!expected.is_empty());

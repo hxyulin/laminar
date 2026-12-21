@@ -69,3 +69,51 @@ kernel laminar_quant_nvfp4_to_absvq8d16 {
         op = quant_nvfp4_to_absvq8d16,
     );
 }
+
+#[doc("Canonical GPU Hybrid LDLQ NVFP4 expert slab dequant (+ optional active_list compaction) + H_256 FWHT -> f32 w_rot[rows, in_dim].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_ldlq_dequant_fwht256_nvfp4 {
+    utility_desc(
+        op = ldlq_dequant_fwht256_nvfp4,
+    );
+}
+
+#[doc("Canonical GPU Hybrid LDLQ Block-4 AbsVQ-4D-256 chunk encoder (96 B / 256w + f16 scales, exact FP32).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_ldlq_chunk_absvq4d256 {
+    utility_desc(
+        op = ldlq_chunk_absvq4d256,
+    );
+}
+
+#[doc("Canonical GPU Hybrid LDLQ Block-8 AbsVQ-8D-4096 chunk encoder (80 B / 256w + f16 scales, FP16 Tensor Core m16n8k8).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_ldlq_chunk_absvq4096 {
+    utility_desc(
+        op = ldlq_chunk_absvq4096,
+    );
+}
+
+#[doc("Canonical GPU Hybrid LDLQ Block-8 AbsVQ-8D-256 chunk encoder (64 B / 256w + f16 scales, FP16 Tensor Core m16n8k8).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_ldlq_chunk_absvq8d256 {
+    utility_desc(
+        op = ldlq_chunk_absvq8d256,
+    );
+}
+
+#[doc("Canonical GPU Hybrid LDLQ Block-8 AbsVQ-8D-16 chunk encoder (48 B / 256w + f16 scales, FP16 Tensor Core m16n8k8).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_ldlq_chunk_absvq8d16 {
+    utility_desc(
+        op = ldlq_chunk_absvq8d16,
+    );
+}
+
+#[doc("Canonical GPU Hybrid LDLQ cross-chunk SGEMM r_cross[0..rows, 0..b0] += e_orig[0..rows, 0..256] @ l_off[256, 0..b0].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_ldlq_cross_chunk_gemm_f32 {
+    utility_desc(
+        op = ldlq_cross_chunk_gemm_f32,
+    );
+}

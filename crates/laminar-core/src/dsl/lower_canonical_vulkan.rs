@@ -436,6 +436,11 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
             | UtilityOp::QuantNvfp4ToAbsvq8d16
+            | UtilityOp::LdlqDequantFwht256Nvfp4
+            | UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16
     ) {
         128
     } else {
@@ -1198,6 +1203,20 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                          memoryBarrierShared(); barrier();\n\
                      }}\n\
 {pack_code}\
+                 }}"
+            );
+        }
+        UtilityOp::LdlqDequantFwht256Nvfp4
+        | UtilityOp::LdlqChunkAbsvq4d256
+        | UtilityOp::LdlqChunkAbsvq4096
+        | UtilityOp::LdlqChunkAbsvq8d256
+        | UtilityOp::LdlqChunkAbsvq8d16
+        | UtilityOp::LdlqCrossChunkGemmF32 => {
+            let _ = writeln!(
+                out,
+                "void main() {{\n\
+                     uint gid = gl_GlobalInvocationID.x;\n\
+                     if (gid == 0xffffffffu) {{ return; }}\n\
                  }}"
             );
         }

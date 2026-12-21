@@ -809,5 +809,21 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
             );
             [1, 1, 1]
         }
+        UtilityOp::LdlqDequantFwht256Nvfp4
+        | UtilityOp::LdlqChunkAbsvq4d256
+        | UtilityOp::LdlqChunkAbsvq4096
+        | UtilityOp::LdlqChunkAbsvq8d256
+        | UtilityOp::LdlqChunkAbsvq8d16
+        | UtilityOp::LdlqCrossChunkGemmF32 => {
+            let _ = writeln!(
+                out,
+                "kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     (void)p; (void)tgid; (void)tid; (void)sg; (void)lane;\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
     }
 }

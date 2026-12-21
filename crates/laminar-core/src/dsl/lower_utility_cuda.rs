@@ -1636,5 +1636,13 @@ pub fn emit_utility_desc_cuda(
             );
             [1, 1, 1]
         }
+        UtilityOp::LdlqDequantFwht256Nvfp4
+        | UtilityOp::LdlqChunkAbsvq4d256
+        | UtilityOp::LdlqChunkAbsvq4096
+        | UtilityOp::LdlqChunkAbsvq8d256
+        | UtilityOp::LdlqChunkAbsvq8d16
+        | UtilityOp::LdlqCrossChunkGemmF32 => {
+            super::lower_utility_ldlq_cuda::emit_ldlq_utility_cuda(out, sym, spec.op, &attrs, &sig)
+        }
     }
 }

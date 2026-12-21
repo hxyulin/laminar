@@ -7254,6 +7254,12 @@ impl Parser {
                         "quant_nvfp4_to_absvq4096" => UtilityOp::QuantNvfp4ToAbsvq4096,
                         "quant_nvfp4_to_absvq8d256" => UtilityOp::QuantNvfp4ToAbsvq8d256,
                         "quant_nvfp4_to_absvq8d16" => UtilityOp::QuantNvfp4ToAbsvq8d16,
+                        "ldlq_dequant_fwht256_nvfp4" => UtilityOp::LdlqDequantFwht256Nvfp4,
+                        "ldlq_chunk_absvq4d256" => UtilityOp::LdlqChunkAbsvq4d256,
+                        "ldlq_chunk_absvq4096" => UtilityOp::LdlqChunkAbsvq4096,
+                        "ldlq_chunk_absvq8d256" => UtilityOp::LdlqChunkAbsvq8d256,
+                        "ldlq_chunk_absvq8d16" => UtilityOp::LdlqChunkAbsvq8d16,
+                        "ldlq_cross_chunk_gemm_f32" => UtilityOp::LdlqCrossChunkGemmF32,
                         "fwht256_bf16_to_f32" => UtilityOp::Fwht256Bf16ToF32,
                         "fwht256_bf16" => UtilityOp::Fwht256Bf16,
                         other => {
@@ -7285,14 +7291,20 @@ impl Parser {
 
         let op_val = require_field(op, "op", "utility_desc", block_span)?;
         let default_in = match op_val {
-            UtilityOp::Argmax | UtilityOp::MhcSinkhorn | UtilityOp::TopkF32I32 => {
-                QuantEncoding::F32
-            }
+            UtilityOp::Argmax
+            | UtilityOp::MhcSinkhorn
+            | UtilityOp::TopkF32I32
+            | UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
             UtilityOp::EmbedQuant
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
-            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
+            | UtilityOp::QuantNvfp4ToAbsvq8d16
+            | UtilityOp::LdlqDequantFwht256Nvfp4 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActNvfp4
             | UtilityOp::QuantActFp8E4m3
             | UtilityOp::QuantActInt8
@@ -7338,12 +7350,18 @@ impl Parser {
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
-            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
+            | UtilityOp::QuantNvfp4ToAbsvq8d16
+            | UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
             UtilityOp::EmbedWideInit
             | UtilityOp::MhcSinkhorn
             | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::LdlqDequantFwht256Nvfp4
+            | UtilityOp::LdlqCrossChunkGemmF32
             | UtilityOp::Fwht256Bf16ToF32 => QuantEncoding::F32,
         };
         Ok(UtilitySpec {

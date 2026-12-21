@@ -81,6 +81,18 @@ pub enum UtilityOp {
     QuantNvfp4ToAbsvq8d256,
     /// GPU NVFP4 -> AbsVQ-8D-16 (`48 B / 256w` + `f16` scales) quantizer via `H_256` FWHT + `GRID=9, CD=2` codebook search.
     QuantNvfp4ToAbsvq8d16,
+    /// GPU Hybrid LDLQ NVFP4 expert slab dequant (+ optional `active_list` compaction) + `H_256` FWHT -> `f32 w_rot[rows, in_dim]`.
+    LdlqDequantFwht256Nvfp4,
+    /// GPU Hybrid LDLQ Block-4 `AbsVQ-4D-256` chunk encoder (`96 B / 256w` + `f16` scales, optional `r_cross` & `e_orig_out`).
+    LdlqChunkAbsvq4d256,
+    /// GPU Hybrid LDLQ Block-8 `AbsVQ-8D-4096` chunk encoder (`80 B / 256w` + `f16` scales, FP16 Tensor Core `m16n8k8`).
+    LdlqChunkAbsvq4096,
+    /// GPU Hybrid LDLQ Block-8 `AbsVQ-8D-256` chunk encoder (`64 B / 256w` + `f16` scales, FP16 Tensor Core `m16n8k8`).
+    LdlqChunkAbsvq8d256,
+    /// GPU Hybrid LDLQ Block-8 `AbsVQ-8D-16` chunk encoder (`48 B / 256w` + `f16` scales, FP16 Tensor Core `m16n8k8`).
+    LdlqChunkAbsvq8d16,
+    /// GPU Hybrid LDLQ cross-chunk SGEMM `r_cross[0..rows, 0..b0] += e_orig[0..rows, 0..256] @ l_off[256, 0..b0]`.
+    LdlqCrossChunkGemmF32,
     /// Batched 256-point normalized Fast Walsh-Hadamard Transform (`BF16 -> F32`, 1 warp per 256-chunk).
     Fwht256Bf16ToF32,
     /// Batched 256-point normalized Fast Walsh-Hadamard Transform (`BF16 -> BF16`, 1 warp per 256-chunk).
@@ -119,6 +131,12 @@ impl UtilityOp {
             Self::QuantNvfp4ToAbsvq4096 => "quant_nvfp4_to_absvq4096",
             Self::QuantNvfp4ToAbsvq8d256 => "quant_nvfp4_to_absvq8d256",
             Self::QuantNvfp4ToAbsvq8d16 => "quant_nvfp4_to_absvq8d16",
+            Self::LdlqDequantFwht256Nvfp4 => "ldlq_dequant_fwht256_nvfp4",
+            Self::LdlqChunkAbsvq4d256 => "ldlq_chunk_absvq4d256",
+            Self::LdlqChunkAbsvq4096 => "ldlq_chunk_absvq4096",
+            Self::LdlqChunkAbsvq8d256 => "ldlq_chunk_absvq8d256",
+            Self::LdlqChunkAbsvq8d16 => "ldlq_chunk_absvq8d16",
+            Self::LdlqCrossChunkGemmF32 => "ldlq_cross_chunk_gemm_f32",
             Self::Fwht256Bf16ToF32 => "fwht256_bf16_to_f32",
             Self::Fwht256Bf16 => "fwht256_bf16",
         }
@@ -160,7 +178,8 @@ impl UtilitySpec {
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
-            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
+            | UtilityOp::QuantNvfp4ToAbsvq8d16
+            | UtilityOp::LdlqDequantFwht256Nvfp4 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 | UtilityOp::GemvFp8 | UtilityOp::GemmFp8B32Ue8m0 => {
                 QuantEncoding::Fp8E4m3
             }
@@ -181,6 +200,11 @@ impl UtilitySpec {
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
             | UtilityOp::GatedStreamInject
+            | UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqCrossChunkGemmF32
             | UtilityOp::Fwht256Bf16ToF32
             | UtilityOp::Fwht256Bf16 => self.in_enc,
         }
@@ -207,6 +231,8 @@ impl UtilitySpec {
             | UtilityOp::GatedStreamInject
             | UtilityOp::GemmFp8B32Ue8m0
             | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::LdlqDequantFwht256Nvfp4
+            | UtilityOp::LdlqCrossChunkGemmF32
             | UtilityOp::Fwht256Bf16ToF32
             | UtilityOp::Fwht256Bf16 => self.out_enc,
             UtilityOp::Argmax => QuantEncoding::U32,
@@ -217,7 +243,11 @@ impl UtilitySpec {
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
-            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::U8,
+            | UtilityOp::QuantNvfp4ToAbsvq8d16
+            | UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         }
     }
@@ -523,6 +553,67 @@ impl UtilitySpec {
                 scl("rows_per_expert", QuantEncoding::U32),
                 scl("group_shift", QuantEncoding::U32),
             ],
+            UtilityOp::LdlqDequantFwht256Nvfp4 => vec![
+                buf("w_q", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf("w_s", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf("gs2", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf(
+                    "active_list",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::U32,
+                    true,
+                ),
+                buf("w_rot_out", ArgRole::Output, QuantEncoding::F32, false),
+                scl("rows", QuantEncoding::U32),
+                scl("out_dim", QuantEncoding::U32),
+                scl("in_dim", QuantEncoding::U32),
+            ],
+            UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16 => vec![
+                buf("w_orig", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("r_cross", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf(
+                    "l_256_all",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf(
+                    "l_inv_all",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf(
+                    "inv_diag_all",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf(
+                    "factor_idx",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::U32,
+                    true,
+                ),
+                buf("cb_u8", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf("codes_out", ArgRole::Output, QuantEncoding::U8, false),
+                buf("scales_out", ArgRole::Output, QuantEncoding::F16, false),
+                buf("e_orig_out", ArgRole::Output, QuantEncoding::F32, false),
+                scl("rows", QuantEncoding::U32),
+                scl("in_dim", QuantEncoding::U32),
+                scl("chunk_idx", QuantEncoding::U32),
+            ],
+            UtilityOp::LdlqCrossChunkGemmF32 => vec![
+                buf("e_orig", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("l_off", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("r_cross", ArgRole::Output, QuantEncoding::F32, false),
+                scl("rows", QuantEncoding::U32),
+                scl("in_dim", QuantEncoding::U32),
+                scl("b0", QuantEncoding::U32),
+            ],
         }
     }
 
@@ -563,7 +654,13 @@ impl UtilitySpec {
             UtilityOp::QuantNvfp4ToAbsvq4096 => 4096 * 2,
             UtilityOp::QuantNvfp4ToAbsvq8d256 => 256 * 2,
             UtilityOp::QuantNvfp4ToAbsvq8d16 => (16 * 8 + 16) * 4,
-            UtilityOp::QuantActInt8
+            UtilityOp::LdlqChunkAbsvq4d256 => 41_696,
+            UtilityOp::LdlqChunkAbsvq4096 => 45_280,
+            UtilityOp::LdlqChunkAbsvq8d256 => 37_600,
+            UtilityOp::LdlqChunkAbsvq8d16 => 37_120,
+            UtilityOp::LdlqCrossChunkGemmF32 => 8_448,
+            UtilityOp::LdlqDequantFwht256Nvfp4
+            | UtilityOp::QuantActInt8
             | UtilityOp::QuantPackNvfp4B16
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
@@ -602,6 +699,12 @@ impl UtilitySpec {
                 UtilityOp::QuantActInt8
                 | UtilityOp::QuantPackNvfp4B16
                 | UtilityOp::QuantNvfp4ToAbsvq4096
+                | UtilityOp::LdlqDequantFwht256Nvfp4
+                | UtilityOp::LdlqChunkAbsvq4d256
+                | UtilityOp::LdlqChunkAbsvq4096
+                | UtilityOp::LdlqChunkAbsvq8d256
+                | UtilityOp::LdlqChunkAbsvq8d16
+                | UtilityOp::LdlqCrossChunkGemmF32
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
                 | UtilityOp::LinearInt8Dp4a
@@ -633,7 +736,12 @@ impl UtilitySpec {
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
-            | UtilityOp::QuantNvfp4ToAbsvq8d16 => 128,
+            | UtilityOp::QuantNvfp4ToAbsvq8d16
+            | UtilityOp::LdlqDequantFwht256Nvfp4
+            | UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16 => 128,
             _ => 256,
         };
         let reduce_scope = match self.op {
@@ -741,7 +849,13 @@ impl UtilitySpec {
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
-            | UtilityOp::QuantNvfp4ToAbsvq8d16 => {}
+            | UtilityOp::QuantNvfp4ToAbsvq8d16
+            | UtilityOp::LdlqDequantFwht256Nvfp4
+            | UtilityOp::LdlqChunkAbsvq4d256
+            | UtilityOp::LdlqChunkAbsvq4096
+            | UtilityOp::LdlqChunkAbsvq8d256
+            | UtilityOp::LdlqChunkAbsvq8d16
+            | UtilityOp::LdlqCrossChunkGemmF32 => {}
         }
         Ok(())
     }
