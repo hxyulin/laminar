@@ -5,9 +5,11 @@
 //! - `laminar_ldlq_dequant_fwht256_nvfp4`: NVFP4 expert slab dequant (+ optional `active_list`
 //!   compaction) + `H_256` FWHT -> `f32 w_rot_out[rows, in_dim]`.
 //! - `laminar_ldlq_chunk_absvq4096` / `absvq8d256` / `absvq8d16`: 128-thread cooperative 16-row
-//!   Block-8 right-to-left LDLQ via FP16 Tensor Core `mma.sync.aligned.m16n8k8` + scale-normalized
-//!   `s_wl_h` + exact closed-form H-weighted optimal `f16` scale.
-//! - `laminar_ldlq_chunk_absvq4d256`: 128-thread 16-row exact FP32 Block-4 right-to-left LDLQ.
+//!   Block-8 right-to-left LDLQ via FP16 Tensor Core `mma.sync.aligned.m16n8k8`, exact FP32 `s_wl`
+//!   algebraic `cl = (r_acc + wl) / s` recovery (no `O(256^2)` `cl` loop), and adaptive 3-pass
+//!   closed-form H-weighted optimal `f16` scale search.
+//! - `laminar_ldlq_chunk_absvq4d256`: 128-thread 16-row exact FP32 Block-4 right-to-left LDLQ
+//!   with the same algebraic `cl` recovery and adaptive 3-pass scale search.
 //! - `laminar_ldlq_cross_chunk_gemm_f32`: 32x32 SMEM-tiled SGEMM accumulating
 //!   `r_cross[0..rows, 0..b0] += e_orig[0..rows, 0..256] @ l_off[256, 0..b0]`.
 
@@ -158,8 +160,7 @@ pub(crate) fn emit_ldlq_utility_cuda(
                  ) {{\n\
                      __shared__ alignas(4) __half s_nhn2[{cb_k}];\n\
                      __shared__ float s_r_acc[16][256];\n\
-                     __shared__ __half s_c_signed[16][256];\n\
-                     __shared__ __half s_wl_h[16][256];\n\
+                     __shared__ float s_wl[16][256];\n\
                      __shared__ alignas(4) __half s_u[16][8];\n\
                      __shared__ float s_e_j[16][8];\n\
                      __shared__ int32_t s_warp_best[4][16];\n\
@@ -168,7 +169,7 @@ pub(crate) fn emit_ldlq_utility_cuda(
                      __shared__ uint16_t s_cur_idx_all[16][32];\n\
                      __shared__ uint8_t s_cur_sgn_all[16][32];\n\
                      __shared__ float s_rms[16];\n\
-                     __shared__ float s_wl_scale[16];\n\
+                     __shared__ float s_anchor[16];\n\
                      __shared__ float s_best_err[16];\n\
                      __shared__ uint16_t s_best_sc[16];\n\
                      auto pack_half_score_idx = [](__half hs, uint32_t idx) -> int32_t {{\n\
@@ -218,7 +219,6 @@ pub(crate) fn emit_ldlq_utility_cuda(
                      }}\n\
                      __syncthreads();\n\
                      float local_sq = 0.0f;\n\
-                     float l_diag_sq = 0.0f;\n\
                      if (r_valid) {{\n\
                          for (uint32_t k = 0u; k < 32u; ++k) {{\n\
                              const uint32_t c = k * 8u + sub;\n\
@@ -230,24 +230,16 @@ pub(crate) fn emit_ldlq_utility_cuda(
                                  e_orig_out[static_cast<uint64_t>(g_row) * 256ull + c] = wv;\n\
                              }}\n\
                              local_sq = fmaf(wv, wv, local_sq);\n\
-                             const float ld = __ldg(l_256 + c * 256u + c);\n\
-                             l_diag_sq = fmaf(ld, ld, l_diag_sq);\n\
                          }}\n\
                      }}\n\
                      local_sq += __shfl_xor_sync(0xffffffffu, local_sq, 1);\n\
                      local_sq += __shfl_xor_sync(0xffffffffu, local_sq, 2);\n\
                      local_sq += __shfl_xor_sync(0xffffffffu, local_sq, 4);\n\
-                     l_diag_sq += __shfl_xor_sync(0xffffffffu, l_diag_sq, 1);\n\
-                     l_diag_sq += __shfl_xor_sync(0xffffffffu, l_diag_sq, 2);\n\
-                     l_diag_sq += __shfl_xor_sync(0xffffffffu, l_diag_sq, 4);\n\
                      if (sub == 0u) {{\n\
                          float rms = sqrtf(local_sq * (1.0f / 256.0f));\n\
                          if (rms < 1e-8f) rms = 1e-8f;\n\
-                         const float l_rms = sqrtf(l_diag_sq * (1.0f / 256.0f));\n\
-                         float wl_sc = rms * l_rms;\n\
-                         if (wl_sc < 1e-30f) wl_sc = 1.0f;\n\
                          s_rms[r_loc] = rms;\n\
-                         s_wl_scale[r_loc] = wl_sc;\n\
+                         s_anchor[r_loc] = rms;\n\
                          s_best_err[r_loc] = 3.402823466e38f;\n\
                          s_best_sc[r_loc] = __half_as_ushort(__float2half_rn(rms));\n\
                      }}\n\
@@ -261,28 +253,37 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          for (uint32_t k = 0u; k < 32u; ++k) s_r_acc[r_loc][k * 8u + sub] = 0.0f;\n\
                      }}\n\
                      __syncthreads();\n\
-                     const float wl_inv_sc = 1.0f / s_wl_scale[r_loc];\n\
                      for (uint32_t k = 0u; k < 32u; ++k) {{\n\
                          const uint32_t c = k * 8u + sub;\n\
                          float acc = 0.0f;\n\
                          for (uint32_t a = c; a < 256u; ++a) {{\n\
                              acc = fmaf(s_r_acc[r_loc][a], __ldg(l_256 + a * 256u + c), acc);\n\
                          }}\n\
-                         s_wl_h[r_loc][c] = __float2half_rn(acc * wl_inv_sc);\n\
+                         s_wl[r_loc][c] = acc;\n\
                      }}\n\
                      __syncthreads();\n\
-                     static constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
                      const uint32_t gid = lane >> 2u;\n\
                      const uint32_t tig = lane & 3u;\n\
                      const uint16_t* cb_u16 = reinterpret_cast<const uint16_t*>(cb_u8);\n\
                      const __half2* s_nhn2_h2 = reinterpret_cast<const __half2*>(s_nhn2);\n\
                      const uint32_t c16_u32 = 0x4C004C00u;\n\
                      const __half2 c16_h2 = *reinterpret_cast<const __half2*>(&c16_u32);\n\
-                     for (uint32_t g = 0u; g < 9u; ++g) {{\n\
-                         const float mult = kGrid9[g];\n\
+                     for (uint32_t g = 0u; g < 3u; ++g) {{\n\
                          for (uint32_t k = 0u; k < 32u; ++k) s_r_acc[r_loc][k * 8u + sub] = 0.0f;\n\
                          __syncthreads();\n\
-                         const float s_val = __half2float(__float2half_rn(s_rms[r_loc] * mult));\n\
+                         const float rms_r = s_rms[r_loc];\n\
+                         const float anc_r = s_anchor[r_loc];\n\
+                         float s_try = rms_r;\n\
+                         if (g == 1u) {{\n\
+                             s_try = (fabsf(anc_r - rms_r) > 0.04f * rms_r) ? anc_r : (anc_r * 0.93f);\n\
+                         }} else if (g == 2u) {{\n\
+                             if (fabsf(anc_r - rms_r) > 0.04f * rms_r) {{\n\
+                                 s_try = anc_r * ((anc_r < rms_r) ? 0.93f : 1.07f);\n\
+                             }} else {{\n\
+                                 s_try = anc_r * 1.07f;\n\
+                             }}\n\
+                         }}\n\
+                         const float s_val = __half2float(__float2half_rn(s_try));\n\
                          const float inv_s = (s_val > 1e-12f) ? (1.0f / s_val) : 0.0f;\n\
                          for (int j = 31; j >= 0; --j) {{\n\
                              const uint32_t c0 = static_cast<uint32_t>(j) * 8u;\n\
@@ -352,7 +353,6 @@ pub(crate) fn emit_ldlq_utility_cuda(
                              if (sub == 0u) s_cur_idx_all[r_loc][j] = static_cast<uint16_t>(idx);\n\
                              const float proto_v = static_cast<float>(__ldg(cb_u8 + idx * 8u + sub)) * (1.0f / 64.0f);\n\
                              const float cs = ((s_cur_sgn_all[r_loc][j] >> sub) & 1u) ? -proto_v : proto_v;\n\
-                             s_c_signed[r_loc][c0 + sub] = __float2half_rn(cs);\n\
                              s_e_j[r_loc][sub] = fmaf(cs, s_val, -wt_v);\n\
                              __syncthreads();\n\
                              if (j > 0) {{\n\
@@ -369,18 +369,23 @@ pub(crate) fn emit_ldlq_utility_cuda(
                                      s_r_acc[r_loc][col] += (d0 + d1) + (d2 + d3);\n\
                                  }}\n\
                              }}\n\
+                             {{\n\
+                                 float d_diag = 0.0f;\n\
+                                 for (uint32_t a = sub; a < 8u; ++a) {{\n\
+                                     d_diag = fmaf(s_e_j[r_loc][a], __ldg(l_256 + (c0 + a) * 256u + (c0 + sub)), d_diag);\n\
+                                 }}\n\
+                                 s_r_acc[r_loc][c0 + sub] += d_diag;\n\
+                             }}\n\
                              __syncthreads();\n\
                          }}\n\
                          float num_loc = 0.0f;\n\
                          float den_loc = 0.0f;\n\
                          for (uint32_t k = 0u; k < 32u; ++k) {{\n\
                              const uint32_t c = k * 8u + sub;\n\
-                             float acc = 0.0f;\n\
-                             for (uint32_t a = c; a < 256u; ++a) {{\n\
-                                 acc = fmaf(__half2float(s_c_signed[r_loc][a]), __ldg(l_256 + a * 256u + c), acc);\n\
-                             }}\n\
-                             num_loc = fmaf(__half2float(s_wl_h[r_loc][c]), acc, num_loc);\n\
-                             den_loc = fmaf(acc, acc, den_loc);\n\
+                             const float wl_c = s_wl[r_loc][c];\n\
+                             const float cl_c = (s_r_acc[r_loc][c] + wl_c) * inv_s;\n\
+                             num_loc = fmaf(wl_c, cl_c, num_loc);\n\
+                             den_loc = fmaf(cl_c, cl_c, den_loc);\n\
                          }}\n\
                          num_loc += __shfl_xor_sync(0xffffffffu, num_loc, 1);\n\
                          num_loc += __shfl_xor_sync(0xffffffffu, num_loc, 2);\n\
@@ -388,11 +393,16 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          den_loc += __shfl_xor_sync(0xffffffffu, den_loc, 1);\n\
                          den_loc += __shfl_xor_sync(0xffffffffu, den_loc, 2);\n\
                          den_loc += __shfl_xor_sync(0xffffffffu, den_loc, 4);\n\
-                         const float num = num_loc * s_wl_scale[r_loc];\n\
-                         const float opt_s = (den_loc > 1e-12f) ? (num / den_loc) : s_rms[r_loc];\n\
+                         const float opt_s = (den_loc > 1e-24f) ? (num_loc / den_loc) : rms_r;\n\
+                         if (g == 0u && sub == 0u) {{\n\
+                             float anc = opt_s;\n\
+                             if (!(anc > 1e-12f)) anc = rms_r;\n\
+                             anc = fminf(fmaxf(anc, rms_r * 0.65f), rms_r * 1.45f);\n\
+                             s_anchor[r_loc] = anc;\n\
+                         }}\n\
                          const __half s_opt_h = __float2half_rn(opt_s);\n\
                          const float s_opt = __half2float(s_opt_h);\n\
-                         const float err = s_opt * fmaf(s_opt, den_loc, -2.0f * num);\n\
+                         const float err = s_opt * fmaf(s_opt, den_loc, -2.0f * num_loc);\n\
                          if (err < s_best_err[r_loc]) {{\n\
                              if (sub == 0u) {{\n\
                                  s_best_err[r_loc] = err;\n\
@@ -436,8 +446,7 @@ pub(crate) fn emit_ldlq_utility_cuda(
                      __shared__ float s_cb[256][4];\n\
                      __shared__ float s_cb_n2[256];\n\
                      __shared__ float s_r_acc[16][256];\n\
-                     __shared__ __half s_c_signed[16][256];\n\
-                     __shared__ __half s_wl_h[16][256];\n\
+                     __shared__ float s_wl[16][256];\n\
                      __shared__ float s_u4[16][4];\n\
                      __shared__ float s_e4[16][4];\n\
                      __shared__ uint8_t s_best_idx[16][64];\n\
@@ -445,7 +454,7 @@ pub(crate) fn emit_ldlq_utility_cuda(
                      __shared__ uint8_t s_cur_idx[16][64];\n\
                      __shared__ uint8_t s_cur_sgn[16][32];\n\
                      __shared__ float s_rms[16];\n\
-                     __shared__ float s_wl_scale[16];\n\
+                     __shared__ float s_anchor[16];\n\
                      __shared__ float s_best_err[16];\n\
                      __shared__ uint16_t s_best_sc[16];\n\
                      const uint32_t tid = threadIdx.x;\n\
@@ -478,7 +487,6 @@ pub(crate) fn emit_ldlq_utility_cuda(
                      }}\n\
                      __syncthreads();\n\
                      float local_sq = 0.0f;\n\
-                     float l_diag_sq = 0.0f;\n\
                      if (r_valid) {{\n\
                          for (uint32_t k = 0u; k < 32u; ++k) {{\n\
                              const uint32_t c = k * 8u + sub;\n\
@@ -488,24 +496,16 @@ pub(crate) fn emit_ldlq_utility_cuda(
                                  e_orig_out[static_cast<uint64_t>(g_row) * 256ull + c] = wv;\n\
                              }}\n\
                              local_sq = fmaf(wv, wv, local_sq);\n\
-                             const float ld = __ldg(l_256 + c * 256u + c);\n\
-                             l_diag_sq = fmaf(ld, ld, l_diag_sq);\n\
                          }}\n\
                      }}\n\
                      local_sq += __shfl_xor_sync(0xffffffffu, local_sq, 1);\n\
                      local_sq += __shfl_xor_sync(0xffffffffu, local_sq, 2);\n\
                      local_sq += __shfl_xor_sync(0xffffffffu, local_sq, 4);\n\
-                     l_diag_sq += __shfl_xor_sync(0xffffffffu, l_diag_sq, 1);\n\
-                     l_diag_sq += __shfl_xor_sync(0xffffffffu, l_diag_sq, 2);\n\
-                     l_diag_sq += __shfl_xor_sync(0xffffffffu, l_diag_sq, 4);\n\
                      if (sub == 0u) {{\n\
                          float rms = sqrtf(local_sq * (1.0f / 256.0f));\n\
                          if (rms < 1e-8f) rms = 1e-8f;\n\
-                         const float l_rms = sqrtf(l_diag_sq * (1.0f / 256.0f));\n\
-                         float wl_sc = rms * l_rms;\n\
-                         if (wl_sc < 1e-30f) wl_sc = 1.0f;\n\
                          s_rms[r_loc] = rms;\n\
-                         s_wl_scale[r_loc] = wl_sc;\n\
+                         s_anchor[r_loc] = rms;\n\
                          s_best_err[r_loc] = 3.402823466e38f;\n\
                          s_best_sc[r_loc] = __half_as_ushort(__float2half_rn(rms));\n\
                      }}\n\
@@ -516,21 +516,30 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          for (uint32_t k = 0u; k < 32u; ++k) s_r_acc[r_loc][k * 8u + sub] = 0.0f;\n\
                      }}\n\
                      __syncthreads();\n\
-                     const float wl_inv_sc = 1.0f / s_wl_scale[r_loc];\n\
                      for (uint32_t k = 0u; k < 32u; ++k) {{\n\
                          const uint32_t c = k * 8u + sub;\n\
                          float acc = 0.0f;\n\
                          for (uint32_t a = c; a < 256u; ++a) acc = fmaf(s_r_acc[r_loc][a], __ldg(l_256 + a * 256u + c), acc);\n\
-                         s_wl_h[r_loc][c] = __float2half_rn(acc * wl_inv_sc);\n\
+                         s_wl[r_loc][c] = acc;\n\
                      }}\n\
                      __syncthreads();\n\
-                     static constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
-                     for (uint32_t g = 0u; g < 9u; ++g) {{\n\
-                         const float mult = kGrid9[g];\n\
+                     for (uint32_t g = 0u; g < 3u; ++g) {{\n\
                          for (uint32_t k = 0u; k < 32u; ++k) s_r_acc[r_loc][k * 8u + sub] = 0.0f;\n\
                          for (uint32_t p = sub; p < 32u; p += 8u) s_cur_sgn[r_loc][p] = 0u;\n\
                          __syncthreads();\n\
-                         const float s_val = __half2float(__float2half_rn(s_rms[r_loc] * mult));\n\
+                         const float rms_r = s_rms[r_loc];\n\
+                         const float anc_r = s_anchor[r_loc];\n\
+                         float s_try = rms_r;\n\
+                         if (g == 1u) {{\n\
+                             s_try = (fabsf(anc_r - rms_r) > 0.04f * rms_r) ? anc_r : (anc_r * 0.93f);\n\
+                         }} else if (g == 2u) {{\n\
+                             if (fabsf(anc_r - rms_r) > 0.04f * rms_r) {{\n\
+                                 s_try = anc_r * ((anc_r < rms_r) ? 0.93f : 1.07f);\n\
+                             }} else {{\n\
+                                 s_try = anc_r * 1.07f;\n\
+                             }}\n\
+                         }}\n\
+                         const float s_val = __half2float(__float2half_rn(s_try));\n\
                          const float inv_s = (s_val > 1e-12f) ? (1.0f / s_val) : 0.0f;\n\
                          for (int j = 63; j >= 0; --j) {{\n\
                              const uint32_t c0 = static_cast<uint32_t>(j) * 4u;\n\
@@ -578,7 +587,6 @@ pub(crate) fn emit_ldlq_utility_cuda(
                              if (sub < 4u) {{\n\
                                  const float pv = s_cb[best_ci][sub];\n\
                                  const float cs = ((sgn4 >> sub) & 1u) ? -pv : pv;\n\
-                                 s_c_signed[r_loc][c0 + sub] = __float2half_rn(cs);\n\
                                  s_e4[r_loc][sub] = fmaf(cs, s_val, -wt_v);\n\
                              }}\n\
                              __syncwarp();\n\
@@ -590,16 +598,23 @@ pub(crate) fn emit_ldlq_utility_cuda(
                                      s_r_acc[r_loc][col] += d0 + d1;\n\
                                  }}\n\
                              }}\n\
+                             if (sub < 4u) {{\n\
+                                 float d_diag = 0.0f;\n\
+                                 for (uint32_t a = sub; a < 4u; ++a) {{\n\
+                                     d_diag = fmaf(s_e4[r_loc][a], __ldg(l_256 + (c0 + a) * 256u + (c0 + sub)), d_diag);\n\
+                                 }}\n\
+                                 s_r_acc[r_loc][c0 + sub] += d_diag;\n\
+                             }}\n\
                              __syncwarp();\n\
                          }}\n\
                          __syncthreads();\n\
                          float num_loc = 0.0f, den_loc = 0.0f;\n\
                          for (uint32_t k = 0u; k < 32u; ++k) {{\n\
                              const uint32_t c = k * 8u + sub;\n\
-                             float acc = 0.0f;\n\
-                             for (uint32_t a = c; a < 256u; ++a) acc = fmaf(__half2float(s_c_signed[r_loc][a]), __ldg(l_256 + a * 256u + c), acc);\n\
-                             num_loc = fmaf(__half2float(s_wl_h[r_loc][c]), acc, num_loc);\n\
-                             den_loc = fmaf(acc, acc, den_loc);\n\
+                             const float wl_c = s_wl[r_loc][c];\n\
+                             const float cl_c = (s_r_acc[r_loc][c] + wl_c) * inv_s;\n\
+                             num_loc = fmaf(wl_c, cl_c, num_loc);\n\
+                             den_loc = fmaf(cl_c, cl_c, den_loc);\n\
                          }}\n\
                          num_loc += __shfl_xor_sync(0xffffffffu, num_loc, 1);\n\
                          num_loc += __shfl_xor_sync(0xffffffffu, num_loc, 2);\n\
@@ -607,11 +622,16 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          den_loc += __shfl_xor_sync(0xffffffffu, den_loc, 1);\n\
                          den_loc += __shfl_xor_sync(0xffffffffu, den_loc, 2);\n\
                          den_loc += __shfl_xor_sync(0xffffffffu, den_loc, 4);\n\
-                         const float num = num_loc * s_wl_scale[r_loc];\n\
-                         const float opt_s = (den_loc > 1e-12f) ? (num / den_loc) : s_rms[r_loc];\n\
+                         const float opt_s = (den_loc > 1e-24f) ? (num_loc / den_loc) : rms_r;\n\
+                         if (g == 0u && sub == 0u) {{\n\
+                             float anc = opt_s;\n\
+                             if (!(anc > 1e-12f)) anc = rms_r;\n\
+                             anc = fminf(fmaxf(anc, rms_r * 0.65f), rms_r * 1.45f);\n\
+                             s_anchor[r_loc] = anc;\n\
+                         }}\n\
                          const __half s_opt_h = __float2half_rn(opt_s);\n\
                          const float s_opt = __half2float(s_opt_h);\n\
-                         const float err = s_opt * fmaf(s_opt, den_loc, -2.0f * num);\n\
+                         const float err = s_opt * fmaf(s_opt, den_loc, -2.0f * num_loc);\n\
                          if (err < s_best_err[r_loc]) {{\n\
                              if (sub == 0u) {{\n\
                                  s_best_err[r_loc] = err;\n\
