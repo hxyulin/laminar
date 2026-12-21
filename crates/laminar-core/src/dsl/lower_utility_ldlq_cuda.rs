@@ -275,12 +275,12 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          const float anc_r = s_anchor[r_loc];\n\
                          float s_try = rms_r;\n\
                          if (g == 1u) {{\n\
-                             s_try = (fabsf(anc_r - rms_r) > 0.04f * rms_r) ? anc_r : (anc_r * 0.93f);\n\
+                             s_try = (fabsf(anc_r - rms_r) > 0.04f * rms_r) ? anc_r : (anc_r * 0.90f);\n\
                          }} else if (g == 2u) {{\n\
                              if (fabsf(anc_r - rms_r) > 0.04f * rms_r) {{\n\
-                                 s_try = anc_r * ((anc_r < rms_r) ? 0.93f : 1.07f);\n\
+                                 s_try = anc_r * ((anc_r < rms_r) ? 0.90f : 1.10f);\n\
                              }} else {{\n\
-                                 s_try = anc_r * 1.07f;\n\
+                                 s_try = anc_r * 1.10f;\n\
                              }}\n\
                          }}\n\
                          const float s_val = __half2float(__float2half_rn(s_try));\n\
@@ -403,7 +403,9 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          const __half s_opt_h = __float2half_rn(opt_s);\n\
                          const float s_opt = __half2float(s_opt_h);\n\
                          const float err = s_opt * fmaf(s_opt, den_loc, -2.0f * num_loc);\n\
-                         if (err < s_best_err[r_loc]) {{\n\
+                         const bool improved = (err < s_best_err[r_loc]);\n\
+                         __syncwarp();\n\
+                         if (improved) {{\n\
                              if (sub == 0u) {{\n\
                                  s_best_err[r_loc] = err;\n\
                                  s_best_sc[r_loc] = __half_as_ushort(s_opt_h);\n\
@@ -531,12 +533,12 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          const float anc_r = s_anchor[r_loc];\n\
                          float s_try = rms_r;\n\
                          if (g == 1u) {{\n\
-                             s_try = (fabsf(anc_r - rms_r) > 0.04f * rms_r) ? anc_r : (anc_r * 0.93f);\n\
+                             s_try = (fabsf(anc_r - rms_r) > 0.04f * rms_r) ? anc_r : (anc_r * 0.90f);\n\
                          }} else if (g == 2u) {{\n\
                              if (fabsf(anc_r - rms_r) > 0.04f * rms_r) {{\n\
-                                 s_try = anc_r * ((anc_r < rms_r) ? 0.93f : 1.07f);\n\
+                                 s_try = anc_r * ((anc_r < rms_r) ? 0.90f : 1.10f);\n\
                              }} else {{\n\
-                                 s_try = anc_r * 1.07f;\n\
+                                 s_try = anc_r * 1.10f;\n\
                              }}\n\
                          }}\n\
                          const float s_val = __half2float(__float2half_rn(s_try));\n\
@@ -632,7 +634,9 @@ pub(crate) fn emit_ldlq_utility_cuda(
                          const __half s_opt_h = __float2half_rn(opt_s);\n\
                          const float s_opt = __half2float(s_opt_h);\n\
                          const float err = s_opt * fmaf(s_opt, den_loc, -2.0f * num_loc);\n\
-                         if (err < s_best_err[r_loc]) {{\n\
+                         const bool improved = (err < s_best_err[r_loc]);\n\
+                         __syncwarp();\n\
+                         if (improved) {{\n\
                              if (sub == 0u) {{\n\
                                  s_best_err[r_loc] = err;\n\
                                  s_best_sc[r_loc] = __half_as_ushort(s_opt_h);\n\
