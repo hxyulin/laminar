@@ -294,9 +294,12 @@ pub(crate) fn emit_ldlq_utility_cuda(
                              __syncthreads();\n\
                              const uint32_t a_r0 = *reinterpret_cast<const uint32_t*>(&s_u[gid][tig * 2u]);\n\
                              const uint32_t a_r1 = *reinterpret_cast<const uint32_t*>(&s_u[gid + 8u][tig * 2u]);\n\
-                             int32_t bk_r0 = static_cast<int32_t>(0x80000000u);\n\
-                             int32_t bk_r1 = static_cast<int32_t>(0x80000000u);\n\
+                             __half best_h0 = __ushort_as_half(0xfbffu);\n\
+                             __half best_h1 = __ushort_as_half(0xfbffu);\n\
+                             uint32_t best_i0 = 0u;\n\
+                             uint32_t best_i1 = 0u;\n\
 {warp_split}\
+                             #pragma unroll 4\n\
                              for (uint32_t k_base = k_start; k_base < k_end; k_base += 16u) {{\n\
                                  const uint32_t b0_raw = __byte_perm(static_cast<uint32_t>(__ldg(cb_u16 + (k_base + gid) * 4u + tig)), 0x00004C4Cu, 0x5140u);\n\
                                  const uint32_t b1_raw = __byte_perm(static_cast<uint32_t>(__ldg(cb_u16 + (k_base + 8u + gid) * 4u + tig)), 0x00004C4Cu, 0x5140u);\n\
@@ -317,15 +320,33 @@ pub(crate) fn emit_ldlq_utility_cuda(
                                  const __half2 sc1b = __hadd2(*reinterpret_cast<const __half2*>(&d1_b), nh23);\n\
                                  const uint32_t i0 = k_base + (tig << 1u);\n\
                                  const uint32_t i2 = k_base + 8u + (tig << 1u);\n\
-                                 bk_r0 = max(bk_r0, pack_half_score_idx(__low2half(sc0a), i0));\n\
-                                 bk_r0 = max(bk_r0, pack_half_score_idx(__high2half(sc0a), i0 + 1u));\n\
-                                 bk_r0 = max(bk_r0, pack_half_score_idx(__low2half(sc0b), i2));\n\
-                                 bk_r0 = max(bk_r0, pack_half_score_idx(__high2half(sc0b), i2 + 1u));\n\
-                                 bk_r1 = max(bk_r1, pack_half_score_idx(__low2half(sc1a), i0));\n\
-                                 bk_r1 = max(bk_r1, pack_half_score_idx(__high2half(sc1a), i0 + 1u));\n\
-                                 bk_r1 = max(bk_r1, pack_half_score_idx(__low2half(sc1b), i2));\n\
-                                 bk_r1 = max(bk_r1, pack_half_score_idx(__high2half(sc1b), i2 + 1u));\n\
+                                 const __half s00 = __low2half(sc0a), s01 = __high2half(sc0a);\n\
+                                 const bool g0a = __hgt(s01, s00);\n\
+                                 const __half m0a = g0a ? s01 : s00;\n\
+                                 const uint32_t j0a = g0a ? (i0 + 1u) : i0;\n\
+                                 const __half s02 = __low2half(sc0b), s03 = __high2half(sc0b);\n\
+                                 const bool g0b = __hgt(s03, s02);\n\
+                                 const __half m0b = g0b ? s03 : s02;\n\
+                                 const uint32_t j0b = g0b ? (i2 + 1u) : i2;\n\
+                                 const bool g0ab = __hgt(m0b, m0a);\n\
+                                 const __half m0 = g0ab ? m0b : m0a;\n\
+                                 const uint32_t j0 = g0ab ? j0b : j0a;\n\
+                                 if (__hgt(m0, best_h0)) {{ best_h0 = m0; best_i0 = j0; }}\n\
+                                 const __half s10 = __low2half(sc1a), s11 = __high2half(sc1a);\n\
+                                 const bool g1a = __hgt(s11, s10);\n\
+                                 const __half m1a = g1a ? s11 : s10;\n\
+                                 const uint32_t j1a = g1a ? (i0 + 1u) : i0;\n\
+                                 const __half s12 = __low2half(sc1b), s13 = __high2half(sc1b);\n\
+                                 const bool g1b = __hgt(s13, s12);\n\
+                                 const __half m1b = g1b ? s13 : s12;\n\
+                                 const uint32_t j1b = g1b ? (i2 + 1u) : i2;\n\
+                                 const bool g1ab = __hgt(m1b, m1a);\n\
+                                 const __half m1 = g1ab ? m1b : m1a;\n\
+                                 const uint32_t j1 = g1ab ? j1b : j1a;\n\
+                                 if (__hgt(m1, best_h1)) {{ best_h1 = m1; best_i1 = j1; }}\n\
                              }}\n\
+                             int32_t bk_r0 = pack_half_score_idx(best_h0, best_i0);\n\
+                             int32_t bk_r1 = pack_half_score_idx(best_h1, best_i1);\n\
                              bk_r0 = max(bk_r0, __shfl_xor_sync(0xffffffffu, bk_r0, 1));\n\
                              bk_r0 = max(bk_r0, __shfl_xor_sync(0xffffffffu, bk_r0, 2));\n\
                              bk_r1 = max(bk_r1, __shfl_xor_sync(0xffffffffu, bk_r1, 1));\n\
@@ -348,13 +369,24 @@ pub(crate) fn emit_ldlq_utility_cuda(
                                  const float e2 = s_e_j[r_loc][2], e3 = s_e_j[r_loc][3];\n\
                                  const float e4 = s_e_j[r_loc][4], e5 = s_e_j[r_loc][5];\n\
                                  const float e6 = s_e_j[r_loc][6], e7 = s_e_j[r_loc][7];\n\
-                                 for (uint32_t k = 0u; k < static_cast<uint32_t>(j); ++k) {{\n\
-                                     const uint32_t col = k * 8u + sub;\n\
-                                     const float d0 = fmaf(e0, __ldg(l_256 + (c0 + 0u) * 256u + col), e1 * __ldg(l_256 + (c0 + 1u) * 256u + col));\n\
-                                     const float d1 = fmaf(e2, __ldg(l_256 + (c0 + 2u) * 256u + col), e3 * __ldg(l_256 + (c0 + 3u) * 256u + col));\n\
-                                     const float d2 = fmaf(e4, __ldg(l_256 + (c0 + 4u) * 256u + col), e5 * __ldg(l_256 + (c0 + 5u) * 256u + col));\n\
-                                     const float d3 = fmaf(e6, __ldg(l_256 + (c0 + 6u) * 256u + col), e7 * __ldg(l_256 + (c0 + 7u) * 256u + col));\n\
-                                     s_r_acc[r_loc][col] += (d0 + d1) + (d2 + d3);\n\
+                                 const float4* l4 = reinterpret_cast<const float4*>(l_256);\n\
+                                 float4* r4 = reinterpret_cast<float4*>(s_r_acc[r_loc]);\n\
+                                 const uint32_t n4 = static_cast<uint32_t>(j) * 2u;\n\
+                                 for (uint32_t v = sub; v < n4; v += 8u) {{\n\
+                                     float4 acc = r4[v];\n\
+                                     const float4 a0 = __ldg(l4 + (c0 + 0u) * 64u + v);\n\
+                                     const float4 a1 = __ldg(l4 + (c0 + 1u) * 64u + v);\n\
+                                     const float4 a2 = __ldg(l4 + (c0 + 2u) * 64u + v);\n\
+                                     const float4 a3 = __ldg(l4 + (c0 + 3u) * 64u + v);\n\
+                                     const float4 a4 = __ldg(l4 + (c0 + 4u) * 64u + v);\n\
+                                     const float4 a5 = __ldg(l4 + (c0 + 5u) * 64u + v);\n\
+                                     const float4 a6 = __ldg(l4 + (c0 + 6u) * 64u + v);\n\
+                                     const float4 a7 = __ldg(l4 + (c0 + 7u) * 64u + v);\n\
+                                     acc.x = fmaf(e0, a0.x, fmaf(e1, a1.x, fmaf(e2, a2.x, fmaf(e3, a3.x, fmaf(e4, a4.x, fmaf(e5, a5.x, fmaf(e6, a6.x, fmaf(e7, a7.x, acc.x))))))));\n\
+                                     acc.y = fmaf(e0, a0.y, fmaf(e1, a1.y, fmaf(e2, a2.y, fmaf(e3, a3.y, fmaf(e4, a4.y, fmaf(e5, a5.y, fmaf(e6, a6.y, fmaf(e7, a7.y, acc.y))))))));\n\
+                                     acc.z = fmaf(e0, a0.z, fmaf(e1, a1.z, fmaf(e2, a2.z, fmaf(e3, a3.z, fmaf(e4, a4.z, fmaf(e5, a5.z, fmaf(e6, a6.z, fmaf(e7, a7.z, acc.z))))))));\n\
+                                     acc.w = fmaf(e0, a0.w, fmaf(e1, a1.w, fmaf(e2, a2.w, fmaf(e3, a3.w, fmaf(e4, a4.w, fmaf(e5, a5.w, fmaf(e6, a6.w, fmaf(e7, a7.w, acc.w))))))));\n\
+                                     r4[v] = acc;\n\
                                  }}\n\
                              }}\n\
                              {{\n\
@@ -564,10 +596,19 @@ pub(crate) fn emit_ldlq_utility_cuda(
                              __syncwarp();\n\
                              if (j > 0) {{\n\
                                  const float e0 = s_e4[r_loc][0], e1 = s_e4[r_loc][1], e2 = s_e4[r_loc][2], e3 = s_e4[r_loc][3];\n\
-                                 for (uint32_t col = sub; col < c0; col += 8u) {{\n\
-                                     const float d0 = fmaf(e0, __ldg(l_256 + (c0 + 0u) * 256u + col), e1 * __ldg(l_256 + (c0 + 1u) * 256u + col));\n\
-                                     const float d1 = fmaf(e2, __ldg(l_256 + (c0 + 2u) * 256u + col), e3 * __ldg(l_256 + (c0 + 3u) * 256u + col));\n\
-                                     s_r_acc[r_loc][col] += d0 + d1;\n\
+                                 const float4* l4 = reinterpret_cast<const float4*>(l_256);\n\
+                                 float4* r4 = reinterpret_cast<float4*>(s_r_acc[r_loc]);\n\
+                                 for (uint32_t v = sub; v < static_cast<uint32_t>(j); v += 8u) {{\n\
+                                     float4 acc = r4[v];\n\
+                                     const float4 a0 = __ldg(l4 + (c0 + 0u) * 64u + v);\n\
+                                     const float4 a1 = __ldg(l4 + (c0 + 1u) * 64u + v);\n\
+                                     const float4 a2 = __ldg(l4 + (c0 + 2u) * 64u + v);\n\
+                                     const float4 a3 = __ldg(l4 + (c0 + 3u) * 64u + v);\n\
+                                     acc.x = fmaf(e0, a0.x, fmaf(e1, a1.x, fmaf(e2, a2.x, fmaf(e3, a3.x, acc.x))));\n\
+                                     acc.y = fmaf(e0, a0.y, fmaf(e1, a1.y, fmaf(e2, a2.y, fmaf(e3, a3.y, acc.y))));\n\
+                                     acc.z = fmaf(e0, a0.z, fmaf(e1, a1.z, fmaf(e2, a2.z, fmaf(e3, a3.z, acc.z))));\n\
+                                     acc.w = fmaf(e0, a0.w, fmaf(e1, a1.w, fmaf(e2, a2.w, fmaf(e3, a3.w, acc.w))));\n\
+                                     r4[v] = acc;\n\
                                  }}\n\
                              }}\n\
                              if (sub < 4u) {{\n\
@@ -639,45 +680,100 @@ pub(crate) fn emit_ldlq_utility_cuda(
         UtilityOp::LdlqCrossChunkGemmF32 => {
             let _ = writeln!(
                 out,
-                "\n// Composable Utility IR (GPU Hybrid LDLQ cross-chunk SGEMM: r_cross[rows, b0] += e_orig[rows, 256] @ l_off[256, b0])\n\
+                "\n// Composable Utility IR (GPU Hybrid LDLQ cross-chunk TF32 TC GEMM 64x128: r_cross[rows, b0] += e_orig[rows, 256] @ l_off[256, b0])\n\
                  extern \"C\" __global__ {attrs} void {sym}(\n\
                      {sig}\n\
                  ) {{\n\
-                     __shared__ float sA[32][33];\n\
-                     __shared__ float sB[32][33];\n\
-                     const uint32_t tx = threadIdx.x & 15u;\n\
-                     const uint32_t ty = threadIdx.x >> 4u;\n\
-                     const uint32_t row0 = blockIdx.y * 32u + ty * 2u;\n\
-                     const uint32_t col0 = blockIdx.x * 32u + tx * 2u;\n\
-                     float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;\n\
+                     __shared__ float sA[64][36];\n\
+                     __shared__ float sB[32][132];\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t wm = (warp >> 2u) * 32u;\n\
+                     const uint32_t wn = (warp & 3u) * 32u;\n\
+                     const uint32_t gid = lane >> 2u;\n\
+                     const uint32_t tig = lane & 3u;\n\
+                     const uint32_t blk_m = blockIdx.y * 64u;\n\
+                     const uint32_t blk_n = blockIdx.x * 128u;\n\
+                     float acc[2][4][4];\n\
+                     #pragma unroll\n\
+                     for (int m = 0; m < 2; ++m)\n\
+                         #pragma unroll\n\
+                         for (int n = 0; n < 4; ++n)\n\
+                             #pragma unroll\n\
+                             for (int c = 0; c < 4; ++c) acc[m][n][c] = 0.0f;\n\
                      for (uint32_t k0 = 0u; k0 < 256u; k0 += 32u) {{\n\
-                         for (uint32_t load = 0u; load < 4u; ++load) {{\n\
-                             const uint32_t idx = threadIdx.x + load * 256u;\n\
-                             const uint32_t lr = idx >> 5u;\n\
-                             const uint32_t lc = idx & 31u;\n\
-                             const uint32_t gr = blockIdx.y * 32u + lr;\n\
-                             const uint32_t gc = blockIdx.x * 32u + lc;\n\
-                             sA[lr][lc] = (gr < rows) ? __ldg(e_orig + static_cast<uint64_t>(gr) * 256ull + (k0 + lc)) : 0.0f;\n\
-                             sB[lr][lc] = (gc < b0) ? __ldg(l_off + static_cast<uint64_t>(k0 + lr) * static_cast<uint64_t>(b0) + gc) : 0.0f;\n\
+                         #pragma unroll\n\
+                         for (uint32_t ld = 0u; ld < 2u; ++ld) {{\n\
+                             const uint32_t idx4 = tid + ld * 256u;\n\
+                             const uint32_t r = idx4 >> 3u;\n\
+                             const uint32_t c4 = (idx4 & 7u) << 2u;\n\
+                             const uint32_t gr = blk_m + r;\n\
+                             float4 v = (gr < rows)\n\
+                                 ? *reinterpret_cast<const float4*>(e_orig + static_cast<uint64_t>(gr) * 256ull + k0 + c4)\n\
+                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n\
+                             sA[r][c4 + 0u] = v.x; sA[r][c4 + 1u] = v.y; sA[r][c4 + 2u] = v.z; sA[r][c4 + 3u] = v.w;\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (uint32_t ld = 0u; ld < 4u; ++ld) {{\n\
+                             const uint32_t idx4 = tid + ld * 256u;\n\
+                             const uint32_t r = idx4 >> 5u;\n\
+                             const uint32_t c4 = (idx4 & 31u) << 2u;\n\
+                             const uint32_t gc = blk_n + c4;\n\
+                             float4 v = (((b0 & 3u) == 0u) && gc + 3u < b0)\n\
+                                 ? *reinterpret_cast<const float4*>(l_off + static_cast<uint64_t>(k0 + r) * static_cast<uint64_t>(b0) + gc)\n\
+                                 : make_float4(\n\
+                                     (gc + 0u < b0) ? l_off[static_cast<uint64_t>(k0 + r) * static_cast<uint64_t>(b0) + gc + 0u] : 0.0f,\n\
+                                     (gc + 1u < b0) ? l_off[static_cast<uint64_t>(k0 + r) * static_cast<uint64_t>(b0) + gc + 1u] : 0.0f,\n\
+                                     (gc + 2u < b0) ? l_off[static_cast<uint64_t>(k0 + r) * static_cast<uint64_t>(b0) + gc + 2u] : 0.0f,\n\
+                                     (gc + 3u < b0) ? l_off[static_cast<uint64_t>(k0 + r) * static_cast<uint64_t>(b0) + gc + 3u] : 0.0f);\n\
+                             sB[r][c4 + 0u] = v.x; sB[r][c4 + 1u] = v.y; sB[r][c4 + 2u] = v.z; sB[r][c4 + 3u] = v.w;\n\
                          }}\n\
                          __syncthreads();\n\
                          #pragma unroll\n\
-                         for (uint32_t kk = 0u; kk < 32u; ++kk) {{\n\
-                             const float a0 = sA[ty * 2u][kk];\n\
-                             const float a1 = sA[ty * 2u + 1u][kk];\n\
-                             const float b0v = sB[kk][tx * 2u];\n\
-                             const float b1v = sB[kk][tx * 2u + 1u];\n\
-                             c00 = fmaf(a0, b0v, c00);\n\
-                             c01 = fmaf(a0, b1v, c01);\n\
-                             c10 = fmaf(a1, b0v, c10);\n\
-                             c11 = fmaf(a1, b1v, c11);\n\
+                         for (uint32_t ks = 0u; ks < 32u; ks += 8u) {{\n\
+                             uint32_t a0[2], a1[2], a2[2], a3[2];\n\
+                             #pragma unroll\n\
+                             for (int m = 0; m < 2; ++m) {{\n\
+                                 const uint32_t mr = wm + m * 16u;\n\
+                                 a0[m] = __float_as_uint(sA[mr + gid][ks + tig]);\n\
+                                 a1[m] = __float_as_uint(sA[mr + gid + 8u][ks + tig]);\n\
+                                 a2[m] = __float_as_uint(sA[mr + gid][ks + tig + 4u]);\n\
+                                 a3[m] = __float_as_uint(sA[mr + gid + 8u][ks + tig + 4u]);\n\
+                             }}\n\
+                             #pragma unroll\n\
+                             for (int n = 0; n < 4; ++n) {{\n\
+                                 const uint32_t nc = wn + n * 8u + gid;\n\
+                                 const uint32_t b0v = __float_as_uint(sB[ks + tig][nc]);\n\
+                                 const uint32_t b1v = __float_as_uint(sB[ks + tig + 4u][nc]);\n\
+                                 #pragma unroll\n\
+                                 for (int m = 0; m < 2; ++m) {{\n\
+                                     asm(\"mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 \"\n\
+                                         \"{{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};\"\n\
+                                         : \"+f\"(acc[m][n][0]), \"+f\"(acc[m][n][1]), \"+f\"(acc[m][n][2]), \"+f\"(acc[m][n][3])\n\
+                                         : \"r\"(a0[m]), \"r\"(a1[m]), \"r\"(a2[m]), \"r\"(a3[m]), \"r\"(b0v), \"r\"(b1v));\n\
+                                 }}\n\
+                             }}\n\
                          }}\n\
                          __syncthreads();\n\
                      }}\n\
-                     if (row0 < rows && col0 < b0) r_cross[static_cast<uint64_t>(row0) * static_cast<uint64_t>(in_dim) + col0] += c00;\n\
-                     if (row0 < rows && col0 + 1u < b0) r_cross[static_cast<uint64_t>(row0) * static_cast<uint64_t>(in_dim) + col0 + 1u] += c01;\n\
-                     if (row0 + 1u < rows && col0 < b0) r_cross[static_cast<uint64_t>(row0 + 1u) * static_cast<uint64_t>(in_dim) + col0] += c10;\n\
-                     if (row0 + 1u < rows && col0 + 1u < b0) r_cross[static_cast<uint64_t>(row0 + 1u) * static_cast<uint64_t>(in_dim) + col0 + 1u] += c11;\n\
+                     #pragma unroll\n\
+                     for (int m = 0; m < 2; ++m) {{\n\
+                         const uint32_t gr0 = blk_m + wm + m * 16u + gid;\n\
+                         const uint32_t gr1 = gr0 + 8u;\n\
+                         #pragma unroll\n\
+                         for (int n = 0; n < 4; ++n) {{\n\
+                             const uint32_t gc = blk_n + wn + n * 8u + tig * 2u;\n\
+                             if (gr0 < rows) {{\n\
+                                 if (gc < b0) r_cross[static_cast<uint64_t>(gr0) * static_cast<uint64_t>(in_dim) + gc] += acc[m][n][0];\n\
+                                 if (gc + 1u < b0) r_cross[static_cast<uint64_t>(gr0) * static_cast<uint64_t>(in_dim) + gc + 1u] += acc[m][n][1];\n\
+                             }}\n\
+                             if (gr1 < rows) {{\n\
+                                 if (gc < b0) r_cross[static_cast<uint64_t>(gr1) * static_cast<uint64_t>(in_dim) + gc] += acc[m][n][2];\n\
+                                 if (gc + 1u < b0) r_cross[static_cast<uint64_t>(gr1) * static_cast<uint64_t>(in_dim) + gc + 1u] += acc[m][n][3];\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
                  }}"
             );
             [1, 1, 1]
