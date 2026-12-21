@@ -1,0 +1,85 @@
+---
+title: Machine Recipes & 28 Hardware Presets
+description: Separate portable .lam kernel math from hardware-specific schedules across 28 built-in GPU/CPU presets with plain-JSON local overrides.
+---
+
+Laminar separates **portable kernel intent** (`.lam` op + math + epilogue) from **machine-specific schedule tuning** (`RecipeSet`). A single `.lam` file deploys empirically tuned tiles, MMA instructions, pipeline stages, and load policies across 6 NVIDIA generations, Apple Silicon M1–M5, AMD RDNA3/4, Intel Iris Xe, and hybrid CPUs—while allowing local JSON overrides without modifying kernel code.
+
+## CLI Usage
+
+```sh
+# List all built-in recipes or filter to a specific hardware preset
+laminar recipes
+laminar recipes --target rtx3090
+
+# Export a preset's built-in recipes as a starter JSON template
+laminar recipes --target rtx3090 --json > my_rtx3090_recipes.json
+
+# Build with built-in recipes + layered local JSON overrides
+laminar build kernels.lam --arch cuda-sm86 --target rtx3090 \
+  --recipe my_rtx3090_recipes.json \
+  --out-dir dist/rtx3090
+```
+
+## Override JSON Schema (`schema_version: 1`)
+
+```json title="my_rtx3090_recipes.json"
+{
+  "schema_version": 1,
+  "recipes": [
+    {
+      "id": "local-rtx3090-f16-fast-accum",
+      "priority": 100,
+      "match": {
+        "target_id": "rtx3090",
+        "op": "tiled_gemm",
+        "weight_enc": "f16",
+        "shape": { "m_min": 512 }
+      },
+      "schedule": {
+        "block_threads": 256,
+        "tile_m": 128,
+        "tile_n": 128,
+        "tile_k": 64,
+        "load_policy": "cp_async",
+        "stages": 3,
+        "mma": "cuda_m16n8k16_f16_accum",
+        "min_blocks_per_sm": 1
+      },
+      "notes": "2x GeForce F16 accum on RTX 3090 (127.3 TF/s = 172% cuBLASLt)"
+    }
+  ]
+}
+```
+
+### Precedence & Safety Adaptation
+
+Matching entries are scored deterministically (highest wins):
+
+1. Explicit `priority` (`priority × 10_000`; user files default to `100`, built-ins use `10–15`)
+2. `target_id` (`+1_000`) — exact hardware preset
+3. `kernel_name` (`+500`) — exact symbol or `*`-suffix prefix (e.g. `"qkv_*"`)
+4. `shape` (`+200`) — inclusive `[m_min..m_max, n_min..n_max, k_min..k_max]` bucket
+5. `weight_enc` (`+100`) — encoding (`f16`, `bf16`, `fp8_e4m3`, `int8`, `int4_g32`, `nvfp4`, …)
+6. `op` (`+50`) — operation kind (`tiled_gemm`, `quant_gemv`, `attention_decode`, …)
+7. `arch` (`+25`) — ISA family (`cuda-sm75`..`cuda-sm120a`, `metal`, `vulkan`, …)
+
+After applying the winning override, Laminar automatically runs `adapt_for_arch()` so unsupported ISA instructions (such as `cp.async` on `sm_75` or `wgmma` on `sm_86`) can never slip into emitted code.
+
+---
+
+## Built-in Hardware Presets (28)
+
+List live presets anytime with `laminar targets`.
+
+| Family | Presets | Built-in Schedule Highlights |
+| :--- | :--- | :--- |
+| **NVIDIA Turing (`sm_75`)** | `rtx2080ti`, `titan-rtx` | `ldmatrix` + `m16n8k8` / `m8n8k16` GEMM, `streaming_cs` + FP16 magic-bias `q4g32` GEMV |
+| **NVIDIA Ampere (`sm_80`/`sm_86`)** | `a100-80gb`, `a100-40gb`, `rtx3090` | 3-stage `cp.async` `128×128×64` + small-M `64×64×64`, 2× F16-accum & full-rate INT8 TC |
+| **NVIDIA Ada (`sm_89`)** | `rtx4090`, `rtx4090-48gb` | 2× GeForce FP8-F16 accum (`518 TF/s`), `64×64` small-M tiles, `kGroupM = 8` |
+| **NVIDIA Hopper (`sm_90a`)** | `h100-sxm`, `h200-sxm` | 1-barrier 4-stage `128×256` & `128×128` WGMMA (BF16/F16/FP8/INT8) + `64×64` small-M |
+| **NVIDIA Blackwell (`sm_120a`)** | `rtx5090`, `rtx-pro-6000`, `rtx-pro-6000-maxq`, `dgx-spark` | Native `mxf4nvf4` (`802 TF/s`), `mxf8f6f4`, PDL, 2× FP8-F16, `64×64` small-M |
+| **Apple Silicon (`metal`)** | `metal-m5-max`, `metal-m4-max`, `metal-m3-max`, `metal-m2-ultra`, `metal-m1-max`, `m3-max`, `m4-max`, `m2-ultra` | Auto Metal 4 MPP Neural Accelerators on M5 (`63.6 TF/s` = `98.5%` MPS) + Metal 3 `simdgroup_matrix` fallback |
+| **AMD RDNA3/4 (`vulkan`)** | `rx7900xtx`, `rx9070xt`, `vulkan-generic` | Bank-padded LDS-staged `64×64×32` `GL_KHR_cooperative_matrix` (`C = A @ B^T`) |
+| **Intel Iris Xe (`vulkan` / `level-zero`)** | `nuc-iris-xe`, `nuc-iris-xe-1ch`, `vulkan-intel` | Zero-copy unified-memory SIMD16 `fsv16` vision kernels (`0.555 ms` `PatchKeypointNet K=4` via Level Zero) |
+| **CPU SIMD** | `cpu-avx512`, `cpu-neon` | AVX-512 / AVX2+FMA+AVX-VNNI / NEON C++20 lowering (`CpuMma` + `HybridPool`) |

@@ -1,0 +1,50 @@
+---
+title: Standard Library (stdlib/core)
+description: Self-hosted canonical .lam standard library (120+ kernels) embedded directly into laminar-core, plus quantized MoE ABI formats.
+---
+
+Laminar ships a self-hosted standard library of **120+ model-agnostic kernels** in `stdlib/core/*.lam` (embedded directly into `laminar-core` and registered via `KernelStdlib`).
+
+## Canonical Modules (`stdlib/core/mod.lam`)
+
+| Submodule | Kernels | Lowering Path & Highlights |
+| :--- | ---: | :--- |
+| `activation.lam` | 4 | Pure `.lam` `ScalarKernel` (`swiglu`, `relu2`, `clipped_swiglu`, `situ`) |
+| `norm.lam` | 3 | Pure `.lam` `ScalarKernel` (`rmsnorm`, `post_norm_add_rmsnorm`, `layernorm`) |
+| `residual.lam` | 8 | `add_inplace`, `add_bias` (`ScalarKernel`); `mhc_*`, `attn_res_mix`, `gated_stream_inject` (`BlockIr`) |
+| `spatial.lam` | 5 | Pure `.lam` `ScalarKernel` (`conv2d`, `dwconv2d`, `maxpool2d`, `bilinear_resize_add`, `softmax2d_spatial`) |
+| `rope.lam` | 6 | `BlockIr` — QK-norm + RoPE + BF16/NVFP4 KV cache append, partial interleaved RoPE |
+| `sampling.lam` | 7 | `BlockIr` (`argmax`, `dflash_{conv_apply,pack_taps,selector_score,topk_vocab}`) + `topk_f32_i32` / `sample_topkp_verify` |
+| `quant.lam` | 9+ | `BlockIr` (`quant_act_{nvfp4,fp8_e4m3}`, `quant_pack_nvfp4_b16`, `fwht256_*`) + zero-spill GPU Hybrid Hessian LDLQ AbsVQ encoders |
+| `ssm.lam` | 5 | `BlockIr` (`conv1d_short`, `delta_rule_step`) + Mamba-2 (`conv1d_silu`, `ssd_scan`, `rmsnorm_gated`) |
+| `attention.lam` | 12 | `BlockIr` (`gqa_attn_sink`, `sparse_kv_attn_sink_{bf16,nvfp4}`, `indexer_score`, `splitk_reduce`) + GQA / Split-K / DFlash |
+| `linear.lam` | 25 | `BlockIr` (`embed_nvfp4`, `gemm_bf16_small_n`, `gemm_fp8_b32_ue8m0_bf16`) + NVFP4 / FP8 / INT8 / BF16 GEMV & GEMM |
+| `moe.lam` | 36 | `BlockIr` (3 routers) + parameterized `MoeQuantDecodeSpec` (`mxfp4`, `nvfp4`, `absvq*`, regular + CSR) |
+
+Inspect all registered stdlib kernels from the CLI:
+
+```sh
+./target/release/laminar list
+```
+
+---
+
+## Vision & Spatial Kernels (`stdlib/vision.lam` & `stdlib/core/spatial.lam`)
+
+- **Portable 2D/4D spatial ops** (`stdlib/core/spatial.lam`) lower via `BlockIr` to CUDA, Metal, Vulkan, Level Zero, CPU SIMD, and FP64 oracle.
+- **High-throughput hardware vision ops** (`stdlib/vision.lam`, `vision.rs`, `vision_l0*.rs`, `vision_cpu.rs`) provide composable `contract conv2d` (FP32 and `U8×I8` requantized), `fsv16` SIMD16 Iris Xe kernels, `BayerRG8` demosaicing, `WarpProjectiveCrop`, `Dsnt2dSoftArgmax`, and Gen12 `TileY` `DMA-BUF` NV12 encoding.
+
+---
+
+## Quantized MoE ABI Table (`MoeWeightEnc`)
+
+Parameterized in `crates/laminar-core/src/dsl/moe_ir.rs` (`MoeQuantDecodeSpec`), sharing CTA, CSR, and FWHT schedules across backends:
+
+| `MoeWeightEnc` | `.lam` Keyword | Code ABI | Chunk Layout (256 weights) | Codebook LUT | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `AbsVq4d256` | `absvq_4d256` | `u8` | `96 B` (`64 B` idx + `32 B` signs) | `256 × 4` u8 (`1 KiB`) | `3.0625 bpw` (`g256`), canonical |
+| `AbsVq4096` | `absvq_4096` | `u8` | `80 B` (packed 12-bit idx + `32 B` signs) | `4096 × 8` u8 (`32 KiB`) | `2.5625 bpw` (`g256`), canonical |
+| `AbsVq8d256` | `absvq_8d256` | `u8` | `64 B` (`32 × [idx_u8, sgn_u8]`) | `256 × 8` u8 (`2 KiB`) | `2.0625 bpw` (`g256`), BF16 SMEM pre-expand |
+| `AbsVq8d16` | `absvq_8d16` | `u8` | `48 B` (`16 B` nibbles + `32 B` signs) | `16 × 8` u8 (`128 B`) | `1.5625 bpw` (`g256`), BF16 SMEM pre-expand |
+| `Mxfp4` | `mxfp4` | `u8` | E2M1 + UE8M0 block-32 scales | none | OCP MXFP4 (`4.25 bpw`) |
+| `Nvfp4` / `Nvfp4Pe` | `nvfp4` / `nvfp4_pe` | `u8` | E2M1 + FP8 E4M3 block-16 + F32 `scale2` | none | `Nvfp4Pe` = per-expert `w_gs2[E]` |

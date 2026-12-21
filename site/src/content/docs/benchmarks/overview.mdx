@@ -1,0 +1,76 @@
+---
+title: Hardware Benchmarks Hub
+description: Live hardware measurements across 7 GPUs (sm_75–sm_120a & Apple M5 Max), PyTorch 2.15, Intel Iris Xe Vision (Vulkan & Level Zero vs. OpenVINO), and Hybrid CPU SIMD.
+---
+
+import BenchmarkBars from '../../../components/BenchmarkBars.astro';
+
+<BenchmarkBars />
+
+---
+
+## 1. Cross-Architecture GEMM & Decode GEMV (7 Physical GPUs, 0 Spills)
+
+Measured live against **`cuBLASLt`** (NVIDIA CUDA) and **Apple `MPSMatrixMultiplication`** (Metal) at commit `dbda382`. Every emitted CUDA kernel passed `nvcc -Xptxas=-v` with **0 stack frame bytes, 0 spill stores, and 0 spill loads** across all 6 `sm_*` generations.
+
+| GPU (Arch) | F16 / BF16 GEMM (vs. cuBLASLt / MPS) | 2× Fast-Accum GEMM | INT8 / FP8 / NVFP4 GEMM | B=1 F16 Decode GEMV |
+| :--- | :--- | :--- | :--- | :--- |
+| **RTX 2080 Ti** (`sm_75`) | `46.4 TF/s` (**90.6%**) | `50.2 TF/s` (`65%`) | `85.1 TOP/s` INT8 (`76%`) | **`563.7 GB/s`** (**`1.02×`** cuBL; `q4g32`: `547.3 GB/s`) |
+| **A100 SXM4** (`sm_80`) | `218.3 TF/s` (**84.2%**) | `228.3 TF/s` (**97.2%**) | `339.7 TOP/s` INT8 (**82–97%**) | **`1,101.2 GB/s`** (**`1.10–1.24×`** cuBL, cold-L2) |
+| **RTX 3090** (`sm_86`) | `64.7 TF/s` (**94–107%**) | **`127.3 TF/s` (172.0%)** | **`230.2 TOP/s`** INT8 (**105–195%**) | **`815.7 GB/s`** (`97.4%` BFU, **`1.03–1.18×`** cuBL) |
+| **RTX 4090** (`sm_89`) | `165.7 TF/s` (**93–100%**) | **`273.6 TF/s` F16 (106%)** · **`518.2 TF/s` FP8 (157%)** | **`532.6 TOP/s`** INT8 (**89–127%**) · `322.7 TF/s` FP8 (**93–117%**) | **`735.5 GB/s`** (**`0.99×`** cuBL, cold-L2; `917.6 GB/s` warm) |
+| **H100 NVL** (`sm_90a`) | **`445.9 TF/s` WGMMA** (**86.6%** F16, **85.5%** BF16) | — | **`730.2 TF/s`** FP8 WGMMA (`75%`) · **`695.0 TOP/s`** INT8 (`67–102%`) | **`2,508.0 GB/s`** (**`1.12–1.22×`** cuBL, cold-L2) |
+| **RTX 5090** (`sm_120a`) | **`199.8 TF/s` (95–121%)** | **`290.8 TF/s` F16 (99.6%)** · **`544.4 TF/s` FP8 (161%)** | **`610.0 TOP/s`** INT8 (**101–111%**) · `392.4 TF/s` FP8 (**94–128%**) · **`802.3 TF/s` NVFP4** | **`1,334.7 GB/s`** (**`1.00–1.03×`** cuBL, `87.1%` cold BFU) |
+| **Apple M5 Max** (`metal`) | **`63.59 TF/s` F16 (98.5% MPS)** · **`63.42 TF/s` BF16** | — | `13.4 TF/s` W4/NVFP4 (`simdgroup_matrix`) | **`599.1 GB/s`** F16 (**`1.02–1.03×`** MPS) |
+
+### Reproduce
+
+```sh
+cargo build --release -p laminar-cli
+python3 scripts/bench_cublaslt_suite.py --archs cuda-sm75,cuda-sm80,cuda-sm86,cuda-sm89,cuda-sm90a,cuda-sm120a
+python3 scripts/bench_metal_mps.py
+```
+
+---
+
+## 2. Attention, Reductions & `torch.compile` (RTX 4090 `sm_89` vs. PyTorch 2.15)
+
+| Kernel / Workload | Laminar | PyTorch 2.15 | Speedup / Utilization |
+| :--- | ---: | ---: | :--- |
+| **FlashAttention-2 Fwd** (`GQA D=128, B=2, S=4K, BF16`) | `159.7 TF/s` | `154.5 TF/s` | **`1.03×`** (`96.7%` BF16 peak; `9/9` wins up to `1.36×`) |
+| **FlashAttention-2 KV-Outer Bwd** (`GQA D=128, S=2K`) | `103.8 TF/s` | `108.1 TF/s` | **`0.96×`** (`+25%`–`+64%` via 8×-coalesced `RED.E.ADD`) |
+| **FP8 Tensor Core GEMM** (`NN`/`TN`/`TT`, `4096³`) | `334.7 TF/s` | — | **`101.4%`** Ada FP8 dense peak (zero-SHFL `ldmatrix.trans`) |
+| **2-Pass Online Cross-Entropy** (`4096 × 32K`) | `0.62 ms` | `1.51 ms` | **`2.44×`** faster than PyTorch |
+| **Softmax** (`4096 × 4096, BF16`) | `60.9 µs` | `100.8 µs` | **`1.65×`** faster than PyTorch (`err 3.8e-6`) |
+| **`torch.compile(backend="laminar")`** (`16M BF16` fused PW) | `315.5 µs` | `508.5 µs` | **`1.61×`** faster & `2×` tighter error vs. FP32 |
+
+---
+
+## 3. Intel NUC Iris Xe Vision Pipeline (`i7-1360P`, 96 EU)
+
+Wall-clock latency (host submit + GPU execution + sync) comparing Laminar **Vulkan (`fsv16`)** and **Level Zero (`fsv16`)** against **OpenVINO `2025.4.1`**:
+
+| Workload (F16) | OpenVINO GPU | OpenVINO CPU | Laminar Vulkan (`fsv16`) | **Laminar Level Zero (`fsv16`)** | L0 Speedup |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`PatchKeypointNet` `K=4`** (21 dispatches) | `1.18–1.30 ms` | `0.81 ms` | `0.802 ms` | **`0.555 ms`** (`p95 0.584`, GPU `0.500 ms`) | **`2.13–2.34×`** vs. OV GPU · **`1.46×`** vs. OV CPU |
+| **`PatchKeypointNet` `K=12`** (21 dispatches) | `1.56–1.83 ms` | `2.04 ms` | `0.999 ms` | **`0.869 ms`** (`min 0.848`, GPU `0.809 ms`) | **`1.80–2.11×`** vs. OV GPU · **`2.35×`** vs. OV CPU |
+| **Combined `K=4`** (+ `BgrToNv12` + `Warp`) | — | — | `0.866 ms` | **`0.651 ms`** (`p95 0.679`, GPU `0.592 ms`) | **`~1,536 FPS`** (incl. bit-exact VA-API NV12) |
+| **Unified `BayerRG8` `1440×1080` (`1:4` + `DMA-BUF` NV12)** | — | — | — | **`0.93 ms` p50** (`3.36 ms` p95) | **`664.6 FPS`** compute · **`372.6 FPS`** w/ live VA-API H.264 |
+| **`YOLO11n` (`640×640`, `2.73M`, `6.66 GF`)** | `8.955 ms` | `25.99 ms` | — | **`5.795 ms`** (`acc32`: `6.706 ms`) | **`1.55×`** vs. OV GPU (`0.038 px` `acc32` parity) |
+| **`YOLO26-E2E-Pose` (`640×640`, `2.52M`)** | `13.738 ms` | `25.09 ms` | — | **`5.679 ms`** (`acc32`: `6.466 ms`) | **`2.42×`** vs. OV GPU (`23×` faster TopK) |
+
+---
+
+## 4. Hybrid CPU SIMD Backend (`lower_cpu.rs` `CpuMma` + `HybridPool`)
+
+Compiled directly from declarative `.lam` kernels (`CpuAvx2Vnni16x6` / `CpuAvx2Fma16x4` / `CpuNeonFma8x4` + sysfs physical-core `HybridPool`):
+
+| Workload | Intel Core `i7-1360P` (`4P+8E`, AVX-VNNI) | Apple Silicon (`M5 Max`, NEON) |
+| :--- | ---: | ---: |
+| **`.lam` `TiledGemm` `U8×I8` `512³`** | **`0.179 ms`** — **`1,500.8 GOPS`** (`1.55 TOPS` peak) | `0.679 ms` — `395.6 GOPS` |
+| **`.lam` `TiledGemm` `FP32` `512³`** | **`0.501 ms`** — **`535.5 GFLOP/s`** (`546.3` peak) | **`0.294 ms`** — **`913.3 GFLOP/s`** (`930.0` peak) |
+| **`.lam` `QuantGemv` `FP32` `4096²`** | **`1.424 ms`** — **`47.1 GB/s`** (`92%` DDR4-3200 peak) | **`0.243 ms`** — **`276.3 GB/s`** (`289.3` peak) |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`240×320×32→48`) | **`0.215 ms`** — **`2,465.8 GOPS`** (beats handwritten `0.220 ms`) | **`0.722 ms`** — **`735.1 GOPS`** |
+| **`.lam` `contract conv2d` `U8×I8` `1×1 s=1`** (`60×80×48→24`) | **`0.0097 ms`** — **`1,141.9 GOPS`** (`-18.5%` vs. handwritten) | **`0.041 ms`** — **`270.6 GOPS`** |
+| **`.lam` 12-op `ProposalFPN`-shaped INT8 graph** | **`1.017–1.022 ms`** p50 (**`0.979 ms` min**, `-5.1%`–`-9.1%` vs. handwritten, `0.000` diff) | — |
+| **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`64×64×32→48`) | **`0.197 ms`** — **`574.0 GFLOP/s`** (`590.8` peak) | **`0.168 ms`** — **`674.1 GFLOP/s`** (`703.4` peak) |

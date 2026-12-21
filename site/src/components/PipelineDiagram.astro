@@ -1,0 +1,43 @@
+---
+---
+<div class="lam-pipeline not-content" aria-label="Laminar end-to-end compilation pipeline">
+  <div class="lam-pipeline-grid">
+    <div class="lam-stage">
+      <div class="lam-stage-title">1. Declarative .lam Input</div>
+      <ul>
+        <li><code>ScalarKernel</code> (<code>map</code>, <code>reduce_rows</code>, <code>for</code>)</li>
+        <li>Hardware descriptors (<code>tiled_gemm</code>, <code>contract conv2d</code>, <code>moe_desc</code>, <code>attention_desc</code>)</li>
+        <li>Typed SSA <code>graph</code> IR + autodiff</li>
+        <li>28 built-in recipes + JSON overrides</li>
+      </ul>
+    </div>
+
+    <div class="lam-arrow" aria-hidden="true">→</div>
+
+    <div class="lam-stage lam-stage-accent">
+      <div class="lam-stage-title">2. Verified IR & Safety Gates</div>
+      <ul>
+        <li><strong>BlockIr 4-Pass Verifier</strong>: uniform barriers, deterministic syncs, alignment &amp; PDL safety</li>
+        <li><strong>Lowered Verifier</strong>: backend ABI &amp; keyword checks</li>
+        <li><strong>laminar audit</strong>: PTX + SASS 0B stack &amp; 0 spills</li>
+        <li><strong>laminar verify</strong>: FP64 oracle + qNaN canaries</li>
+      </ul>
+    </div>
+
+    <div class="lam-arrow" aria-hidden="true">→</div>
+
+    <div class="lam-stage">
+      <div class="lam-stage-title">3. Multi-Backend Targets</div>
+      <div class="lam-pill-grid">
+        <span class="lam-pill">CUDA sm_75–120a</span>
+        <span class="lam-pill">Metal 3 &amp; 4</span>
+        <span class="lam-pill">Vulkan 1.3</span>
+        <span class="lam-pill">Level Zero</span>
+        <span class="lam-pill">AVX-512 / VNNI</span>
+        <span class="lam-pill">ARM NEON</span>
+        <span class="lam-pill">Keel JIT</span>
+        <span class="lam-pill">FP64 Oracle</span>
+      </div>
+    </div>
+  </div>
+</div>

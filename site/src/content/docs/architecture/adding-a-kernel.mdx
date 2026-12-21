@@ -1,0 +1,92 @@
+---
+title: Adding a Kernel
+description: Step-by-step cookbook for adding a pure-.lam ScalarKernel (Path 1) or a hardware-scheduled Tensor Core / MoE / Attention kernel (Path 2).
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+Choose **Path 1** whenever your op is elementwise, a row reduction, or a bounded 2D/4D spatial loop (`map` / `reduce_rows` / `for`). Only use **Path 2** for Tensor Core GEMM, CSR MoE, FlashAttention, or specialized pipelined schedules.
+
+---
+
+## Path 1 — Pure `.lam` `ScalarKernel` (Recommended)
+
+Zero backend Rust codegen required: `KernelAbi`, CUDA, Metal, Vulkan, Level Zero, CPU SIMD, Keel, `RustCpu` (`f32`), and the `FP64` parity oracle (`eval_block_ir`) are all derived automatically.
+
+<Steps>
+
+1. **Declare the kernel in `stdlib/core/<category>.lam`**
+
+   ```lam title="stdlib/core/activation.lam"
+   #[doc("Brief one-line description.")]
+   #[occupancy(min_blocks = 2, max_spills = 0)]
+   kernel laminar_my_op_bf16(
+       act x: bf16,
+       out y: bf16,
+       param n_elems: u32,
+   ) {
+       map idx in 0..n_elems {
+           let v = x[idx];
+           y[idx] = silu(v);
+       }
+   }
+   ```
+
+2. **Register the symbol (for canonical stdlib ops)**
+
+   - Add the symbol to `CANONICAL_CORE_KERNEL_NAMES` in `crates/laminar-core/src/dsl/canonical.rs`.
+   - Add the symbol to `BLOCK_IR_CANONICAL_KERNEL_NAMES` in `crates/laminar-core/src/dsl/lower_to_block_ir.rs` and its launch-grid formula in `canonical_block_launch` (`crates/laminar-core/src/dsl/eval_block_ir.rs`).
+   - Add the symbol to `VERIFIED_CANONICAL_KERNELS` (`crates/laminar-runtime/src/verify/mod.rs`) and a contract test case in `crates/laminar-runtime/src/verify/<category>.rs`.
+
+3. **Run local validation gates**
+
+   ```sh
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --release --workspace
+   cargo build --release -p laminar-cli
+   ./target/release/laminar check stdlib/*.lam stdlib/core/*.lam --verify-lowered
+   ./target/release/laminar fmt --check stdlib/*.lam stdlib/core/*.lam
+   ```
+
+4. **Verify live GPU parity & 0-spill audit**
+
+   - **CUDA (`sm_120a` & `sm_89`)**: `laminar audit` reports `0B` stack / `0B` spills / `0` PDL violations, and `laminar verify --target cuda --kernel "*my_op*"` reports `0 failed`.
+   - **Metal**: `laminar verify --target metal --kernel "*my_op*"`.
+   - **Vulkan**: `glslc -fshader-stage=comp --target-env=vulkan1.3 -O` + `spirv-val --target-env vulkan1.3`.
+
+</Steps>
+
+---
+
+## Path 2 — Hardware-Scheduled Kernel (GEMM / MoE / Attention / Custom `BlockIr`)
+
+<Steps>
+
+1. **Prototype hardware kernels standalone first**
+
+   For complex Tensor Core or pipelined CUDA schedules, tune registers, `0B` spills, and memory bandwidth in a standalone `.cu` prototype (`nvcc -O3 -arch=sm_120a -Xptxas=-v`) before porting into Rust lowering.
+
+2. **Declare the descriptor in `stdlib/core/<category>.lam`**
+
+   Use the matching descriptor (`tiled_gemm`, `contract conv2d`, `moe_desc`, `attention_desc`, `scan`, or `utility_desc`):
+   - **New MoE quantization format**: add one `MoeWeightEnc` variant + `MoeQuantDecodeSpec` entry in `crates/laminar-core/src/dsl/moe_ir.rs` to reuse the shared CTA/CSR/FWHT schedules across CUDA, Metal, and Vulkan.
+   - **Custom `BlockIr` builder**: compose with `crate::dsl::block_dsl::*` (`elementwise_1d`, `row_reduce_1d`, operator-overloaded `BlockExpr`) to get all backends and the FP64 oracle automatically.
+
+3. **Wire CPU/FP64 evaluation & contract verification**
+
+   If bypassing `BlockIr`, add the `f32` runner in `crates/laminar-runtime/src/cpu_rust/<family>.rs`, the independent `FP64` oracle in `crates/laminar-core/src/dsl/reference_eval/<family>.rs`, and the verification contract in `crates/laminar-runtime/src/verify/<family>.rs`.
+
+4. **Verify additive Cargo feature gates**
+
+   ```sh
+   cargo check -p laminar-core --no-default-features --features backend-cuda
+   cargo check -p laminar-core --no-default-features --features backend-metal
+   cargo check -p laminar-core --no-default-features --features backend-vulkan
+   ```
+
+</Steps>
+
+<Aside type="tip">
+Keep model-specific ops out of `stdlib/core/`. Put every reusable, model-agnostic op in `stdlib/core/*.lam`.
+</Aside>

@@ -1,0 +1,130 @@
+---
+title: Cross-Platform GPU & CPU Kernel Compiler
+description: Cross-platform GPU & CPU kernel compiler, schedule recipe engine, Graph IR, and in-process runtime.
+template: splash
+hero:
+  title: Write one kernel. Hit hardware peak everywhere.
+  tagline: Cross-platform GPU & CPU kernel compiler, machine-specific recipe engine, Graph IR, and in-process runtime—targeting CUDA, Metal, Vulkan, Intel Level Zero, and CPU SIMD with zero register spills and FP64-verified parity.
+  actions:
+    - text: Get Started
+      link: /laminar/getting-started/quickstart/
+      icon: right-arrow
+    - text: Explore Benchmarks
+      link: /laminar/benchmarks/overview/
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/hxyulin/laminar
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+import PipelineDiagram from '../../components/PipelineDiagram.astro';
+import BenchmarkBars from '../../components/BenchmarkBars.astro';
+
+<div class="lam-stats not-content">
+  <div class="lam-stat-card">
+    <div class="lam-stat-value">6 Backends</div>
+    <div class="lam-stat-label">CUDA, Metal 3/4, Vulkan, Level Zero, CPU SIMD &amp; Keel JIT</div>
+  </div>
+  <div class="lam-stat-card">
+    <div class="lam-stat-value">0B Spills</div>
+    <div class="lam-stat-label">Audited across 6 CUDA gens (sm_75 → sm_120a) via PTX + SASS</div>
+  </div>
+  <div class="lam-stat-card">
+    <div class="lam-stat-value">28 Presets</div>
+    <div class="lam-stat-label">Built-in machine recipes with plain-JSON local overrides</div>
+  </div>
+  <div class="lam-stat-card">
+    <div class="lam-stat-value">120+ Kernels</div>
+    <div class="lam-stat-label">Self-hosted canonical stdlib/core verified against FP64 oracles</div>
+  </div>
+</div>
+
+## End-to-End Compilation Pipeline
+
+Laminar separates **portable kernel math** (`.lam`) from **machine-specific scheduling** (`RecipeSet`), routing portable ops through the 4-pass verified `BlockIr` and compute-bound contractions through specialized hardware lowerers.
+
+<PipelineDiagram />
+
+## Why Laminar?
+
+<CardGrid>
+  <Card title="One DSL, Two Tiers of Control" icon="pencil">
+    Write elementwise, row-reduction, and bounded spatial kernels in pure <code>.lam</code> (<code>map</code>, <code>reduce_rows</code>, <code>for</code>) and get every backend plus an FP64 oracle automatically. Use hardware descriptors (<code>tiled_gemm</code>, <code>contract conv2d</code>, <code>attention_desc</code>, <code>moe_desc</code>) for Tensor Cores, WGMMA, Metal 4 Neural Accelerators, and AVX-VNNI.
+  </Card>
+  <Card title="Verified by Construction & Binary Audit" icon="approve-check-circle">
+    <code>BlockIr</code> makes divergent CTA barriers syntactically unrepresentable and enforces PDL dataflow safety. <code>laminar audit</code> checks PTX + SASS for 0B stack frames and 0 register spills, while <code>laminar verify</code> runs live hardware parity tests against FP64 oracles with qNaN canaries.
+  </Card>
+  <Card title="Portable Intent, Machine-Specific Recipes" icon="setting">
+    Deploy empirically tuned tiles, MMA paths, and pipeline stages across 28 built-in hardware presets—from RTX 2080 Ti to RTX 5090, H100, Apple M5 Max, AMD RDNA4, and Intel Iris Xe—with zero-code JSON overrides.
+  </Card>
+  <Card title="Embeddable Compiler + In-Process Runtime" icon="rocket">
+    Embed <code>laminar-core</code> in Rust with 100% additive Cargo backend features, execute directly with <code>laminar-runtime</code> (disk caching, CUDA Graphs, USM zero-copy, DLPack), or accelerate PyTorch via <code>torch.compile(backend="laminar")</code>.
+  </Card>
+</CardGrid>
+
+## A Taste of `.lam`
+
+<Tabs>
+  <TabItem label="Portable ScalarKernel (RMSNorm)">
+```lam title="stdlib/core/norm.lam"
+#[doc("Canonical model-agnostic RMSNorm (supports both centered 1+w and standard w modes).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_rmsnorm_bf16(
+    act x: bf16,
+    weight w: bf16,
+    out y: bf16,
+    param eps: f32,
+    param dim: u32,
+    param rows: u32,
+    param plus_one: u32,
+) {
+    reduce_rows r in 0..rows, c in 0..dim {
+        let xv = x[r, c];
+        let inv = rsqrt(sum(xv * xv) / dim + eps);
+        let wt = w[c];
+        let scale = select(plus_one != 0, 1.0 + wt, wt);
+        y[r, c] = xv * inv * scale;
+    }
+}
+```
+  </TabItem>
+  <TabItem label="Hardware Descriptor (Fused Conv2D)">
+```lam title="stdlib/vision.lam"
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel vision_conv2d_f32_k3s1_bias_relu(act bias: f32) {
+    contract conv2d(
+        in_ch = 32, out_ch = 48, in_h = 64, in_w = 64,
+        kernel_h = 3, kernel_w = 3, stride = 1, pad = 1,
+        weight = f32, act = f32, out = f32,
+    ) {
+        epilogue { relu(acc + load_scalar(bias, elem)) }
+    }
+}
+```
+  </TabItem>
+  <TabItem label="Typed SSA Graph IR">
+```lam title="stdlib/graphs.lam"
+type Act<B, D> = Tensor<[B, D], bf16>;
+type NormW<H> = weight Tensor<[H], bf16>;
+type Int4W<M, K> = weight Tensor<[M, K], int4_g64>;
+
+graph decode_layer<B: dim = 1, H: dim = 4096>(
+    x: Act<B, H>,
+    attn_norm_w: NormW<H>,
+    q_w: Int4W<H, H>,
+) -> Act<B, H> {
+    let h0 = rms_norm(x, attn_norm_w, eps = 1e-5, one_plus_weight = false);
+    let q: Act<B, H> = linear(h0, q_w);
+    return x + q;
+}
+```
+  </TabItem>
+</Tabs>
+
+## Verified Hardware Performance
+
+Switch categories below to inspect live measurements across GPUs, Apple Silicon, Intel Iris Xe, and hybrid x86/ARM CPUs—or dive into the full [Hardware Benchmarks Hub](/laminar/benchmarks/overview/).
+
+<BenchmarkBars />

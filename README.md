@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="site/public/favicon.svg" width="64" height="64" alt="Laminar logo" />
+
 # Laminar
 
 **Cross-Platform GPU & CPU Kernel Compiler, Schedule Recipe Engine, Graph IR, and In-Process Runtime**
 
 *Write one kernel in `.lam`. Compile to CUDA, Metal, Vulkan, Intel Level Zero, and CPU SIMD—with zero register spills, machine-specific schedules, and FP64-verified parity.*
 
+[![Docs](https://img.shields.io/badge/Docs-hxyulin.github.io%2Flaminar-10b981?style=flat-square)](https://hxyulin.github.io/laminar/)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Backends](https://img.shields.io/badge/Backends-CUDA%20%7C%20Metal%20%7C%20Vulkan%20%7C%20Level%20Zero%20%7C%20CPU-10b981?style=flat-square)](#supported-backends)

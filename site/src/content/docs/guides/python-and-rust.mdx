@@ -1,0 +1,94 @@
+---
+title: Rust & Python Integration
+description: Embed laminar-core in Rust engines, run symbolic Graph IR with autodiff and SPMD sharding, or accelerate PyTorch via torch.compile(backend="laminar").
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+## Rust API
+
+### Compiling `.lam` with Built-in & Custom Recipes
+
+```rust
+use laminar_core::{KernelProgram, RecipeSet, TargetSpec};
+use std::path::Path;
+
+let target = TargetSpec::from_preset("rtx5090").unwrap();
+let recipes = RecipeSet::builtin()
+    .with_overrides(RecipeSet::from_file(Path::new("local_overrides.json"))?);
+
+let mut prog = KernelProgram::from_lam(include_str!("my_kernel.lam"))?;
+if let Some(applied_id) = recipes.apply_to_program(&target, &mut prog) {
+    println!("applied recipe {applied_id} for {}", target.id);
+}
+let emitted = prog.emit(target.arch)?;
+```
+
+### Symbolic Graph, Autodiff & SPMD Distributed Sharding
+
+Enable the `graph` feature on `laminar-core` to build symbolic computation graphs, compile static reverse-mode autodiff training plans, and apply automatic DDP, ZeRO-2, FSDP, or Megatron-style Tensor Parallelism passes:
+
+```rust
+use laminar_core::{
+    TargetSpec,
+    graph::{DType, Dim, DistributedConfig, TrainConfig, apply_distributed_pass},
+    nn,
+    tensor::Graph,
+};
+
+let g = Graph::new("block");
+let x = g.input("x", [Dim::BatchSeq, Dim::Const(128)], DType::Bf16);
+let target = g.input("target", [Dim::BatchSeq, Dim::Const(128)], DType::Bf16);
+let norm = nn::RmsNorm::new(&g, "norm", 128, 1e-6, false, DType::Bf16).trainable();
+let mlp = nn::SwiGluMlp::new(&g, "mlp", 128, 256, DType::Bf16).trainable();
+
+let loss = (x.clone() + mlp.forward(&norm.forward(&x))).mse_loss(&target);
+let train = g.compile_train(&loss, &TrainConfig::adamw(1e-4), &TargetSpec::detect_local())?;
+let fsdp = apply_distributed_pass(&train.training.graph, &DistributedConfig::fsdp(4, 0))?;
+```
+
+---
+
+## Python SDK & `torch.compile`
+
+<Tabs>
+  <TabItem label="torch.compile Backend">
+```python
+import torch, torch.nn as nn, torch.nn.functional as F
+import laminar
+
+# Zero-copy GPU pointers on the active CUDA stream
+laminar.register_torch_backend("laminar")
+
+class FusedBlock(nn.Module):
+    def forward(self, a, b, c):
+        return torch.tanh(F.silu(a + b)) * c
+
+fast = torch.compile(FusedBlock().cuda(), backend="laminar")
+```
+  </TabItem>
+  <TabItem label="Graph IR & Checkpoints">
+```python
+import laminar
+
+g = laminar.Graph("mlp")
+x = g.input("x", [laminar.Dim.BATCH_SEQ, laminar.Dim.const(128)], laminar.DType.BF16)
+w = g.trainable_param("fc.weight", [laminar.Dim.const(128), laminar.Dim.const(128)], laminar.DType.BF16)
+y = x.linear(w).unary("silu").softmax(-1)
+g.output(y)
+
+plan = g.compile(target="rtx-4090", batch=1, seq_len=1024)
+
+# Zero-dependency .safetensors checkpoint I/O
+laminar.save_safetensors("ckpt.safetensors", {"fc.weight": [0.0] * 128}, metadata={"step": "1"})
+```
+  </TabItem>
+</Tabs>
+
+### In-Process Runtime Highlights (`laminar-runtime`)
+
+- **CUDA**: dynamic `libcuda.so.1` + NVRTC PTX JIT + **CUDA Graphs**
+- **Metal**: zero-Xcode macOS runtime auto-enabling Metal 4 on macOS 26+
+- **Vulkan & Intel Level Zero**: dynamically loaded `libvulkan.so.1` / `libze_loader.so.1` with USM zero-copy and pre-recorded graphs
+- **CPU**: `dlopen` compiled C++20 SIMD kernels with physical-core `HybridPool`
+- **Interop & Caching**: **DLPack** C-ABI tensors and content-addressed disk cache under `~/.cache/laminar`

@@ -1,0 +1,213 @@
+---
+interface BenchItem {
+  name: string;
+  metric: string;
+  pct: number;
+  caption: string;
+}
+
+interface BenchGroup {
+  id: string;
+  label: string;
+  footnote: string;
+  items: BenchItem[];
+}
+
+const groups: BenchGroup[] = [
+  {
+    id: 'gpu-gemm',
+    label: 'GPU GEMM & GEMV',
+    footnote:
+      'All CUDA kernels verified at 0B stack frame & 0 register spills via nvcc -Xptxas=-v across 6 NVIDIA generations (sm_75–sm_120a).',
+    items: [
+      {
+        name: 'RTX 5090 (sm_120a) — NVFP4 GEMM',
+        metric: '802.3 TF/s',
+        pct: 100,
+        caption: 'Native Blackwell mxf4nvf4 schedule · 0 spills',
+      },
+      {
+        name: 'RTX 5090 (sm_120a) — FP8 Fast-Accum GEMM',
+        metric: '544.4 TF/s · 161% cuBLASLt',
+        pct: 86,
+        caption: 'Beats cuBLASLt by 1.61× with 0B stack / 0 spills',
+      },
+      {
+        name: 'H100 NVL (sm_90a) — B=1 F16 Decode GEMV',
+        metric: '2,508 GB/s · 1.22× cuBLASLt',
+        pct: 94,
+        caption: 'Cold-L2 DRAM bandwidth (128 MiB L2 flush per iteration)',
+      },
+      {
+        name: 'RTX 3090 (sm_86) — 2× F16 Fast-Accum GEMM',
+        metric: '127.3 TF/s · 172% cuBLASLt',
+        pct: 92,
+        caption: '3-stage cp.async 128×128×64 Ampere schedule',
+      },
+      {
+        name: 'Apple M5 Max (Metal 4) — F16 GEMM & GEMV',
+        metric: '63.59 TF/s (98.5% MPS) · 599 GB/s (1.03× MPS)',
+        pct: 98,
+        caption: 'Auto Metal 4 mpp::tensor_ops::matmul2d with M1–M4 fallback',
+      },
+    ],
+  },
+  {
+    id: 'pytorch',
+    label: 'Attention & PyTorch',
+    footnote:
+      'Measured on NVIDIA RTX 4090 (sm_89) against PyTorch 2.15; relative bars show speedup vs. PyTorch baseline (1.0× = 40%).',
+    items: [
+      {
+        name: '2-Pass Online Cross-Entropy (4096 × 32K)',
+        metric: '0.62 ms · 2.44× vs PyTorch',
+        pct: 98,
+        caption: 'vs 1.51 ms PyTorch 2.15',
+      },
+      {
+        name: 'Softmax (4096 × 4096, BF16)',
+        metric: '60.9 µs · 1.65× vs PyTorch',
+        pct: 74,
+        caption: 'vs 100.8 µs PyTorch 2.15 (max err 3.8e-6)',
+      },
+      {
+        name: 'torch.compile(backend="laminar") Fused Pointwise (16M BF16)',
+        metric: '315.5 µs · 1.61× vs PyTorch',
+        pct: 72,
+        caption: 'Zero-copy CUDA stream bridge + 2× tighter FP32 error',
+      },
+      {
+        name: 'FlashAttention-2 Fwd (GQA D=128, B=2, S=4K, BF16)',
+        metric: '159.7 TF/s · 1.03× vs PyTorch',
+        pct: 96,
+        caption: '96.7% BF16 peak; 9/9 shape wins up to 1.36×',
+      },
+    ],
+  },
+  {
+    id: 'vision',
+    label: 'Intel Iris Xe Vision',
+    footnote:
+      'Intel NUC 13 Pro (i7-1360P, 96 EU Iris Xe). Wall-clock times include host submit + GPU execution + sync vs. OpenVINO 2025.4.1.',
+    items: [
+      {
+        name: 'YOLO26-E2E-Pose (640×640, Level Zero F16)',
+        metric: '5.68 ms · 2.42× vs OpenVINO GPU',
+        pct: 97,
+        caption: 'vs 13.74 ms OpenVINO GPU · 23× faster TopK-300',
+      },
+      {
+        name: 'PatchKeypointNet K=4 (21 dispatches, Level Zero fsv16)',
+        metric: '0.555 ms · 2.34× vs OpenVINO GPU',
+        pct: 94,
+        caption: 'vs 1.18–1.30 ms OpenVINO GPU · 1.46× vs OpenVINO CPU',
+      },
+      {
+        name: 'YOLO11n (640×640, Level Zero F16)',
+        metric: '5.80 ms · 1.55× vs OpenVINO GPU',
+        pct: 78,
+        caption: '0.038 px acc32 parity vs OpenVINO CPU FP32',
+      },
+      {
+        name: 'Unified BayerRG8 1440×1080 + DMA-BUF TileY NV12',
+        metric: '0.93 ms p50 · 665 FPS compute / 373 FPS H.264',
+        pct: 90,
+        caption: 'Single Level Zero submit; bit-exact BayerRG8 demosaic',
+      },
+    ],
+  },
+  {
+    id: 'cpu',
+    label: 'Hybrid CPU SIMD',
+    footnote:
+      'Compiled directly from declarative .lam kernels via lower_cpu.rs (CpuMma microkernels + sysfs physical-core HybridPool).',
+    items: [
+      {
+        name: 'i7-1360P (AVX-VNNI) — .lam contract conv2d U8×I8 3×3 s=2',
+        metric: '2,466 GOPS · 0.215 ms',
+        pct: 99,
+        caption: 'Beats handwritten C++ (0.220 ms) with L1d ox-tiling',
+      },
+      {
+        name: 'i7-1360P (AVX-VNNI) — 12-op ProposalFPN INT8 Graph',
+        metric: '1.02 ms p50 (0.979 ms min)',
+        pct: 93,
+        caption: '-5.1% p50 / -9.1% min vs handwritten C++ (0.000 diff)',
+      },
+      {
+        name: 'Apple M5 Max (NEON) — .lam TiledGemm FP32 512³',
+        metric: '913.3 GFLOP/s · 0.294 ms',
+        pct: 95,
+        caption: '930 GFLOP/s peak via CpuNeonFma8x4 microkernel',
+      },
+      {
+        name: 'Apple M5 Max (NEON) — .lam QuantGemv FP32 4096²',
+        metric: '276.3 GB/s · 0.243 ms',
+        pct: 91,
+        caption: '4-row FMA schedule compiled directly from .lam',
+      },
+    ],
+  },
+];
+---
+
+<div class="lam-bench not-content" data-lam-bench>
+  <div class="lam-bench-tabs" role="tablist" aria-label="Benchmark categories">
+    {groups.map((g, idx) => (
+      <button
+        type="button"
+        class="lam-bench-tab"
+        role="tab"
+        aria-selected={idx === 0 ? 'true' : 'false'}
+        data-tab={g.id}
+      >
+        {g.label}
+      </button>
+    ))}
+  </div>
+
+  {groups.map((g, idx) => (
+    <div
+      class="lam-bench-panel"
+      role="tabpanel"
+      data-panel={g.id}
+      hidden={idx !== 0}
+    >
+      {g.items.map((item) => (
+        <div class="lam-bench-row">
+          <div class="lam-bench-header">
+            <span class="lam-bench-name">{item.name}</span>
+            <span class="lam-bench-meta">{item.metric}</span>
+          </div>
+          <div class="lam-bar-track">
+            <div class="lam-bar-fill" style={`width: ${item.pct}%`} />
+          </div>
+          <div class="lam-bench-caption">{item.caption}</div>
+        </div>
+      ))}
+      <div class="lam-bench-footnote">{g.footnote}</div>
+    </div>
+  ))}
+</div>
+
+<script>
+  document.querySelectorAll('[data-lam-bench]').forEach((root) => {
+    const tabs = root.querySelectorAll('[data-tab]');
+    const panels = root.querySelectorAll('[data-panel]');
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const id = tab.getAttribute('data-tab');
+        tabs.forEach((t) =>
+          t.setAttribute('aria-selected', t.getAttribute('data-tab') === id ? 'true' : 'false')
+        );
+        panels.forEach((p) => {
+          if (p.getAttribute('data-panel') === id) {
+            p.removeAttribute('hidden');
+          } else {
+            p.setAttribute('hidden', '');
+          }
+        });
+      });
+    });
+  });
+</script>

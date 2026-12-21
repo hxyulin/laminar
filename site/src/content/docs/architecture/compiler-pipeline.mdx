@@ -1,0 +1,71 @@
+---
+title: Compiler Pipeline & BlockIr
+description: Inside Laminar's dual-path lowering architecture, BlockIr 4-pass verifier, block_dsl combinators, and backend emitters.
+---
+
+import PipelineDiagram from '../../../components/PipelineDiagram.astro';
+
+<PipelineDiagram />
+
+## Dual-Path Compilation Architecture
+
+Every `.lam` file parses through `lang/{parser,scalar_parser,typecheck,printer}.rs` into a typed `KernelProgram { name, params, body, schedule, pdl, occupancy }`, then lowers through one of two deterministic paths:
+
+```text
+.lam source (stdlib/core/*.lam)
+  └─ lang/{parser,scalar_parser,typecheck,printer}.rs
+       └─ KernelProgram
+            │
+            ├──[Path A: BlockIr — 49+ canonical kernels & ALL ScalarKernel ops]
+            │     scalar_ir.rs / lower_to_block_ir*.rs (via block_dsl.rs)
+            │       └─ BlockKernel -> block_passes.rs (4 deterministic safety passes)
+            │            ├─ emit_block_cuda.rs    (CUDA C++)
+            │            ├─ emit_block_metal.rs   (Metal MSL 3.1/4.0)
+            │            ├─ emit_block_vulkan.rs  (Vulkan GLSL 4.60)
+            │            ├─ emit_block_l0.rs      (Intel Level Zero OpenCL-C)
+            │            ├─ emit_block_cpu.rs     (CPU C++20 SIMD)
+            │            ├─ emit_block_keel.rs    (Keel SSA IR)
+            │            └─ eval_block_ir.rs      (Slot-indexed CPU f32 + FP64 oracle)
+            │
+            └──[Path B: Specialized Hardware Emitters — GEMM / MoE / Attention / Scan / Contract]
+                  ├─ epilogue_expr.rs (shared composable epilogue AST across Contract & Scan)
+                  ├─ lower_moe_{cuda,metal}.rs + moe_ir.rs (MoeQuantDecodeSpec)
+                  ├─ lower_tiled_gemm_{cuda,metal}{,_nvfp4}.rs
+                  ├─ lower_attention_{cuda,metal}.rs
+                  ├─ lower_canonical_vulkan.rs / lower_level_zero.rs / lower_cpu.rs
+                  ├─ lower_utility_{cuda,metal}.rs / lower_dflash_{cuda,metal}.rs
+                  └─ cpu_rust/ (f32) + reference_eval/ (FP64)
+```
+
+### Why Two Paths?
+
+- **Path A (`BlockIr`)** eliminates N×M backend duplication for elementwise, reduction, normalization, RoPE, sampling, quantization, and spatial kernels. Write once in `.lam` (or `block_dsl.rs`) and emit to **every backend plus an exact FP64 reference evaluator** automatically.
+- **Path B (Specialized Hardware Emitters)** targets peak hardware efficiency for compute-bound contractions (Tensor Core `mma.sync` / Hopper `WGMMA` / Blackwell `mxf4nvf4`, Metal 4 `mpp::tensor_ops::matmul2d`, Vulkan `GL_KHR_cooperative_matrix`, Iris Xe `fsv16` / `dp4a`, and x86/ARM `CpuMma` microkernels) while still obeying Laminar's occupancy, ABI, and 0-spill verification gates.
+
+---
+
+## `BlockIr` 4-Pass Deterministic Verifier
+
+Before any backend string is emitted, every `BlockKernel` passes `block_passes.rs`:
+
+1. **Type-level barrier legality** — `BlockStmt` (CTA-uniform) and `LaneStmt` (per-thread/divergent) are distinct AST types, making divergent CTA barriers syntactically unrepresentable.
+2. **Deterministic memory-barrier synthesis** — automatically inserts the exact backend synchronization primitive (`__syncthreads()`, `memoryBarrierShared()`, `threadgroup_barrier(mem_flags::mem_threadgroup)`, `cp.async.wait_group`).
+3. **Proof-carrying alignment & tail guards** — validates vectorized load/store alignment, quantized access bounds, and Tensor Core tail guards.
+4. **PDL dataflow safety** — verifies that no mutable global reads occur before `ACQBULK` / `.CONSTANT` boundaries when Programmatic Dependent Launch is enabled.
+
+---
+
+## Backend Keyword Escaping
+
+Each `BlockIr` backend emitter automatically escapes target-reserved identifiers (`glsl_safe_ident`, `metal_safe_ident`, `cuda_safe_ident`) for names like `input`, `output`, `filter`, `common`, `half`, `device`, `threadgroup`, `texture`, and `threadIdx`, keeping `.lam` parameter names portable across all languages.
+
+---
+
+## `block_dsl.rs` Combinators
+
+For internal Rust `BlockIr` builders (`crate::dsl::block_dsl::*`), Laminar provides ergonomic typed combinators:
+
+- Operator-overloaded `BlockExpr` (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, unary `-`, `!`)
+- Typed loads/casts (`load_bf16`, `load_f16`, `load_f32`, `.bf16_to_f32()`, `.e4m3_to_f32()`, `.e2m1_to_f32()`, `.ue8m0_to_f32()`)
+- Warp intrinsics (`warp_reduce_sum`, `warp_reduce_max`, `warp_shfl_xor`)
+- High-level kernel builders (`elementwise_1d`, `row_reduce_1d`, `grid_stride_for`, `mk_kernel`)

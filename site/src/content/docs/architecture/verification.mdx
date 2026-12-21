@@ -1,0 +1,67 @@
+---
+title: Verification & 0-Spill Audit
+description: Multi-tiered verification from sub-50ms static IR checks and exhaustive bit-pattern codec proofs to PTX/SASS 0-spill audits and live FP64 hardware parity.
+---
+
+Laminar treats kernel correctness and hardware efficiency as **machine-checked invariants** enforced at five progressively deeper layers.
+
+## Layer 1 — `BlockIr` 4-Pass Static Verifier (`< 1 ms`)
+
+Runs on every `ScalarKernel` and `BlockIr`-lowered op before code generation:
+- Rejects divergent CTA barriers by construction (`BlockStmt` vs. `LaneStmt`).
+- Synthesizes deterministic memory fences and shared-memory barriers.
+- Checks alignment, quantized access bounds, and Tensor Core tail guards.
+- Enforces PDL dataflow rules (zero mutable global reads before `ACQBULK`).
+
+## Layer 2 — Post-Lowering Verifier & Exhaustive Codec Proofs (`< 50 ms`)
+
+- **`lowered_verifier.rs`**: validates emitted backend source across CUDA, Metal, Vulkan, Level Zero, and CPU—checking uniform barriers, CUDA `cp.async` waits/alignment, Metal `matmul2d` tails and `16384.0h` overflow guards, Vulkan `memoryBarrierShared()` pairing, CPU UB patterns, backend reserved-keyword escaping, **1-to-1 `verify_emitted_abi(program, emitted)`**, and deterministic codegen SHA-256 stability.
+- **`codec_proofs.rs`**: exhaustive bit-pattern proofs across all `65,536` FP4 E2M1 packs, `4,096` `(E2M1, E4M3)` pairs, `256` FP8 E4M3 codes, `65,536` BF16/FP16 codes, `512` signed `AbsVq` `u8 / 64.0` BF16 0-ULP + sign-toggle patterns, and sliding-window ring-buffer geometries.
+
+Run static lowered verification from the CLI:
+
+```sh
+./target/release/laminar check stdlib/core/*.lam --verify-lowered
+```
+
+## Layer 3 — Differential Codegen Fuzzer
+
+`crates/laminar-runtime/tests/codegen_fuzzer_tests.rs` runs a seeded `SplitMix64` differential fuzzer generating 60 valid `.lam` `ScalarKernel` programs (`map`, 1-pass & 2-pass `reduce_rows`, bounded `for` + `let mut` + `if/else if/else`, `u32`/`i32` bitwise ops, `bf16`/`f16`/`f32`, edge shapes, and tricky reserved-keyword parameter names), verifying:
+1. Parse & canonical format idempotence
+2. `BlockIr` 4-pass safety checks
+3. `verify_emitted_kernel` + `verify_emitted_abi`
+4. `eval_block_ir(F64)` vs. `F32` parity
+5. Combined-library live Metal 4 / CUDA GPU execution, Vulkan `glslc` + `spirv-val`, and Keel JIT
+
+## Layer 4 — PTX + SASS Spill & PDL Audit (`laminar audit`)
+
+`laminar audit` compiles `.lam`, `.cu`, or `.cubin` artifacts via `nvcc` and inspects both `ptxas` metadata and disassembled SASS:
+
+```sh
+# Parallelized audit with content-addressed persistent cache (~/.cache/laminar/audit_cache/)
+./target/release/laminar audit stdlib/core/norm.lam --target rtx5090 --jobs 8
+
+# Filter to specific kernels or bypass the persistent cache
+./target/release/laminar audit stdlib/core/moe.lam --target rtx5090 --kernel "*nvfp4*" --no-cache
+```
+
+Passing contract:
+- **0 bytes** stack frame
+- **0 bytes** spill stores / spill loads
+- **0** `LDL` / `STL` local-memory instructions in SASS
+- **0** pre-`ACQBULK` / `.CONSTANT` mutable global reads when PDL is enabled
+
+## Layer 5 — Live Hardware FP64 Parity (`laminar verify`)
+
+`laminar verify` compiles kernels on live target hardware (`cpu-rust`, `metal`, `cuda`, `vulkan`), pads output buffers with **qNaN guard canaries** to catch out-of-bounds writes, verifies deterministic execution, and checks numerical parity against independent **FP64 reference oracles**:
+
+```sh
+# Verify all canonical suites on live hardware
+./target/release/laminar verify --target cuda --suite all
+
+# Run a targeted suite or wildcard filter (only matching kernels are compiled)
+./target/release/laminar verify --target metal --suite norm
+./target/release/laminar verify --target cpu-rust --kernel "*conv2d*,*rmsnorm*"
+```
+
+Available suites: `all`, `norm`, `gemm`, `attn`, `moe`, `dflash`, `mamba`, `frontier`, `spatial`.

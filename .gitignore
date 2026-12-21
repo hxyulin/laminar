@@ -6,3 +6,6 @@ __pycache__/
 .pytest_cache/
 *.cubin
 *.ptx
+site/node_modules/
+site/dist/
+site/.astro/

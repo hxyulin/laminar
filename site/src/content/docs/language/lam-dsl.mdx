@@ -1,0 +1,169 @@
+---
+title: .lam Language Reference
+description: Complete specification of the .lam kernel DSL — ScalarKernel (map / reduce_rows), hardware-scheduled descriptors, and typed SSA graph IR.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`.lam` is an unambiguous LL(1), Rust-inspired kernel and graph DSL with typed pointer roles, automatic mixed-precision promotion, and explicit hardware occupancy/PDL contracts.
+
+---
+
+## Two Kernel Styles
+
+### Style 1 — Inline `ScalarKernel` (`map` / `reduce_rows`)
+
+Prefer `ScalarKernel` whenever your operation is elementwise, a row reduction, or a bounded spatial loop. It automatically derives `KernelAbi`, lowers through `BlockIr` (4 deterministic safety passes), and compiles to **CUDA, Metal, Vulkan GLSL 4.60, Intel Level Zero OpenCL-C, CPU C++20 SIMD, Keel JIT, `RustCpu` (`f32`), and an automatic `FP64` reference oracle**—with zero backend Rust codegen.
+
+#### 1D Elementwise & Spatial `map`
+
+Supports `let`, `let mut`, bounded `for` loops, `if / else if / else`, and arbitrary `ScalarBound::Expr` bounds (such as `0..rows * cols`):
+
+```lam
+kernel custom_dot_map(
+    act a: f32,
+    act b: f32,
+    out y: f32,
+    param total_out: u32,
+    param k_len: u32,
+) {
+    map idx in 0..total_out {
+        let mut acc = 0.0;
+        for k in 0..k_len {
+            acc = acc + a[idx * k_len + k] * b[k];
+        }
+        y[idx] = acc;
+    }
+}
+```
+
+#### 2D & 3D Grouped Row-Wise `reduce_rows`
+
+Supports zero-, single-, or multi-pass CTA (`reduce: block`) and warp (`reduce: warp`) reductions, per-column `let mut` / `for` / `if` preludes, `once { ... }` single-leader epilogues, and `grid_rows` / `grid_groups` launch-grid bounds:
+
+```lam
+kernel custom_softmax_f32(
+    act x: f32,
+    out y: f32,
+    param rows: u32,
+    param cols: u32,
+) {
+    reduce_rows r in 0..rows, c in 0..cols {
+        let v = x[r, c];
+        let m = max(v);
+        let e = exp(v - m);
+        let s = sum(e);
+        y[r, c] = e / s;
+    }
+}
+```
+
+Grouped 3D form (`reduce_rows g in 0..G, r in 0..R, c in 0..C`) maps `g` to `blockIdx.y` and `r` to `blockIdx.x`, with `once { ... }` executing on `tid_x == 0` (block mode) or `lane == 0` (warp mode):
+
+```lam
+reduce_rows g in 0..num_tokens, r in 0..n_heads, c in 0..head_dim {
+    let v = x[g * n_heads * head_dim + r * head_dim + c];
+    let amax = max(abs(v));
+    let sc = max(amax * 2.232143e-3, 1e-12);
+    q[(start_pos + g) * n_heads * head_dim + r * head_dim + c] = v / sc;
+    once {
+        scales[(start_pos + g) * n_heads + r] = sc;
+    }
+}
+schedule {
+    threads: 32,
+    reduce: warp,
+}
+```
+
+#### Parameter Roles & Element Types
+
+| Role | Meaning | Mutability |
+| :--- | :--- | :--- |
+| `act` / `weight` | Read-only global buffer (`*const T`) | Immutable (PDL-safe) |
+| `meta` | Read-only index/metadata buffer (`*const T`, e.g. `meta token_ids: u32`) | Immutable (PDL-safe) |
+| `out` / `state` | Read-write global buffer (`*mut T`) | Mutable |
+| `param` | Scalar launch argument passed by value | Scalar (`u32`, `i32`, `u64`, `i64`, `f32`, `f64`) |
+
+Supported element types: `bf16`, `f16`, `f32`, `f64`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `fp8_e4m3`, `nvfp4`, `mxfp8`, `int4_g64`, `int4_g32`.
+
+#### Automatic Type Promotion & Builtins
+
+- **Mixed-precision loads/stores**: loading from `bf16`, `f16`, or `fp8_e4m3` automatically promotes to `f32`; storing `f32` narrows automatically back to the buffer dtype.
+- **Integer promotion**: mixing integers with `f32` (e.g. `sum(xv * xv) / dim`) promotes integers to `f32`.
+- **Indexing**: `buf[i]` (1D) and `buf[r, c]` (2D row-major `r * cols + c` inside `reduce_rows`).
+- **Operators** (Rust precedence): `||`, `&&`, comparisons (`== != < <= > >=`), bitwise (`|`, `^`, `&`, `<<`, `>>` — logical on unsigned, arithmetic on signed), `+ -`, `* / %`, unary `- !`.
+- **Unary math**: `silu`, `sigmoid`, `gelu`, `relu`, `relu2`, `erf`, `sign`, `exp`, `log`, `sqrt`, `rsqrt`, `abs`, `tanh`, `floor`, `ceil`, `sin`, `cos`.
+- **Explicit FP rounding**: `round_to(bf16, x)` and `round_to(f16, x)`.
+- **Binary / ternary math**: `max(a, b)`, `min(a, b)`, `pow(a, b)`, `clamp(x, lo, hi)`, `fma(a, b, c)`, `select(cond, a, b)`.
+- **Casts**: `f32(x)`, `u32(x)`, `i32(x)`, `u64(x)`, `i64(x)`.
+- **Row reductions** (valid inside `reduce_rows`, forbidden inside `for`/`if`): `sum(expr)`, `max(expr)`, `min(expr)`, `mean(expr)`.
+
+<Aside type="caution" title="Static Validation Rules">
+Assigning to immutable `let` bindings, placing CTA reductions inside `for` or `if`, nesting `once { ... }`, or reading a `reduce_rows` column binding across a pass that mutates its source buffer are all rejected at parse/lower time.
+</Aside>
+
+---
+
+### Style 2 — Hardware-Scheduled Descriptors
+
+Use declarative hardware descriptors for ops requiring explicit SMEM tiling, Tensor Cores (`mma.sync` / `wgmma` / Metal 4 `matmul2d` / `GL_KHR_cooperative_matrix`), CSR MoE routing, FWHT, or pipelined `uint4` loads:
+
+- `tiled_gemm(...)` — dense & quantized GEMM / GEMV with optional fused epilogues (`multi_concat`, `dual_swiglu`, `scalar_outer_scale`)
+- `contract conv2d(...) { epilogue { ... } }` — composable 2D convolutions with fused `TileExpr` epilogues (FP32 / INT8 requantization / residual skip)
+- `moe_desc(...)` — parameterized MoE routing & quantized expert matmuls (`nvfp4`, `mxfp4`, `absvq_*`, regular + CSR)
+- `attention_desc(...)` — FlashAttention-2, GQA, Split-K, and sparse KV attention
+- `scan ...(...)` — parallel/recurrent scans (Mamba-2 SSD, GDN delta-rule)
+- `utility_desc(...)` / `dflash_desc(...)` — embeddings, quantization packers, speculative DFlash ops
+
+Attributes control contracts and scheduling:
+- `#[doc("...")]`
+- `#[occupancy(min_blocks = N, max_regs = R, max_spills = 0, max_smem = B)]`
+- `#[pdl(enabled = true, wait_after_preload = true, trigger = early_stage(0))]`
+- Optional `schedule { threads: 256, tile: (128, 128, 64), unroll: 4, reduce: block, ... }`
+
+---
+
+## Modules & Imports
+
+Multi-file `.lam` libraries compose submodules just like Rust (`stdlib/core/mod.lam`):
+
+```lam title="stdlib/core/mod.lam"
+mod activation;
+mod attention;
+mod linear;
+mod moe;
+mod norm;
+mod quant;
+mod residual;
+mod rope;
+mod sampling;
+mod spatial;
+mod ssm;
+```
+
+---
+
+## Typed SSA Graph IR (`graph`)
+
+Whole-model graphs declare explicit symbolic dimension parameters (`<B: dim = 1, H: dim = 4096, ...>`) with zero implicit broadcasting, supporting module-level and graph-local `type` aliases, static `let` type inference, and `+` / `*` operator sugar:
+
+```lam title="stdlib/graphs.lam"
+type Act<B, D> = Tensor<[B, D], bf16>;
+type NormW<H> = weight Tensor<[H], bf16>;
+type Int4W<M, K> = weight Tensor<[M, K], int4_g64>;
+
+graph llama3_decode_layer<B: dim = 1, H: dim = 4096, KV: dim = 1024, I: dim = 14336, L: dim = 4096>(
+    x: Act<B, H>,
+    attn_norm_w: NormW<H>,
+    q_w: Int4W<H, H>,
+    kv_cache: state Tensor<[B, 2, L, KV], f16>,
+) -> Act<B, H> {
+    let h0 = rms_norm(x, attn_norm_w, eps = 1e-5, one_plus_weight = false);
+    let q: Act<B, H> = linear(h0, q_w);
+    let out = x + q;
+    return out;
+}
+```
+
+Builtin graph ops: `rms_norm`, `linear`, `add` (`+`), `mul` (`*`), `silu_mul`, `rope`, `sdpa`, `conv1d`, `gdn_recurrent`, `moe_route`, `moe_experts`.

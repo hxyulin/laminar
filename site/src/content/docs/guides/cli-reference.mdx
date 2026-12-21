@@ -1,0 +1,34 @@
+---
+title: CLI Reference
+description: Verified command-line reference for the laminar compiler, formatter, verifier, auditor, autotuner, and graph planner.
+---
+
+All subcommands are built into the `laminar` binary (`cargo build --release -p laminar-cli`).
+
+## Kernel Authoring & Compilation
+
+| Command | Purpose |
+| :--- | :--- |
+| `laminar check <files...> [--arch <arch>] [--verify-lowered]` | Parse & validate `.lam` files with `line:col` diagnostics; optionally run post-lowering static checks across backends |
+| `laminar fmt [--check\|--write] <files...>` | Canonical idempotent `.lam` formatter |
+| `laminar list` | List registered `KernelStdlib` kernels and supported target architectures |
+| `laminar emit <file\|kernel> --target <preset> [--arch <arch>] [--kernel <name>] [--recipe <file>] [--keel] [--json]` | Emit CUDA / Metal / Vulkan / Level Zero / CPU C++20 / Keel source |
+| `laminar build <files...> --target <preset> [--recipe <file>] --out-dir <dir>` | Compile `.lam` modules into a drop-in bundle + `manifest.json` + optional Rust host bindings |
+| `laminar jit <file\|kernel> --out-dir <dir>` | Compile a single `.lam` kernel to `.cubin` / `.metal` for runtime hot-swap (`SIPHON_JIT_DIR`) |
+
+## Verification & Hardware Audits
+
+| Command | Purpose |
+| :--- | :--- |
+| `laminar audit <file.lam\|.cu\|.cubin> --target <preset> [--kernel <pat>] [--jobs <N>] [--no-cache] [--verify-lowered]` | Static PTX + SASS spill (`0B`), `LDL`/`STL`, register cap, and PDL dataflow audit with parallel workers and persistent cache (`~/.cache/laminar/audit_cache/`) |
+| `laminar verify --target <cpu-rust\|metal\|cuda\|vulkan> [--suite <suite>] [--kernel <pat>]` | Live hardware verification against FP64 oracles, qNaN guard canaries, and determinism checks; `--kernel` accepts comma-separated substrings or `*` wildcards |
+
+## Tuning, Planning & Environment
+
+| Command | Purpose |
+| :--- | :--- |
+| `laminar inspect` / `auto-schedule` / `autotune` | Schedule space inspection, analytical cost-model scoring, and empirical GPU autotuning |
+| `laminar graph` / `co-opt` / `solve` / `compile-model` | Lower Hugging Face `config.json` into fused `ModelGraph` IR, run VRAM/offload solver, and emit Rust dispatch code |
+| `laminar doctor` | Probe detected GPUs, drivers, and backend toolchains on the local host |
+| `laminar targets` | List all 28 built-in hardware target presets |
+| `laminar recipes [--target <preset>] [--json]` | Inspect built-in machine recipes or dump a JSON override starter template |

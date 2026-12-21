@@ -1,0 +1,96 @@
+---
+title: Installation & Setup
+description: Build the Laminar CLI and runtime, embed laminar-core with additive Cargo features, or install the Python SDK.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Laminar is organized as a three-crate Rust workspace (`laminar-core`, `laminar-runtime`, `laminar-cli`) paired with a Tier-1 Python SDK (`python/laminar`).
+
+## Prerequisites
+
+- **Rust 1.89+** (`edition = "2024"`)
+- **Python 3.10+** (optional, for the Python SDK and `torch.compile` backend)
+- **Backend toolchains (only required for live execution/compilation on that target)**:
+  - **CUDA**: NVIDIA driver (`libcuda.so.1`) + CUDA Toolkit (`nvcc` / NVRTC) for `sm_75`–`sm_120a`
+  - **Metal**: macOS on Apple Silicon (`clang++ -framework Metal -framework Foundation` — zero Xcode required; Metal 4 auto-enables on macOS 26+)
+  - **Vulkan**: `libvulkan.so.1`, `glslc`, and `spirv-val` (Vulkan 1.2/1.3)
+  - **Intel Level Zero**: `libze_loader.so.1`, `clang-18`, and `llvm-spirv-18`
+  - **CPU SIMD**: `clang++` or `g++` with C++20 support (`-mavx512f` / `-mavx2 -mfma -mavxvnni` / NEON)
+
+---
+
+## Building from Source
+
+```sh
+git clone https://github.com/hxyulin/laminar.git
+cd laminar
+
+# Build the `laminar` CLI and `liblaminar_runtime.{dylib,so}`
+cargo build --release
+
+# Probe detected GPUs, drivers, and backend compilers on your host
+./target/release/laminar doctor
+```
+
+---
+
+## Embedding in Rust (Additive Feature Matrix)
+
+`laminar-core` uses **100% additive Cargo features** so downstream engines compile only the backends and subsystems they need. Disabling a backend makes `emit_<backend>` return a clean `Err(...)` instead of breaking compilation.
+
+<Tabs>
+  <TabItem label="Minimal CUDA Engine">
+```toml title="Cargo.toml"
+[dependencies]
+laminar-core = { version = "0.3", default-features = false, features = ["backend-cuda", "graph"] }
+```
+  </TabItem>
+  <TabItem label="macOS Metal Engine">
+```toml title="Cargo.toml"
+[dependencies]
+laminar-core = { version = "0.3", default-features = false, features = ["backend-metal"] }
+```
+  </TabItem>
+  <TabItem label="Full Workspace Features">
+```toml title="Cargo.toml"
+[dependencies]
+laminar-core = "0.3"
+laminar-runtime = "0.3"
+```
+  </TabItem>
+</Tabs>
+
+### Feature Reference
+
+| Crate | Feature | What It Enables |
+| :--- | :--- | :--- |
+| `laminar-core` | `backend-cuda` | CUDA C++ / PTX lowering (`sm_75`–`sm_120a`) |
+| `laminar-core` | `backend-metal` | Apple Metal 3 & Metal 4 MSL lowering |
+| `laminar-core` | `backend-vulkan` | Vulkan GLSL 4.60 compute lowering |
+| `laminar-core` | `backend-level-zero` | Intel Level Zero OpenCL-C / SPIR-V lowering |
+| `laminar-core` | `backend-cpu-cpp` | C++20 AVX-512 / AVX2+VNNI / NEON lowering |
+| `laminar-core` | `backend-keel` | Keel SSA IR emitter |
+| `laminar-core` | `all-backends` | Bundles all 6 backend features above |
+| `laminar-core` | `graph` | `ModelGraph`, autodiff, fusion, SPMD, cost model, arena planner, `.safetensors` |
+| `laminar-core` | `vision` | Spatial/vision lowering (`vision`, `vision_l0_cnn`, plus `vision_cpu`/`vision_l0`) |
+| `laminar-core` | `reference-eval` | Standalone FP64 reference evaluators for specialized kernels |
+| `laminar-runtime` | `autotune`, `graph`, `verify`, `vulkan`, `level-zero`, `vision-cpu`, `keel` | 1-to-1 runtime feature flags matching `laminar-core` |
+
+<Aside type="tip">
+The core `.lam` parser, formatter, `dtype`, `scalar_codec`, `BlockIr`, `scalar_ir`, and `eval_block_ir` are always compiled with zero cycles—even with `--no-default-features`.
+</Aside>
+
+---
+
+## Python SDK Setup
+
+The Python SDK lives in `python/laminar` and talks directly to the compiled `liblaminar_runtime` shared library and `laminar` CLI:
+
+```sh
+# Build the runtime library and CLI first
+cargo build --release
+
+# Run the Python SDK test suite
+PYTHONPATH=python python3 -m unittest python/laminar/test_laminar_sdk.py
+```

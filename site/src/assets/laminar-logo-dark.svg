@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="lam-dark-1" x1="2" y1="6" x2="34" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="lam-dark-2" x1="2" y1="16" x2="34" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981" />
+      <stop offset="100%" stop-color="#0ea5e9" />
+    </linearGradient>
+    <linearGradient id="lam-dark-3" x1="2" y1="26" x2="34" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+  </defs>
+  <path d="M5 10.5C11 6.5 18 6.5 23 10.5C27 13.5 30 13.5 32 11.5" stroke="url(#lam-dark-1)" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M4 18.5C10 14.5 18 14.5 23.5 18.5C27.5 21.5 30.5 21.5 32.5 19.5" stroke="url(#lam-dark-2)" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M5 26.5C11 22.5 18 22.5 23 26.5C27 29.5 30 29.5 32 27.5" stroke="url(#lam-dark-3)" stroke-width="3.2" stroke-linecap="round"/>
+</svg>

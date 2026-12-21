@@ -1,0 +1,79 @@
+---
+title: 5-Minute Quick Start
+description: Write a portable .lam kernel, emit code for multiple hardware targets, verify FP64 parity, and run a PTX/SASS zero-spill audit.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+This walkthrough takes you from a brand-new `.lam` file to verified multi-backend codegen in five minutes.
+
+<Steps>
+
+1. **Write a portable `.lam` kernel**
+
+   Save the following `ScalarKernel` as `geglu.lam`. Pointer roles (`act`, `out`) declare immutability for automatic `__restrict__` and PDL safety, while `bf16` loads and stores promote/narrow to `f32` automatically.
+
+   ```lam title="geglu.lam"
+   #[doc("Fused GeGLU activation: y = gelu(gate) * up")]
+   #[occupancy(min_blocks = 2, max_spills = 0)]
+   kernel custom_geglu_bf16(
+       act gate: bf16,
+       act up: bf16,
+       out y: bf16,
+       param n_elems: u32,
+   ) {
+       map idx in 0..n_elems {
+           let g = gate[idx];
+           let u = up[idx];
+           y[idx] = gelu(g) * u;
+       }
+   }
+   ```
+
+2. **Check & canonically format**
+
+   Run the parser, `BlockIr` 4-pass verifier, and lowered static checker:
+
+   ```sh
+   ./target/release/laminar check geglu.lam --verify-lowered
+   ./target/release/laminar fmt --write geglu.lam
+   ```
+
+3. **Emit target-specific code across backends**
+
+   Compile the same `.lam` file to CUDA, Metal, Vulkan GLSL, Level Zero OpenCL-C, or CPU C++20 SIMD:
+
+   ```sh
+   ./target/release/laminar emit geglu.lam --target rtx5090
+   ./target/release/laminar emit geglu.lam --target metal-m5-max
+   ./target/release/laminar emit geglu.lam --arch vulkan
+   ./target/release/laminar emit geglu.lam --arch cpu-avx2
+   ```
+
+4. **Verify live parity against FP64 oracles**
+
+   Run Laminar's built-in verification suite on any supported target (`cpu-rust` runs on every machine without a GPU; switch to `metal`, `cuda`, or `vulkan` to test live GPU hardware):
+
+   ```sh
+   # Verify canonical norm kernels on Rust CPU
+   ./target/release/laminar verify --target cpu-rust --suite norm
+
+   # Or filter to a specific kernel pattern on Metal / CUDA
+   ./target/release/laminar verify --target metal --kernel "*rmsnorm*"
+   ```
+
+5. **Audit CUDA PTX & SASS for 0 spills and PDL safety**
+
+   On a host with `nvcc` installed, verify the 0-spill occupancy contract and PDL dataflow rules directly on the compiled `.cubin`:
+
+   ```sh
+   ./target/release/laminar audit geglu.lam --target rtx5090
+   ```
+
+   A passing audit reports **0B stack frame, 0B spill stores, 0B spill loads, 0 `LDL`/`STL` instructions, and 0 PDL violations**.
+
+</Steps>
+
+<Aside type="note" title="Ready to build a deployment bundle?">
+Use `laminar build my_kernels.lam --target rtx3090 --recipe local_overrides.json --out-dir dist/rtx3090` to emit kernels, `manifest.json`, and optional Rust host bindings in one command. See the [Machine Recipes Guide](/laminar/guides/recipes/) for JSON override templates.
+</Aside>
