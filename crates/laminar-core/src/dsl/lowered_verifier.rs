@@ -60,7 +60,10 @@ impl LoweredBackend {
             | TargetArch::CudaSm120a
             | TargetArch::CudaSm121a => Self::Cuda,
             TargetArch::Metal => Self::Metal,
-            TargetArch::VulkanCoopMat | TargetArch::LevelZero => Self::Vulkan,
+            TargetArch::VulkanCoopMat
+            | TargetArch::LevelZero
+            | TargetArch::WebGpu
+            | TargetArch::WebGl2 => Self::Vulkan,
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => Self::Cpu,
         }
     }

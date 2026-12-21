@@ -1169,9 +1169,10 @@ fn format_prefill_eff_tflops(
             }
         }
         TargetArch::Metal => (peak_tflops_for(target, MmaInst::MetalSimdgroup8x8), 0.28),
-        TargetArch::VulkanCoopMat | TargetArch::LevelZero => {
-            (peak_tflops_for(target, MmaInst::VulkanCoopMat16x16), 0.22)
-        }
+        TargetArch::VulkanCoopMat
+        | TargetArch::LevelZero
+        | TargetArch::WebGpu
+        | TargetArch::WebGl2 => (peak_tflops_for(target, MmaInst::VulkanCoopMat16x16), 0.22),
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
             (peak_tflops_for(target, MmaInst::None), 0.30)
         }
@@ -1479,7 +1480,10 @@ pub fn evaluate_candidate(
             TargetArch::CudaSm86 => 0.0410,
             TargetArch::CudaSm75 => 0.0480,
             TargetArch::Metal => 0.0160,
-            TargetArch::VulkanCoopMat | TargetArch::LevelZero => 0.0240,
+            TargetArch::VulkanCoopMat
+            | TargetArch::LevelZero
+            | TargetArch::WebGpu
+            | TargetArch::WebGl2 => 0.0240,
             _ => 0.0280,
         }
     };

@@ -33,6 +33,9 @@ pub const METAL_MAX_SMEM_BYTES: usize = 32 * 1024;
 /// Conservative portable shared memory budget for Vulkan compute workgroups (48 KiB).
 pub const VULKAN_MAX_SMEM_BYTES: usize = 48 * 1024;
 
+/// Portable guaranteed workgroup storage size under WebGPU WGSL 1.0 (16 KiB).
+pub const WEBGPU_MAX_SMEM_BYTES: usize = 16 * 1024;
+
 /// Supported lowering targets for the Tile-Schedule Kernel DSL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -57,6 +60,10 @@ pub enum TargetArch {
     VulkanCoopMat,
     /// Intel Level Zero / OpenCL-C 2.0 (`cl_intel_subgroups` -> SPIR-V).
     LevelZero,
+    /// WebGPU WGSL 1.0 compute shaders (portable browser + native `wgpu`).
+    WebGpu,
+    /// WebGL2 (`#version 300 es`) texture-packed fragment-compute shaders.
+    WebGl2,
     /// x86-64 AVX-512F/VL C++20 SIMD target.
     CpuAvx512,
     /// x86-64 AVX2 + FMA C++20 SIMD target.
@@ -67,7 +74,7 @@ pub enum TargetArch {
 
 impl TargetArch {
     /// All supported target architectures in canonical order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::CudaSm75,
         Self::CudaSm80,
         Self::CudaSm86,
@@ -78,6 +85,8 @@ impl TargetArch {
         Self::Metal,
         Self::VulkanCoopMat,
         Self::LevelZero,
+        Self::WebGpu,
+        Self::WebGl2,
         Self::CpuAvx512,
         Self::CpuAvx2,
         Self::CpuNeon,
@@ -97,6 +106,8 @@ impl TargetArch {
             Self::Metal => "metal",
             Self::VulkanCoopMat => "vulkan",
             Self::LevelZero => "level-zero",
+            Self::WebGpu => "webgpu",
+            Self::WebGl2 => "webgl2",
             Self::CpuAvx512 => "cpu-avx512",
             Self::CpuAvx2 => "cpu-avx2",
             Self::CpuNeon => "cpu-neon",
@@ -215,7 +226,8 @@ impl TargetArch {
             Self::CudaSm90a => Some(CUDA_SM90_MAX_SMEM_BYTES),
             Self::Metal => Some(METAL_MAX_SMEM_BYTES),
             Self::VulkanCoopMat | Self::LevelZero => Some(VULKAN_MAX_SMEM_BYTES),
-            Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => None,
+            Self::WebGpu => Some(WEBGPU_MAX_SMEM_BYTES),
+            Self::WebGl2 | Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => None,
         }
     }
 
@@ -229,6 +241,8 @@ impl TargetArch {
                 Self::Metal => "metal",
                 Self::VulkanCoopMat => "comp",
                 Self::LevelZero => "cl",
+                Self::WebGpu => "wgsl",
+                Self::WebGl2 => "glsl",
                 Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => "cpp",
                 _ => "cu",
             }
@@ -262,11 +276,13 @@ impl FromStr for TargetArch {
             "metal" | "msl" => Ok(Self::Metal),
             "vulkan" | "vulkan-coopmat" | "glsl" => Ok(Self::VulkanCoopMat),
             "level-zero" | "level_zero" | "levelzero" | "l0" | "opencl" => Ok(Self::LevelZero),
+            "webgpu" | "wgpu" | "wgsl" => Ok(Self::WebGpu),
+            "webgl" | "webgl2" | "gles" | "gles3" => Ok(Self::WebGl2),
             "cpu-avx512" | "avx512" => Ok(Self::CpuAvx512),
             "cpu-avx2" | "avx2" => Ok(Self::CpuAvx2),
             "cpu-neon" | "neon" => Ok(Self::CpuNeon),
             other => bail!(
-                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, cuda-sm121a, metal, vulkan, level-zero, cpu-avx512, cpu-avx2, cpu-neon"
+                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, cuda-sm121a, metal, vulkan, level-zero, webgpu, webgl2, cpu-avx512, cpu-avx2, cpu-neon"
             ),
         }
     }
@@ -1129,9 +1145,9 @@ impl TileSchedule {
                     self.mma
                 );
             }
-            TargetArch::LevelZero => {
-                // Level Zero OpenCL-C 2.0 baseline lowering lowers portable `.lam` schedules
-                // (ignoring CUDA-specific async copy / PDL / MMA hints) with zero unsupported-op errors.
+            TargetArch::LevelZero | TargetArch::WebGpu | TargetArch::WebGl2 => {
+                // Level Zero / WebGPU / WebGL2 lower portable `.lam` schedules cleanly
+                // (ignoring CUDA-specific async copy / PDL / MMA hints).
             }
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 ensure!(
@@ -1530,7 +1546,10 @@ impl TileSchedule {
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 s.clamp_smem_for_limit(body, arch, METAL_MAX_SMEM_BYTES);
             }
-            TargetArch::VulkanCoopMat | TargetArch::LevelZero => {
+            TargetArch::VulkanCoopMat
+            | TargetArch::LevelZero
+            | TargetArch::WebGpu
+            | TargetArch::WebGl2 => {
                 s.pdl = PdlPolicy::disabled();
                 s.warp_spec = WarpSpecialize::None;
                 s.l2_swizzle = L2Swizzle::None;

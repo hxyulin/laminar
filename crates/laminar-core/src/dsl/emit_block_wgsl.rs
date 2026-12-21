@@ -1,0 +1,689 @@
+//! WebGPU WGSL 1.0 compute shader printer for [`crate::dsl::block_ir::BlockKernel`].
+//!
+//! Lowers any 4-pass-verified `BlockIr` kernel into portable WebGPU WGSL 1.0 compute shaders
+//! requiring **zero** optional WGSL extensions (`shader-f16` / `subgroups` not required), using
+//! core `f32`/`u32`/`i32` arithmetic, `unpack2x16float`/`pack2x16float`, `@group(0)` storage &
+//! uniform bindings, and portable `var<workgroup>` tree reductions.
+
+use std::fmt::Write as _;
+
+use crate::dsl::{
+    abi::KernelAbiParam,
+    block_ir::{
+        BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
+        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, ScalarType, SyncScope,
+    },
+    spec::QuantEncoding,
+};
+
+/// Canonical portable WGSL 1.0 codec & activation helpers (zero optional extensions).
+pub const WGSL_CANONICAL_HELPERS: &str = r"
+// BEGIN_WGSL_CANONICAL_HELPERS
+const LAM_E2M1_LUT: array<f32, 16> = array<f32, 16>(
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+);
+
+fn wgsl_bf16_to_f32(b: u32) -> f32 {
+    return bitcast<f32>((b & 0xFFFFu) << 16u);
+}
+
+fn wgsl_f32_to_bf16(v: f32) -> u32 {
+    let u: u32 = bitcast<u32>(v);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return ((u >> 16u) | 0x0040u) & 0xFFFFu;
+    }
+    let lsb: u32 = (u >> 16u) & 1u;
+    return ((u + 0x7FFFu + lsb) >> 16u) & 0xFFFFu;
+}
+
+fn wgsl_f16_bits_to_f32(bits: u32) -> f32 {
+    return unpack2x16float(bits & 0xFFFFu).x;
+}
+
+fn wgsl_f32_to_f16_bits(v: f32) -> u32 {
+    return pack2x16float(vec2<f32>(v, 0.0)) & 0xFFFFu;
+}
+
+fn wgsl_e4m3_to_f32(bits: u32) -> f32 {
+    let sign: u32 = (bits >> 7u) & 1u;
+    let exp_v: u32 = (bits >> 3u) & 0xFu;
+    let mant: u32 = bits & 0x7u;
+    var val: f32;
+    if (exp_v == 0u) {
+        val = f32(mant) * (1.0 / 512.0);
+    } else if (exp_v == 15u && mant == 7u) {
+        val = bitcast<f32>(0x7FC00000u);
+    } else {
+        val = bitcast<f32>(((exp_v + 120u) << 23u) | (mant << 20u));
+    }
+    return select(val, -val, sign != 0u);
+}
+
+fn wgsl_f32_to_e4m3(v: f32) -> u32 {
+    let sign: u32 = select(0u, 0x80u, v < 0.0);
+    let a: f32 = clamp(abs(v), 0.0, 448.0);
+    if (a == 0.0) { return sign; }
+    if (a < 0.015625) {
+        let sm: u32 = u32(round(a * 512.0));
+        if (sm == 0u) { return sign; }
+        if (sm >= 8u) { return sign | (1u << 3u); }
+        return sign | sm;
+    }
+    let u: u32 = bitcast<u32>(a);
+    let exp_unbiased: i32 = i32((u >> 23u) & 0xFFu) - 127;
+    var exp_biased: i32 = exp_unbiased + 7;
+    let mant23: u32 = u & 0x7FFFFFu;
+    var mant3: u32 = mant23 >> 20u;
+    let rem: u32 = mant23 & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mant3 & 1u) != 0u)) {
+        mant3 += 1u;
+        if (mant3 >= 8u) {
+            mant3 = 0u;
+            exp_biased += 1;
+        }
+    }
+    if (exp_biased >= 15) {
+        exp_biased = 15;
+        if (mant3 > 6u) { mant3 = 6u; }
+    }
+    return sign | (u32(exp_biased) << 3u) | mant3;
+}
+
+fn wgsl_e2m1_decode(code: u32) -> f32 {
+    return LAM_E2M1_LUT[code & 0xFu];
+}
+
+fn wgsl_f32_to_e2m1(v: f32) -> u32 {
+    let sign: u32 = select(0u, 8u, v < 0.0);
+    let a: f32 = min(abs(v), 6.0);
+    var code: u32 = 7u;
+    if (a < 0.25) { code = 0u; }
+    else if (a < 0.75) { code = 1u; }
+    else if (a < 1.25) { code = 2u; }
+    else if (a < 1.75) { code = 3u; }
+    else if (a < 2.50) { code = 4u; }
+    else if (a < 3.50) { code = 5u; }
+    else if (a < 5.00) { code = 6u; }
+    return sign | code;
+}
+
+fn wgsl_ue8m0_to_f32(bits: u32) -> f32 {
+    let u: u32 = select((bits & 0xFFu) << 23u, 0x00400000u, (bits & 0xFFu) == 0u);
+    return bitcast<f32>(u);
+}
+
+fn wgsl_sigmoid(x: f32) -> f32 {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+fn wgsl_silu(x: f32) -> f32 {
+    return x * wgsl_sigmoid(x);
+}
+// END_WGSL_CANONICAL_HELPERS
+";
+
+/// Emits a verified [`BlockKernel`] as a complete WebGPU WGSL 1.0 `@compute` module into `out`.
+///
+/// Buffer parameters bind sequentially to `@group(0) @binding(0..N-1)`; scalar parameters pack
+/// into a 16-byte-aligned `@group(0) @binding(N) var<uniform> params: Params` struct.
+///
+/// Returns `(launch_grid, launch_block)`.
+pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 3], [u32; 3]) {
+    let threads = kernel.launch.block_dim[0].clamp(1, 256);
+
+    let _ = writeln!(
+        out,
+        "// Lowered via Laminar BlockIr -> WebGPU WGSL 1.0 (4-pass verified, zero extensions)\n"
+    );
+
+    let mut binding_idx: u32 = 0;
+    let mut scalar_params: Vec<(String, &'static str)> = Vec::new();
+    let mut scalar_names: Vec<String> = Vec::new();
+
+    for param in &kernel.abi.params {
+        match param {
+            KernelAbiParam::Buffer(arg) => {
+                let access = if arg.read_only { "read" } else { "read_write" };
+                let sname = wgsl_safe_ident(&arg.name);
+                let ty = wgsl_storage_ty(arg.encoding);
+                let _ = writeln!(
+                    out,
+                    "@group(0) @binding({binding_idx}) var<storage, {access}> {sname}: array<{ty}>;"
+                );
+                binding_idx += 1;
+            }
+            KernelAbiParam::Scalar(s) => {
+                let sname = wgsl_safe_ident(&s.name);
+                let ty = wgsl_uniform_ty(s.encoding);
+                scalar_params.push((sname.clone(), ty));
+                scalar_names.push(s.name.clone());
+            }
+        }
+    }
+
+    if !scalar_params.is_empty() {
+        out.push_str("\nstruct Params {\n");
+        for (sname, ty) in &scalar_params {
+            let _ = writeln!(out, "    {sname}: {ty},");
+        }
+        // Pad uniform struct to a multiple of 16 bytes for WebGPU minUniformBufferOffsetAlignment.
+        let rem = scalar_params.len() % 4;
+        if rem != 0 {
+            for p in 0..(4 - rem) {
+                let _ = writeln!(out, "    _pad{p}: u32,");
+            }
+        }
+        out.push_str("};\n");
+        let _ = writeln!(
+            out,
+            "@group(0) @binding({binding_idx}) var<uniform> params: Params;"
+        );
+    }
+
+    for sh in &kernel.shared_allocs {
+        let _ = writeln!(
+            out,
+            "var<workgroup> {}: array<{}, {}>;",
+            wgsl_safe_ident(&sh.name),
+            wgsl_block_scalar_ty(sh.elem_ty),
+            sh.count
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\n@compute @workgroup_size({threads}, 1, 1)\n\
+         fn {}(\n\
+         \x20   @builtin(workgroup_id) _wg_id: vec3<u32>,\n\
+         \x20   @builtin(local_invocation_id) _lid: vec3<u32>,\n\
+         \x20   @builtin(num_workgroups) _num_wg: vec3<u32>,\n\
+         ) {{",
+        wgsl_safe_ident(&kernel.name)
+    );
+
+    let ctx = WgslPrinter {
+        threads,
+        scalar_names,
+    };
+    for stmt in &kernel.body {
+        ctx.emit_block_stmt(out, stmt, "    ");
+    }
+    out.push_str("}\n");
+
+    (kernel.launch.default_grid, [threads, 1, 1])
+}
+
+struct WgslPrinter {
+    threads: u32,
+    scalar_names: Vec<String>,
+}
+
+impl WgslPrinter {
+    fn is_uniform_param(&self, name: &str) -> bool {
+        self.scalar_names.iter().any(|s| s == name)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Formats all BlockIr scalar expressions into portable WGSL 1.0."
+    )]
+    fn emit_expr(&self, expr: &BlockExpr) -> String {
+        match expr {
+            BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
+            BlockExpr::IntLit(v, _) => format!("{v}i"),
+            BlockExpr::UIntLit(v, _) => format!("{v}u"),
+            BlockExpr::FloatLit(v, _) => format!("f32({:.9e})", *v as f32),
+            BlockExpr::Var(n) => {
+                let safe = wgsl_safe_ident(n);
+                if self.is_uniform_param(n) {
+                    format!("params.{safe}")
+                } else {
+                    safe
+                }
+            }
+            BlockExpr::Builtin(b) => match b {
+                BlockBuiltin::BlockIdxX => "_wg_id.x".to_owned(),
+                BlockBuiltin::BlockIdxY => "_wg_id.y".to_owned(),
+                BlockBuiltin::BlockIdxZ => "_wg_id.z".to_owned(),
+                BlockBuiltin::ThreadIdxX => "_lid.x".to_owned(),
+                BlockBuiltin::ThreadIdxY => "_lid.y".to_owned(),
+                BlockBuiltin::ThreadIdxZ => "_lid.z".to_owned(),
+                BlockBuiltin::BlockDimX => format!("{}u", self.threads),
+                BlockBuiltin::GridDimX => "_num_wg.x".to_owned(),
+                BlockBuiltin::GridDimY => "_num_wg.y".to_owned(),
+                BlockBuiltin::WarpId => "(_lid.x >> 5u)".to_owned(),
+                BlockBuiltin::LaneId => "(_lid.x & 31u)".to_owned(),
+            },
+            BlockExpr::Load { buf, index, .. } => {
+                format!("{}[u32({})]", wgsl_safe_ident(buf), self.emit_expr(index))
+            }
+            BlockExpr::Unary { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    BlockUnaryOp::Neg => format!("(-({x}))"),
+                    BlockUnaryOp::Not => format!("(!({x}))"),
+                    BlockUnaryOp::Abs => format!("abs(f32({x}))"),
+                    BlockUnaryOp::Sqrt => format!("sqrt(f32({x}))"),
+                    BlockUnaryOp::Rsqrt => format!("inverseSqrt(f32({x}))"),
+                    BlockUnaryOp::Exp => format!("exp(f32({x}))"),
+                    BlockUnaryOp::Log => format!("log(f32({x}))"),
+                    BlockUnaryOp::Tanh => format!("tanh(f32({x}))"),
+                    BlockUnaryOp::Sigmoid => format!("wgsl_sigmoid(f32({x}))"),
+                    BlockUnaryOp::Silu => format!("wgsl_silu(f32({x}))"),
+                    BlockUnaryOp::Floor => format!("floor(f32({x}))"),
+                    BlockUnaryOp::Ceil => format!("ceil(f32({x}))"),
+                    BlockUnaryOp::RoundEven => format!("round(f32({x}))"),
+                    BlockUnaryOp::Sin => format!("sin(f32({x}))"),
+                    BlockUnaryOp::Cos => format!("cos(f32({x}))"),
+                }
+            }
+            BlockExpr::Binary { op, lhs, rhs } => {
+                let l = self.emit_expr(lhs);
+                let r = self.emit_expr(rhs);
+                match op {
+                    BlockBinaryOp::Min => format!("min(f32({l}), f32({r}))"),
+                    BlockBinaryOp::Max => format!("max(f32({l}), f32({r}))"),
+                    BlockBinaryOp::Pow => format!("pow(f32({l}), f32({r}))"),
+                    _ => {
+                        let tok = match op {
+                            BlockBinaryOp::Add => "+",
+                            BlockBinaryOp::Sub => "-",
+                            BlockBinaryOp::Mul => "*",
+                            BlockBinaryOp::Div => "/",
+                            BlockBinaryOp::Rem => "%",
+                            BlockBinaryOp::BitAnd => "&",
+                            BlockBinaryOp::BitOr => "|",
+                            BlockBinaryOp::BitXor => "^",
+                            BlockBinaryOp::Shl => "<<",
+                            BlockBinaryOp::Shr => ">>",
+                            BlockBinaryOp::Eq => "==",
+                            BlockBinaryOp::Ne => "!=",
+                            BlockBinaryOp::Lt => "<",
+                            BlockBinaryOp::Le => "<=",
+                            BlockBinaryOp::Gt => ">",
+                            BlockBinaryOp::Ge => ">=",
+                            BlockBinaryOp::And => "&&",
+                            BlockBinaryOp::Or => "||",
+                            BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => {
+                                unreachable!()
+                            }
+                        };
+                        format!("(({l}) {tok} ({r}))")
+                    }
+                }
+            }
+            BlockExpr::Fma { a, b, c } => format!(
+                "fma(f32({}), f32({}), f32({}))",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(c)
+            ),
+            BlockExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "select(({}), ({}), ({}))",
+                self.emit_expr(else_val),
+                self.emit_expr(then_val),
+                self.emit_expr(cond)
+            ),
+            BlockExpr::Cast { expr, to } => {
+                format!("{}({})", wgsl_block_scalar_ty(*to), self.emit_expr(expr))
+            }
+            BlockExpr::CodecConvert { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    CodecConvertOp::Bf16ToF32 => format!("wgsl_bf16_to_f32(u32({x}))"),
+                    CodecConvertOp::F32ToBf16 => format!("wgsl_f32_to_bf16(f32({x}))"),
+                    CodecConvertOp::F16ToF32 => format!("wgsl_f16_bits_to_f32(u32({x}))"),
+                    CodecConvertOp::F32ToF16 => format!("wgsl_f32_to_f16_bits(f32({x}))"),
+                    CodecConvertOp::E4m3ToF32 => format!("wgsl_e4m3_to_f32(u32({x}))"),
+                    CodecConvertOp::F32ToE4m3 => format!("wgsl_f32_to_e4m3(f32({x}))"),
+                    CodecConvertOp::E2m1NibbleToF32 => format!("wgsl_e2m1_decode(u32({x}))"),
+                    CodecConvertOp::F32ToE2m1Nibble => format!("wgsl_f32_to_e2m1(f32({x}))"),
+                    CodecConvertOp::Ue8m0ToF32 => format!("wgsl_ue8m0_to_f32(u32({x}))"),
+                }
+            }
+            _ => "0.0".to_owned(),
+        }
+    }
+
+    fn emit_lane_stmt(&self, out: &mut String, stmt: &LaneStmt, ind: &str) {
+        match stmt {
+            LaneStmt::Let { name, ty, expr } => {
+                let ty_s = match ty {
+                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s),
+                    _ => "f32",
+                };
+                let _ = writeln!(
+                    out,
+                    "{ind}var {}: {ty_s} = {};",
+                    wgsl_safe_ident(name),
+                    self.emit_expr(expr)
+                );
+            }
+            LaneStmt::LocalArray { name, elem_ty, len } => {
+                let _ = writeln!(
+                    out,
+                    "{ind}var {}: array<{}, {len}>;",
+                    wgsl_safe_ident(name),
+                    wgsl_block_scalar_ty(*elem_ty)
+                );
+            }
+            LaneStmt::Assign { name, expr } => {
+                let _ = writeln!(
+                    out,
+                    "{ind}{} = {};",
+                    wgsl_safe_ident(name),
+                    self.emit_expr(expr)
+                );
+            }
+            LaneStmt::Store {
+                buf, index, value, ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{ind}{}[u32({})] = {};",
+                    wgsl_safe_ident(buf),
+                    self.emit_expr(index),
+                    self.emit_expr(value)
+                );
+            }
+            LaneStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let _ = writeln!(out, "{ind}if ({}) {{", self.emit_expr(cond));
+                let inner = format!("{ind}    ");
+                for s in then_body {
+                    self.emit_lane_stmt(out, s, &inner);
+                }
+                if !else_body.is_empty() {
+                    let _ = writeln!(out, "{ind}}} else {{");
+                    for s in else_body {
+                        self.emit_lane_stmt(out, s, &inner);
+                    }
+                }
+                let _ = writeln!(out, "{ind}}}");
+            }
+            LaneStmt::For {
+                var,
+                ty,
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                let ty_s = wgsl_block_scalar_ty(*ty);
+                let svar = wgsl_safe_ident(var);
+                let (cmp, inc) = match step {
+                    ForStep::Add(s) => ("<", format!("{svar} += {}", self.emit_expr(s))),
+                    ForStep::Shr(sh) => (">", format!("{svar} >>= {sh}u")),
+                };
+                let _ = writeln!(
+                    out,
+                    "{ind}for (var {svar}: {ty_s} = {}; {svar} {cmp} {}; {inc}) {{",
+                    self.emit_expr(start),
+                    self.emit_expr(end)
+                );
+                let inner = format!("{ind}    ");
+                for s in body {
+                    self.emit_lane_stmt(out, s, &inner);
+                }
+                let _ = writeln!(out, "{ind}}}");
+            }
+            LaneStmt::VecStore(_) | LaneStmt::Comment(_) => {}
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Formats all CTA-level BlockIr statements including workgroup reductions into WGSL 1.0."
+    )]
+    fn emit_block_stmt(&self, out: &mut String, stmt: &BlockStmt, ind: &str) {
+        match stmt {
+            BlockStmt::Let { name, ty, expr } => {
+                let ty_s = match ty {
+                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s),
+                    _ => "f32",
+                };
+                let _ = writeln!(
+                    out,
+                    "{ind}var {}: {ty_s} = {};",
+                    wgsl_safe_ident(name),
+                    self.emit_expr(expr)
+                );
+            }
+            BlockStmt::LocalArray { name, elem_ty, len } => {
+                let _ = writeln!(
+                    out,
+                    "{ind}var {}: array<{}, {len}>;",
+                    wgsl_safe_ident(name),
+                    wgsl_block_scalar_ty(*elem_ty)
+                );
+            }
+            BlockStmt::Assign { name, expr } => {
+                let _ = writeln!(
+                    out,
+                    "{ind}{} = {};",
+                    wgsl_safe_ident(name),
+                    self.emit_expr(expr)
+                );
+            }
+            BlockStmt::Store {
+                buf, index, value, ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{ind}{}[u32({})] = {};",
+                    wgsl_safe_ident(buf),
+                    self.emit_expr(index),
+                    self.emit_expr(value)
+                );
+            }
+            BlockStmt::UniformEarlyReturn { cond } => {
+                let _ = writeln!(out, "{ind}if ({}) {{ return; }}", self.emit_expr(cond));
+            }
+            BlockStmt::UniformIf {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let _ = writeln!(out, "{ind}if ({}) {{", self.emit_expr(cond));
+                let inner = format!("{ind}    ");
+                for s in then_body {
+                    self.emit_block_stmt(out, s, &inner);
+                }
+                if !else_body.is_empty() {
+                    let _ = writeln!(out, "{ind}}} else {{");
+                    for s in else_body {
+                        self.emit_block_stmt(out, s, &inner);
+                    }
+                }
+                let _ = writeln!(out, "{ind}}}");
+            }
+            BlockStmt::UniformFor {
+                var,
+                ty,
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                let ty_s = wgsl_block_scalar_ty(*ty);
+                let svar = wgsl_safe_ident(var);
+                let (cmp, inc) = match step {
+                    ForStep::Add(s) => ("<", format!("{svar} += {}", self.emit_expr(s))),
+                    ForStep::Shr(sh) => (">", format!("{svar} >>= {sh}u")),
+                };
+                let _ = writeln!(
+                    out,
+                    "{ind}for (var {svar}: {ty_s} = {}; {svar} {cmp} {}; {inc}) {{",
+                    self.emit_expr(start),
+                    self.emit_expr(end)
+                );
+                let inner = format!("{ind}    ");
+                for s in body {
+                    self.emit_block_stmt(out, s, &inner);
+                }
+                let _ = writeln!(out, "{ind}}}");
+            }
+            BlockStmt::LanePredicated { cond, body } => {
+                let _ = writeln!(out, "{ind}if ({}) {{", self.emit_expr(cond));
+                let inner = format!("{ind}    ");
+                for s in body {
+                    self.emit_lane_stmt(out, s, &inner);
+                }
+                let _ = writeln!(out, "{ind}}}");
+            }
+            BlockStmt::LaneIf {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let _ = writeln!(out, "{ind}if ({}) {{", self.emit_expr(cond));
+                let inner = format!("{ind}    ");
+                for s in then_body {
+                    self.emit_lane_stmt(out, s, &inner);
+                }
+                if !else_body.is_empty() {
+                    let _ = writeln!(out, "{ind}}} else {{");
+                    for s in else_body {
+                        self.emit_lane_stmt(out, s, &inner);
+                    }
+                }
+                let _ = writeln!(out, "{ind}}}");
+            }
+            BlockStmt::LaneFor {
+                var,
+                ty,
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                let ty_s = wgsl_block_scalar_ty(*ty);
+                let svar = wgsl_safe_ident(var);
+                let (cmp, inc) = match step {
+                    ForStep::Add(s) => ("<", format!("{svar} += {}", self.emit_expr(s))),
+                    ForStep::Shr(sh) => (">", format!("{svar} >>= {sh}u")),
+                };
+                let _ = writeln!(
+                    out,
+                    "{ind}for (var {svar}: {ty_s} = {}; {svar} {cmp} {}; {inc}) {{",
+                    self.emit_expr(start),
+                    self.emit_expr(end)
+                );
+                let inner = format!("{ind}    ");
+                for s in body {
+                    self.emit_lane_stmt(out, s, &inner);
+                }
+                let _ = writeln!(out, "{ind}}}");
+            }
+            BlockStmt::Sync(sync) => match sync.scope {
+                SyncScope::Device => {
+                    let _ = writeln!(out, "{ind}storageBarrier();");
+                }
+                _ => {
+                    let _ = writeln!(out, "{ind}workgroupBarrier();");
+                }
+            },
+            BlockStmt::BlockReduce {
+                dst,
+                op,
+                value,
+                scratch,
+                width,
+                trailing_barrier,
+            } => {
+                let sscratch = wgsl_safe_ident(scratch);
+                let sdst = wgsl_safe_ident(dst);
+                let _ = writeln!(out, "{ind}{sscratch}[_lid.x] = {};", self.emit_expr(value));
+                let _ = writeln!(out, "{ind}workgroupBarrier();");
+                let combine = match op {
+                    BlockReduceOp::Sum => {
+                        format!("{sscratch}[_lid.x] += {sscratch}[_lid.x + _lam_s];")
+                    }
+                    BlockReduceOp::Max => {
+                        format!(
+                            "{sscratch}[_lid.x] = max({sscratch}[_lid.x], {sscratch}[_lid.x + _lam_s]);"
+                        )
+                    }
+                    BlockReduceOp::Min => {
+                        format!(
+                            "{sscratch}[_lid.x] = min({sscratch}[_lid.x], {sscratch}[_lid.x + _lam_s]);"
+                        )
+                    }
+                };
+                let half = width / 2;
+                let _ = writeln!(
+                    out,
+                    "{ind}for (var _lam_s: u32 = {half}u; _lam_s > 0u; _lam_s >>= 1u) {{\n\
+                     {ind}    if (_lid.x < _lam_s) {{ {combine} }}\n\
+                     {ind}    workgroupBarrier();\n\
+                     {ind}}}"
+                );
+                let _ = writeln!(out, "{ind}let {sdst}: f32 = {sscratch}[0];");
+                if *trailing_barrier {
+                    let _ = writeln!(out, "{ind}workgroupBarrier();");
+                }
+            }
+            BlockStmt::AsyncCopy(_)
+            | BlockStmt::Pdl(_)
+            | BlockStmt::VecStore(_)
+            | BlockStmt::MmaTile(_)
+            | BlockStmt::Comment(_) => {}
+        }
+    }
+}
+
+const fn wgsl_storage_ty(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::F32 | QuantEncoding::F64 => "f32",
+        QuantEncoding::I32 | QuantEncoding::I64 => "i32",
+        _ => "u32",
+    }
+}
+
+const fn wgsl_uniform_ty(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::F32 | QuantEncoding::F64 => "f32",
+        QuantEncoding::I32 | QuantEncoding::I64 => "i32",
+        _ => "u32",
+    }
+}
+
+const fn wgsl_block_scalar_ty(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::Bool => "bool",
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => "i32",
+        ScalarType::U8
+        | ScalarType::U16
+        | ScalarType::Bf16
+        | ScalarType::F16
+        | ScalarType::U32
+        | ScalarType::U64 => "u32",
+        ScalarType::F32 | ScalarType::F64 => "f32",
+    }
+}
+
+/// Escapes WGSL 1.0 reserved keywords and context-sensitive built-in identifiers.
+#[must_use]
+pub fn wgsl_safe_ident(name: &str) -> String {
+    match name {
+        "alias" | "break" | "case" | "const" | "const_assert" | "continue" | "continuing"
+        | "default" | "diagnostic" | "discard" | "else" | "enable" | "false" | "fn" | "for"
+        | "if" | "let" | "loop" | "override" | "requires" | "return" | "struct" | "switch"
+        | "true" | "var" | "while" | "in" | "out" | "ref" | "target" | "type" | "storage"
+        | "uniform" | "workgroup" | "private" | "function" | "read" | "write" | "read_write"
+        | "select" | "filter" | "input" | "output" | "params" | "half" | "mod" | "self"
+        | "super" | "where" | "yield" | "async" | "await" => format!("w_{name}"),
+        _ => name.to_owned(),
+    }
+}

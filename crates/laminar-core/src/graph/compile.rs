@@ -570,6 +570,8 @@ pub const fn block_quant_for_target(dtype: DType, arch: TargetArch) -> BlockQuan
             TargetArch::Metal
             | TargetArch::VulkanCoopMat
             | TargetArch::LevelZero
+            | TargetArch::WebGpu
+            | TargetArch::WebGl2
             | TargetArch::CpuNeon
             | TargetArch::CpuAvx2
             | TargetArch::CpuAvx512 => BlockQuantSpec::q4_g64(),
@@ -677,6 +679,8 @@ pub fn compile_model_graph(
         TargetArch::Metal => "metal",
         TargetArch::VulkanCoopMat => "vulkan",
         TargetArch::LevelZero => "level_zero",
+        TargetArch::WebGpu => "webgpu",
+        TargetArch::WebGl2 => "webgl2",
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "cpu",
     };
 
@@ -890,9 +894,12 @@ fn build_weight_layout_plan(
     target: &TargetSpec,
 ) -> (WeightLayoutPlan, HashMap<TensorId, String>) {
     let fallback_dtype = match target.arch {
-        TargetArch::Metal | TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
-            DType::Int4
-        }
+        TargetArch::Metal
+        | TargetArch::WebGpu
+        | TargetArch::WebGl2
+        | TargetArch::CpuAvx512
+        | TargetArch::CpuAvx2
+        | TargetArch::CpuNeon => DType::Int4,
         TargetArch::CudaSm120a | TargetArch::CudaSm121a => DType::Nvfp4,
         TargetArch::CudaSm90a
         | TargetArch::CudaSm89
@@ -1126,9 +1133,10 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     (128, 2, LoadPolicy::EvictFirstL2, 1, 1)
                 }
                 TargetArch::CudaSm75 => (128, 2, LoadPolicy::StreamingCs, 1, 0),
-                TargetArch::VulkanCoopMat | TargetArch::LevelZero => {
-                    (128, 2, LoadPolicy::CachedCa, 1, 0)
-                }
+                TargetArch::VulkanCoopMat
+                | TargetArch::LevelZero
+                | TargetArch::WebGpu
+                | TargetArch::WebGl2 => (128, 2, LoadPolicy::CachedCa, 1, 0),
                 TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                     (64, 4, LoadPolicy::CachedCa, 1, 0)
                 }
@@ -1212,7 +1220,10 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     LoadPolicy::CachedCa,
                     1,
                 ),
-                TargetArch::VulkanCoopMat | TargetArch::LevelZero => (
+                TargetArch::VulkanCoopMat
+                | TargetArch::LevelZero
+                | TargetArch::WebGpu
+                | TargetArch::WebGl2 => (
                     128,
                     16,
                     16,

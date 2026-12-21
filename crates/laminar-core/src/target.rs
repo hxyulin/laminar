@@ -180,6 +180,8 @@ impl TargetSpec {
         "intel-iris-xe",
         "nuc-iris-xe",
         "nuc-iris-xe-1ch",
+        "webgpu",
+        "webgl2",
         "cpu-avx512",
         "cpu-neon",
     ];
@@ -207,6 +209,8 @@ impl TargetSpec {
             TargetArch::Metal => "metal-m5-max",
             TargetArch::VulkanCoopMat => "rx7900xtx",
             TargetArch::LevelZero => "nuc-iris-xe",
+            TargetArch::WebGpu => "webgpu",
+            TargetArch::WebGl2 => "webgl2",
             TargetArch::CpuAvx512 => "cpu-avx512",
             TargetArch::CpuAvx2 => "cpu-avx2",
             TargetArch::CpuNeon => "cpu-neon",
@@ -903,6 +907,56 @@ impl TargetSpec {
                 cpu_l3_bytes: 18 * MIB,
                 cpu_simd: CpuSimdKind::Avx2,
             }),
+            "webgpu" | "wgpu" | "wgsl" => Some(Self {
+                id: "webgpu".to_owned(),
+                name: "Portable WebGPU WGSL 1.0 Compute GPU (Browser / wgpu)".to_owned(),
+                arch: TargetArch::WebGpu,
+                sm_count: 16,
+                l2_bytes: 8 * MIB,
+                max_smem_per_block: 16 * KIB,
+                reg_file_per_sm: 32_768,
+                subgroup_size: 32,
+                pdl_overlap: false,
+                native_fp4_mma: false,
+                native_fp8_mma: false,
+                cp_async: false,
+                tma: false,
+                unified_memory: true,
+                cooperative_matrix: false,
+                vram_gib: 8.0,
+                usable_vram_gib: 4.0,
+                hbm_bw_gbs: 200.0,
+                pcie_bw_gbs: 32.0,
+                host_ram_gib: 16.0,
+                cpu_ddr_bw_gbs: 100.0,
+                cpu_l3_bytes: 16 * MIB,
+                cpu_simd: CpuSimdKind::Scalar,
+            }),
+            "webgl2" | "webgl" | "gles3" => Some(Self {
+                id: "webgl2".to_owned(),
+                name: "Portable WebGL2 (GLSL ES 3.00) Texture-Compute GPU".to_owned(),
+                arch: TargetArch::WebGl2,
+                sm_count: 8,
+                l2_bytes: 4 * MIB,
+                max_smem_per_block: 0,
+                reg_file_per_sm: 16_384,
+                subgroup_size: 32,
+                pdl_overlap: false,
+                native_fp4_mma: false,
+                native_fp8_mma: false,
+                cp_async: false,
+                tma: false,
+                unified_memory: true,
+                cooperative_matrix: false,
+                vram_gib: 4.0,
+                usable_vram_gib: 2.0,
+                hbm_bw_gbs: 100.0,
+                pcie_bw_gbs: 16.0,
+                host_ram_gib: 16.0,
+                cpu_ddr_bw_gbs: 50.0,
+                cpu_l3_bytes: 8 * MIB,
+                cpu_simd: CpuSimdKind::Scalar,
+            }),
             "cpu-avx512" | "avx512" | "cpu" => Some(Self {
                 id: "cpu-avx512".to_owned(),
                 name: "Host x86-64 CPU (AVX-512 BF16)".to_owned(),
@@ -968,7 +1022,10 @@ impl TargetSpec {
             TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
             TargetArch::CudaSm75 => BackendProfile::CudaSm75,
             TargetArch::Metal => BackendProfile::Metal,
-            TargetArch::VulkanCoopMat | TargetArch::LevelZero => BackendProfile::Vulkan,
+            TargetArch::VulkanCoopMat
+            | TargetArch::LevelZero
+            | TargetArch::WebGpu
+            | TargetArch::WebGl2 => BackendProfile::Vulkan,
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 BackendProfile::CpuSimd
             }
@@ -1454,7 +1511,7 @@ mod tests {
     fn all_presets_load_validate_and_roundtrip_json() {
         let presets = TargetSpec::presets();
         assert_eq!(presets.len(), TargetSpec::PRESET_IDS.len());
-        assert_eq!(presets.len(), 29);
+        assert_eq!(presets.len(), 31);
 
         for spec in &presets {
             spec.validate().expect("preset must validate");

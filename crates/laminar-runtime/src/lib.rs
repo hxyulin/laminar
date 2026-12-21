@@ -33,6 +33,8 @@ pub mod vision_session_cpu;
 pub mod vision_session_l0;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_rt;
 
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
 pub use audit::{
@@ -126,3 +128,5 @@ pub use vulkan::{
     VulkanPipeline, VulkanRuntime, compile_glsl_cached, compile_glsl_to_spirv,
     find_glslang_validator, find_glslc, find_spirv_val, validate_spirv,
 };
+#[cfg(feature = "wgpu")]
+pub use wgpu_rt::{WgpuPipeline, WgpuRuntime};

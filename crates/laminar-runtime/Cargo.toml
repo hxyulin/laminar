@@ -35,6 +35,7 @@ keel = [
 level-zero = ["laminar-core/backend-level-zero", "laminar-core/vision"]
 vision-cpu = ["level-zero", "laminar-core/backend-cpu-cpp", "laminar-core/vision"]
 vulkan = ["dep:ash", "laminar-core/backend-vulkan"]
+wgpu = ["dep:wgpu", "dep:pollster", "laminar-core/backend-wgsl", "laminar-core/backend-webgl"]
 
 [[test]]
 name = "runtime_tests"
@@ -55,6 +56,10 @@ required-features = ["level-zero"]
 [[test]]
 name = "vulkan_vision_tests"
 required-features = ["vulkan"]
+
+[[test]]
+name = "wgpu_runtime_tests"
+required-features = ["wgpu"]
 
 [[example]]
 name = "bench_yolo_nuc"
@@ -77,8 +82,10 @@ keel-jit = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", opt
 keel-opt = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
 laminar-core = { workspace = true, default-features = false }
 libloading = "0.8"
+pollster = { version = "0.4", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+wgpu = { version = "24", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

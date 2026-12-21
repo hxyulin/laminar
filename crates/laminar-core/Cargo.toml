@@ -16,6 +16,8 @@ all-backends = [
     "backend-cpu-cpp",
     "backend-level-zero",
     "backend-keel",
+    "backend-wgsl",
+    "backend-webgl",
 ]
 backend-cuda = []
 backend-metal = []
@@ -23,6 +25,8 @@ backend-vulkan = []
 backend-cpu-cpp = []
 backend-level-zero = []
 backend-keel = []
+backend-wgsl = []
+backend-webgl = []
 graph = []
 vision = []
 reference-eval = []

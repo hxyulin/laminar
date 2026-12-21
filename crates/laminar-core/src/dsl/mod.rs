@@ -33,6 +33,8 @@ pub mod emit_block_l0;
 pub mod emit_block_metal;
 #[cfg(feature = "backend-vulkan")]
 pub mod emit_block_vulkan;
+#[cfg(feature = "backend-wgsl")]
+pub mod emit_block_wgsl;
 pub mod epilogue;
 pub mod epilogue_expr;
 pub mod eval_block_ir;
@@ -95,6 +97,10 @@ mod lower_utility_ldlq_cuda;
 pub mod lower_utility_metal;
 #[cfg(feature = "backend-vulkan")]
 pub mod lower_vulkan;
+#[cfg(feature = "backend-webgl")]
+pub mod lower_webgl;
+#[cfg(feature = "backend-wgsl")]
+pub mod lower_wgsl;
 pub mod lowered_verifier;
 pub mod manifest;
 pub mod memory_model;
@@ -455,6 +461,42 @@ pub fn emit_level_zero(
     }
 }
 
+/// Lowers `program` into WebGPU WGSL 1.0 compute shader source.
+///
+/// Returns an error if `laminar-core` was built without the `backend-wgsl` feature.
+pub fn emit_wgsl(
+    program: &KernelProgram,
+    target: &crate::target::TargetSpec,
+) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-wgsl")]
+    {
+        lower_wgsl::emit_wgsl(program, target)
+    }
+    #[cfg(not(feature = "backend-wgsl"))]
+    {
+        let _ = (program, target);
+        anyhow::bail!("laminar-core was built without the `backend-wgsl` feature")
+    }
+}
+
+/// Lowers `program` into WebGL2 (`#version 300 es`) fragment-compute shader source.
+///
+/// Returns an error if `laminar-core` was built without the `backend-webgl` feature.
+pub fn emit_webgl(
+    program: &KernelProgram,
+    target: &crate::target::TargetSpec,
+) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-webgl")]
+    {
+        lower_webgl::emit_webgl(program, target)
+    }
+    #[cfg(not(feature = "backend-webgl"))]
+    {
+        let _ = (program, target);
+        anyhow::bail!("laminar-core was built without the `backend-webgl` feature")
+    }
+}
+
 /// Lowers a slice of `programs` into a single Intel Level Zero OpenCL-C 2.0 source bundle.
 ///
 /// Returns an error if `laminar-core` was built without the `backend-level-zero` feature.
@@ -789,6 +831,12 @@ mod tests {
                     }
                     TargetArch::LevelZero => {
                         assert!(emitted.source.contains("kernel void "));
+                    }
+                    TargetArch::WebGpu => {
+                        assert!(emitted.source.contains("@compute"));
+                    }
+                    TargetArch::WebGl2 => {
+                        assert!(emitted.source.contains("#version 300 es"));
                     }
                     TargetArch::CpuAvx512 => {
                         assert!(emitted.source.contains("avx512f,avx512vl"));

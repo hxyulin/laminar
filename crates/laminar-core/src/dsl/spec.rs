@@ -1205,6 +1205,14 @@ impl KernelProgram {
                 self,
                 &crate::target::TargetSpec::for_arch(TargetArch::LevelZero),
             ),
+            TargetArch::WebGpu => super::emit_wgsl(
+                self,
+                &crate::target::TargetSpec::for_arch(TargetArch::WebGpu),
+            ),
+            TargetArch::WebGl2 => super::emit_webgl(
+                self,
+                &crate::target::TargetSpec::for_arch(TargetArch::WebGl2),
+            ),
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 super::emit_cpu(self, arch)
             }
