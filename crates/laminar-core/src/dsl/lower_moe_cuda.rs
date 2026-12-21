@@ -1579,8 +1579,13 @@ fn emit_expert_w2_combine_cuda(
         | MoeWeightEnc::QtipV2K4
         | MoeWeightEnc::QtipV2K5
         | MoeWeightEnc::QtipV2K6
-        | MoeWeightEnc::QtipV2K7 => {
-            unreachable!("QTIP V=2 MoE uses CSR batch_mode")
+        | MoeWeightEnc::QtipV2K7
+        | MoeWeightEnc::T16K3
+        | MoeWeightEnc::T16K4
+        | MoeWeightEnc::T16K5
+        | MoeWeightEnc::T16K6
+        | MoeWeightEnc::T16K7 => {
+            unreachable!("QTIP V=2 / T16 MoE uses CSR batch_mode")
         }
     };
 
@@ -2155,6 +2160,17 @@ fn emit_expert_gate_up_csr_cuda(
 ) -> [u32; 3] {
     if let Some(k_bits) = spec.weight_enc.qtip_v2_k_bits() {
         return super::lower_qtip_cuda::emit_qtip_v2_moe_gate_up_swiglu_csr_cuda(
+            out,
+            sym,
+            k_bits,
+            sig,
+            "",
+            spec.intermediate_dim,
+            spec.top_k,
+        );
+    }
+    if let Some(k_bits) = spec.weight_enc.t16_k_bits() {
+        return super::lower_t16_cuda::emit_t16_moe_gate_up_swiglu_csr_cuda(
             out,
             sym,
             k_bits,
@@ -2794,8 +2810,13 @@ fn emit_expert_gate_up_csr_cuda(
         | MoeWeightEnc::QtipV2K4
         | MoeWeightEnc::QtipV2K5
         | MoeWeightEnc::QtipV2K6
-        | MoeWeightEnc::QtipV2K7 => {
-            unreachable!("handled by QTIP V=2 CSR fast path above")
+        | MoeWeightEnc::QtipV2K7
+        | MoeWeightEnc::T16K3
+        | MoeWeightEnc::T16K4
+        | MoeWeightEnc::T16K5
+        | MoeWeightEnc::T16K6
+        | MoeWeightEnc::T16K7 => {
+            unreachable!("handled by QTIP V=2 / T16 CSR fast path above")
         }
         MoeWeightEnc::AbsVq4096 => {
             r"    const uint32_t n_chunks = hidden_dim >> 8u;
@@ -2962,6 +2983,17 @@ fn emit_expert_w2_combine_csr_cuda(
 ) -> [u32; 3] {
     if let Some(k_bits) = spec.weight_enc.qtip_v2_k_bits() {
         return super::lower_qtip_cuda::emit_qtip_v2_moe_down_combine_csr_cuda(
+            out,
+            sym,
+            k_bits,
+            sig,
+            "",
+            spec.hidden_dim,
+            is_sm89,
+        );
+    }
+    if let Some(k_bits) = spec.weight_enc.t16_k_bits() {
+        return super::lower_t16_cuda::emit_t16_moe_down_combine_csr_cuda(
             out,
             sym,
             k_bits,
@@ -3691,8 +3723,13 @@ fn emit_expert_w2_combine_csr_cuda(
         | MoeWeightEnc::QtipV2K4
         | MoeWeightEnc::QtipV2K5
         | MoeWeightEnc::QtipV2K6
-        | MoeWeightEnc::QtipV2K7 => {
-            unreachable!("handled by QTIP V=2 CSR fast path above")
+        | MoeWeightEnc::QtipV2K7
+        | MoeWeightEnc::T16K3
+        | MoeWeightEnc::T16K4
+        | MoeWeightEnc::T16K5
+        | MoeWeightEnc::T16K6
+        | MoeWeightEnc::T16K7 => {
+            unreachable!("handled by QTIP V=2 / T16 CSR fast path above")
         }
         MoeWeightEnc::AbsVq4096 => {
             r"    const uint32_t n_chunks = hidden_dim >> 8u;

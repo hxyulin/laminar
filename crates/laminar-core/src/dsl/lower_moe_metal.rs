@@ -971,6 +971,16 @@ fn emit_expert_gate_up_csr_metal(
             spec.top_k,
         );
     }
+    if let Some(k_bits) = spec.weight_enc.t16_k_bits() {
+        return super::lower_t16_metal::emit_t16_moe_gate_up_swiglu_csr_metal(
+            out,
+            sym,
+            k_bits,
+            sig,
+            spec.intermediate_dim,
+            spec.top_k,
+        );
+    }
     if let Some(q) = spec.weight_enc.quant_decode_spec()
         && q.has_smem_lut_pipeline
     {
@@ -1259,6 +1269,15 @@ fn emit_expert_w2_combine_csr_metal(
 ) -> [u32; 3] {
     if let Some(k_bits) = spec.weight_enc.qtip_v2_k_bits() {
         return super::lower_qtip_metal::emit_qtip_v2_moe_down_combine_csr_metal(
+            out,
+            sym,
+            k_bits,
+            sig,
+            spec.hidden_dim,
+        );
+    }
+    if let Some(k_bits) = spec.weight_enc.t16_k_bits() {
+        return super::lower_t16_metal::emit_t16_moe_down_combine_csr_metal(
             out,
             sym,
             k_bits,

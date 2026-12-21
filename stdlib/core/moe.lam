@@ -454,3 +454,108 @@ kernel laminar_moe_qtip_v2_k7_w2_combine_csr {
         batch_mode = csr,
     );
 }
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=3 (1.5625 bpw, 48 B/chunk, 0 B LUT, dp4a) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k3_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = t16_k3,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=3 (1.5625 bpw, 48 B/chunk, 0 B LUT, dp4a) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k3_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = t16_k3,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=4 (2.0625 bpw, 64 B/chunk, 0 B LUT, dp4a) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k4_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = t16_k4,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=4 (2.0625 bpw, 64 B/chunk, 0 B LUT, dp4a) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k4_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = t16_k4,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=5 (2.5625 bpw, 80 B/chunk, 0 B LUT, dp4a) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k5_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = t16_k5,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=5 (2.5625 bpw, 80 B/chunk, 0 B LUT, dp4a) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k5_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = t16_k5,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=6 (3.0625 bpw, 96 B/chunk, 0 B LUT, dp4a) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k6_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = t16_k6,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=6 (3.0625 bpw, 96 B/chunk, 0 B LUT, dp4a) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k6_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = t16_k6,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=7 (3.5625 bpw, 112 B/chunk, 0 B LUT, dp4a) routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k7_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = t16_k7,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse T16 Lookup-Free INT8 Trellis K=7 (3.5625 bpw, 112 B/chunk, 0 B LUT, dp4a) routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_t16_k7_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = t16_k7,
+        batch_mode = csr,
+    );
+}

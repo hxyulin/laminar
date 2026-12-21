@@ -31,6 +31,7 @@ mod kani_proofs;
 mod moe;
 mod moe_absvq;
 mod moe_qtip;
+mod moe_t16;
 mod norm_elem;
 mod quant;
 mod simd;
@@ -150,6 +151,16 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_qtip_v2_k6_w2_combine_csr",
     "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
     "laminar_moe_qtip_v2_k7_w2_combine_csr",
+    "laminar_moe_t16_k3_gate_up_swiglu_csr",
+    "laminar_moe_t16_k3_w2_combine_csr",
+    "laminar_moe_t16_k4_gate_up_swiglu_csr",
+    "laminar_moe_t16_k4_w2_combine_csr",
+    "laminar_moe_t16_k5_gate_up_swiglu_csr",
+    "laminar_moe_t16_k5_w2_combine_csr",
+    "laminar_moe_t16_k6_gate_up_swiglu_csr",
+    "laminar_moe_t16_k6_w2_combine_csr",
+    "laminar_moe_t16_k7_gate_up_swiglu_csr",
+    "laminar_moe_t16_k7_w2_combine_csr",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -842,6 +853,26 @@ impl RustCpuRuntime {
             "laminar_moe_qtip_v2_k7_w2_combine_csr" => {
                 Self::k_moe_qtip_v2_w2_combine_csr(bufs, scalars, 7)
             }
+            "laminar_moe_t16_k3_gate_up_swiglu_csr" => {
+                Self::k_moe_t16_gate_up_swiglu_csr(bufs, scalars, 3)
+            }
+            "laminar_moe_t16_k3_w2_combine_csr" => Self::k_moe_t16_w2_combine_csr(bufs, scalars, 3),
+            "laminar_moe_t16_k4_gate_up_swiglu_csr" => {
+                Self::k_moe_t16_gate_up_swiglu_csr(bufs, scalars, 4)
+            }
+            "laminar_moe_t16_k4_w2_combine_csr" => Self::k_moe_t16_w2_combine_csr(bufs, scalars, 4),
+            "laminar_moe_t16_k5_gate_up_swiglu_csr" => {
+                Self::k_moe_t16_gate_up_swiglu_csr(bufs, scalars, 5)
+            }
+            "laminar_moe_t16_k5_w2_combine_csr" => Self::k_moe_t16_w2_combine_csr(bufs, scalars, 5),
+            "laminar_moe_t16_k6_gate_up_swiglu_csr" => {
+                Self::k_moe_t16_gate_up_swiglu_csr(bufs, scalars, 6)
+            }
+            "laminar_moe_t16_k6_w2_combine_csr" => Self::k_moe_t16_w2_combine_csr(bufs, scalars, 6),
+            "laminar_moe_t16_k7_gate_up_swiglu_csr" => {
+                Self::k_moe_t16_gate_up_swiglu_csr(bufs, scalars, 7)
+            }
+            "laminar_moe_t16_k7_w2_combine_csr" => Self::k_moe_t16_w2_combine_csr(bufs, scalars, 7),
             "laminar_quant_nvfp4_to_absvq4d256" => Self::k_quant_nvfp4_to_absvq4d256(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq4096" => Self::k_quant_nvfp4_to_absvq4096(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq8d256" => Self::k_quant_nvfp4_to_absvq8d256(bufs, scalars),

@@ -72,6 +72,9 @@ pub mod lower_scan_cuda;
 mod lower_scan_cuda_gdn;
 #[cfg(feature = "backend-metal")]
 pub mod lower_scan_metal;
+mod lower_t16_cuda;
+#[cfg(feature = "backend-metal")]
+mod lower_t16_metal;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_tiled_gemm_cuda;
 #[cfg(feature = "backend-cuda")]
@@ -192,6 +195,7 @@ pub use lower_level_zero::{
     level_zero_conv2d_fsv16_dispatch, level_zero_conv2d_fsv16_tile,
 };
 pub use lower_qtip_cuda::QTIP_GAUSS_LUT_256_F16_BITS;
+pub use lower_t16_cuda::{T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS};
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
     BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES,
@@ -240,14 +244,14 @@ pub use reference_eval::{
     ref_moe_nvfp4_pe_gate_up_swiglu_csr, ref_moe_nvfp4_pe_w2_combine,
     ref_moe_nvfp4_pe_w2_combine_csr, ref_moe_nvfp4_w2_combine, ref_moe_qtip_v2_gate_up_swiglu_csr,
     ref_moe_qtip_v2_w2_combine_csr, ref_moe_router_group_topk, ref_moe_router_topk,
-    ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
-    ref_qk_norm_kv_append_nvfp4_batched, ref_qk_norm_rope_kv_append_bf16,
-    ref_qk_norm_rope_kv_append_bf16_batched, ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4,
-    ref_quant_nvfp4_to_absvq4d256, ref_quant_nvfp4_to_absvq8d16, ref_quant_nvfp4_to_absvq8d256,
-    ref_quant_nvfp4_to_absvq4096, ref_quant_pack_nvfp4_b16_bf16, ref_rmsnorm_bf16,
-    ref_rope_interleaved_partial_bf16, ref_sample_topkp_dflash_f32, ref_scan_delta_rule,
-    ref_situ_bf16, ref_sparse_kv_attn_sink_bf16, ref_sparse_kv_attn_sink_nvfp4, ref_swiglu_bf16,
-    ref_topk_f32_i32,
+    ref_moe_t16_gate_up_swiglu_csr, ref_moe_t16_w2_combine_csr, ref_post_norm_add_rmsnorm_bf16,
+    ref_qk_norm_kv_append_nvfp4, ref_qk_norm_kv_append_nvfp4_batched,
+    ref_qk_norm_rope_kv_append_bf16, ref_qk_norm_rope_kv_append_bf16_batched,
+    ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4, ref_quant_nvfp4_to_absvq4d256,
+    ref_quant_nvfp4_to_absvq8d16, ref_quant_nvfp4_to_absvq8d256, ref_quant_nvfp4_to_absvq4096,
+    ref_quant_pack_nvfp4_b16_bf16, ref_rmsnorm_bf16, ref_rope_interleaved_partial_bf16,
+    ref_sample_topkp_dflash_f32, ref_scan_delta_rule, ref_situ_bf16, ref_sparse_kv_attn_sink_bf16,
+    ref_sparse_kv_attn_sink_nvfp4, ref_swiglu_bf16, ref_topk_f32_i32,
 };
 pub use scalar_codec::{
     E2M1_TABLE_F64, bf16_to_f64, dequant_int8_row, dequant_mxfp4_block32, dequant_mxfp8_block32,

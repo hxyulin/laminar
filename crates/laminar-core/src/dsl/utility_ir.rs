@@ -101,6 +101,16 @@ pub enum UtilityOp {
     LdlqChunkQtipV2K6,
     /// GPU Hybrid LDLQ 64-state QTIP V=2 (`K=7`, `112 B / 256w`, `3.5625 bpw` + `f16` scales) Per-State Viterbi-LDLQ chunk encoder.
     LdlqChunkQtipV2K7,
+    /// GPU Hybrid LDLQ 1,024-state T16 Lookup-Free INT8 Trellis (`K=3`, `48 B / 256w`, `1.5625 bpw` + `f16` scales) chunk encoder.
+    LdlqChunkT16K3,
+    /// GPU Hybrid LDLQ 1,024-state T16 Lookup-Free INT8 Trellis (`K=4`, `64 B / 256w`, `2.0625 bpw` + `f16` scales) chunk encoder.
+    LdlqChunkT16K4,
+    /// GPU Hybrid LDLQ 1,024-state T16 Lookup-Free INT8 Trellis (`K=5`, `80 B / 256w`, `2.5625 bpw` + `f16` scales) chunk encoder.
+    LdlqChunkT16K5,
+    /// GPU Hybrid LDLQ 1,024-state T16 Lookup-Free INT8 Trellis (`K=6`, `96 B / 256w`, `3.0625 bpw` + `f16` scales) chunk encoder.
+    LdlqChunkT16K6,
+    /// GPU Hybrid LDLQ 1,024-state T16 Lookup-Free INT8 Trellis (`K=7`, `112 B / 256w`, `3.5625 bpw` + `f16` scales) chunk encoder.
+    LdlqChunkT16K7,
     /// GPU Hybrid LDLQ cross-chunk SGEMM `r_cross[0..rows, 0..b0] += e_orig[0..rows, 0..256] @ l_off[256, 0..b0]`.
     LdlqCrossChunkGemmF32,
     /// Batched 256-point normalized Fast Walsh-Hadamard Transform (`BF16 -> F32`, 1 warp per 256-chunk).
@@ -151,6 +161,11 @@ impl UtilityOp {
             Self::LdlqChunkQtipV2K5 => "ldlq_chunk_qtip_v2_k5",
             Self::LdlqChunkQtipV2K6 => "ldlq_chunk_qtip_v2_k6",
             Self::LdlqChunkQtipV2K7 => "ldlq_chunk_qtip_v2_k7",
+            Self::LdlqChunkT16K3 => "ldlq_chunk_t16_k3",
+            Self::LdlqChunkT16K4 => "ldlq_chunk_t16_k4",
+            Self::LdlqChunkT16K5 => "ldlq_chunk_t16_k5",
+            Self::LdlqChunkT16K6 => "ldlq_chunk_t16_k6",
+            Self::LdlqChunkT16K7 => "ldlq_chunk_t16_k7",
             Self::LdlqCrossChunkGemmF32 => "ldlq_cross_chunk_gemm_f32",
             Self::Fwht256Bf16ToF32 => "fwht256_bf16_to_f32",
             Self::Fwht256Bf16 => "fwht256_bf16",
@@ -224,6 +239,11 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
             | UtilityOp::LdlqChunkQtipV2K7
+            | UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7
             | UtilityOp::LdlqCrossChunkGemmF32
             | UtilityOp::Fwht256Bf16ToF32
             | UtilityOp::Fwht256Bf16 => self.in_enc,
@@ -272,7 +292,12 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkQtipV2K4
             | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
-            | UtilityOp::LdlqChunkQtipV2K7 => QuantEncoding::U8,
+            | UtilityOp::LdlqChunkQtipV2K7
+            | UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         }
     }
@@ -635,7 +660,12 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkQtipV2K4
             | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
-            | UtilityOp::LdlqChunkQtipV2K7 => vec![
+            | UtilityOp::LdlqChunkQtipV2K7
+            | UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7 => vec![
                 buf("w_orig", ArgRole::ActivationIn, QuantEncoding::F32, true),
                 buf("r_cross", ArgRole::ActivationIn, QuantEncoding::F32, true),
                 buf(
@@ -718,6 +748,11 @@ impl UtilitySpec {
             UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
             | UtilityOp::LdlqChunkQtipV2K7 => 24_436,
+            UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7 => 27_208,
             UtilityOp::LdlqCrossChunkGemmF32 => 8_448,
             UtilityOp::LdlqDequantFwht256Nvfp4
             | UtilityOp::QuantActInt8
@@ -769,6 +804,11 @@ impl UtilitySpec {
                 | UtilityOp::LdlqChunkQtipV2K5
                 | UtilityOp::LdlqChunkQtipV2K6
                 | UtilityOp::LdlqChunkQtipV2K7
+                | UtilityOp::LdlqChunkT16K3
+                | UtilityOp::LdlqChunkT16K4
+                | UtilityOp::LdlqChunkT16K5
+                | UtilityOp::LdlqChunkT16K6
+                | UtilityOp::LdlqChunkT16K7
                 | UtilityOp::LdlqCrossChunkGemmF32
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
@@ -819,6 +859,11 @@ impl UtilitySpec {
             UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
             | UtilityOp::LdlqChunkQtipV2K7 => 4,
+            UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7 => 3,
             _ => 2,
         };
         let reduce_scope = match self.op {
@@ -937,6 +982,11 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
             | UtilityOp::LdlqChunkQtipV2K7
+            | UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7
             | UtilityOp::LdlqCrossChunkGemmF32 => {}
         }
         Ok(())

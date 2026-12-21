@@ -114,6 +114,11 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_ldlq_chunk_qtip_v2_k5",
     "laminar_ldlq_chunk_qtip_v2_k6",
     "laminar_ldlq_chunk_qtip_v2_k7",
+    "laminar_ldlq_chunk_t16_k3",
+    "laminar_ldlq_chunk_t16_k4",
+    "laminar_ldlq_chunk_t16_k5",
+    "laminar_ldlq_chunk_t16_k6",
+    "laminar_ldlq_chunk_t16_k7",
     "laminar_ldlq_cross_chunk_gemm_f32",
     "laminar_moe_absvq8d256_gate_up_swiglu",
     "laminar_moe_absvq8d256_w2_combine",
@@ -133,6 +138,16 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_qtip_v2_k6_w2_combine_csr",
     "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
     "laminar_moe_qtip_v2_k7_w2_combine_csr",
+    "laminar_moe_t16_k3_gate_up_swiglu_csr",
+    "laminar_moe_t16_k3_w2_combine_csr",
+    "laminar_moe_t16_k4_gate_up_swiglu_csr",
+    "laminar_moe_t16_k4_w2_combine_csr",
+    "laminar_moe_t16_k5_gate_up_swiglu_csr",
+    "laminar_moe_t16_k5_w2_combine_csr",
+    "laminar_moe_t16_k6_gate_up_swiglu_csr",
+    "laminar_moe_t16_k6_w2_combine_csr",
+    "laminar_moe_t16_k7_gate_up_swiglu_csr",
+    "laminar_moe_t16_k7_w2_combine_csr",
 ];
 
 /// Canonical names of the 5 generic 2D/4D spatial ML operators in `stdlib/core/spatial.lam`.
@@ -186,6 +201,11 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_ldlq_chunk_qtip_v2_k5",
     "laminar_ldlq_chunk_qtip_v2_k6",
     "laminar_ldlq_chunk_qtip_v2_k7",
+    "laminar_ldlq_chunk_t16_k3",
+    "laminar_ldlq_chunk_t16_k4",
+    "laminar_ldlq_chunk_t16_k5",
+    "laminar_ldlq_chunk_t16_k6",
+    "laminar_ldlq_chunk_t16_k7",
     "laminar_ldlq_cross_chunk_gemm_f32",
     "laminar_fwht256_bf16_to_f32",
     "laminar_fwht256_bf16",
@@ -280,6 +300,16 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_qtip_v2_k6_w2_combine_csr",
     "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
     "laminar_moe_qtip_v2_k7_w2_combine_csr",
+    "laminar_moe_t16_k3_gate_up_swiglu_csr",
+    "laminar_moe_t16_k3_w2_combine_csr",
+    "laminar_moe_t16_k4_gate_up_swiglu_csr",
+    "laminar_moe_t16_k4_w2_combine_csr",
+    "laminar_moe_t16_k5_gate_up_swiglu_csr",
+    "laminar_moe_t16_k5_w2_combine_csr",
+    "laminar_moe_t16_k6_gate_up_swiglu_csr",
+    "laminar_moe_t16_k6_w2_combine_csr",
+    "laminar_moe_t16_k7_gate_up_swiglu_csr",
+    "laminar_moe_t16_k7_w2_combine_csr",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -677,6 +707,16 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_moe_qtip_v2_k6_w2_combine_csr");
                 selected.insert("laminar_moe_qtip_v2_k7_gate_up_swiglu_csr");
                 selected.insert("laminar_moe_qtip_v2_k7_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k3_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k3_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k4_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k4_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k5_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k5_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k6_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k6_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k7_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k7_w2_combine_csr");
             }
             CanonicalMoeKind::Mxfp4SwiGlu => {
                 selected.insert("laminar_moe_router_group_topk");
@@ -749,6 +789,16 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_moe_qtip_v2_k6_w2_combine_csr");
                 selected.insert("laminar_moe_qtip_v2_k7_gate_up_swiglu_csr");
                 selected.insert("laminar_moe_qtip_v2_k7_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k3_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k3_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k4_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k4_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k5_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k5_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k6_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k6_w2_combine_csr");
+                selected.insert("laminar_moe_t16_k7_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_t16_k7_w2_combine_csr");
             }
         }
 
@@ -1132,5 +1182,63 @@ mod tests {
         assert!(!rms_cu.source.contains("siphon_qtip_cuda"));
         let rms_mtl = rms.emit(TargetArch::Metal).expect("rmsnorm metal");
         assert!(!rms_mtl.source.contains("laminar_qtip_metal"));
+    }
+
+    #[test]
+    #[cfg(all(feature = "backend-cuda", feature = "backend-metal"))]
+    fn t16_ldlq_and_moe_csr_kernels_parse_format_and_emit_cuda_metal() {
+        let opset = CanonicalOpSet::load();
+        let ldlq_names = [
+            "laminar_ldlq_chunk_t16_k3",
+            "laminar_ldlq_chunk_t16_k4",
+            "laminar_ldlq_chunk_t16_k5",
+            "laminar_ldlq_chunk_t16_k6",
+            "laminar_ldlq_chunk_t16_k7",
+        ];
+        let moe_names = [
+            "laminar_moe_t16_k3_gate_up_swiglu_csr",
+            "laminar_moe_t16_k3_w2_combine_csr",
+            "laminar_moe_t16_k4_gate_up_swiglu_csr",
+            "laminar_moe_t16_k4_w2_combine_csr",
+            "laminar_moe_t16_k5_gate_up_swiglu_csr",
+            "laminar_moe_t16_k5_w2_combine_csr",
+            "laminar_moe_t16_k6_gate_up_swiglu_csr",
+            "laminar_moe_t16_k6_w2_combine_csr",
+            "laminar_moe_t16_k7_gate_up_swiglu_csr",
+            "laminar_moe_t16_k7_w2_combine_csr",
+        ];
+        for name in ldlq_names.into_iter().chain(moe_names) {
+            let prog = opset
+                .resolve(name)
+                .unwrap_or_else(|| panic!("T16 kernel `{name}` missing from CanonicalOpSet"));
+            let printed = crate::lang::printer::format_program(prog);
+            let reparsed = crate::lang::parse_lam_module(&printed)
+                .unwrap_or_else(|e| panic!("reparse `{name}` failed: {e}"));
+            assert_eq!(reparsed.kernels.len(), 1);
+            assert_eq!(reparsed.kernels[0].name, name);
+
+            for arch in [TargetArch::CudaSm120a, TargetArch::CudaSm89] {
+                let emitted = prog
+                    .adapted_for(arch)
+                    .emit(arch)
+                    .unwrap_or_else(|e| panic!("CUDA {arch:?} emit `{name}` failed: {e:#}"));
+                assert!(emitted.source.contains("namespace siphon_t16_cuda"));
+                assert!(emitted.source.contains(&format!("void {name}(")));
+            }
+            let metal = prog
+                .adapted_for(TargetArch::Metal)
+                .emit(TargetArch::Metal)
+                .unwrap_or_else(|e| panic!("Metal emit `{name}` failed: {e:#}"));
+            assert!(metal.source.contains(&format!("kernel void {name}(")));
+            if moe_names.contains(&name) {
+                assert!(metal.source.contains("namespace laminar_t16_metal"));
+            }
+        }
+        // Non-T16 CUDA/Metal TUs must not bloat with T16 helpers.
+        let rms = opset.resolve("laminar_rmsnorm_bf16").expect("rmsnorm");
+        let rms_cu = rms.emit(TargetArch::CudaSm120a).expect("rmsnorm cuda");
+        assert!(!rms_cu.source.contains("siphon_t16_cuda"));
+        let rms_mtl = rms.emit(TargetArch::Metal).expect("rmsnorm metal");
+        assert!(!rms_mtl.source.contains("laminar_t16_metal"));
     }
 }

@@ -2407,6 +2407,10 @@ fn write_dflash_desc_body(out: &mut String, dflash: &DflashSpec) {
     out.push_str("    );\n");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Maps every UtilityOp variant to its default in_enc/out_enc for minimal canonical formatting."
+)]
 fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
     out.push_str("    utility_desc(\n");
     let _ = writeln!(out, "        op = {},", util.op.keyword());
@@ -2423,6 +2427,11 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::LdlqChunkQtipV2K5
         | UtilityOp::LdlqChunkQtipV2K6
         | UtilityOp::LdlqChunkQtipV2K7
+        | UtilityOp::LdlqChunkT16K3
+        | UtilityOp::LdlqChunkT16K4
+        | UtilityOp::LdlqChunkT16K5
+        | UtilityOp::LdlqChunkT16K6
+        | UtilityOp::LdlqChunkT16K7
         | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
         UtilityOp::EmbedQuant
         | UtilityOp::QuantNvfp4ToAbsvq4d256
@@ -2484,7 +2493,12 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::LdlqChunkQtipV2K4
         | UtilityOp::LdlqChunkQtipV2K5
         | UtilityOp::LdlqChunkQtipV2K6
-        | UtilityOp::LdlqChunkQtipV2K7 => QuantEncoding::Nvfp4,
+        | UtilityOp::LdlqChunkQtipV2K7
+        | UtilityOp::LdlqChunkT16K3
+        | UtilityOp::LdlqChunkT16K4
+        | UtilityOp::LdlqChunkT16K5
+        | UtilityOp::LdlqChunkT16K6
+        | UtilityOp::LdlqChunkT16K7 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         UtilityOp::EmbedWideInit

@@ -18,6 +18,7 @@ mod gemm;
 mod moe;
 mod moe_absvq;
 mod moe_qtip;
+mod moe_t16;
 mod norm_elem;
 mod quant;
 #[cfg(test)]
@@ -59,6 +60,10 @@ pub use moe_absvq::{
     ref_moe_nvfp4_pe_w2_combine, ref_moe_nvfp4_pe_w2_combine_csr,
 };
 pub use moe_qtip::{ref_moe_qtip_v2_gate_up_swiglu_csr, ref_moe_qtip_v2_w2_combine_csr};
+pub use moe_t16::{
+    ref_moe_t16_gate_up_swiglu_csr, ref_moe_t16_w2_combine_csr, t16_decode_i8, t16_decode_unit_f64,
+    t16_encode_chunk_cpu,
+};
 pub use norm_elem::{
     DeltaRuleConfig, Mamba2Conv1dOutput, Mamba2SsdScanOutput, MoeExpertNvfp4Input, MoeRouterInput,
     MoeRouterOutput, gdn_decay_f64, ref_add_bias_bf16, ref_add_inplace_bf16, ref_argmax_f32,

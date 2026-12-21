@@ -184,6 +184,20 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     }) {
         super::lower_qtip_cuda::emit_qtip_v2_decode_helpers_cuda(out);
     }
+    if programs.iter().any(|p| match &p.body {
+        KernelBody::UtilityDesc(u) => matches!(
+            u.op,
+            super::utility_ir::UtilityOp::LdlqChunkT16K3
+                | super::utility_ir::UtilityOp::LdlqChunkT16K4
+                | super::utility_ir::UtilityOp::LdlqChunkT16K5
+                | super::utility_ir::UtilityOp::LdlqChunkT16K6
+                | super::utility_ir::UtilityOp::LdlqChunkT16K7
+        ),
+        KernelBody::MoeDesc(m) => m.weight_enc.is_t16(),
+        _ => false,
+    }) {
+        super::lower_t16_cuda::emit_t16_decode_helpers_cuda(out);
+    }
     if programs.iter().any(|p| {
         matches!(
             p.body,

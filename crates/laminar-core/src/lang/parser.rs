@@ -7264,6 +7264,11 @@ impl Parser {
                         "ldlq_chunk_qtip_v2_k5" => UtilityOp::LdlqChunkQtipV2K5,
                         "ldlq_chunk_qtip_v2_k6" => UtilityOp::LdlqChunkQtipV2K6,
                         "ldlq_chunk_qtip_v2_k7" => UtilityOp::LdlqChunkQtipV2K7,
+                        "ldlq_chunk_t16_k3" => UtilityOp::LdlqChunkT16K3,
+                        "ldlq_chunk_t16_k4" => UtilityOp::LdlqChunkT16K4,
+                        "ldlq_chunk_t16_k5" => UtilityOp::LdlqChunkT16K5,
+                        "ldlq_chunk_t16_k6" => UtilityOp::LdlqChunkT16K6,
+                        "ldlq_chunk_t16_k7" => UtilityOp::LdlqChunkT16K7,
                         "ldlq_cross_chunk_gemm_f32" => UtilityOp::LdlqCrossChunkGemmF32,
                         "fwht256_bf16_to_f32" => UtilityOp::Fwht256Bf16ToF32,
                         "fwht256_bf16" => UtilityOp::Fwht256Bf16,
@@ -7308,6 +7313,11 @@ impl Parser {
             | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
             | UtilityOp::LdlqChunkQtipV2K7
+            | UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7
             | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
             UtilityOp::EmbedQuant
             | UtilityOp::QuantNvfp4ToAbsvq4d256
@@ -7369,7 +7379,12 @@ impl Parser {
             | UtilityOp::LdlqChunkQtipV2K4
             | UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
-            | UtilityOp::LdlqChunkQtipV2K7 => QuantEncoding::Nvfp4,
+            | UtilityOp::LdlqChunkQtipV2K7
+            | UtilityOp::LdlqChunkT16K3
+            | UtilityOp::LdlqChunkT16K4
+            | UtilityOp::LdlqChunkT16K5
+            | UtilityOp::LdlqChunkT16K6
+            | UtilityOp::LdlqChunkT16K7 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
             UtilityOp::EmbedWideInit
@@ -7447,6 +7462,11 @@ impl Parser {
                         "qtip_v2_k5" => MoeWeightEnc::QtipV2K5,
                         "qtip_v2_k6" => MoeWeightEnc::QtipV2K6,
                         "qtip_v2_k7" => MoeWeightEnc::QtipV2K7,
+                        "t16_k3" => MoeWeightEnc::T16K3,
+                        "t16_k4" => MoeWeightEnc::T16K4,
+                        "t16_k5" => MoeWeightEnc::T16K5,
+                        "t16_k6" => MoeWeightEnc::T16K6,
+                        "t16_k7" => MoeWeightEnc::T16K7,
                         other => {
                             return Err(ParseError::new(
                                 sp,

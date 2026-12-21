@@ -1659,5 +1659,20 @@ pub fn emit_utility_desc_cuda(
         UtilityOp::LdlqChunkQtipV2K7 => {
             super::lower_qtip_cuda::emit_qtip_v2_ldlq_chunk_cuda(out, sym, 7, &attrs, &sig)
         }
+        UtilityOp::LdlqChunkT16K3 => {
+            super::lower_t16_cuda::emit_t16_ldlq_chunk_cuda(out, sym, 3, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkT16K4 => {
+            super::lower_t16_cuda::emit_t16_ldlq_chunk_cuda(out, sym, 4, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkT16K5 => {
+            super::lower_t16_cuda::emit_t16_ldlq_chunk_cuda(out, sym, 5, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkT16K6 => {
+            super::lower_t16_cuda::emit_t16_ldlq_chunk_cuda(out, sym, 6, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkT16K7 => {
+            super::lower_t16_cuda::emit_t16_ldlq_chunk_cuda(out, sym, 7, &attrs, &sig)
+        }
     }
 }
