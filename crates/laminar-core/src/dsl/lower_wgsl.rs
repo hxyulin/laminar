@@ -26,6 +26,8 @@ use crate::{
 pub struct WebGpuLlmShaderSet {
     /// Dequantizes token `tok_id` from a `Q8_0` sharded `wte` table into `x` and `x0`.
     pub wte_lookup_q8_0: &'static str,
+    /// Indirect `Q8_0` `wte` lookup reading `tok_id = tok_buf[tok_slot]` directly on GPU (enables multi-token GPU-chained decode).
+    pub wte_lookup_q8_0_indirect: &'static str,
     /// `x[i] = lam_r * x[i] + lam_0 * x0[i]`.
     pub x0_skip: &'static str,
     /// Parameterless RMSNorm (`eps = 1e-6`) with 256-thread workgroup reduction.
@@ -51,9 +53,10 @@ pub struct WebGpuLlmShaderSet {
 impl WebGpuLlmShaderSet {
     /// Iterates `(name, wgsl_source)` over every shader in the bundle (for `naga` validation / caching).
     #[must_use]
-    pub const fn all(&self) -> [(&'static str, &'static str); 11] {
+    pub const fn all(&self) -> [(&'static str, &'static str); 12] {
         [
             ("wte_lookup_q8_0", self.wte_lookup_q8_0),
+            ("wte_lookup_q8_0_indirect", self.wte_lookup_q8_0_indirect),
             ("x0_skip", self.x0_skip),
             ("rmsnorm", self.rmsnorm),
             ("q4_0_matvec", self.q4_0_matvec),
@@ -73,6 +76,7 @@ impl WebGpuLlmShaderSet {
 pub const fn emit_webgpu_llm_shaders() -> WebGpuLlmShaderSet {
     WebGpuLlmShaderSet {
         wte_lookup_q8_0: WGSL_WTE_LOOKUP_Q8_0,
+        wte_lookup_q8_0_indirect: WGSL_WTE_LOOKUP_Q8_0_INDIRECT,
         x0_skip: WGSL_X0_SKIP,
         rmsnorm: WGSL_RMSNORM,
         q4_0_matvec: WGSL_Q4_0_MATVEC,
@@ -193,6 +197,41 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let num_groups: u32 = params.dim >> 5u;
     let g_idx: u32 = params.tok_id * num_groups + (i >> 5u);
+    let s_pair: vec2<f32> = unpack2x16float(shard[params.s_u32_off + (g_idx >> 1u)]);
+    let scale: f32 = select(s_pair.x, s_pair.y, (g_idx & 1u) != 0u);
+
+    let val: f32 = q * scale;
+    out_x[i] = val;
+    out_x0[i] = val;
+}
+";
+
+const WGSL_WTE_LOOKUP_Q8_0_INDIRECT: &str = r"
+struct Params {
+    tok_slot: u32,
+    dim: u32,
+    q_u32_off: u32,
+    s_u32_off: u32,
+};
+
+@group(0) @binding(0) var<storage, read> shard: array<u32>;
+@group(0) @binding(1) var<storage, read> tok_buf: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out_x: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_x0: array<f32>;
+@group(0) @binding(4) var<uniform> params: Params;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i: u32 = gid.x;
+    if (i >= params.dim) { return; }
+
+    let tok_id: u32 = tok_buf[params.tok_slot];
+    let elem: u32 = tok_id * params.dim + i;
+    let q_word: i32 = bitcast<i32>(shard[params.q_u32_off + (elem >> 2u)]);
+    let q: f32 = f32(extractBits(q_word, (i & 3u) * 8u, 8u));
+
+    let num_groups: u32 = params.dim >> 5u;
+    let g_idx: u32 = tok_id * num_groups + (i >> 5u);
     let s_pair: vec2<f32> = unpack2x16float(shard[params.s_u32_off + (g_idx >> 1u)]);
     let scale: f32 = select(s_pair.x, s_pair.y, (g_idx & 1u) != 0u);
 
@@ -824,7 +863,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 const WGSL_ARGMAX_F32: &str = r"
 struct Params {
     n: u32,
-    _pad0: u32,
+    out_slot: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -862,7 +901,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
         workgroupBarrier();
     }
     if (tid == 0u) {
-        out_idx[0] = best_i[0];
+        out_idx[params.out_slot] = best_i[0];
     }
 }
 ";
