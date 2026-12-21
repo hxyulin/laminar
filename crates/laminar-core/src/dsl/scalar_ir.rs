@@ -1221,7 +1221,7 @@ fn lower_reduce_rows(
     });
 
     let mut cta_body: Vec<BlockStmt> = Vec::new();
-    let mut col_defs: Vec<(String, ScalarExpr)> = Vec::new();
+    let mut col_defs: Vec<ColDefEntry> = Vec::new();
     let mut col_def_names: HashSet<String> = HashSet::new();
     let mut stale_col_defs: HashSet<String> = HashSet::new();
     let mut pending_col_stmts: Vec<ScalarStmt> = Vec::new();
@@ -1256,7 +1256,7 @@ fn lower_reduce_rows(
                              pending_written: &mut HashSet<String>,
                              stale: &mut HashSet<String>,
                              cta_body: &mut Vec<BlockStmt>,
-                             col_defs: &[(String, ScalarExpr)],
+                             col_defs: &[ColDefEntry],
                              ctx: &mut LowerCtx|
      -> anyhow::Result<()> {
         if pending.is_empty() {
@@ -1268,10 +1268,8 @@ fn lower_reduce_rows(
         check_not_stale(&needed, stale)?;
         let saved_types = ctx.var_types.clone();
         let mut lane_body = Vec::new();
-        for (def_name, def_expr) in &needed {
-            let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
-            lane_body.push(l_let(def_name, ty, be));
-            ctx.var_types.insert(def_name.clone(), ty);
+        for entry in &needed {
+            ctx.lower_lane_stmt(&entry.stmt, &mut lane_body)?;
         }
         for s in &stmts {
             ctx.lower_lane_stmt(s, &mut lane_body)?;
@@ -1317,10 +1315,8 @@ fn lower_reduce_rows(
                 check_not_stale(&needed, &stale_col_defs)?;
                 let saved_types = ctx.var_types.clone();
                 let mut lane_body = Vec::new();
-                for (def_name, def_expr) in &needed {
-                    let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
-                    lane_body.push(l_let(def_name, ty, be));
-                    ctx.var_types.insert(def_name.clone(), ty);
+                for entry in &needed {
+                    ctx.lower_lane_stmt(&entry.stmt, &mut lane_body)?;
                 }
 
                 // Use FMA accumulation when summing a product (`sum(a * b)`), matching hand-tuned
@@ -1402,7 +1398,13 @@ fn lower_reduce_rows(
                     ctx.var_types.insert(var_name.clone(), ty);
                     col_def_names.insert(var_name.clone());
                     stale_col_defs.remove(&var_name);
-                    col_defs.push((var_name, expr));
+                    col_defs.push(ColDefEntry {
+                        targets: vec![var_name.clone()],
+                        stmt: ScalarStmt::Let {
+                            name: var_name,
+                            expr,
+                        },
+                    });
                 } else {
                     flush_pending_col(
                         &mut pending_col_stmts,
@@ -1437,6 +1439,63 @@ fn lower_reduce_rows(
                         ctx.var_types.insert(var_name, ty);
                     }
                 }
+            }
+            ScalarStmt::LetMut {
+                name: var_name,
+                expr,
+            } => {
+                if !pending_written_bufs.is_empty() {
+                    let mut loaded = HashSet::new();
+                    collect_loaded_bufs_expr(&expr, &mut loaded);
+                    if loaded.iter().any(|b| pending_written_bufs.contains(b)) {
+                        flush_pending_col(
+                            &mut pending_col_stmts,
+                            &mut pending_written_bufs,
+                            &mut stale_col_defs,
+                            &mut cta_body,
+                            &col_defs,
+                            ctx,
+                        )?;
+                    }
+                }
+                let ty = ctx.infer_expr_type(&expr)?;
+                ctx.var_types.insert(var_name.clone(), ty);
+                col_def_names.insert(var_name.clone());
+                stale_col_defs.remove(&var_name);
+                col_defs.push(ColDefEntry {
+                    targets: vec![var_name.clone()],
+                    stmt: ScalarStmt::LetMut {
+                        name: var_name,
+                        expr,
+                    },
+                });
+            }
+            ref pure_stmt
+                if matches!(
+                    pure_stmt,
+                    ScalarStmt::Assign { .. } | ScalarStmt::For { .. } | ScalarStmt::If { .. }
+                ) && is_pure_col_mutating_stmt(pure_stmt, &col_def_names) =>
+            {
+                if !pending_written_bufs.is_empty() {
+                    let mut loaded = HashSet::new();
+                    collect_loaded_bufs_stmt(pure_stmt, &mut loaded);
+                    if loaded.iter().any(|b| pending_written_bufs.contains(b)) {
+                        flush_pending_col(
+                            &mut pending_col_stmts,
+                            &mut pending_written_bufs,
+                            &mut stale_col_defs,
+                            &mut cta_body,
+                            &col_defs,
+                            ctx,
+                        )?;
+                    }
+                }
+                let mut mutated = Vec::new();
+                collect_mutated_vars_stmt(pure_stmt, &mut mutated);
+                col_defs.push(ColDefEntry {
+                    targets: mutated,
+                    stmt: stmt.clone(),
+                });
             }
             ScalarStmt::Once { body } => {
                 flush_pending_col(
@@ -1528,10 +1587,8 @@ fn lower_reduce_rows(
                             check_not_stale(&needed, &stale_col_defs)?;
                             let saved_types = ctx.var_types.clone();
                             let mut lane_body = Vec::new();
-                            for (def_name, def_expr) in &needed {
-                                let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
-                                lane_body.push(l_let(def_name, ty, be));
-                                ctx.var_types.insert(def_name.clone(), ty);
+                            for entry in &needed {
+                                ctx.lower_lane_stmt(&entry.stmt, &mut lane_body)?;
                             }
                             for s in bstmts {
                                 ctx.lower_lane_stmt(s, &mut lane_body)?;
@@ -1567,10 +1624,8 @@ fn lower_reduce_rows(
                             check_not_stale(&needed, &stale_col_defs)?;
                             let saved_types = ctx.var_types.clone();
                             let mut lane_body = Vec::new();
-                            for (def_name, def_expr) in &needed {
-                                let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
-                                lane_body.push(l_let(def_name, ty, be));
-                                ctx.var_types.insert(def_name.clone(), ty);
+                            for entry in &needed {
+                                ctx.lower_lane_stmt(&entry.stmt, &mut lane_body)?;
                             }
                             for s in bstmts {
                                 ctx.lower_lane_stmt(s, &mut lane_body)?;
@@ -3068,17 +3123,106 @@ fn collect_free_vars_stmts(stmts: &[ScalarStmt], out: &mut HashSet<String>) {
     }
 }
 
+#[derive(Clone)]
+struct ColDefEntry {
+    targets: Vec<String>,
+    stmt: ScalarStmt,
+}
+
+fn collect_mutated_vars_stmt(stmt: &ScalarStmt, out: &mut Vec<String>) {
+    match stmt {
+        ScalarStmt::Assign { name, .. } => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        ScalarStmt::If {
+            then_stmts,
+            else_stmts,
+            ..
+        } => {
+            for s in then_stmts {
+                collect_mutated_vars_stmt(s, out);
+            }
+            for s in else_stmts {
+                collect_mutated_vars_stmt(s, out);
+            }
+        }
+        ScalarStmt::For { body, .. } | ScalarStmt::Once { body } => {
+            for s in body {
+                collect_mutated_vars_stmt(s, out);
+            }
+        }
+        ScalarStmt::Let { .. } | ScalarStmt::LetMut { .. } | ScalarStmt::Store { .. } => {}
+    }
+}
+
+fn is_pure_col_mutating_stmt(stmt: &ScalarStmt, col_def_names: &HashSet<String>) -> bool {
+    let mut written = HashSet::new();
+    collect_written_bufs_stmt(stmt, &mut written);
+    if !written.is_empty() {
+        return false;
+    }
+    let mut mutated = Vec::new();
+    collect_mutated_vars_stmt(stmt, &mut mutated);
+    mutated.iter().any(|v| col_def_names.contains(v))
+}
+
+fn collect_loaded_bufs_stmt(stmt: &ScalarStmt, out: &mut HashSet<String>) {
+    match stmt {
+        ScalarStmt::Let { expr, .. }
+        | ScalarStmt::LetMut { expr, .. }
+        | ScalarStmt::Assign { expr, .. } => collect_loaded_bufs_expr(expr, out),
+        ScalarStmt::Store { index, value, .. } => {
+            match index {
+                ScalarIndex::Idx1(e) => collect_loaded_bufs_expr(e, out),
+                ScalarIndex::Idx2(r, c) => {
+                    collect_loaded_bufs_expr(r, out);
+                    collect_loaded_bufs_expr(c, out);
+                }
+            }
+            collect_loaded_bufs_expr(value, out);
+        }
+        ScalarStmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => {
+            collect_loaded_bufs_expr(cond, out);
+            for s in then_stmts {
+                collect_loaded_bufs_stmt(s, out);
+            }
+            for s in else_stmts {
+                collect_loaded_bufs_stmt(s, out);
+            }
+        }
+        ScalarStmt::For { bound, body, .. } => {
+            if let ScalarBound::Expr(e) = bound {
+                collect_loaded_bufs_expr(e, out);
+            }
+            for s in body {
+                collect_loaded_bufs_stmt(s, out);
+            }
+        }
+        ScalarStmt::Once { body } => {
+            for s in body {
+                collect_loaded_bufs_stmt(s, out);
+            }
+        }
+    }
+}
+
 fn resolve_transitive_col_defs(
     initial_vars: HashSet<String>,
-    col_defs: &[(String, ScalarExpr)],
-) -> Vec<(String, ScalarExpr)> {
+    col_defs: &[ColDefEntry],
+) -> Vec<ColDefEntry> {
     let mut needed_names = initial_vars;
     let mut keep = vec![false; col_defs.len()];
     for idx in (0..col_defs.len()).rev() {
-        let (ref name, ref expr) = col_defs[idx];
-        if needed_names.contains(name) {
+        let entry = &col_defs[idx];
+        if entry.targets.iter().any(|t| needed_names.contains(t)) {
             keep[idx] = true;
-            collect_free_vars_expr(expr, &mut needed_names);
+            collect_free_vars_stmts(std::slice::from_ref(&entry.stmt), &mut needed_names);
         }
     }
     col_defs
@@ -3158,40 +3302,41 @@ fn collect_written_bufs_stmt(stmt: &ScalarStmt, out: &mut HashSet<String>) {
 }
 
 fn mark_stale_col_defs_for_writes(
-    col_defs: &[(String, ScalarExpr)],
+    col_defs: &[ColDefEntry],
     written_bufs: &HashSet<String>,
     stale: &mut HashSet<String>,
 ) {
     if written_bufs.is_empty() {
         return;
     }
-    for (name, expr) in col_defs {
+    for entry in col_defs {
         let mut loaded = HashSet::new();
-        collect_loaded_bufs_expr(expr, &mut loaded);
+        collect_loaded_bufs_stmt(&entry.stmt, &mut loaded);
         let mut vars = HashSet::new();
-        collect_free_vars_expr(expr, &mut vars);
+        collect_free_vars_stmts(std::slice::from_ref(&entry.stmt), &mut vars);
         if loaded.iter().any(|b| written_bufs.contains(b)) || vars.iter().any(|v| stale.contains(v))
         {
-            stale.insert(name.clone());
+            for name in &entry.targets {
+                stale.insert(name.clone());
+            }
         }
     }
 }
 
-fn check_not_stale(needed: &[(String, ScalarExpr)], stale: &HashSet<String>) -> anyhow::Result<()> {
-    for (name, _) in needed {
-        if stale.contains(name) {
-            bail!(
-                "column binding `{name}` depends on a buffer mutated by an earlier pass in `reduce_rows`; reload from the mutated buffer (e.g. `let v = buf[r, c];`) after storing"
-            );
+fn check_not_stale(needed: &[ColDefEntry], stale: &HashSet<String>) -> anyhow::Result<()> {
+    for entry in needed {
+        for name in &entry.targets {
+            if stale.contains(name) {
+                bail!(
+                    "column binding `{name}` depends on a buffer mutated by an earlier pass in `reduce_rows`; reload from the mutated buffer (e.g. `let v = buf[r, c];`) after storing"
+                );
+            }
         }
     }
     Ok(())
 }
 
-fn collect_needed_col_defs_expr(
-    expr: &ScalarExpr,
-    col_defs: &[(String, ScalarExpr)],
-) -> Vec<(String, ScalarExpr)> {
+fn collect_needed_col_defs_expr(expr: &ScalarExpr, col_defs: &[ColDefEntry]) -> Vec<ColDefEntry> {
     let mut vars = HashSet::new();
     collect_free_vars_expr(expr, &mut vars);
     resolve_transitive_col_defs(vars, col_defs)
@@ -3199,8 +3344,8 @@ fn collect_needed_col_defs_expr(
 
 fn collect_needed_col_defs_stmts(
     stmts: &[ScalarStmt],
-    col_defs: &[(String, ScalarExpr)],
-) -> Vec<(String, ScalarExpr)> {
+    col_defs: &[ColDefEntry],
+) -> Vec<ColDefEntry> {
     let mut vars = HashSet::new();
     collect_free_vars_stmts(stmts, &mut vars);
     resolve_transitive_col_defs(vars, col_defs)

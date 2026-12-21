@@ -1000,7 +1000,21 @@ impl KernelProgram {
             !self.name.trim().is_empty(),
             "kernel program name must not be empty"
         );
-        self.schedule.validate_structural(&self.body)
+        self.schedule.validate_structural(&self.body)?;
+        if let KernelBody::ScalarKernel(spec) = &self.body {
+            let abi = self
+                .kernel_abi()
+                .ok_or_else(|| anyhow::anyhow!("scalar kernel `{}` missing ABI", self.name))?;
+            let launch = super::lower_to_block_ir::launch_from_program(self);
+            let _ = super::scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule(
+                &self.name,
+                abi,
+                launch,
+                spec,
+                &self.schedule,
+            )?;
+        }
+        Ok(())
     }
 
     /// Validates that this program's schedule, body, and CTA shared-memory barrier-epoch model

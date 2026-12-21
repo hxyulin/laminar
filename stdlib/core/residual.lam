@@ -56,6 +56,29 @@ kernel laminar_mhc_pre_bf16 {
     );
 }
 
+#[doc("Canonical fused dynamic mHC stream pre-contraction + RMSNorm: y[r, c] = rmsnorm(bf16(sum_j pre[r, j] * x[r, j, c])) * w[c].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mhc_pre_rmsnorm_bf16(
+    act x: bf16,
+    act pre: f32,
+    weight w: bf16,
+    out y: bf16,
+    param rows: u32,
+    param hc: u32,
+    param dim: u32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..dim {
+        let mut acc = 0.0;
+        for j in 0..hc {
+            acc = fma(pre[r * hc + j], x[u64(r * hc + j) * u64(dim) + u64(c)], acc);
+        }
+        let v = round_to(bf16, acc);
+        let inv = rsqrt(sum(v * v) / dim + eps);
+        y[r, c] = v * inv * w[c];
+    }
+}
+
 #[doc("Canonical dynamic per-token mHC stream post-update: out[t, k, d] = post[t, k] * branch[t, d] + sum_j comb[t, j, k] * residual[t, j, d].")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_mhc_post_bf16 {

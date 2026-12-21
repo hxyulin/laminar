@@ -778,6 +778,7 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_mhc_mix_bf16",
     "laminar_mhc_sinkhorn_f32",
     "laminar_mhc_pre_bf16",
+    "laminar_mhc_pre_rmsnorm_bf16",
     "laminar_mhc_post_bf16",
     "laminar_gated_stream_inject_bf16",
     "laminar_embed_nvfp4_bf16",

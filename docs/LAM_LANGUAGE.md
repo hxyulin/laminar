@@ -35,7 +35,7 @@ map idx in 0..total_out {
 }
 ```
 
-**2D / 3D Grouped Row-Wise `reduce_rows`** (supports zero-, single-, or multi-pass CTA or warp reductions, `once { ... }` single-leader blocks, `grid_rows` / `grid_groups` launch-grid bounds, and `schedule { reduce: warp }`):
+**2D / 3D Grouped Row-Wise `reduce_rows`** (supports zero-, single-, or multi-pass CTA or warp reductions, pure per-column `let mut` / `for` / `if` preludes before reductions, `once { ... }` single-leader blocks, `grid_rows` / `grid_groups` launch-grid bounds, and `schedule { reduce: warp }`):
 ```lam
 kernel custom_softmax_f32(
     act x: f32,

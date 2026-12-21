@@ -69,8 +69,8 @@ pub const BLOCK_IR_PHASE2B_KERNEL_NAMES: [&str; 2] = [
     "laminar_gemm_bf16_small_n",
 ];
 
-/// All 20 generic frontier canonical operators lowered end-to-end through `BlockIr`.
-pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 20] = [
+/// All generic frontier canonical operators lowered end-to-end through `BlockIr`.
+pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_layernorm_bf16",
     "laminar_add_bias_bf16",
     "laminar_clipped_swiglu_bf16",
@@ -80,6 +80,7 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 20] = [
     "laminar_mhc_mix_bf16",
     "laminar_mhc_sinkhorn_f32",
     "laminar_mhc_pre_bf16",
+    "laminar_mhc_pre_rmsnorm_bf16",
     "laminar_mhc_post_bf16",
     "laminar_gated_stream_inject_bf16",
     "laminar_conv1d_short_bf16",
@@ -93,8 +94,8 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 20] = [
     "laminar_quant_pack_nvfp4_b16_bf16",
 ];
 
-/// All 5 generic 2D/4D spatial ML operators from `stdlib/core/spatial.lam` lowered through `BlockIr`.
-pub const BLOCK_IR_SPATIAL_KERNEL_NAMES: [&str; 5] = [
+/// All generic 2D/4D spatial ML operators from `stdlib/core/spatial.lam` lowered through `BlockIr`.
+pub const BLOCK_IR_SPATIAL_KERNEL_NAMES: &[&str] = &[
     "laminar_conv2d_nchw_f32",
     "laminar_dwconv2d_nchw_f32",
     "laminar_maxpool2d_nchw_f32",
@@ -102,9 +103,9 @@ pub const BLOCK_IR_SPATIAL_KERNEL_NAMES: [&str; 5] = [
     "laminar_softmax2d_spatial_f32",
 ];
 
-/// All 49 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 20 Frontier Ops + 2 FWHT256 Ops + 5 Spatial Ops).
-pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 49] = [
+/// All canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Frontier Ops + FWHT256 Ops + Spatial Ops).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -118,6 +119,7 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 49] = [
     "laminar_mhc_mix_bf16",
     "laminar_mhc_sinkhorn_f32",
     "laminar_mhc_pre_bf16",
+    "laminar_mhc_pre_rmsnorm_bf16",
     "laminar_mhc_post_bf16",
     "laminar_gated_stream_inject_bf16",
     "laminar_embed_nvfp4_bf16",
@@ -1084,7 +1086,7 @@ fn program_entry_symbol(program: &KernelProgram) -> &str {
     }
 }
 
-fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
+pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
     let sched = &program.schedule;
     let cluster_size = match sched.reduce_scope {
         ReduceScope::Cluster { size } => size,

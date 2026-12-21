@@ -48,8 +48,8 @@ fn command() -> Command {
                         .long("arch")
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
-                        .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
-                        .required_unless_present("keel"),
+                        .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon); inferred automatically when --target is set")
+                        .required_unless_present_any(["keel", "target"]),
                 )
                 .arg(
                     Arg::new("keel")
@@ -232,8 +232,8 @@ fn command() -> Command {
                         .long("arch")
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
-                        .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
-                        .required_unless_present("keel"),
+                        .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon); inferred automatically when --target is set")
+                        .required_unless_present_any(["keel", "target"]),
                 )
                 .arg(
                     Arg::new("keel")
@@ -359,10 +359,20 @@ fn main() -> ExitCode {
                         out_path.as_deref(),
                     )
                 } else {
+                    let resolved_arch = if let Some(a) = arch {
+                        a
+                    } else {
+                        let preset = target_preset
+                            .as_deref()
+                            .expect("--arch or --target is required unless --keel is set");
+                        TargetSpec::from_preset_or_auto(preset)
+                            .ok_or_else(|| anyhow::anyhow!("unknown target preset `{preset}`"))?
+                            .arch
+                    };
                     run_emit(
                         &stdlib,
                         &spec,
-                        arch.expect("--arch is required unless --keel is set"),
+                        resolved_arch,
                         target_preset.as_deref(),
                         &recipe_files,
                         kernel_name.as_deref(),
@@ -441,10 +451,17 @@ fn main() -> ExitCode {
                 .remove_many::<PathBuf>("files")
                 .expect("at least one file argument is required")
                 .collect();
-            let arch = sub_m
-                .remove_one::<TargetArch>("arch")
-                .expect("--arch is required");
+            let arch = sub_m.remove_one::<TargetArch>("arch");
             let target_preset = sub_m.remove_one::<String>("target");
+            let resolved_arch = if let Some(a) = arch {
+                Ok(a)
+            } else if let Some(preset) = target_preset.as_deref() {
+                TargetSpec::from_preset_or_auto(preset)
+                    .map(|t| t.arch)
+                    .ok_or_else(|| anyhow::anyhow!("unknown target preset `{preset}`"))
+            } else {
+                Err(anyhow::anyhow!("--arch or --target is required"))
+            };
             let recipe_files: Vec<PathBuf> = sub_m
                 .remove_many::<PathBuf>("recipe")
                 .map(Iterator::collect)
@@ -468,19 +485,21 @@ fn main() -> ExitCode {
                 .remove_many::<String>("exclude_entry")
                 .map(Iterator::collect)
                 .unwrap_or_default();
-            host.and_then(|host| {
-                run_build(
-                    &files,
-                    arch,
-                    target_preset.as_deref(),
-                    &recipe_files,
-                    &out_dir,
-                    host,
-                    &struct_name,
-                    adapt,
-                    &only,
-                    &exclude,
-                )
+            resolved_arch.and_then(|arch| {
+                host.and_then(|host| {
+                    run_build(
+                        &files,
+                        arch,
+                        target_preset.as_deref(),
+                        &recipe_files,
+                        &out_dir,
+                        host,
+                        &struct_name,
+                        adapt,
+                        &only,
+                        &exclude,
+                    )
+                })
             })
         }
         "graph" => {

@@ -1057,6 +1057,64 @@ pub(super) fn verify_frontier_core_suite(
         ));
     }
 
+    // 12b. laminar_mhc_pre_rmsnorm_bf16 (fused mHC pre-contraction + RMSNorm, dim=270, S=4)
+    if cfg.matches_kernel("laminar_mhc_pre_rmsnorm_bf16") {
+        let (n_tokens, s, dim, eps) = (3usize, 4usize, 270usize, 1e-6_f32);
+        let x = synth_bf16(n_tokens * s * dim, TestInputSuite::NormalRandom, 6103);
+        let pre: Vec<f32> = (0..n_tokens * s)
+            .map(|i| 0.1 + 0.2 * (((i as f32) * 0.41).sin() + 1.0))
+            .collect();
+        let w = synth_bf16(dim, TestInputSuite::NormalRandom, 6104);
+        let collapsed = ref_mhc_pre_bf16(&x, &pre, n_tokens, s, dim);
+        let expected: Vec<f64> = laminar_core::dsl::reference_eval::ref_rmsnorm_bf16(
+            &collapsed,
+            Some(&w),
+            n_tokens,
+            dim,
+            f64::from(eps),
+            laminar_core::dsl::NormWeightMode::Standard,
+        )
+        .into_iter()
+        .map(bf16_to_f64)
+        .collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::input_f32(&pre),
+            GuardedBufArg::input_bf16(&w),
+            GuardedBufArg::output_bf16(n_tokens * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_mhc_pre_rmsnorm_bf16",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::U32(n_tokens as u32),
+                ScalarArg::U32(s as u32),
+                ScalarArg::U32(dim as u32),
+                ScalarArg::F32(eps),
+            ],
+            grid: [n_tokens as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_mhc_pre_rmsnorm_bf16",
+            "s4_dim270",
+            VerifyInputSuite::PartialTileAndRingWrap,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.03,
+                max_rel_l2_err: 1e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
     // 13. laminar_mhc_post_bf16 (asymmetric comb to verify exact column contraction comb[t, j, k])
     if cfg.matches_kernel("laminar_mhc_post_bf16") {
         let (n_tokens, s, dim) = (3usize, 4usize, 270usize);
