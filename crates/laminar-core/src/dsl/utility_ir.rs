@@ -654,10 +654,9 @@ impl UtilitySpec {
             UtilityOp::QuantNvfp4ToAbsvq4096 => 4096 * 2,
             UtilityOp::QuantNvfp4ToAbsvq8d256 => 256 * 2,
             UtilityOp::QuantNvfp4ToAbsvq8d16 => (16 * 8 + 16) * 4,
-            UtilityOp::LdlqChunkAbsvq4d256 => 41_696,
-            UtilityOp::LdlqChunkAbsvq4096 => 45_280,
-            UtilityOp::LdlqChunkAbsvq8d256 => 37_600,
-            UtilityOp::LdlqChunkAbsvq8d16 => 37_120,
+            UtilityOp::LdlqChunkAbsvq4d256 => 40_608,
+            UtilityOp::LdlqChunkAbsvq4096 => 45_984,
+            UtilityOp::LdlqChunkAbsvq8d256 | UtilityOp::LdlqChunkAbsvq8d16 => 37_024,
             UtilityOp::LdlqCrossChunkGemmF32 => 8_448,
             UtilityOp::LdlqDequantFwht256Nvfp4
             | UtilityOp::QuantActInt8
