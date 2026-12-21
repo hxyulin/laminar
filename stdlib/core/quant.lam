@@ -111,7 +111,7 @@ kernel laminar_ldlq_chunk_absvq8d16 {
 }
 
 #[doc("Canonical GPU 64-state QTIP V=2 (K=3, 48 B / 256w, 1.5625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
+#[occupancy(min_blocks = 5, max_spills = 0)]
 kernel laminar_ldlq_chunk_qtip_v2_k3 {
     utility_desc(
         op = ldlq_chunk_qtip_v2_k3,
@@ -119,7 +119,7 @@ kernel laminar_ldlq_chunk_qtip_v2_k3 {
 }
 
 #[doc("Canonical GPU 64-state QTIP V=2 (K=4, 64 B / 256w, 2.0625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
+#[occupancy(min_blocks = 5, max_spills = 0)]
 kernel laminar_ldlq_chunk_qtip_v2_k4 {
     utility_desc(
         op = ldlq_chunk_qtip_v2_k4,
@@ -127,7 +127,7 @@ kernel laminar_ldlq_chunk_qtip_v2_k4 {
 }
 
 #[doc("Canonical GPU 64-state QTIP V=2 (K=5, 80 B / 256w, 2.5625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
 kernel laminar_ldlq_chunk_qtip_v2_k5 {
     utility_desc(
         op = ldlq_chunk_qtip_v2_k5,
@@ -135,7 +135,7 @@ kernel laminar_ldlq_chunk_qtip_v2_k5 {
 }
 
 #[doc("Canonical GPU 64-state QTIP V=2 (K=6, 96 B / 256w, 3.0625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
 kernel laminar_ldlq_chunk_qtip_v2_k6 {
     utility_desc(
         op = ldlq_chunk_qtip_v2_k6,
@@ -143,7 +143,7 @@ kernel laminar_ldlq_chunk_qtip_v2_k6 {
 }
 
 #[doc("Canonical GPU 64-state QTIP V=2 (K=7, 112 B / 256w, 3.5625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
 kernel laminar_ldlq_chunk_qtip_v2_k7 {
     utility_desc(
         op = ldlq_chunk_qtip_v2_k7,

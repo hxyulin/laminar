@@ -714,11 +714,10 @@ impl UtilitySpec {
             UtilityOp::LdlqChunkAbsvq4d256 => 40_608,
             UtilityOp::LdlqChunkAbsvq4096 => 45_984,
             UtilityOp::LdlqChunkAbsvq8d256 | UtilityOp::LdlqChunkAbsvq8d16 => 37_024,
-            UtilityOp::LdlqChunkQtipV2K3
-            | UtilityOp::LdlqChunkQtipV2K4
-            | UtilityOp::LdlqChunkQtipV2K5
+            UtilityOp::LdlqChunkQtipV2K3 | UtilityOp::LdlqChunkQtipV2K4 => 16_244,
+            UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
-            | UtilityOp::LdlqChunkQtipV2K7 => 26_468,
+            | UtilityOp::LdlqChunkQtipV2K7 => 24_436,
             UtilityOp::LdlqCrossChunkGemmF32 => 8_448,
             UtilityOp::LdlqDequantFwht256Nvfp4
             | UtilityOp::QuantActInt8
@@ -816,11 +815,10 @@ impl UtilitySpec {
             _ => 256,
         };
         let min_blocks_per_sm = match self.op {
-            UtilityOp::LdlqChunkQtipV2K3
-            | UtilityOp::LdlqChunkQtipV2K4
-            | UtilityOp::LdlqChunkQtipV2K5
+            UtilityOp::LdlqChunkQtipV2K3 | UtilityOp::LdlqChunkQtipV2K4 => 5,
+            UtilityOp::LdlqChunkQtipV2K5
             | UtilityOp::LdlqChunkQtipV2K6
-            | UtilityOp::LdlqChunkQtipV2K7 => 3,
+            | UtilityOp::LdlqChunkQtipV2K7 => 4,
             _ => 2,
         };
         let reduce_scope = match self.op {

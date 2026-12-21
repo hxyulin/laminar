@@ -160,8 +160,11 @@ fn qtip_v2_extract_win_call(k_bits: u32) -> String {
     }
 }
 
-/// Emits a zero-spill (`0B` stack frame, `0B` spills, `26,468 B` static SMEM) GPU 64-state (`S=6`)
-/// right-to-left Per-State Viterbi-LDLQ chunk encoder for `QTIP V=2` (`k_bits in {3, 4, 5}`).
+/// Emits a zero-spill (`0B` stack frame, `0B` spills, `16,244 B` SMEM for `K=3/4` at `5` CTAs/SM,
+/// `24,436 B` SMEM for `K=5/6/7` at `4` CTAs/SM) GPU 64-state (`S=6`) right-to-left Per-State
+/// Viterbi-LDLQ chunk encoder for `QTIP V=2` (`k_bits in {3, 4, 5, 6, 7}`) using the exact
+/// `s_wl`-eliminated, SMEM-unioned, 2-way-unrolled-DP, Frozen-Tail `s_r_acc` accumulator
+/// (`0.000 dB` mathematically equivalent to full `O(128^2)` replay).
 ///
 /// Geometry: 128 threads/CTA (`4` warps), `2` rows/CTA (`64` threads/row = `1` thread per trellis
 /// state), launch grid `(rows.div_ceil(2), 1, 1)`.
@@ -183,6 +186,39 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
     let _ = qtip_v2_chunk_tile(k_bits);
     let chunk_bytes = u64::from(16u32 * k_bits);
     let n_inputs = 1u32 << k_bits;
+    let pack4 = k_bits <= 4;
+    let bp_stride = if pack4 { 32u32 } else { 64u32 };
+    let get_bp_body = if pack4 {
+        "const uint8_t b = s_bp_u[r_loc][stp][st >> 1u]; return (st & 1u) ? (b >> 4u) : (b & 0xfu);"
+    } else {
+        "return s_bp_u[r_loc][stp][st];"
+    };
+    let store_bp_code = if pack4 {
+        "const uint32_t other_u = __shfl_xor_sync(0xffffffffu, best_u, 1); if ((s_id & 1u) == 0u) s_bp_u[r_loc][t][s_id >> 1u] = static_cast<uint8_t>(best_u | (other_u << 4u));"
+    } else {
+        "s_bp_u[r_loc][t][s_id] = static_cast<uint8_t>(best_u);"
+    };
+    let dp_loop_code = if k_bits == 7 {
+        "#pragma unroll 1\n\
+         for (uint32_t ns = 0u; ns < 64u; ++ns) {\n\
+             const float bc = s_dp_cost[r_loc][ns];\n\
+             if (bc >= 1e37f) continue;\n\
+             const float2 c10 = s_rem[r_loc][ns]; const uint8_t es = s_end_st[r_loc][ns];\n\
+             { const float2 qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem((s_id << 7u) | ns, s_lut); const float d1 = fmaf(qv.y, s_l11, c10.y), d0 = fmaf(qv.x, s_l00, fmaf(qv.y, s_l10, c10.x)), tot = bc + fmaf(d0, d0, d1 * d1); if (tot < best_c) { best_c = tot; best_u = ns; best_end = es; } }\n\
+             { const uint32_t u2 = ns | 64u; const float2 qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem((s_id << 7u) | u2, s_lut); const float d1 = fmaf(qv.y, s_l11, c10.y), d0 = fmaf(qv.x, s_l00, fmaf(qv.y, s_l10, c10.x)), tot = bc + fmaf(d0, d0, d1 * d1); if (tot < best_c) { best_c = tot; best_u = u2; best_end = es; } }\n\
+         }"
+            .to_owned()
+    } else {
+        format!(
+            "#pragma unroll 1\n\
+             for (uint32_t u = 0u; u < {n_inputs}u; u += 2u) {{\n\
+                 const uint32_t key0 = (s_id << {k_bits}u) | u, ns0 = key0 & 63u, key1 = key0 | 1u, ns1 = ns0 | 1u;\n\
+                 const float bc0 = s_dp_cost[r_loc][ns0], bc1 = s_dp_cost[r_loc][ns1];\n\
+                 if (bc0 < 1e37f) {{ const float2 c10 = s_rem[r_loc][ns0], qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(key0, s_lut); const float d1 = fmaf(qv.y, s_l11, c10.y), d0 = fmaf(qv.x, s_l00, fmaf(qv.y, s_l10, c10.x)), tot = bc0 + fmaf(d0, d0, d1 * d1); if (tot < best_c) {{ best_c = tot; best_u = u; best_end = s_end_st[r_loc][ns0]; }} }}\n\
+                 if (bc1 < 1e37f) {{ const float2 c10 = s_rem[r_loc][ns1], qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(key1, s_lut); const float d1 = fmaf(qv.y, s_l11, c10.y), d0 = fmaf(qv.x, s_l00, fmaf(qv.y, s_l10, c10.x)), tot = bc1 + fmaf(d0, d0, d1 * d1); if (tot < best_c) {{ best_c = tot; best_u = u | 1u; best_end = s_end_st[r_loc][ns1]; }} }}\n\
+             }}"
+        )
+    };
     let pack_code = match k_bits {
         3 => {
             "if (s_id < 16u) { uint32_t acc = 0u;\n\
@@ -216,19 +252,20 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
              for (uint32_t b = 0u; b < 7u; ++b) dst[s_id * 7u + b] = static_cast<uint8_t>((acc >> (b * 8u)) & 0xffull); }"
         }
     };
-    let launch_attrs = if attrs.is_empty() {
-        "__launch_bounds__(128, 3)"
+    let default_lb = if pack4 {
+        "__launch_bounds__(128, 5)"
     } else {
-        attrs
+        "__launch_bounds__(128, 4)"
     };
+    let launch_attrs = if attrs.is_empty() { default_lb } else { attrs };
     let _ = writeln!(
         out,
-        "\n// QTIP V=2 (K={k_bits}, S=6, {chunk_bytes}B/256w) 64-State Per-State Viterbi-LDLQ Chunk Encoder\n\
+        "\n// QTIP V=2 (K={k_bits}, S=6, {chunk_bytes}B/256w) 64-State Per-State Viterbi-LDLQ Chunk Encoder (Exact Frozen-Tail)\n\
          extern \"C\" __global__ {launch_attrs} void {sym}(\n    {sig}\n) {{\n\
-             __shared__ float s_lut[256], s_wt[2][256], s_cur_q[2][256], s_best_q[2][256];\n\
-             __shared__ uint8_t s_bp_u[2][128][64], s_end_st[2][64], s_next_end[2][64], s_cur_u[2][128], s_best_u[2][128];\n\
+             __shared__ float s_lut[256], s_wl[2][256], s_buf[2][256];\n\
+             __shared__ uint8_t s_bp_u[2][128][{bp_stride}], s_end_st[2][64], s_next_end[2][64], s_cur_u[2][128], s_best_u[2][128];\n\
              __shared__ float2 s_rem[2][64]; __shared__ float s_dp_cost[2][64], s_next_cost[2][64], s_red_f[2][4], s_rms[2], s_best_err[2];\n\
-             __shared__ uint32_t s_red_u[2][4], s_start_st[2], s_need_p2[2]; __shared__ uint16_t s_best_sc[2];\n\
+             __shared__ uint32_t s_red_u[2][4], s_start_st[2], s_best_start[2], s_need_p2[2], s_frozen_m[2]; __shared__ uint16_t s_best_sc[2];\n\
              const uint32_t tid = threadIdx.x, r_loc = tid >> 6u, s_id = tid & 63u, sub_warp = s_id >> 5u, lane = s_id & 31u, row_base = blockIdx.x * 2u;\n\
              if (row_base >= rows) return;\n\
              siphon_qtip_cuda::qtip_load_lut_smem(s_lut, tid, 128u);\n\
@@ -238,17 +275,19 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
              const float* l_inv = (l_inv_all != nullptr) ? (l_inv_all + static_cast<uint64_t>(fid) * 65536ull) : nullptr;\n\
              const uint64_t ch_off = static_cast<uint64_t>(g_row) * static_cast<uint64_t>(in_dim) + static_cast<uint64_t>(chunk_idx) * 256ull;\n\
              const bool has_rc = (r_cross != nullptr && l_inv != nullptr);\n\
-             *reinterpret_cast<float4*>(&s_cur_q[r_loc][c4]) = (has_rc && r_valid) ? *reinterpret_cast<const float4*>(r_cross + ch_off + c4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n\
+             *reinterpret_cast<float4*>(&s_buf[r_loc][c4]) = (has_rc && r_valid) ? *reinterpret_cast<const float4*>(r_cross + ch_off + c4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n\
              __syncthreads();\n\
              float4 wt4 = r_valid ? *reinterpret_cast<const float4*>(w_orig + ch_off + c4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n\
-             if (has_rc && r_valid) {{ const float4 corr = siphon_qtip_cuda::qtip_ltri_vec256_f4(s_cur_q[r_loc], l_inv, s_id); wt4.x -= corr.x; wt4.y -= corr.y; wt4.z -= corr.z; wt4.w -= corr.w; }}\n\
-             *reinterpret_cast<float4*>(&s_wt[r_loc][c4]) = wt4;\n\
+             if (has_rc && r_valid) {{ const float4 corr = siphon_qtip_cuda::qtip_ltri_vec256_f4(s_buf[r_loc], l_inv, s_id); wt4.x -= corr.x; wt4.y -= corr.y; wt4.z -= corr.z; wt4.w -= corr.w; }}\n\
+             *reinterpret_cast<float4*>(&s_buf[r_loc][c4]) = wt4;\n\
              float sq = fmaf(wt4.x, wt4.x, fmaf(wt4.y, wt4.y, fmaf(wt4.z, wt4.z, wt4.w * wt4.w)));\n\
              #pragma unroll\n\
              for (int m = 16; m >= 1; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);\n\
              if (lane == 0u) s_red_f[r_loc][sub_warp] = sq; __syncthreads();\n\
-             if (s_id == 0u) {{ const float rms = fmaxf(sqrtf((s_red_f[r_loc][0] + s_red_f[r_loc][1]) * (1.0f / 256.0f)), 1e-8f); s_rms[r_loc] = rms; s_best_err[r_loc] = 3.402823466e38f; s_best_sc[r_loc] = __half_as_ushort(__float2half_rn(rms)); }}\n\
-             const float4 wl4 = siphon_qtip_cuda::qtip_ltri_vec256_f4(s_wt[r_loc], l_256, s_id); __syncthreads();\n\
+             if (s_id == 0u) {{ const float rms = fmaxf(sqrtf((s_red_f[r_loc][0] + s_red_f[r_loc][1]) * (1.0f / 256.0f)), 1e-8f); s_rms[r_loc] = rms; s_best_err[r_loc] = 3.402823466e38f; s_best_sc[r_loc] = __half_as_ushort(__float2half_rn(rms)); s_best_start[r_loc] = 0u; }}\n\
+             const float4 wl4 = siphon_qtip_cuda::qtip_ltri_vec256_f4(s_buf[r_loc], l_256, s_id);\n\
+             *reinterpret_cast<float4*>(&s_wl[r_loc][c4]) = wl4; __syncthreads();\n\
+             auto get_bp = [&](uint32_t stp, uint32_t st) -> uint32_t {{ {get_bp_body} }};\n\
              static constexpr float kGrid5[5] = {{0.86f, 0.98f, 1.12f, 1.26f, 1.42f}}; const float rms_r = s_rms[r_loc];\n\
              #pragma unroll 1\n\
              for (uint32_t g = 0u; g < 5u; ++g) {{\n\
@@ -257,41 +296,55 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
                  for (uint32_t pass = 0u; pass < 2u; ++pass) {{\n\
                      const bool active_row = (pass == 0u) || (s_need_p2[r_loc] != 0u);\n\
                      if (pass == 1u && (s_need_p2[0] | s_need_p2[1]) == 0u) break;\n\
-                     if (active_row) {{ s_dp_cost[r_loc][s_id] = (pass == 0u || s_id == s_start_st[r_loc]) ? 0.0f : 3.402823466e38f; s_end_st[r_loc][s_id] = static_cast<uint8_t>(s_id); }}\n\
+                     if (active_row) {{ s_dp_cost[r_loc][s_id] = (pass == 0u || s_id == s_start_st[r_loc]) ? 0.0f : 3.402823466e38f; s_end_st[r_loc][s_id] = static_cast<uint8_t>(s_id); *reinterpret_cast<float4*>(&s_buf[r_loc][c4]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f); if (s_id == 0u) s_frozen_m[r_loc] = 128u; }}\n\
                      __syncthreads();\n\
                      #pragma unroll 1\n\
                      for (int t = 127; t >= 0; --t) {{\n\
-                         const uint32_t c0 = static_cast<uint32_t>(t) * 2u;\n\
+                         const uint32_t c0 = static_cast<uint32_t>(t) * 2u, fm = s_frozen_m[r_loc];\n\
+                         uint32_t lo1 = 64u, hi1 = 0u;\n\
                          if (active_row) {{\n\
                              float rem0 = 0.0f, rem1 = 0.0f;\n\
-                             if (t < 127 && s_dp_cost[r_loc][s_id] < 1e37f) {{\n\
-                                 uint32_t cur = s_id;\n\
-                                 #pragma unroll 1\n\
-                                 for (uint32_t step = static_cast<uint32_t>(t + 1); step < 128u; ++step) {{\n\
-                                     const uint32_t r0 = step * 2u, key_s = (cur << {k_bits}u) | s_bp_u[r_loc][step][cur]; cur = key_s & 63u;\n\
-                                     const float2 qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(key_s, s_lut);\n\
-                                     const float e0 = fmaf(qv.x, s_cand, -s_wt[r_loc][r0]), e1 = fmaf(qv.y, s_cand, -s_wt[r_loc][r0 + 1u]);\n\
-                                     const float2 l0 = __ldg(reinterpret_cast<const float2*>(l_256 + r0 * 256u + c0)), l1 = __ldg(reinterpret_cast<const float2*>(l_256 + (r0 + 1u) * 256u + c0));\n\
-                                     rem0 = fmaf(e0, l0.x, fmaf(e1, l1.x, rem0)); rem1 = fmaf(e0, l0.y, fmaf(e1, l1.y, rem1));\n\
+                             if (s_dp_cost[r_loc][s_id] < 1e37f) {{\n\
+                                 rem0 = s_buf[r_loc][c0]; rem1 = s_buf[r_loc][c0 + 1u];\n\
+                                 if (static_cast<uint32_t>(t + 1) < fm) {{\n\
+                                     uint32_t cur = s_id, prev_cur = 64u;\n\
+                                     #pragma unroll 1\n\
+                                     for (uint32_t step = static_cast<uint32_t>(t + 1); step < fm; ++step) {{\n\
+                                         prev_cur = cur;\n\
+                                         const uint32_t r0 = step * 2u, key_s = (cur << {k_bits}u) | get_bp(step, cur); cur = key_s & 63u;\n\
+                                         const float2 qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(key_s, s_lut);\n\
+                                         const float2 l0 = __ldg(reinterpret_cast<const float2*>(l_256 + r0 * 256u + c0)), l1 = __ldg(reinterpret_cast<const float2*>(l_256 + (r0 + 1u) * 256u + c0));\n\
+                                         rem0 = fmaf(qv.x, l0.x, fmaf(qv.y, l1.x, rem0)); rem1 = fmaf(qv.x, l0.y, fmaf(qv.y, l1.y, rem1));\n\
+                                     }}\n\
+                                     lo1 = prev_cur; hi1 = prev_cur;\n\
                                  }}\n\
                              }}\n\
-                             s_rem[r_loc][s_id] = make_float2(rem0, rem1);\n\
+                             s_rem[r_loc][s_id] = make_float2(fmaf(rem0, s_cand, -s_wl[r_loc][c0]), fmaf(rem1, s_cand, -s_wl[r_loc][c0 + 1u]));\n\
                          }}\n\
+                         #pragma unroll\n\
+                         for (int m = 16; m >= 1; m >>= 1) {{ lo1 = min(lo1, __shfl_xor_sync(0xffffffffu, lo1, m)); hi1 = max(hi1, __shfl_xor_sync(0xffffffffu, hi1, m)); }}\n\
+                         if (lane == 0u) {{ s_red_u[r_loc][sub_warp] = lo1; s_red_u[r_loc][2u + sub_warp] = hi1; }}\n\
                          __syncthreads();\n\
                          if (active_row) {{\n\
-                             const float wt0 = s_wt[r_loc][c0], wt1 = s_wt[r_loc][c0 + 1u], l00 = __ldg(l_256 + c0 * 256u + c0);\n\
-                             const float2 l1p = __ldg(reinterpret_cast<const float2*>(l_256 + (c0 + 1u) * 256u + c0));\n\
-                             float best_c = 3.402823466e38f; uint32_t best_u = 0u; uint8_t best_end = static_cast<uint8_t>(s_id);\n\
-                             #pragma unroll 1\n\
-                             for (uint32_t u = 0u; u < {n_inputs}u; ++u) {{\n\
-                                 const uint32_t key = (s_id << {k_bits}u) | u, ns = key & 63u; const float bc = s_dp_cost[r_loc][ns];\n\
-                                 if (bc >= 1e37f) continue;\n\
-                                 const float2 rem = s_rem[r_loc][ns], qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(key, s_lut);\n\
-                                 const float e0 = fmaf(qv.x, s_cand, -wt0), e1 = fmaf(qv.y, s_cand, -wt1);\n\
-                                 const float d1 = fmaf(e1, l1p.y, rem.y), d0 = fmaf(e0, l00, fmaf(e1, l1p.x, rem.x)), tot = bc + fmaf(d0, d0, d1 * d1);\n\
-                                 if (tot < best_c) {{ best_c = tot; best_u = u; best_end = s_end_st[r_loc][ns]; }}\n\
+                             if (c0 > 0u) {{\n\
+                                 const uint32_t min1 = min(s_red_u[r_loc][0], s_red_u[r_loc][1]), max1 = max(s_red_u[r_loc][2], s_red_u[r_loc][3]);\n\
+                                 if (min1 == max1 && min1 < 64u) {{\n\
+                                     const uint32_t fstep = fm - 1u, fr0 = fstep * 2u, fkey = (min1 << {k_bits}u) | get_bp(fstep, min1);\n\
+                                     const float2 fqv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(fkey, s_lut);\n\
+                                     #pragma unroll 1\n\
+                                     for (uint32_t c = s_id; c < c0; c += 64u) {{\n\
+                                         s_buf[r_loc][c] = fmaf(fqv.x, __ldg(l_256 + fr0 * 256u + c), fmaf(fqv.y, __ldg(l_256 + (fr0 + 1u) * 256u + c), s_buf[r_loc][c]));\n\
+                                     }}\n\
+                                     if (s_id == 0u) s_frozen_m[r_loc] = fstep;\n\
+                                 }}\n\
                              }}\n\
-                             s_next_cost[r_loc][s_id] = best_c; s_bp_u[r_loc][t][s_id] = static_cast<uint8_t>(best_u); s_next_end[r_loc][s_id] = best_end;\n\
+                             const float s_l00 = s_cand * __ldg(l_256 + c0 * 256u + c0);\n\
+                             const float2 l1p = __ldg(reinterpret_cast<const float2*>(l_256 + (c0 + 1u) * 256u + c0));\n\
+                             const float s_l10 = s_cand * l1p.x, s_l11 = s_cand * l1p.y;\n\
+                             float best_c = 3.402823466e38f; uint32_t best_u = 0u; uint8_t best_end = static_cast<uint8_t>(s_id);\n\
+                             {dp_loop_code}\n\
+                             s_next_cost[r_loc][s_id] = best_c; s_next_end[r_loc][s_id] = best_end;\n\
+                             {store_bp_code}\n\
                          }}\n\
                          __syncthreads();\n\
                          if (active_row) {{ s_dp_cost[r_loc][s_id] = s_next_cost[r_loc][s_id]; s_end_st[r_loc][s_id] = s_next_end[r_loc][s_id]; }}\n\
@@ -317,13 +370,13 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
                      uint32_t cur = s_start_st[r_loc];\n\
                      #pragma unroll 1\n\
                      for (uint32_t t = 0u; t < 128u; ++t) {{\n\
-                         const uint32_t u = s_bp_u[r_loc][t][cur], key = (cur << {k_bits}u) | u; cur = key & 63u;\n\
+                         const uint32_t u = get_bp(t, cur), key = (cur << {k_bits}u) | u; cur = key & 63u;\n\
                          const float2 qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(key, s_lut);\n\
-                         s_cur_u[r_loc][t] = static_cast<uint8_t>(u); s_cur_q[r_loc][t * 2u] = qv.x; s_cur_q[r_loc][t * 2u + 1u] = qv.y;\n\
+                         s_cur_u[r_loc][t] = static_cast<uint8_t>(u); s_buf[r_loc][t * 2u] = qv.x; s_buf[r_loc][t * 2u + 1u] = qv.y;\n\
                      }}\n\
                  }}\n\
                  __syncthreads();\n\
-                 const float4 ql4 = siphon_qtip_cuda::qtip_ltri_vec256_f4(s_cur_q[r_loc], l_256, s_id);\n\
+                 const float4 ql4 = siphon_qtip_cuda::qtip_ltri_vec256_f4(s_buf[r_loc], l_256, s_id);\n\
                  float num_loc = fmaf(wl4.x, ql4.x, fmaf(wl4.y, ql4.y, fmaf(wl4.z, ql4.z, wl4.w * ql4.w)));\n\
                  float den_loc = fmaf(ql4.x, ql4.x, fmaf(ql4.y, ql4.y, fmaf(ql4.z, ql4.z, ql4.w * ql4.w)));\n\
                  #pragma unroll\n\
@@ -334,12 +387,21 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
                  const float s_opt = __half2float(s_opt_h), err = s_opt * fmaf(s_opt, den_tot, -2.0f * num_tot);\n\
                  const bool improved = (err < s_best_err[r_loc]); __syncthreads();\n\
                  if (improved) {{\n\
-                     if (s_id == 0u) {{ s_best_err[r_loc] = err; s_best_sc[r_loc] = __half_as_ushort(s_opt_h); }}\n\
+                     if (s_id == 0u) {{ s_best_err[r_loc] = err; s_best_sc[r_loc] = __half_as_ushort(s_opt_h); s_best_start[r_loc] = s_start_st[r_loc]; }}\n\
                      s_best_u[r_loc][s_id] = s_cur_u[r_loc][s_id]; s_best_u[r_loc][s_id + 64u] = s_cur_u[r_loc][s_id + 64u];\n\
-                     *reinterpret_cast<float4*>(&s_best_q[r_loc][c4]) = *reinterpret_cast<const float4*>(&s_cur_q[r_loc][c4]);\n\
                  }}\n\
                  __syncthreads();\n\
              }}\n\
+             if (r_valid && e_orig_out != nullptr && s_id == 0u) {{\n\
+                 uint32_t cur = s_best_start[r_loc];\n\
+                 #pragma unroll 1\n\
+                 for (uint32_t t = 0u; t < 128u; ++t) {{\n\
+                     const uint32_t u = s_best_u[r_loc][t], key = (cur << {k_bits}u) | u; cur = key & 63u;\n\
+                     const float2 qv = siphon_qtip_cuda::qtip_v2_decode_pair_smem(key, s_lut);\n\
+                     s_buf[r_loc][t * 2u] = qv.x; s_buf[r_loc][t * 2u + 1u] = qv.y;\n\
+                 }}\n\
+             }}\n\
+             __syncthreads();\n\
              if (r_valid) {{\n\
                  const uint32_t n_chunks = in_dim >> 8u;\n\
                  if (s_id == 0u) scales_out[static_cast<uint64_t>(g_row) * n_chunks + chunk_idx] = __ushort_as_half(s_best_sc[r_loc]);\n\
@@ -347,7 +409,7 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
                  {pack_code}\n\
                  if (e_orig_out != nullptr) {{\n\
                      const float s_fin = __half2float(__ushort_as_half(s_best_sc[r_loc]));\n\
-                     const float4 w4 = *reinterpret_cast<const float4*>(w_orig + ch_off + c4), q4 = *reinterpret_cast<const float4*>(&s_best_q[r_loc][c4]);\n\
+                     const float4 w4 = *reinterpret_cast<const float4*>(w_orig + ch_off + c4), q4 = *reinterpret_cast<const float4*>(&s_buf[r_loc][c4]);\n\
                      *reinterpret_cast<float4*>(e_orig_out + static_cast<uint64_t>(g_row) * 256ull + c4) = make_float4(\n\
                          fmaf(q4.x, s_fin, -w4.x), fmaf(q4.y, s_fin, -w4.y), fmaf(q4.z, s_fin, -w4.z), fmaf(q4.w, s_fin, -w4.w));\n\
                  }}\n\
