@@ -208,11 +208,14 @@ pub(crate) fn emit_t16_ldlq_chunk_cuda(
              const float* l_256 = (l_256_all != nullptr) ? (l_256_all + static_cast<uint64_t>(fid) * 65536ull) : nullptr;\n\
              const float* l_inv = (l_inv_all != nullptr) ? (l_inv_all + static_cast<uint64_t>(fid) * 65536ull) : nullptr;\n\
              const uint64_t ch_off = static_cast<uint64_t>(g_row) * static_cast<uint64_t>(in_dim) + static_cast<uint64_t>(chunk_idx) * 256ull;\n\
-             const bool has_rc = (r_cross != nullptr && l_inv != nullptr);\n\
-             s_w[tid] = has_rc ? __ldg(r_cross + ch_off + tid) : 0.0f;\n\
+             const bool has_rc = (r_cross != nullptr);\n\
+             const bool has_linv = (r_cross != nullptr && l_inv != nullptr);\n\
+             s_w[tid] = has_linv ? __ldg(r_cross + ch_off + tid) : 0.0f;\n\
              __syncthreads();\n\
              const float w_raw = __ldg(w_orig + ch_off + tid);\n\
-             const float wt_val = has_rc ? (w_raw - siphon_t16_cuda::t16_ltri_vec256_elem(s_w, l_inv, tid)) : w_raw;\n\
+             const float wt_val = has_linv\n\
+                 ? (w_raw - siphon_t16_cuda::t16_ltri_vec256_elem(s_w, l_inv, tid))\n\
+                 : (has_rc ? (w_raw - __ldg(r_cross + ch_off + tid)) : w_raw);\n\
              const float l_diag = (l_256 != nullptr) ? __ldg(l_256 + tid * 256u + tid) : 1.0f;\n\
              const float l_sq = l_diag * l_diag;\n\
              __syncthreads();\n\
@@ -379,13 +382,8 @@ pub(crate) fn emit_t16_ldlq_chunk_cuda(
                  __syncthreads();\n\
              }}\n\
              const float qv = siphon_t16_cuda::t16_unit_f32(s_states[tid]);\n\
-             s_ld[tid] = qv;\n\
-             __syncthreads();\n\
-             float wl = wt_val, ql = qv;\n\
-             if (l_256 != nullptr) {{\n\
-                 wl = siphon_t16_cuda::t16_ltri_vec256_elem(s_w, l_256, tid);\n\
-                 ql = siphon_t16_cuda::t16_ltri_vec256_elem(s_ld, l_256, tid);\n\
-             }}\n\
+             const float wl = wt_val * l_diag;\n\
+             const float ql = qv * l_diag;\n\
              float num = wl * ql, den = ql * ql;\n\
              #pragma unroll\n\
              for (int m = 16; m >= 1; m >>= 1) {{\n\
