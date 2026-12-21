@@ -150,7 +150,7 @@ fn wgpu_live_compiles_all_llm_shaders_and_matches_fp64_parity() {
     rt.dispatch_once(
         &mv_pipe,
         &[&shard_buf, &x_mv_buf, &y_mv_buf, &mv_params],
-        [(m as u32).div_ceil(16), 1, 1],
+        [(m as u32).div_ceil(4), 1, 1],
     );
     let gpu_y = bytes_to_f32(&rt.read_buffer_blocking(&y_mv_buf, (m * 4) as u64).unwrap());
     let max_mv_err = ref_y
@@ -159,4 +159,103 @@ fn wgpu_live_compiles_all_llm_shaders_and_matches_fp64_parity() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     assert!(max_mv_err < 1e-4, "q4_0_matvec max_err={max_mv_err}");
+}
+
+#[test]
+fn wgpu_gqa_decode_attn_gate_matches_fp64_parity() {
+    let rt = WgpuRuntime::new_blocking().expect("wgpu adapter must be available");
+    let shaders = emit_webgpu_llm_shaders();
+
+    // Live GPU vs FP64 parity for `gqa_decode_attn_gate` (head-major KV cache, pos=37 > 16 tile!)
+    let n_head: usize = 4;
+    let n_kv_head: usize = 2;
+    let hd: usize = 64;
+    let max_seq: usize = 64;
+    let n_embd: usize = 256;
+    let pos: usize = 37;
+    let qkv: Vec<f32> = (0..(n_head * hd))
+        .map(|i| ((i as f32) * 0.17).sin())
+        .collect();
+    let k_cache: Vec<f32> = (0..(n_kv_head * max_seq * hd))
+        .map(|i| ((i as f32) * 0.07).cos() * 0.5)
+        .collect();
+    let v_cache: Vec<f32> = (0..(n_kv_head * max_seq * hd))
+        .map(|i| ((i as f32) * 0.11).sin() * 0.5)
+        .collect();
+    let h_norm: Vec<f32> = (0..n_embd).map(|i| ((i as f32) * 0.05).sin()).collect();
+    let gate_w: Vec<f32> = (0..(n_head * n_embd))
+        .map(|i| ((i as f32) * 0.03).cos() * 0.02)
+        .collect();
+
+    let mut ref_attn = vec![0.0_f32; n_head * hd];
+    let sm_scale = 1.0 / (hd as f64).sqrt();
+    for h in 0..n_head {
+        let kv_h = h / (n_head / n_kv_head);
+        let g_dot: f64 = (0..n_embd)
+            .map(|i| f64::from(gate_w[h * n_embd + i]) * f64::from(h_norm[i]))
+            .sum();
+        let gate = 2.0 / (1.0 + (-g_dot).exp());
+        let mut sc = Vec::with_capacity(pos + 1);
+        let mut max_s = f64::NEG_INFINITY;
+        for t in 0..=pos {
+            let ko = (kv_h * max_seq + t) * hd;
+            let dot: f64 = (0..hd)
+                .map(|j| f64::from(qkv[h * hd + j]) * f64::from(k_cache[ko + j]))
+                .sum::<f64>()
+                * sm_scale;
+            if dot > max_s {
+                max_s = dot;
+            }
+            sc.push(dot);
+        }
+        let weights: Vec<f64> = sc.iter().map(|&s| (s - max_s).exp()).collect();
+        let sum_w: f64 = weights.iter().sum();
+        for j in 0..hd {
+            let mut v_acc = 0.0_f64;
+            for (t, &w) in weights.iter().enumerate() {
+                let vo = (kv_h * max_seq + t) * hd + j;
+                v_acc += (w / sum_w) * f64::from(v_cache[vo]);
+            }
+            ref_attn[h * hd + j] = (v_acc * gate) as f32;
+        }
+    }
+
+    let qkv_b = rt.create_storage_init("qkv", &f32_bytes(&qkv));
+    let kc_b = rt.create_storage_init("kc", &f32_bytes(&k_cache));
+    let vc_b = rt.create_storage_init("vc", &f32_bytes(&v_cache));
+    let hn_b = rt.create_storage_init("hn", &f32_bytes(&h_norm));
+    let gw_b = rt.create_storage_init("gw", &f32_bytes(&gate_w));
+    let out_a = rt.create_storage_empty("out_a", (n_head * hd * 4) as u64);
+    let attn_u = rt.create_uniform_init(
+        "attn_u",
+        &u32_bytes(&[
+            pos as u32,
+            0,
+            max_seq as u32,
+            n_head as u32,
+            n_kv_head as u32,
+            hd as u32,
+            n_embd as u32,
+            0,
+        ]),
+    );
+    let attn_pipe = rt.compile_wgsl("gqa_decode_attn_gate", shaders.gqa_decode_attn_gate, "main");
+    rt.dispatch_once(
+        &attn_pipe,
+        &[&qkv_b, &kc_b, &vc_b, &hn_b, &gw_b, &out_a, &attn_u],
+        [n_head as u32, 1, 1],
+    );
+    let gpu_attn = bytes_to_f32(
+        &rt.read_buffer_blocking(&out_a, (n_head * hd * 4) as u64)
+            .unwrap(),
+    );
+    let max_attn_err = ref_attn
+        .iter()
+        .zip(&gpu_attn)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_attn_err < 1e-5,
+        "gqa_decode_attn_gate max_err={max_attn_err}"
+    );
 }
