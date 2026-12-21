@@ -90,6 +90,60 @@ pub const fn emit_webgpu_llm_shaders() -> WebGpuLlmShaderSet {
     }
 }
 
+/// Complete portable WGSL 1.0 BF16-weight / FP32-activation dense GQA decoder shader suite
+/// (supports Llama 3, Qwen 2/3, Gemma 2/3 with SWA + softcap, Mistral, and generic `DecoderArchSpec`).
+#[derive(Debug, Clone)]
+pub struct WebGpuBf16DecoderShaderSet {
+    /// Multi-token BF16 embedding table lookup with optional `embed_scale`.
+    pub bf16_embed_lookup: &'static str,
+    /// Multi-row weighted RMSNorm over FP32 activations with packed BF16 weights (`plus_one` flag).
+    pub rmsnorm_bf16_w: &'static str,
+    /// Coalesced 32-lane SIMD packed-BF16 weight GEMV/GEMM (`W[N, K] * X[M, K] -> Y[M, N]`) with optional residual add, scale, and softcap.
+    pub gemm_bf16_f32: &'static str,
+    /// Elementwise FFN/gate activation (`0`=SwiGLU, `1`=GeGLU-tanh, `2`=ReLU², `3`=sigmoid-gate).
+    pub act_mul_f32: &'static str,
+    /// In-place scaled residual add (`x[i] += alpha * y[i]`).
+    pub add_inplace_f32: &'static str,
+    /// Multi-row QK-Norm (none / weighted BF16 / weightless) + RoPE (none / half-split / interleaved) + global/SWA KV append.
+    pub rope_qknorm_kv_f32: &'static str,
+    /// Multi-row causal & SWA sliding-window online FlashAttention with optional softcap (`head_dim <= 256`).
+    pub gqa_attn_f32: &'static str,
+    /// Multi-row FP32 argmax (`[rows, vocab] -> [rows]`).
+    pub argmax_rows_f32: &'static str,
+}
+
+impl WebGpuBf16DecoderShaderSet {
+    /// Iterates `(name, wgsl_source)` over every shader in the BF16 decoder suite.
+    #[must_use]
+    pub const fn all(&self) -> [(&'static str, &'static str); 8] {
+        [
+            ("bf16_embed_lookup", self.bf16_embed_lookup),
+            ("rmsnorm_bf16_w", self.rmsnorm_bf16_w),
+            ("gemm_bf16_f32", self.gemm_bf16_f32),
+            ("act_mul_f32", self.act_mul_f32),
+            ("add_inplace_f32", self.add_inplace_f32),
+            ("rope_qknorm_kv_f32", self.rope_qknorm_kv_f32),
+            ("gqa_attn_f32", self.gqa_attn_f32),
+            ("argmax_rows_f32", self.argmax_rows_f32),
+        ]
+    }
+}
+
+/// Returns Laminar's canonical portable WGSL 1.0 BF16-weight dense decoder shader suite.
+#[must_use]
+pub const fn emit_webgpu_bf16_decoder_shaders() -> WebGpuBf16DecoderShaderSet {
+    WebGpuBf16DecoderShaderSet {
+        bf16_embed_lookup: WGSL_BF16_EMBED_LOOKUP,
+        rmsnorm_bf16_w: WGSL_RMSNORM_BF16_W,
+        gemm_bf16_f32: WGSL_GEMM_BF16_F32,
+        act_mul_f32: WGSL_ACT_MUL_F32,
+        add_inplace_f32: WGSL_ADD_INPLACE_F32,
+        rope_qknorm_kv_f32: WGSL_ROPE_QKNORM_KV_F32,
+        gqa_attn_f32: WGSL_GQA_ATTN_F32,
+        argmax_rows_f32: WGSL_ARGMAX_ROWS_F32,
+    }
+}
+
 /// Lowers any Laminar [`KernelProgram`] into WebGPU WGSL 1.0 compute source.
 pub fn emit_wgsl(
     program: &KernelProgram,
@@ -902,6 +956,482 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     if (tid == 0u) {
         out_idx[params.out_slot] = best_i[0];
+    }
+}
+";
+
+// ---------------------------------------------------------------------------
+// Canonical Portable WGSL 1.0 BF16-Weight Dense Decoder Suite (Siphon `wgpu`)
+// ---------------------------------------------------------------------------
+
+const WGSL_BF16_EMBED_LOOKUP: &str = r"
+struct Params {
+    n_toks: u32,
+    hidden: u32,
+    _pad0: u32,
+    embed_scale: f32,
+};
+
+@group(0) @binding(0) var<storage, read> embed_bf16: array<u32>;
+@group(0) @binding(1) var<storage, read> tok_ids: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+fn unpack_bf16(word: u32, hi: bool) -> f32 {
+    return bitcast<f32>(select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, hi));
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx: u32 = gid.x;
+    let total: u32 = params.n_toks * params.hidden;
+    if (idx >= total) { return; }
+    let row: u32 = idx / params.hidden;
+    let col: u32 = idx - row * params.hidden;
+    let tok: u32 = tok_ids[row];
+    let elem: u32 = tok * params.hidden + col;
+    let word: u32 = embed_bf16[elem >> 1u];
+    out[idx] = unpack_bf16(word, (elem & 1u) != 0u) * params.embed_scale;
+}
+";
+
+const WGSL_RMSNORM_BF16_W: &str = r"
+struct Params {
+    rows: u32,
+    dim: u32,
+    plus_one: u32,
+    eps: f32,
+};
+
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w_bf16: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+var<workgroup> smem: array<f32, 256>;
+
+fn unpack_bf16(word: u32, hi: bool) -> f32 {
+    return bitcast<f32>(select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, hi));
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row: u32 = wid.x;
+    if (row >= params.rows) { return; }
+    let tid: u32 = lid.x;
+    let base: u32 = row * params.dim;
+
+    var acc: f32 = 0.0;
+    for (var i: u32 = tid; i < params.dim; i += 256u) {
+        let v: f32 = x[base + i];
+        acc += v * v;
+    }
+    smem[tid] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            smem[tid] += smem[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let inv_rms: f32 = inverseSqrt(smem[0] / f32(params.dim) + params.eps);
+    let add_one: f32 = select(0.0, 1.0, params.plus_one != 0u);
+    for (var i: u32 = tid; i < params.dim; i += 256u) {
+        let w: f32 = unpack_bf16(w_bf16[i >> 1u], (i & 1u) != 0u) + add_one;
+        out[base + i] = x[base + i] * inv_rms * w;
+    }
+}
+";
+
+const WGSL_GEMM_BF16_F32: &str = r"
+struct Params {
+    m: u32,
+    n: u32,
+    k: u32,
+    flags: u32,
+    out_scale: f32,
+    softcap: f32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> w_bf16: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+// 4 output rows per 128-thread WG (32 coalesced lanes/row), grid = [ceil(n/4), m, 1].
+var<workgroup> smem: array<f32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let tid: u32 = lid.x;
+    let row_sub: u32 = tid >> 5u;
+    let lane: u32 = tid & 31u;
+    let out_row: u32 = wid.x * 4u + row_sub;
+    let m_row: u32 = wid.y;
+    let valid: bool = (out_row < params.n) && (m_row < params.m);
+
+    let k_words: u32 = params.k >> 1u;
+    let w_base: u32 = out_row * k_words;
+    let x_base: u32 = m_row * params.k;
+
+    var acc: f32 = 0.0;
+    if (valid) {
+        for (var lw: u32 = lane; lw < k_words; lw += 32u) {
+            let word: u32 = w_bf16[w_base + lw];
+            let w0: f32 = bitcast<f32>((word & 0xFFFFu) << 16u);
+            let w1: f32 = bitcast<f32>(word & 0xFFFF0000u);
+            let xb: u32 = x_base + lw * 2u;
+            acc = fma(w0, x[xb], acc);
+            acc = fma(w1, x[xb + 1u], acc);
+        }
+    }
+    smem[tid] = acc;
+    workgroupBarrier();
+
+    let base: u32 = row_sub * 32u;
+    if (lane < 16u) { smem[base + lane] += smem[base + lane + 16u]; }
+    workgroupBarrier();
+    if (lane < 8u) { smem[base + lane] += smem[base + lane + 8u]; }
+    workgroupBarrier();
+    if (lane < 4u) { smem[base + lane] += smem[base + lane + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { smem[base + lane] += smem[base + lane + 2u]; }
+    workgroupBarrier();
+
+    if (lane == 0u && valid) {
+        var val: f32 = (smem[base] + smem[base + 1u]) * params.out_scale;
+        if (params.softcap > 0.0) {
+            val = tanh(val / params.softcap) * params.softcap;
+        }
+        let dst: u32 = m_row * params.n + out_row;
+        if ((params.flags & 1u) != 0u) {
+            y[dst] += val;
+        } else {
+            y[dst] = val;
+        }
+    }
+}
+";
+
+const WGSL_ACT_MUL_F32: &str = r"
+struct Params {
+    n_elems: u32,
+    mode: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i: u32 = gid.x;
+    if (i >= params.n_elems) { return; }
+    let g: f32 = gate[i];
+    if (params.mode == 0u) {
+        out[i] = (g / (1.0 + exp(-g))) * up[i];
+    } else if (params.mode == 1u) {
+        let inner: f32 = 0.7978845608 * (g + 0.044715 * g * g * g);
+        out[i] = 0.5 * g * (1.0 + tanh(inner)) * up[i];
+    } else if (params.mode == 2u) {
+        let r: f32 = max(g, 0.0);
+        out[i] = r * r;
+    } else {
+        out[i] = g * (1.0 / (1.0 + exp(-up[i])));
+    }
+}
+";
+
+const WGSL_ADD_INPLACE_F32: &str = r"
+struct Params {
+    n_elems: u32,
+    _pad0: u32,
+    _pad1: u32,
+    alpha: f32,
+};
+
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<storage, read> y: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i: u32 = gid.x;
+    if (i < params.n_elems) {
+        x[i] += params.alpha * y[i];
+    }
+}
+";
+
+const WGSL_ROPE_QKNORM_KV_F32: &str = r"
+struct Params {
+    rows: u32,
+    n_q: u32,
+    n_kv: u32,
+    hd: u32,
+    rot_dim: u32,
+    qk_norm_mode: u32,
+    rope_mode: u32,
+    plus_one: u32,
+    rope_theta: f32,
+    qk_eps: f32,
+    qk_scale: f32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read> qk_w_bf16: array<u32>;
+@group(0) @binding(4) var<storage, read_write> k_cache: array<f32>;
+@group(0) @binding(5) var<storage, read_write> v_cache: array<f32>;
+@group(0) @binding(6) var<storage, read> row_meta: array<u32>;
+@group(0) @binding(7) var<uniform> params: Params;
+
+var<workgroup> smem: array<f32, 256>;
+var<workgroup> vec_buf: array<f32, 256>;
+
+fn unpack_bf16(word: u32, hi: bool) -> f32 {
+    return bitcast<f32>(select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, hi));
+}
+
+// Grid = [n_q + n_kv, rows, 1], workgroup = [256, 1, 1] (supports any head_dim <= 256).
+// row_meta[row * 4 + 0] = pos, row_meta[row * 4 + 1] = kv_dst_slot.
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let h: u32 = wid.x;
+    let row: u32 = wid.y;
+    let d: u32 = lid.x;
+    let hd: u32 = params.hd;
+    if (row >= params.rows) { return; }
+
+    let is_q: bool = h < params.n_q;
+    let kv_h: u32 = h - params.n_q;
+    let pos: u32 = row_meta[row * 4u];
+    let kv_dst: u32 = row_meta[row * 4u + 1u];
+
+    var raw_val: f32 = 0.0;
+    if (d < hd) {
+        if (is_q) {
+            raw_val = q[(row * params.n_q + h) * hd + d];
+        } else {
+            raw_val = k[(row * params.n_kv + kv_h) * hd + d];
+        }
+    }
+
+    // 1. Optional per-head QK-Norm (before RoPE, matching Qwen 3 / Gemma 3 / Muse Glimmer)
+    var normed: f32 = raw_val;
+    if (params.qk_norm_mode != 0u) {
+        smem[d] = select(0.0, raw_val * raw_val, d < hd);
+        workgroupBarrier();
+        for (var s: u32 = 128u; s > 0u; s >>= 1u) {
+            if (d < s) { smem[d] += smem[d + s]; }
+            workgroupBarrier();
+        }
+        let inv_rms: f32 = inverseSqrt(smem[0] / f32(hd) + params.qk_eps);
+        if (d < hd) {
+            if (params.qk_norm_mode == 1u) {
+                let w_elem: u32 = select(hd + d, d, is_q);
+                let add_one: f32 = select(0.0, 1.0, params.plus_one != 0u);
+                let w: f32 = unpack_bf16(qk_w_bf16[w_elem >> 1u], (w_elem & 1u) != 0u) + add_one;
+                normed = raw_val * inv_rms * w;
+            } else {
+                normed = raw_val * inv_rms;
+            }
+        }
+    }
+
+    vec_buf[d] = normed;
+    workgroupBarrier();
+
+    // 2. Optional RoPE (1 = HalfSplit, 2 = Interleaved)
+    var out_val: f32 = normed;
+    let rot: u32 = params.rot_dim;
+    if (params.rope_mode == 1u && d < rot) {
+        let half: u32 = rot >> 1u;
+        if (d < half) {
+            let freq: f32 = f32(pos) / pow(params.rope_theta, f32(d * 2u) / f32(rot));
+            out_val = vec_buf[d] * cos(freq) - vec_buf[d + half] * sin(freq);
+        } else {
+            let j: u32 = d - half;
+            let freq: f32 = f32(pos) / pow(params.rope_theta, f32(j * 2u) / f32(rot));
+            out_val = vec_buf[j] * sin(freq) + vec_buf[d] * cos(freq);
+        }
+    } else if (params.rope_mode == 2u && d < rot) {
+        let pair: u32 = d >> 1u;
+        let freq: f32 = f32(pos) / pow(params.rope_theta, f32(pair * 2u) / f32(rot));
+        let e0: f32 = vec_buf[pair * 2u];
+        let e1: f32 = vec_buf[pair * 2u + 1u];
+        if ((d & 1u) == 0u) {
+            out_val = e0 * cos(freq) - e1 * sin(freq);
+        } else {
+            out_val = e0 * sin(freq) + e1 * cos(freq);
+        }
+    }
+
+    // 3. Write Q back or write K & V into KV cache slot
+    if (d < hd) {
+        if (is_q) {
+            q[(row * params.n_q + h) * hd + d] = out_val;
+        } else {
+            let dst: u32 = (kv_dst * params.n_kv + kv_h) * hd + d;
+            k_cache[dst] = out_val;
+            v_cache[dst] = v[(row * params.n_kv + kv_h) * hd + d];
+        }
+    }
+}
+";
+
+const WGSL_GQA_ATTN_F32: &str = r"
+struct Params {
+    rows: u32,
+    n_q: u32,
+    n_kv: u32,
+    hd: u32,
+    attn_scale: f32,
+    softcap: f32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> v_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> row_meta: array<u32>;
+@group(0) @binding(5) var<uniform> params: Params;
+
+var<workgroup> q_smem: array<f32, 256>;
+var<workgroup> smem: array<f32, 256>;
+
+// Grid = [n_q, rows, 1], workgroup = [256, 1, 1] (supports head_dim <= 256).
+// row_meta[row * 4 + 0..4] = [pos, kv_base, window, ring_cap].
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let h: u32 = wid.x;
+    let row: u32 = wid.y;
+    let tid: u32 = lid.x;
+    let hd: u32 = params.hd;
+    if (row >= params.rows) { return; }
+
+    let kv_h: u32 = h / (params.n_q / params.n_kv);
+    let pos: u32 = row_meta[row * 4u];
+    let kv_base: u32 = row_meta[row * 4u + 1u];
+    let window: u32 = row_meta[row * 4u + 2u];
+    let ring_cap: u32 = row_meta[row * 4u + 3u];
+
+    if (tid < hd) {
+        q_smem[tid] = q[(row * params.n_q + h) * hd + tid] * params.attn_scale;
+    } else {
+        q_smem[tid] = 0.0;
+    }
+    workgroupBarrier();
+
+    var t_start: u32 = 0u;
+    if (window > 0u && pos + 1u > window) {
+        t_start = pos + 1u - window;
+    }
+
+    var m_i: f32 = -1e30;
+    var l_i: f32 = 0.0;
+    var acc_d: f32 = 0.0;
+
+    for (var t: u32 = t_start; t <= pos; t += 1u) {
+        let slot: u32 = select(kv_base + t, kv_base + (t % ring_cap), window > 0u);
+        let kv_off: u32 = (slot * params.n_kv + kv_h) * hd;
+        let qk_part: f32 = select(0.0, q_smem[tid] * k_cache[kv_off + tid], tid < hd);
+        smem[tid] = qk_part;
+        workgroupBarrier();
+        for (var s: u32 = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) { smem[tid] += smem[tid + s]; }
+            workgroupBarrier();
+        }
+        var score: f32 = smem[0];
+        if (params.softcap > 0.0) {
+            score = tanh(score / params.softcap) * params.softcap;
+        }
+        let m_new: f32 = max(m_i, score);
+        let alpha: f32 = exp(m_i - m_new);
+        let p: f32 = exp(score - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+        if (tid < hd) {
+            acc_d = acc_d * alpha + p * v_cache[kv_off + tid];
+        }
+    }
+
+    if (tid < hd) {
+        out[(row * params.n_q + h) * hd + tid] = acc_d / l_i;
+    }
+}
+";
+
+const WGSL_ARGMAX_ROWS_F32: &str = r"
+struct Params {
+    rows: u32,
+    vocab: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_idx: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+var<workgroup> best_v: array<f32, 256>;
+var<workgroup> best_i: array<u32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row: u32 = wid.x;
+    if (row >= params.rows) { return; }
+    let tid: u32 = lid.x;
+    let base: u32 = row * params.vocab;
+
+    var lv: f32 = -1e38;
+    var li: u32 = 0u;
+    for (var i: u32 = tid; i < params.vocab; i += 256u) {
+        let v: f32 = logits[base + i];
+        if (v > lv) {
+            lv = v;
+            li = i;
+        }
+    }
+    best_v[tid] = lv;
+    best_i[tid] = li;
+    workgroupBarrier();
+
+    for (var s: u32 = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (best_v[tid + s] > best_v[tid]) {
+                best_v[tid] = best_v[tid + s];
+                best_i[tid] = best_i[tid + s];
+            }
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        out_idx[row] = best_i[0];
     }
 }
 ";

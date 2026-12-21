@@ -76,6 +76,10 @@ fn wgpu_live_compiles_all_llm_shaders_and_matches_fp64_parity() {
     for (name, src) in shaders.all() {
         let _pipe = rt.compile_wgsl(name, src, "main");
     }
+    let bf16_shaders = laminar_core::dsl::lower_wgsl::emit_webgpu_bf16_decoder_shaders();
+    for (name, src) in bf16_shaders.all() {
+        let _pipe = rt.compile_wgsl(name, src, "main");
+    }
 
     // 2. Live GPU vs FP64 parity for `rmsnorm`
     let dim: usize = 256;

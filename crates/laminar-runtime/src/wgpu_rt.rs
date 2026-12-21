@@ -5,6 +5,7 @@
 //! `naga` at pipeline creation time.
 
 use anyhow::{Context, Result, anyhow};
+pub use wgpu;
 use wgpu::util::DeviceExt;
 
 /// Compiled WebGPU compute pipeline created from Laminar-emitted WGSL 1.0 source.
