@@ -120,6 +120,10 @@ pub enum MoeWeightEnc {
     QtipV2K4,
     /// QTIP V=2 (`PAIR1`, `S=6`, `K=5`, `80 B/256w`, `2.5625 bpw` + F16 scales + 512 B Gaussian LUT + FWHT-256).
     QtipV2K5,
+    /// QTIP V=2 (`PAIR1`, `S=6`, `K=6`, `96 B/256w`, `3.0625 bpw` + F16 scales + 512 B Gaussian LUT + FWHT-256).
+    QtipV2K6,
+    /// QTIP V=2 (`PAIR1`, `S=6`, `K=7`, `112 B/256w`, `3.5625 bpw` + F16 scales + 512 B Gaussian LUT + FWHT-256).
+    QtipV2K7,
 }
 
 impl MoeWeightEnc {
@@ -142,6 +146,8 @@ impl MoeWeightEnc {
             Self::QtipV2K3 => "qtip_v2_k3",
             Self::QtipV2K4 => "qtip_v2_k4",
             Self::QtipV2K5 => "qtip_v2_k5",
+            Self::QtipV2K6 => "qtip_v2_k6",
+            Self::QtipV2K7 => "qtip_v2_k7",
         }
     }
 
@@ -162,7 +168,9 @@ impl MoeWeightEnc {
             | Self::AbsVq8d16
             | Self::QtipV2K3
             | Self::QtipV2K4
-            | Self::QtipV2K5 => QuantEncoding::Nvfp4,
+            | Self::QtipV2K5
+            | Self::QtipV2K6
+            | Self::QtipV2K7 => QuantEncoding::Nvfp4,
         }
     }
 
@@ -178,16 +186,21 @@ impl MoeWeightEnc {
     /// Returns `true` for QTIP V=2 (`PAIR1`, `S=6`) bitshift trellis encodings.
     #[must_use]
     pub const fn is_qtip_v2(self) -> bool {
-        matches!(self, Self::QtipV2K3 | Self::QtipV2K4 | Self::QtipV2K5)
+        matches!(
+            self,
+            Self::QtipV2K3 | Self::QtipV2K4 | Self::QtipV2K5 | Self::QtipV2K6 | Self::QtipV2K7
+        )
     }
 
-    /// Returns the `K` input bit width (`3`, `4`, or `5`) for QTIP V=2 encodings.
+    /// Returns the `K` input bit width (`3`, `4`, `5`, `6`, or `7`) for QTIP V=2 encodings.
     #[must_use]
     pub const fn qtip_v2_k_bits(self) -> Option<u32> {
         match self {
             Self::QtipV2K3 => Some(3),
             Self::QtipV2K4 => Some(4),
             Self::QtipV2K5 => Some(5),
+            Self::QtipV2K6 => Some(6),
+            Self::QtipV2K7 => Some(7),
             _ => None,
         }
     }
@@ -643,7 +656,9 @@ impl MoeSpec {
                     | MoeWeightEnc::AbsVq8d16
                     | MoeWeightEnc::QtipV2K3
                     | MoeWeightEnc::QtipV2K4
-                    | MoeWeightEnc::QtipV2K5 => {
+                    | MoeWeightEnc::QtipV2K5
+                    | MoeWeightEnc::QtipV2K6
+                    | MoeWeightEnc::QtipV2K7 => {
                         params.push(buf(
                             "w1_q",
                             ArgRole::ReadOnlyWeight,
@@ -804,7 +819,9 @@ impl MoeSpec {
                     | MoeWeightEnc::AbsVq8d16
                     | MoeWeightEnc::QtipV2K3
                     | MoeWeightEnc::QtipV2K4
-                    | MoeWeightEnc::QtipV2K5 => {
+                    | MoeWeightEnc::QtipV2K5
+                    | MoeWeightEnc::QtipV2K6
+                    | MoeWeightEnc::QtipV2K7 => {
                         params.push(buf(
                             "w_gate_q",
                             ArgRole::ReadOnlyWeight,
@@ -950,7 +967,9 @@ impl MoeSpec {
                     | MoeWeightEnc::AbsVq8d16
                     | MoeWeightEnc::QtipV2K3
                     | MoeWeightEnc::QtipV2K4
-                    | MoeWeightEnc::QtipV2K5 => {
+                    | MoeWeightEnc::QtipV2K5
+                    | MoeWeightEnc::QtipV2K6
+                    | MoeWeightEnc::QtipV2K7 => {
                         params.push(buf(
                             "w2_q",
                             ArgRole::ReadOnlyWeight,
@@ -1066,6 +1085,10 @@ impl MoeSpec {
 
     /// Estimates CTA shared / threadgroup memory footprint in bytes.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "static SMEM table covering every MoE op, weight encoding, and batch mode"
+    )]
     pub const fn estimated_smem_bytes(&self) -> usize {
         match self.op {
             MoeOp::RouterTopK => match self.router_mode {
@@ -1098,8 +1121,13 @@ impl MoeSpec {
                     10_824
                 } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K4) {
                     11_848
-                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K5) {
+                } else if matches!(
+                    self.weight_enc,
+                    MoeWeightEnc::QtipV2K5 | MoeWeightEnc::QtipV2K6
+                ) {
                     11_592
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K7) {
+                    11_336
                 } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
                     && matches!(self.batch_mode, MoeBatchMode::Csr)
                 {
@@ -1149,8 +1177,13 @@ impl MoeSpec {
                     9_152
                 } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K4) {
                     9_664
-                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K5) {
+                } else if matches!(
+                    self.weight_enc,
+                    MoeWeightEnc::QtipV2K5 | MoeWeightEnc::QtipV2K6
+                ) {
                     9_536
+                } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K7) {
+                    9_408
                 } else if matches!(self.weight_enc, MoeWeightEnc::Mxfp4)
                     && matches!(self.batch_mode, MoeBatchMode::Csr)
                 {

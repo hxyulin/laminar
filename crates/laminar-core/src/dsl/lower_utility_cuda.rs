@@ -1653,5 +1653,11 @@ pub fn emit_utility_desc_cuda(
         UtilityOp::LdlqChunkQtipV2K5 => {
             super::lower_qtip_cuda::emit_qtip_v2_ldlq_chunk_cuda(out, sym, 5, &attrs, &sig)
         }
+        UtilityOp::LdlqChunkQtipV2K6 => {
+            super::lower_qtip_cuda::emit_qtip_v2_ldlq_chunk_cuda(out, sym, 6, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkQtipV2K7 => {
+            super::lower_qtip_cuda::emit_qtip_v2_ldlq_chunk_cuda(out, sym, 7, &attrs, &sig)
+        }
     }
 }

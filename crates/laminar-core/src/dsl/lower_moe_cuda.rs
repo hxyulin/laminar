@@ -1575,7 +1575,11 @@ fn emit_expert_w2_combine_cuda(
         | MoeWeightEnc::AbsVq4d256
         | MoeWeightEnc::AbsVq8d256
         | MoeWeightEnc::AbsVq8d16 => unreachable!("handled by pipelined fast path above"),
-        MoeWeightEnc::QtipV2K3 | MoeWeightEnc::QtipV2K4 | MoeWeightEnc::QtipV2K5 => {
+        MoeWeightEnc::QtipV2K3
+        | MoeWeightEnc::QtipV2K4
+        | MoeWeightEnc::QtipV2K5
+        | MoeWeightEnc::QtipV2K6
+        | MoeWeightEnc::QtipV2K7 => {
             unreachable!("QTIP V=2 MoE uses CSR batch_mode")
         }
     };
@@ -2786,7 +2790,11 @@ fn emit_expert_gate_up_csr_cuda(
         | MoeWeightEnc::AbsVq4d256
         | MoeWeightEnc::AbsVq8d256
         | MoeWeightEnc::AbsVq8d16 => unreachable!("handled by pipelined CSR fast path above"),
-        MoeWeightEnc::QtipV2K3 | MoeWeightEnc::QtipV2K4 | MoeWeightEnc::QtipV2K5 => {
+        MoeWeightEnc::QtipV2K3
+        | MoeWeightEnc::QtipV2K4
+        | MoeWeightEnc::QtipV2K5
+        | MoeWeightEnc::QtipV2K6
+        | MoeWeightEnc::QtipV2K7 => {
             unreachable!("handled by QTIP V=2 CSR fast path above")
         }
         MoeWeightEnc::AbsVq4096 => {
@@ -3679,7 +3687,11 @@ fn emit_expert_w2_combine_csr_cuda(
         | MoeWeightEnc::AbsVq4d256
         | MoeWeightEnc::AbsVq8d256
         | MoeWeightEnc::AbsVq8d16 => unreachable!("handled by pipelined CSR fast path above"),
-        MoeWeightEnc::QtipV2K3 | MoeWeightEnc::QtipV2K4 | MoeWeightEnc::QtipV2K5 => {
+        MoeWeightEnc::QtipV2K3
+        | MoeWeightEnc::QtipV2K4
+        | MoeWeightEnc::QtipV2K5
+        | MoeWeightEnc::QtipV2K6
+        | MoeWeightEnc::QtipV2K7 => {
             unreachable!("handled by QTIP V=2 CSR fast path above")
         }
         MoeWeightEnc::AbsVq4096 => {

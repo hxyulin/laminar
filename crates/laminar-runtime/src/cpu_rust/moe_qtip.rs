@@ -1,4 +1,4 @@
-//! QTIP V=2 (`PAIR1`, `S=6`, `K in {3, 4, 5}`) CSR grouped MoE CPU kernels for `RustCpuRuntime`.
+//! QTIP V=2 (`PAIR1`, `S=6`, `K in {3, 4, 5, 6, 7}`) CSR grouped MoE CPU kernels for `RustCpuRuntime`.
 
 use anyhow::ensure;
 use laminar_core::dsl::{QTIP_GAUSS_LUT_256_F16_BITS, f16_to_f64};

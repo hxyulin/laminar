@@ -112,6 +112,8 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_ldlq_chunk_qtip_v2_k3",
     "laminar_ldlq_chunk_qtip_v2_k4",
     "laminar_ldlq_chunk_qtip_v2_k5",
+    "laminar_ldlq_chunk_qtip_v2_k6",
+    "laminar_ldlq_chunk_qtip_v2_k7",
     "laminar_ldlq_cross_chunk_gemm_f32",
     "laminar_moe_absvq8d256_gate_up_swiglu",
     "laminar_moe_absvq8d256_w2_combine",
@@ -127,6 +129,10 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_qtip_v2_k4_w2_combine_csr",
     "laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
     "laminar_moe_qtip_v2_k5_w2_combine_csr",
+    "laminar_moe_qtip_v2_k6_gate_up_swiglu_csr",
+    "laminar_moe_qtip_v2_k6_w2_combine_csr",
+    "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
+    "laminar_moe_qtip_v2_k7_w2_combine_csr",
 ];
 
 /// Canonical names of the 5 generic 2D/4D spatial ML operators in `stdlib/core/spatial.lam`.
@@ -178,6 +184,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_ldlq_chunk_qtip_v2_k3",
     "laminar_ldlq_chunk_qtip_v2_k4",
     "laminar_ldlq_chunk_qtip_v2_k5",
+    "laminar_ldlq_chunk_qtip_v2_k6",
+    "laminar_ldlq_chunk_qtip_v2_k7",
     "laminar_ldlq_cross_chunk_gemm_f32",
     "laminar_fwht256_bf16_to_f32",
     "laminar_fwht256_bf16",
@@ -268,6 +276,10 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_qtip_v2_k4_w2_combine_csr",
     "laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
     "laminar_moe_qtip_v2_k5_w2_combine_csr",
+    "laminar_moe_qtip_v2_k6_gate_up_swiglu_csr",
+    "laminar_moe_qtip_v2_k6_w2_combine_csr",
+    "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
+    "laminar_moe_qtip_v2_k7_w2_combine_csr",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -661,6 +673,10 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_moe_qtip_v2_k4_w2_combine_csr");
                 selected.insert("laminar_moe_qtip_v2_k5_gate_up_swiglu_csr");
                 selected.insert("laminar_moe_qtip_v2_k5_w2_combine_csr");
+                selected.insert("laminar_moe_qtip_v2_k6_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_qtip_v2_k6_w2_combine_csr");
+                selected.insert("laminar_moe_qtip_v2_k7_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_qtip_v2_k7_w2_combine_csr");
             }
             CanonicalMoeKind::Mxfp4SwiGlu => {
                 selected.insert("laminar_moe_router_group_topk");
@@ -729,6 +745,10 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_moe_qtip_v2_k4_w2_combine_csr");
                 selected.insert("laminar_moe_qtip_v2_k5_gate_up_swiglu_csr");
                 selected.insert("laminar_moe_qtip_v2_k5_w2_combine_csr");
+                selected.insert("laminar_moe_qtip_v2_k6_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_qtip_v2_k6_w2_combine_csr");
+                selected.insert("laminar_moe_qtip_v2_k7_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_qtip_v2_k7_w2_combine_csr");
             }
         }
 
@@ -1064,6 +1084,8 @@ mod tests {
             "laminar_ldlq_chunk_qtip_v2_k3",
             "laminar_ldlq_chunk_qtip_v2_k4",
             "laminar_ldlq_chunk_qtip_v2_k5",
+            "laminar_ldlq_chunk_qtip_v2_k6",
+            "laminar_ldlq_chunk_qtip_v2_k7",
         ];
         let moe_names = [
             "laminar_moe_qtip_v2_k3_gate_up_swiglu_csr",
@@ -1072,6 +1094,10 @@ mod tests {
             "laminar_moe_qtip_v2_k4_w2_combine_csr",
             "laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
             "laminar_moe_qtip_v2_k5_w2_combine_csr",
+            "laminar_moe_qtip_v2_k6_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k6_w2_combine_csr",
+            "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k7_w2_combine_csr",
         ];
         for name in ldlq_names.into_iter().chain(moe_names) {
             let prog = opset

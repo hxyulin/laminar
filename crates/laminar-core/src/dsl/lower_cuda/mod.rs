@@ -176,6 +176,8 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
             super::utility_ir::UtilityOp::LdlqChunkQtipV2K3
                 | super::utility_ir::UtilityOp::LdlqChunkQtipV2K4
                 | super::utility_ir::UtilityOp::LdlqChunkQtipV2K5
+                | super::utility_ir::UtilityOp::LdlqChunkQtipV2K6
+                | super::utility_ir::UtilityOp::LdlqChunkQtipV2K7
         ),
         KernelBody::MoeDesc(m) => m.weight_enc.is_qtip_v2(),
         _ => false,

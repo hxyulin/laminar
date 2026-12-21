@@ -1,5 +1,5 @@
 //! Apple Silicon Metal (MSL 3.1/4.0) lowering for QTIP V=2 (`PAIR1`, `S=6` 64-state tail-biting
-//! bitshift trellis) O(1)-parallel decode and MoE CSR kernels (`K in {3, 4, 5}`).
+//! bitshift trellis) O(1)-parallel decode and MoE CSR kernels (`K in {3, 4, 5, 6, 7}`).
 //!
 //! Uses the canonical 512 B `constant ushort` Gaussian inverse-CDF `f16` table (staged into 1 KB
 //! `threadgroup float` or decoded directly from `512 B` `constant`/`threadgroup half`) plus 2-op
@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use super::lower_qtip_cuda::QTIP_GAUSS_LUT_256_F16_BITS;
 
 /// Emits self-contained `laminar_qtip_metal` helpers for O(1)-parallel `QTIP V=2`
-/// (`S=6` 64-state tail-biting bitshift trellis, `K in {3, 4, 5}`) decode on Apple Silicon.
+/// (`S=6` 64-state tail-biting bitshift trellis, `K in {3, 4, 5, 6, 7}`) decode on Apple Silicon.
 pub(crate) fn emit_qtip_v2_decode_helpers_metal(out: &mut String) {
     out.push_str(
         "\n// --- Laminar QTIP V=2 (PAIR1, S=6) O(1)-Parallel Metal Decode Helpers ---\n\
@@ -53,7 +53,7 @@ inline float2 qtip_v2_decode_pair_tg(uint key, threadgroup const half* s_lut) {
     return float2(float(s_lut[h & 0xffu]), float(s_lut[(h >> 8u) & 0xffu]));
 }
 
-// Extracts the (6 + 4*K)-bit MSB-first tail-biting window for 4 V=2 steps (8 weights) of `lane`.
+// Extracts the (6 + 4*K)-bit MSB-first tail-biting window for 4 V=2 steps (8 weights) of `lane` (K in 3..=6).
 template <uint K>
 inline uint qtip_v2_extract_win(device const uint* w32, uint lane) {
     constexpr uint kTotalBits = 128u * K;
@@ -68,18 +68,30 @@ inline uint qtip_v2_extract_win(device const uint* w32, uint lane) {
     return reverse_bits(raw_lsb) >> (32u - kWinBits);
 }
 
-template <uint K>
+// Extracts the 34-bit MSB-first tail-biting window for 4 V=2 steps (8 weights) of `lane` at K=7.
+inline ulong qtip_v2_extract_win_k7(device const uint* w32, uint lane) {
+    uint bit_off = (lane == 0u) ? 890u : (lane * 28u - 6u);
+    uint w0 = bit_off >> 5u;
+    uint w1 = (w0 + 1u == 28u) ? 0u : (w0 + 1u);
+    uint sh = bit_off & 31u;
+    ulong raw64 = ((ulong(w32[w1]) << 32u) | ulong(w32[w0])) >> sh;
+    uint rev_lo = reverse_bits(uint(raw64 & 0xfffffffful));
+    uint rev_hi = reverse_bits(uint(raw64 >> 32u));
+    return (ulong(rev_lo) << 2u) | ulong(rev_hi >> 30u);
+}
+
+template <uint K, typename WinT>
 inline void qtip_v2_decode8_tg(
-    uint win,
+    WinT win,
     threadgroup const half* s_lut,
     float sc,
     thread float w[8]
 ) {
     constexpr uint kMask = (1u << (6u + K)) - 1u;
-    float2 p0 = qtip_v2_decode_pair_tg((win >> (3u * K)) & kMask, s_lut);
-    float2 p1 = qtip_v2_decode_pair_tg((win >> (2u * K)) & kMask, s_lut);
-    float2 p2 = qtip_v2_decode_pair_tg((win >> K) & kMask, s_lut);
-    float2 p3 = qtip_v2_decode_pair_tg(win & kMask, s_lut);
+    float2 p0 = qtip_v2_decode_pair_tg(uint(win >> (3u * K)) & kMask, s_lut);
+    float2 p1 = qtip_v2_decode_pair_tg(uint(win >> (2u * K)) & kMask, s_lut);
+    float2 p2 = qtip_v2_decode_pair_tg(uint(win >> K) & kMask, s_lut);
+    float2 p3 = qtip_v2_decode_pair_tg(uint(win) & kMask, s_lut);
     w[0] = p0.x * sc; w[1] = p0.y * sc;
     w[2] = p1.x * sc; w[3] = p1.y * sc;
     w[4] = p2.x * sc; w[5] = p2.y * sc;
@@ -92,7 +104,7 @@ inline void qtip_v2_decode8_tg(
 }
 
 /// Emits an Apple Silicon Metal CSR multi-token (`T_TILE=8`) weight-reuse Gate+Up+SwiGLU kernel
-/// for `QTIP V=2` (`k_bits in {3, 4, 5}`, `512 B` `threadgroup half` LUT).
+/// for `QTIP V=2` (`k_bits in {3, 4, 5, 6, 7}`, `512 B` `threadgroup half` LUT).
 ///
 /// Matches the exact ABI of `laminar_moe_absvq*_gate_up_swiglu_csr` on Metal.
 pub(crate) fn emit_qtip_v2_moe_gate_up_swiglu_csr_metal(
@@ -104,10 +116,16 @@ pub(crate) fn emit_qtip_v2_moe_gate_up_swiglu_csr_metal(
     top_k: usize,
 ) -> [u32; 3] {
     assert!(
-        matches!(k_bits, 3..=5),
-        "QTIP V=2 only supports k_bits in {{3, 4, 5}}, got {k_bits}"
+        matches!(k_bits, 3..=7),
+        "QTIP V=2 only supports k_bits in 3..=7, got {k_bits}"
     );
     let ch_bytes = 16u32 * k_bits;
+    let win_ty = if k_bits == 7 { "ulong" } else { "uint" };
+    let extract_win = if k_bits == 7 {
+        "laminar_qtip_metal::qtip_v2_extract_win_k7".to_owned()
+    } else {
+        format!("laminar_qtip_metal::qtip_v2_extract_win<{k_bits}u>")
+    };
     let _ = writeln!(
         out,
         "\n// QTIP V=2 (K={k_bits}, {ch_bytes}B/256w) Metal CSR Multi-Token (T_TILE=8) Gate+Up+SwiGLU (512B TG LUT)\n\
@@ -145,12 +163,12 @@ pub(crate) fn emit_qtip_v2_moe_gate_up_swiglu_csr_metal(
                      uint c0 = ch << 8u;\n\
                      uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
                      device const uint* g_ch = (device const uint*)(gq_ptr + ulong(ch) * {ch_bytes}ul);\n\
-                     uint g_win = laminar_qtip_metal::qtip_v2_extract_win<{k_bits}u>(g_ch, lane);\n\
+                     {win_ty} g_win = {extract_win}(g_ch, lane);\n\
                      float g_sc = float(gs_ptr[s_idx]);\n\
                      float wg[8];\n\
                      laminar_qtip_metal::qtip_v2_decode8_tg<{k_bits}u>(g_win, s_lut, g_sc, wg);\n\
                      device const uint* u_ch = (device const uint*)(uq_ptr + ulong(ch) * {ch_bytes}ul);\n\
-                     uint u_win = laminar_qtip_metal::qtip_v2_extract_win<{k_bits}u>(u_ch, lane);\n\
+                     {win_ty} u_win = {extract_win}(u_ch, lane);\n\
                      float u_sc = float(us_ptr[s_idx]);\n\
                      float wu[8];\n\
                      laminar_qtip_metal::qtip_v2_decode8_tg<{k_bits}u>(u_win, s_lut, u_sc, wu);\n\
@@ -184,7 +202,7 @@ pub(crate) fn emit_qtip_v2_moe_gate_up_swiglu_csr_metal(
 }
 
 /// Emits an Apple Silicon Metal 0-atomic deterministic CSR multi-token (`T_TILE=8`) W2+Combine
-/// kernel for `QTIP V=2` (`k_bits in {3, 4, 5}`, `512 B` `threadgroup half` LUT).
+/// kernel for `QTIP V=2` (`k_bits in {3, 4, 5, 6, 7}`, `512 B` `threadgroup half` LUT).
 ///
 /// Matches the exact ABI of `laminar_moe_absvq*_w2_combine_csr` on Metal.
 pub(crate) fn emit_qtip_v2_moe_down_combine_csr_metal(
@@ -195,10 +213,16 @@ pub(crate) fn emit_qtip_v2_moe_down_combine_csr_metal(
     hidden_dim: usize,
 ) -> [u32; 3] {
     assert!(
-        matches!(k_bits, 3..=5),
-        "QTIP V=2 only supports k_bits in {{3, 4, 5}}, got {k_bits}"
+        matches!(k_bits, 3..=7),
+        "QTIP V=2 only supports k_bits in 3..=7, got {k_bits}"
     );
     let ch_bytes = 16u32 * k_bits;
+    let win_ty = if k_bits == 7 { "ulong" } else { "uint" };
+    let extract_win = if k_bits == 7 {
+        "laminar_qtip_metal::qtip_v2_extract_win_k7".to_owned()
+    } else {
+        format!("laminar_qtip_metal::qtip_v2_extract_win<{k_bits}u>")
+    };
     let _ = writeln!(
         out,
         "\n// QTIP V=2 (K={k_bits}, {ch_bytes}B/256w) Metal CSR Multi-Token (T_TILE=8) 0-Atomic W2+Combine (512B TG LUT)\n\
@@ -248,7 +272,7 @@ pub(crate) fn emit_qtip_v2_moe_down_combine_csr_metal(
                      for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
                          uint c0 = ch << 8u;\n\
                          device const uint* ch_q = (device const uint*)(q_ptr + ulong(ch) * {ch_bytes}ul);\n\
-                         uint win = laminar_qtip_metal::qtip_v2_extract_win<{k_bits}u>(ch_q, lane);\n\
+                         {win_ty} win = {extract_win}(ch_q, lane);\n\
                          uint s_idx = (c0 + lane * 8u) >> p.group_shift;\n\
                          float sc = float(s_ptr[s_idx]);\n\
                          float wv[8];\n\

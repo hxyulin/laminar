@@ -134,6 +134,22 @@ kernel laminar_ldlq_chunk_qtip_v2_k5 {
     );
 }
 
+#[doc("Canonical GPU 64-state QTIP V=2 (K=6, 96 B / 256w, 3.0625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel laminar_ldlq_chunk_qtip_v2_k6 {
+    utility_desc(
+        op = ldlq_chunk_qtip_v2_k6,
+    );
+}
+
+#[doc("Canonical GPU 64-state QTIP V=2 (K=7, 112 B / 256w, 3.5625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel laminar_ldlq_chunk_qtip_v2_k7 {
+    utility_desc(
+        op = ldlq_chunk_qtip_v2_k7,
+    );
+}
+
 #[doc("Canonical GPU Hybrid LDLQ cross-chunk SGEMM r_cross[0..rows, 0..b0] += e_orig[0..rows, 0..256] @ l_off[256, 0..b0].")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_ldlq_cross_chunk_gemm_f32 {

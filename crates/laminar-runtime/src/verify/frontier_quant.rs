@@ -1356,6 +1356,16 @@ pub(super) fn verify_frontier_quant_suite(
             "laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
             "laminar_moe_qtip_v2_k5_w2_combine_csr",
         ),
+        (
+            6u32,
+            "laminar_moe_qtip_v2_k6_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k6_w2_combine_csr",
+        ),
+        (
+            7u32,
+            "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k7_w2_combine_csr",
+        ),
     ] {
         if !cfg.matches_kernel(gu_csr_sym) && !cfg.matches_kernel(w2_csr_sym) {
             continue;

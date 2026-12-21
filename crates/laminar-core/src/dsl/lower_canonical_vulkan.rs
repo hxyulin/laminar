@@ -444,6 +444,8 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
             | UtilityOp::LdlqChunkQtipV2K3
             | UtilityOp::LdlqChunkQtipV2K4
             | UtilityOp::LdlqChunkQtipV2K5
+            | UtilityOp::LdlqChunkQtipV2K6
+            | UtilityOp::LdlqChunkQtipV2K7
     ) {
         128
     } else {
@@ -1217,6 +1219,8 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
         | UtilityOp::LdlqChunkQtipV2K3
         | UtilityOp::LdlqChunkQtipV2K4
         | UtilityOp::LdlqChunkQtipV2K5
+        | UtilityOp::LdlqChunkQtipV2K6
+        | UtilityOp::LdlqChunkQtipV2K7
         | UtilityOp::LdlqCrossChunkGemmF32 => {
             let _ = writeln!(
                 out,

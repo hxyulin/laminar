@@ -1,5 +1,6 @@
 //! Zero-spill CUDA C++ lowering for QTIP V=2 (`PAIR1`, `S=6` 64-state tail-biting bitshift trellis)
-//! quantization and MoE CSR decode kernels (`K in {3, 4, 5}` -> `1.5625 / 2.0625 / 2.5625 bpw`).
+//! quantization and MoE CSR decode kernels (`K in {3, 4, 5, 6, 7}` -> `1.5625 / 2.0625 / 2.5625 /
+//! 3.0625 / 3.5625 bpw`).
 //!
 //! All emitted kernels are verified `0B` stack frame, `0B` register spills, static SMEM `< 48 KB`,
 //! and `0` `laminar audit` violations on both `sm_120a` (RTX 5090) and `sm_89` (RTX 4090):
@@ -40,7 +41,7 @@ pub const QTIP_GAUSS_LUT_256_F16_BITS: [u16; 256] = [
 ];
 
 /// Emits self-contained `siphon_qtip_cuda` device helpers for O(1)-parallel `QTIP V=2`
-/// (`S=6` 64-state tail-biting bitshift trellis, `K in {3, 4, 5}`) decode and dot-product ops.
+/// (`S=6` 64-state tail-biting bitshift trellis, `K in {3, 4, 5, 6, 7}`) decode and dot-product ops.
 #[cfg(feature = "backend-cuda")]
 pub(crate) fn emit_qtip_v2_decode_helpers_cuda(out: &mut String) {
     out.push_str("\n// --- Laminar QTIP V=2 (PAIR1, S=6) O(1)-Parallel CUDA Decode Helpers ---\nnamespace siphon_qtip_cuda {\nstatic __constant__ uint16_t kQtipGaussLut256F16[256] = {\n");
@@ -78,23 +79,29 @@ __device__ __forceinline__ uint32_t qtip_v2_extract_win(const uint32_t* __restri
     const uint32_t w0 = bit_off >> 5u, w1 = (w0 + 1u == kWords) ? 0u : (w0 + 1u);
     return __brev(__funnelshift_r(w32[w0], w32[w1], bit_off & 31u)) >> (32u - kWinBits);
 }
-template <uint32_t K>
-__device__ __forceinline__ void qtip_v2_decode8_smem(uint32_t win, const float* __restrict__ s_lut, float sc, float w[8]) {
+__device__ __forceinline__ uint64_t qtip_v2_extract_win_k7(const uint32_t* __restrict__ w32, uint32_t lane) {
+    const uint32_t bit_off = (lane == 0u) ? 890u : (lane * 28u - 6u);
+    const uint32_t w0 = bit_off >> 5u, w1 = (w0 + 1u == 28u) ? 0u : (w0 + 1u);
+    const uint64_t raw64 = ((static_cast<uint64_t>(w32[w1]) << 32u) | static_cast<uint64_t>(w32[w0])) >> (bit_off & 31u);
+    return __brevll(raw64) >> 30u;
+}
+template <uint32_t K, typename WinT>
+__device__ __forceinline__ void qtip_v2_decode8_smem(WinT win, const float* __restrict__ s_lut, float sc, float w[8]) {
     constexpr uint32_t kMask = (1u << (6u + K)) - 1u;
-    const float2 p0 = qtip_v2_decode_pair_smem((win >> (3u * K)) & kMask, s_lut);
-    const float2 p1 = qtip_v2_decode_pair_smem((win >> (2u * K)) & kMask, s_lut);
-    const float2 p2 = qtip_v2_decode_pair_smem((win >> K) & kMask, s_lut);
-    const float2 p3 = qtip_v2_decode_pair_smem(win & kMask, s_lut);
+    const float2 p0 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win >> (3u * K)) & kMask, s_lut);
+    const float2 p1 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win >> (2u * K)) & kMask, s_lut);
+    const float2 p2 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win >> K) & kMask, s_lut);
+    const float2 p3 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win) & kMask, s_lut);
     w[0] = p0.x * sc; w[1] = p0.y * sc; w[2] = p1.x * sc; w[3] = p1.y * sc;
     w[4] = p2.x * sc; w[5] = p2.y * sc; w[6] = p3.x * sc; w[7] = p3.y * sc;
 }
-template <uint32_t K>
-__device__ __forceinline__ float qtip_v2_dot8_bf16u4_smem(uint32_t win, const float* __restrict__ s_lut, float sc, uint4 xv, float acc) {
+template <uint32_t K, typename WinT>
+__device__ __forceinline__ float qtip_v2_dot8_bf16u4_smem(WinT win, const float* __restrict__ s_lut, float sc, uint4 xv, float acc) {
     constexpr uint32_t kMask = (1u << (6u + K)) - 1u;
-    const float2 p0 = qtip_v2_decode_pair_smem((win >> (3u * K)) & kMask, s_lut);
-    const float2 p1 = qtip_v2_decode_pair_smem((win >> (2u * K)) & kMask, s_lut);
-    const float2 p2 = qtip_v2_decode_pair_smem((win >> K) & kMask, s_lut);
-    const float2 p3 = qtip_v2_decode_pair_smem(win & kMask, s_lut);
+    const float2 p0 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win >> (3u * K)) & kMask, s_lut);
+    const float2 p1 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win >> (2u * K)) & kMask, s_lut);
+    const float2 p2 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win >> K) & kMask, s_lut);
+    const float2 p3 = qtip_v2_decode_pair_smem(static_cast<uint32_t>(win) & kMask, s_lut);
     float s0 = fmaf(p0.x, bf16_lo(xv.x), p0.y * bf16_hi(xv.x));
     float s1 = fmaf(p1.x, bf16_lo(xv.y), p1.y * bf16_hi(xv.y));
     s0 = fmaf(p2.x, bf16_lo(xv.z), fmaf(p2.y, bf16_hi(xv.z), s0));
@@ -138,7 +145,18 @@ const fn qtip_v2_chunk_tile(k_bits: u32) -> (u32, u32) {
         3 => (8, 24),
         4 => (8, 32),
         5 => (6, 30),
-        _ => panic!("QTIP V=2 only supports k_bits in 3..=5"),
+        6 => (5, 30),
+        7 => (4, 28),
+        _ => panic!("QTIP V=2 only supports k_bits in 3..=7"),
+    }
+}
+
+#[cfg(feature = "backend-cuda")]
+fn qtip_v2_extract_win_call(k_bits: u32) -> String {
+    if k_bits == 7 {
+        "siphon_qtip_cuda::qtip_v2_extract_win_k7".to_owned()
+    } else {
+        format!("siphon_qtip_cuda::qtip_v2_extract_win<{k_bits}u>")
     }
 }
 
@@ -177,12 +195,25 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
              const uint32_t u1 = __brev(static_cast<uint32_t>(s_best_u[r_loc][s_id * 2u + 1u])) >> 28u;\n\
              dst[s_id] = static_cast<uint8_t>(u0 | (u1 << 4u));"
         }
-        _ => {
+        5 => {
             "if (s_id < 16u) { uint64_t acc = 0ull;\n\
              #pragma unroll\n\
              for (uint32_t i = 0u; i < 8u; ++i) acc |= (static_cast<uint64_t>(__brev(static_cast<uint32_t>(s_best_u[r_loc][s_id * 8u + i])) >> 27u) << (i * 5u));\n\
              #pragma unroll\n\
              for (uint32_t b = 0u; b < 5u; ++b) dst[s_id * 5u + b] = static_cast<uint8_t>((acc >> (b * 8u)) & 0xffull); }"
+        }
+        6 => {
+            "if (s_id < 32u) { uint32_t acc = 0u;\n\
+             #pragma unroll\n\
+             for (uint32_t i = 0u; i < 4u; ++i) acc |= ((__brev(static_cast<uint32_t>(s_best_u[r_loc][s_id * 4u + i])) >> 26u) << (i * 6u));\n\
+             dst[s_id * 3u] = static_cast<uint8_t>(acc & 0xffu); dst[s_id * 3u + 1u] = static_cast<uint8_t>((acc >> 8u) & 0xffu); dst[s_id * 3u + 2u] = static_cast<uint8_t>((acc >> 16u) & 0xffu); }"
+        }
+        _ => {
+            "if (s_id < 16u) { uint64_t acc = 0ull;\n\
+             #pragma unroll\n\
+             for (uint32_t i = 0u; i < 8u; ++i) acc |= (static_cast<uint64_t>(__brev(static_cast<uint32_t>(s_best_u[r_loc][s_id * 8u + i])) >> 25u) << (i * 7u));\n\
+             #pragma unroll\n\
+             for (uint32_t b = 0u; b < 7u; ++b) dst[s_id * 7u + b] = static_cast<uint8_t>((acc >> (b * 8u)) & 0xffull); }"
         }
     };
     let launch_attrs = if attrs.is_empty() {
@@ -346,6 +377,7 @@ pub(crate) fn emit_qtip_v2_moe_gate_up_swiglu_csr_cuda(
     top_k: usize,
 ) -> [u32; 3] {
     let (max_cnt, sq_cols) = qtip_v2_chunk_tile(k_bits);
+    let extract_win = qtip_v2_extract_win_call(k_bits);
     let u4_pc = k_bits;
     let ch_bytes = u64::from(16u32 * k_bits);
     let launch_attrs = if attrs.is_empty() {
@@ -413,8 +445,8 @@ pub(crate) fn emit_qtip_v2_moe_gate_up_swiglu_csr_cuda(
                              for (uint32_t k = 0u; k < cnt; ++k) {{\n\
                                  const uint32_t c0 = (ch + k) << 8u, ls = ((k << 8u) + lane * 8u) >> group_shift;\n\
                                  const uint4 xv = (pre_rotated != 0u) ? __ldg(reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u)) : s_rx[k][lane];\n\
-                                 ag0 = siphon_qtip_cuda::qtip_v2_dot8_bf16u4_smem<{k_bits}u>(siphon_qtip_cuda::qtip_v2_extract_win<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qg[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_gs[warp_id], gs_ptr, ls, c0), xv, ag0);\n\
-                                 au0 = siphon_qtip_cuda::qtip_v2_dot8_bf16u4_smem<{k_bits}u>(siphon_qtip_cuda::qtip_v2_extract_win<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qu[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_us[warp_id], us_ptr, ls, c0), xv, au0);\n\
+                                 ag0 = siphon_qtip_cuda::qtip_v2_dot8_bf16u4_smem<{k_bits}u>({extract_win}(reinterpret_cast<const uint32_t*>(&s_qg[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_gs[warp_id], gs_ptr, ls, c0), xv, ag0);\n\
+                                 au0 = siphon_qtip_cuda::qtip_v2_dot8_bf16u4_smem<{k_bits}u>({extract_win}(reinterpret_cast<const uint32_t*>(&s_qu[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_us[warp_id], us_ptr, ls, c0), xv, au0);\n\
                              }}\n\
                          }}\n\
                          if (pre_rotated != 0u) __syncwarp(); else __syncthreads();\n\
@@ -453,11 +485,11 @@ pub(crate) fn emit_qtip_v2_moe_gate_up_swiglu_csr_cuda(
                              __syncthreads();\n\
                              if (n_ok) {{\n\
                                  float wv[8];\n\
-                                 siphon_qtip_cuda::qtip_v2_decode8_smem<{k_bits}u>(siphon_qtip_cuda::qtip_v2_extract_win<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qg[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_gs[warp_id], gs_ptr, ls, c0), wv);\n\
+                                 siphon_qtip_cuda::qtip_v2_decode8_smem<{k_bits}u>({extract_win}(reinterpret_cast<const uint32_t*>(&s_qg[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_gs[warp_id], gs_ptr, ls, c0), wv);\n\
                                  ag0 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[0][lane], ag0); ag1 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[1][lane], ag1);\n\
                                  if (bc >= 3u) ag2 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[2][lane], ag2); if (bc >= 4u) ag3 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[3][lane], ag3);\n\
                                  if (bc >= 5u) ag4 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[4][lane], ag4); if (bc >= 6u) ag5 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[5][lane], ag5);\n\
-                                 siphon_qtip_cuda::qtip_v2_decode8_smem<{k_bits}u>(siphon_qtip_cuda::qtip_v2_extract_win<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qu[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_us[warp_id], us_ptr, ls, c0), wv);\n\
+                                 siphon_qtip_cuda::qtip_v2_decode8_smem<{k_bits}u>({extract_win}(reinterpret_cast<const uint32_t*>(&s_qu[warp_id][k * {u4_pc}u]), lane), s_lut, ld_sc(s_us[warp_id], us_ptr, ls, c0), wv);\n\
                                  au0 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[0][lane], au0); au1 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[1][lane], au1);\n\
                                  if (bc >= 3u) au2 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[2][lane], au2); if (bc >= 4u) au3 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[3][lane], au3);\n\
                                  if (bc >= 5u) au4 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[4][lane], au4); if (bc >= 6u) au5 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[5][lane], au5);\n\
@@ -510,6 +542,7 @@ pub(crate) fn emit_qtip_v2_moe_down_combine_csr_cuda(
     is_sm89: bool,
 ) -> [u32; 3] {
     let (max_cnt, sq_cols) = qtip_v2_chunk_tile(k_bits);
+    let extract_win = qtip_v2_extract_win_call(k_bits);
     let u4_pc = k_bits;
     let ch_bytes = u64::from(16u32 * k_bits);
     let default_lb = if is_sm89 {
@@ -589,7 +622,7 @@ pub(crate) fn emit_qtip_v2_moe_down_combine_csr_cuda(
                                      const uint32_t c0 = (ch + k) << 8u, ls = ((k << 8u) + lane * 8u) >> group_shift;\n\
                                      const uint4 xv = (pre_rotated != 0u) ? __ldg(reinterpret_cast<const uint4*>(h0 + c0 + lane * 8u)) : s_rx[all_in_smem ? (ch + k) : k][lane];\n\
                                      const float sc = fast_sc ? __half2float(__ushort_as_half(s_sc[warp_id][ls])) : siphon_moe_cuda::load_scale_f16(s_ptr + ((c0 + lane * 8u) >> group_shift));\n\
-                                     acc0 = siphon_qtip_cuda::qtip_v2_dot8_bf16u4_smem<{k_bits}u>(siphon_qtip_cuda::qtip_v2_extract_win<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_q[warp_id][k * {u4_pc}u]), lane), s_lut, sc, xv, acc0);\n\
+                                     acc0 = siphon_qtip_cuda::qtip_v2_dot8_bf16u4_smem<{k_bits}u>({extract_win}(reinterpret_cast<const uint32_t*>(&s_q[warp_id][k * {u4_pc}u]), lane), s_lut, sc, xv, acc0);\n\
                                  }}\n\
                              }}\n\
                              if (pre_rotated != 0u || all_in_smem) __syncwarp(); else __syncthreads();\n\
@@ -614,7 +647,7 @@ pub(crate) fn emit_qtip_v2_moe_down_combine_csr_cuda(
                                  __syncthreads();\n\
                                  if (d_ok) {{\n\
                                      float wv[8]; const float sc = fast_sc ? __half2float(__ushort_as_half(s_sc[warp_id][ls])) : siphon_moe_cuda::load_scale_f16(s_ptr + ((c0 + lane * 8u) >> group_shift));\n\
-                                     siphon_qtip_cuda::qtip_v2_decode8_smem<{k_bits}u>(siphon_qtip_cuda::qtip_v2_extract_win<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_q[warp_id][k * {u4_pc}u]), lane), s_lut, sc, wv);\n\
+                                     siphon_qtip_cuda::qtip_v2_decode8_smem<{k_bits}u>({extract_win}(reinterpret_cast<const uint32_t*>(&s_q[warp_id][k * {u4_pc}u]), lane), s_lut, sc, wv);\n\
                                      acc0 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[0][lane], acc0); acc1 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[1][lane], acc1);\n\
                                      if (bc >= 3u) acc2 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[2][lane], acc2); if (bc >= 4u) acc3 = siphon_qtip_cuda::qtip_v2_dot8_f32_bf16u4_acc(wv, s_rx[3][lane], acc3);\n\
                                  }}\n\
