@@ -279,6 +279,7 @@ pub(crate) fn emit_qtip_v2_ldlq_chunk_cuda(
              __syncthreads();\n\
              float4 wt4 = r_valid ? *reinterpret_cast<const float4*>(w_orig + ch_off + c4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n\
              if (has_rc && r_valid) {{ const float4 corr = siphon_qtip_cuda::qtip_ltri_vec256_f4(s_buf[r_loc], l_inv, s_id); wt4.x -= corr.x; wt4.y -= corr.y; wt4.z -= corr.z; wt4.w -= corr.w; }}\n\
+             __syncthreads();\n\
              *reinterpret_cast<float4*>(&s_buf[r_loc][c4]) = wt4;\n\
              float sq = fmaf(wt4.x, wt4.x, fmaf(wt4.y, wt4.y, fmaf(wt4.z, wt4.z, wt4.w * wt4.w)));\n\
              #pragma unroll\n\
