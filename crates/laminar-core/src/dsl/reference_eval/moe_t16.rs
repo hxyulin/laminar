@@ -85,8 +85,8 @@ pub fn t16_encode_chunk_cpu(
     k_bits: u32,
 ) -> (Vec<u8>, u16, [f32; 256]) {
     assert!(
-        matches!(k_bits, 3..=7),
-        "T16 only supports k_bits in 3..=7, got {k_bits}"
+        matches!(k_bits, 2..=8),
+        "T16 only supports k_bits in 2..=8, got {k_bits}"
     );
     let k = k_bits as usize;
     let k_lo = k / 2;
@@ -99,7 +99,12 @@ pub fn t16_encode_chunk_cpu(
     let rms = (chunk.iter().map(|&v| v * v).sum::<f32>() / 256.0)
         .sqrt()
         .max(1e-8);
-    let init_mult = if k_bits >= 6 { 1.14_f32 } else { 1.10_f32 };
+    let init_mult = match k_bits {
+        2 => 0.90_f32,
+        3..=5 => 1.10_f32,
+        6..=7 => 1.14_f32,
+        _ => 1.20_f32,
+    };
     let s_cand = (f16_to_f64(f64_to_f16(f64::from(rms * init_mult))) as f32).max(1e-7);
 
     let mut dp = vec![0.0_f32; n_s];
@@ -370,6 +375,99 @@ pub fn ref_moe_t16_w2_combine_csr(
     acc_out.into_iter().map(f64_to_bf16).collect()
 }
 
+/// CPU reference implementation of `laminar_ldlq_batched_chol256_f32`:
+/// right-looking in-place lower-triangular Cholesky on `[n_blocks, 256, 256]` row-major `f32`
+/// blocks with diagonal pivot clamp `>= max(diag_floor, 1e-30)` and strict upper-triangle zeroing.
+pub fn ref_ldlq_batched_chol256_f32(blocks: &mut [f32], n_blocks: usize, diag_floor: f32) {
+    assert!(
+        blocks.len() >= n_blocks * 65536,
+        "blocks buffer too small for {n_blocks} 256x256 blocks"
+    );
+    let floor_v = diag_floor.max(1e-30_f32);
+    let mut col_k = [0.0_f32; 256];
+    for b in 0..n_blocks {
+        let m = &mut blocks[b * 65536..(b + 1) * 65536];
+        for k in 0..256 {
+            let d = m[k * 256 + k].max(floor_v).sqrt();
+            m[k * 256 + k] = d;
+            let inv_d = 1.0_f32 / d;
+            for r in 0..k {
+                m[r * 256 + k] = 0.0_f32;
+            }
+            for r in (k + 1)..256 {
+                let v = m[r * 256 + k] * inv_d;
+                m[r * 256 + k] = v;
+                col_k[r] = v;
+            }
+            for r in (k + 1)..256 {
+                let li = col_k[r];
+                let row = &mut m[r * 256..(r + 1) * 256];
+                for j in (k + 1)..=r {
+                    row[j] = (-li).mul_add(col_k[j], row[j]);
+                }
+            }
+        }
+    }
+}
+
+/// Independent FP64 reference oracle for `laminar_ldlq_t16_gain_stats`:
+/// computes per-expert `[sum_w2, sum_qw]` (`stats_out[e*2 + 0]`, `stats_out[e*2 + 1]`) across
+/// `[n_experts, out_dim, in_dim]` rotated `f32` weights and packed `T16` (`K in 2..=8`) chunks.
+#[must_use]
+pub fn ref_ldlq_t16_gain_stats(
+    w_rot: &[f32],
+    codes: &[u8],
+    scales: &[u16],
+    n_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    k_bits: u32,
+) -> Vec<f64> {
+    assert!(
+        matches!(k_bits, 2..=8),
+        "T16 gain stats only supports k_bits in 2..=8, got {k_bits}"
+    );
+    let k = k_bits as usize;
+    let k_lo = k / 2;
+    let k_hi = k - k_lo;
+    let s_bits = T16_STATE_BITS as usize;
+    let ch_bytes = 16 * k;
+    let total_bits = 128 * k;
+    let n_chunks = in_dim / 256;
+    let mut stats = vec![0.0_f64; n_experts * 2];
+    for e in 0..n_experts {
+        let mut sum_w2 = 0.0_f64;
+        let mut sum_qw = 0.0_f64;
+        for row in 0..out_dim {
+            let g_row = e * out_dim + row;
+            let row_vals = &w_rot[g_row * in_dim..(g_row + 1) * in_dim];
+            let c_row = &codes[g_row * n_chunks * ch_bytes..(g_row + 1) * n_chunks * ch_bytes];
+            let s_row = &scales[g_row * n_chunks..(g_row + 1) * n_chunks];
+            for ch in 0..n_chunks {
+                let bytes = &c_row[ch * ch_bytes..(ch + 1) * ch_bytes];
+                let sc = f16_to_f64(s_row[ch]);
+                let mut pos = 0usize;
+                for t in 0..256 {
+                    let k_t = if (t & 1) == 0 { k_lo } else { k_hi };
+                    let mut st = 0u32;
+                    for b in 0..s_bits {
+                        let p = (pos + b) % total_bits;
+                        st |= u32::from((bytes[p >> 3] >> (p & 7)) & 1) << b;
+                    }
+                    let q = t16_decode_unit_f64(st) * sc;
+                    let w = f64::from(row_vals[ch * 256 + t]);
+                    sum_w2 += w * w;
+                    sum_qw += w * q;
+                    pos += k_t;
+                }
+            }
+        }
+        stats[e * 2] = sum_w2;
+        stats[e * 2 + 1] = sum_qw;
+    }
+    stats
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,8 +487,8 @@ mod tests {
     }
 
     #[test]
-    fn t16_circular_bitstream_pack_and_extract_parity_k3_to_k7() {
-        for k in 3u32..=7u32 {
+    fn t16_circular_bitstream_pack_and_extract_parity_k2_to_k8() {
+        for k in 2u32..=8u32 {
             let ku = k as usize;
             let k_lo = ku / 2;
             let k_hi = ku - k_lo;
@@ -435,7 +533,7 @@ mod tests {
             }
             assert_eq!(gpu_bytes, ref_bytes, "GPU packer mismatch at K={k}");
 
-            // Exact GPU O(1)-parallel lane window extraction vs bit-by-bit circular reference.
+            // Exact GPU O(1)-parallel lane window extraction (both static & dynamic paths) vs bit-by-bit reference.
             let w32: Vec<u32> = (0..n_words)
                 .map(|i| u32::from_le_bytes(ref_bytes[i * 4..i * 4 + 4].try_into().unwrap()))
                 .collect();
@@ -451,15 +549,24 @@ mod tests {
                         (w32[w0] >> sh) | (w32[w1] << (32 - sh))
                     };
                     (w, w >> (2 * k))
-                } else {
+                } else if k == 7 {
                     let raw64 = ((u64::from(w32[w1]) << 32) | u64::from(w32[w0])) >> sh;
                     (raw64 as u32, (raw64 >> 14) as u32)
+                } else {
+                    let word0 = w32[lane];
+                    let word1 = w32[(lane + 1) & 31];
+                    (word0, (word0 >> 16) | (word1 << 16))
                 };
+                // Also verify dynamic `t16_s10_extract_pair_dyn` formula matches static formula bit-for-bit!
+                let dyn64 = ((u64::from(w32[w1]) << 32) | u64::from(w32[w0])) >> sh;
+                let (dwin0, dwin1) = (dyn64 as u32, (dyn64 >> (2 * k)) as u32);
                 let shifts = [0u32, k_lo as u32, k, k + k_lo as u32];
                 for local in 0..8usize {
                     let t = lane * 8 + local;
                     let win = if local < 4 { win0 } else { win1 };
+                    let dwin = if local < 4 { dwin0 } else { dwin1 };
                     let gpu_st = (win >> shifts[local & 3]) & 0x3ff;
+                    let dyn_st = (dwin >> shifts[local & 3]) & 0x3ff;
 
                     let pos = (t / 2) * ku + (t & 1) * k_lo;
                     let mut ref_st = 0u32;
@@ -469,7 +576,11 @@ mod tests {
                     }
                     assert_eq!(
                         gpu_st, ref_st,
-                        "window extract mismatch at K={k} lane={lane} local={local}"
+                        "static window extract mismatch at K={k} lane={lane} local={local}"
+                    );
+                    assert_eq!(
+                        dyn_st, ref_st,
+                        "dynamic window extract mismatch at K={k} lane={lane} local={local}"
                     );
                 }
             }
@@ -477,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn t16_cpu_encoder_roundtrip_and_sqnr_k3_to_k7() {
+    fn t16_cpu_encoder_roundtrip_and_sqnr_k2_to_k8() {
         let mut rng = 0xD541_7160_1234_5678u64;
         let chunk: [f32; 256] = std::array::from_fn(|_| {
             // Simple Box-Muller-like sum of uniforms (~ N(0, 0.04^2))
@@ -488,7 +599,7 @@ mod tests {
             }
             (s * 0.06) as f32
         });
-        for k in 3u32..=7u32 {
+        for k in 2u32..=8u32 {
             let (codes, scale_bits, q_enc) = t16_encode_chunk_cpu(&chunk, None, k);
             assert_eq!(codes.len(), 16 * (k as usize));
             // Verify circular decode matches `q_enc` bit-for-bit!
@@ -512,6 +623,17 @@ mod tests {
                 );
                 pos += k_t;
             }
+            // Verify gain_stats matches direct f64 sum over chunk & q_enc
+            let stats = ref_ldlq_t16_gain_stats(&chunk, &codes, &[scale_bits], 1, 1, 256, k);
+            let direct_w2: f64 = chunk.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let direct_qw: f64 = chunk
+                .iter()
+                .zip(q_enc.iter())
+                .map(|(&w, &q)| f64::from(w) * f64::from(q))
+                .sum();
+            assert!((stats[0] - direct_w2).abs() < 1e-12);
+            assert!((stats[1] - direct_qw).abs() < 1e-7);
+
             // Verify SQNR monotonicity & sane floor on synthetic Gaussian chunk
             let sig: f64 = chunk.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             let err: f64 = chunk
@@ -523,11 +645,61 @@ mod tests {
                 })
                 .sum();
             let sqnr = 10.0 * (sig / err.max(1e-30)).log10();
-            let min_expected = 5.0 + 2.5 * f64::from(k - 3);
+            let min_expected = 4.5 + 2.5 * f64::from(k - 2);
             assert!(
                 sqnr > min_expected,
                 "T16 K={k} SQNR too low: {sqnr:.2} dB (expected > {min_expected:.2} dB)"
             );
+        }
+    }
+
+    #[test]
+    fn batched_chol256_f32_matches_fp64_spd_and_enforces_diag_floor() {
+        let n_blocks = 2usize;
+        let mut h_orig = vec![0.0_f32; n_blocks * 65536];
+        let mut rng = 0xC01E_5120_ABCD_1234u64;
+        // Block 0: random well-conditioned SPD matrix A^T A + 4 I
+        let mut a = vec![0.0_f64; 256 * 256];
+        for v in &mut a {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *v = (((rng >> 33) as f64) / f64::from(1u32 << 31) - 0.5) * 0.2;
+        }
+        for i in 0..256 {
+            for j in 0..256 {
+                let mut s = if i == j { 4.0_f64 } else { 0.0_f64 };
+                for k in 0..32 {
+                    s += a[k * 256 + i] * a[k * 256 + j];
+                }
+                h_orig[i * 256 + j] = s as f32;
+            }
+        }
+        // Block 1: degenerate matrix with negative diagonal to verify diag_floor prevents NaN
+        for i in 0..256 {
+            h_orig[65536 + i * 256 + i] = -0.5_f32;
+        }
+        let mut l_mat = h_orig.clone();
+        ref_ldlq_batched_chol256_f32(&mut l_mat, n_blocks, 1e-6_f32);
+
+        // Verify Block 0: strict upper triangle is 0.0 and L * L^T == H_0 to < 1e-4
+        let mut max_err = 0.0_f64;
+        for i in 0..256 {
+            for j in (i + 1)..256 {
+                assert_eq!(l_mat[i * 256 + j], 0.0_f32, "upper triangle not zeroed");
+            }
+            for j in 0..=i {
+                let mut prod = 0.0_f64;
+                for k in 0..=j {
+                    prod += f64::from(l_mat[i * 256 + k]) * f64::from(l_mat[j * 256 + k]);
+                }
+                max_err = max_err.max((prod - f64::from(h_orig[i * 256 + j])).abs());
+            }
+        }
+        assert!(max_err < 1e-4, "Cholesky L*L^T max_err={max_err}");
+
+        // Verify Block 1: finite, no NaNs, diagonal == sqrt(1e-6)
+        for i in 0..256 {
+            let d = l_mat[65536 + i * 256 + i];
+            assert!(d.is_finite() && (d - 1e-3_f32).abs() < 1e-6);
         }
     }
 }

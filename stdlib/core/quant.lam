@@ -150,6 +150,14 @@ kernel laminar_ldlq_chunk_qtip_v2_k7 {
     );
 }
 
+#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=2, 32 B / 256w, 1.0625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel laminar_ldlq_chunk_t16_k2 {
+    utility_desc(
+        op = ldlq_chunk_t16_k2,
+    );
+}
+
 #[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=3, 48 B / 256w, 1.5625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
 #[occupancy(min_blocks = 3, max_spills = 0)]
 kernel laminar_ldlq_chunk_t16_k3 {
@@ -187,6 +195,30 @@ kernel laminar_ldlq_chunk_t16_k6 {
 kernel laminar_ldlq_chunk_t16_k7 {
     utility_desc(
         op = ldlq_chunk_t16_k7,
+    );
+}
+
+#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=8, 128 B / 256w, 4.0625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel laminar_ldlq_chunk_t16_k8 {
+    utility_desc(
+        op = ldlq_chunk_t16_k8,
+    );
+}
+
+#[doc("Canonical GPU batched in-place lower-triangular Cholesky on [n_blocks, 256, 256] f32 blocks with diag_floor clamp and strict upper-triangle zeroing.")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel laminar_ldlq_batched_chol256_f32 {
+    utility_desc(
+        op = ldlq_batched_chol256_f32,
+    );
+}
+
+#[doc("Canonical GPU per-expert T16 (K=2..=8) Data-Free output-gain statistics accumulator ([sum_w2, sum_qw] in f64 via native double atomicAdd).")]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel laminar_ldlq_t16_gain_stats {
+    utility_desc(
+        op = ldlq_t16_gain_stats,
     );
 }
 

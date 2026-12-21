@@ -187,11 +187,14 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     if programs.iter().any(|p| match &p.body {
         KernelBody::UtilityDesc(u) => matches!(
             u.op,
-            super::utility_ir::UtilityOp::LdlqChunkT16K3
+            super::utility_ir::UtilityOp::LdlqChunkT16K2
+                | super::utility_ir::UtilityOp::LdlqChunkT16K3
                 | super::utility_ir::UtilityOp::LdlqChunkT16K4
                 | super::utility_ir::UtilityOp::LdlqChunkT16K5
                 | super::utility_ir::UtilityOp::LdlqChunkT16K6
                 | super::utility_ir::UtilityOp::LdlqChunkT16K7
+                | super::utility_ir::UtilityOp::LdlqChunkT16K8
+                | super::utility_ir::UtilityOp::LdlqT16GainStats
         ),
         KernelBody::MoeDesc(m) => m.weight_enc.is_t16(),
         _ => false,

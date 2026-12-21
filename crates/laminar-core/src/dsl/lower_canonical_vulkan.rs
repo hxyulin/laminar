@@ -1221,11 +1221,15 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
         | UtilityOp::LdlqChunkQtipV2K5
         | UtilityOp::LdlqChunkQtipV2K6
         | UtilityOp::LdlqChunkQtipV2K7
+        | UtilityOp::LdlqChunkT16K2
         | UtilityOp::LdlqChunkT16K3
         | UtilityOp::LdlqChunkT16K4
         | UtilityOp::LdlqChunkT16K5
         | UtilityOp::LdlqChunkT16K6
         | UtilityOp::LdlqChunkT16K7
+        | UtilityOp::LdlqChunkT16K8
+        | UtilityOp::LdlqBatchedChol256F32
+        | UtilityOp::LdlqT16GainStats
         | UtilityOp::LdlqCrossChunkGemmF32 => {
             let _ = writeln!(
                 out,

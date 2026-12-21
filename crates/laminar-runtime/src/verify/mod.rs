@@ -872,6 +872,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_qtip_v2_k6_w2_combine_csr",
     "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
     "laminar_moe_qtip_v2_k7_w2_combine_csr",
+    "laminar_moe_t16_k2_gate_up_swiglu_csr",
+    "laminar_moe_t16_k2_w2_combine_csr",
     "laminar_moe_t16_k3_gate_up_swiglu_csr",
     "laminar_moe_t16_k3_w2_combine_csr",
     "laminar_moe_t16_k4_gate_up_swiglu_csr",
@@ -882,6 +884,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_t16_k6_w2_combine_csr",
     "laminar_moe_t16_k7_gate_up_swiglu_csr",
     "laminar_moe_t16_k7_w2_combine_csr",
+    "laminar_moe_t16_k8_gate_up_swiglu_csr",
+    "laminar_moe_t16_k8_w2_combine_csr",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",

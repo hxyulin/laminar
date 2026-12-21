@@ -1,4 +1,4 @@
-//! Canonical `T16` Lookup-Free INT8 Trellis (`0 B` LUT, `S=10`, `MUL=0x9597`, `K in {3, 4, 5, 6, 7}`)
+//! Canonical `T16` Lookup-Free INT8 Trellis (`0 B` LUT, `S=10`, `MUL=0x9597`, `K in {2, 3, 4, 5, 6, 7, 8}`)
 //! CSR grouped MoE pure-Rust CPU kernels for `RustCpuRuntime`.
 
 use anyhow::ensure;

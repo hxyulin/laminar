@@ -40,10 +40,15 @@ inline void t16_s10_extract_pair(
         uint w = (sh == 0u) ? w32[w0] : ((w32[w0] >> sh) | (w32[w1] << (32u - sh)));
         win0 = w;
         win1 = w >> (2u * K_TOTAL);
-    } else {
+    } else if (K_TOTAL == 7u) {
         ulong raw64 = ((ulong(w32[w1]) << 32u) | ulong(w32[w0])) >> sh;
         win0 = uint(raw64);
         win1 = uint(raw64 >> 14u);
+    } else {
+        uint word0 = w32[lane];
+        uint word1 = w32[(lane + 1u) & 31u];
+        win0 = word0;
+        win1 = (word0 >> 16u) | (word1 << 16u);
     }
 }
 
@@ -79,8 +84,8 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
     top_k: usize,
 ) -> [u32; 3] {
     assert!(
-        matches!(k_bits, 3..=7),
-        "T16 only supports k_bits in 3..=7, got {k_bits}"
+        matches!(k_bits, 2..=8),
+        "T16 only supports k_bits in 2..=8, got {k_bits}"
     );
     let ch_bytes = 16u32 * k_bits;
     let _ = writeln!(
@@ -167,8 +172,8 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     hidden_dim: usize,
 ) -> [u32; 3] {
     assert!(
-        matches!(k_bits, 3..=7),
-        "T16 only supports k_bits in 3..=7, got {k_bits}"
+        matches!(k_bits, 2..=8),
+        "T16 only supports k_bits in 2..=8, got {k_bits}"
     );
     let ch_bytes = 16u32 * k_bits;
     let _ = writeln!(

@@ -1563,8 +1563,13 @@ pub(super) fn verify_frontier_quant_suite(
         }
     }
 
-    // 59-68. Canonical T16 Lookup-Free INT8 Trellis (K in {3..=7}, S=10, 0 B LUT, __dp4a) CSR MoE kernels.
+    // 59-72. Canonical T16 Lookup-Free INT8 Trellis (K in {2..=8}, S=10, 0 B LUT, __dp4a) CSR MoE kernels.
     for &(k_bits, gu_csr_sym, w2_csr_sym) in &[
+        (
+            2u32,
+            "laminar_moe_t16_k2_gate_up_swiglu_csr",
+            "laminar_moe_t16_k2_w2_combine_csr",
+        ),
         (
             3u32,
             "laminar_moe_t16_k3_gate_up_swiglu_csr",
@@ -1589,6 +1594,11 @@ pub(super) fn verify_frontier_quant_suite(
             7u32,
             "laminar_moe_t16_k7_gate_up_swiglu_csr",
             "laminar_moe_t16_k7_w2_combine_csr",
+        ),
+        (
+            8u32,
+            "laminar_moe_t16_k8_gate_up_swiglu_csr",
+            "laminar_moe_t16_k8_w2_combine_csr",
         ),
     ] {
         if !cfg.matches_kernel(gu_csr_sym) && !cfg.matches_kernel(w2_csr_sym) {

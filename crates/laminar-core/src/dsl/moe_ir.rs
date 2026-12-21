@@ -124,6 +124,8 @@ pub enum MoeWeightEnc {
     QtipV2K6,
     /// QTIP V=2 (`PAIR1`, `S=6`, `K=7`, `112 B/256w`, `3.5625 bpw` + F16 scales + 512 B Gaussian LUT + FWHT-256).
     QtipV2K7,
+    /// T16 Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=2`, `32 B/256w`, `1.0625 bpw` + F16 scales, `0 B` LUT + FWHT-256).
+    T16K2,
     /// T16 Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=3`, `48 B/256w`, `1.5625 bpw` + F16 scales, `0 B` LUT + FWHT-256).
     T16K3,
     /// T16 Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=4`, `64 B/256w`, `2.0625 bpw` + F16 scales, `0 B` LUT + FWHT-256).
@@ -134,6 +136,8 @@ pub enum MoeWeightEnc {
     T16K6,
     /// T16 Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=7`, `112 B/256w`, `3.5625 bpw` + F16 scales, `0 B` LUT + FWHT-256).
     T16K7,
+    /// T16 Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=8`, `128 B/256w`, `4.0625 bpw` + F16 scales, `0 B` LUT + FWHT-256).
+    T16K8,
 }
 
 impl MoeWeightEnc {
@@ -158,11 +162,13 @@ impl MoeWeightEnc {
             Self::QtipV2K5 => "qtip_v2_k5",
             Self::QtipV2K6 => "qtip_v2_k6",
             Self::QtipV2K7 => "qtip_v2_k7",
+            Self::T16K2 => "t16_k2",
             Self::T16K3 => "t16_k3",
             Self::T16K4 => "t16_k4",
             Self::T16K5 => "t16_k5",
             Self::T16K6 => "t16_k6",
             Self::T16K7 => "t16_k7",
+            Self::T16K8 => "t16_k8",
         }
     }
 
@@ -186,11 +192,13 @@ impl MoeWeightEnc {
             | Self::QtipV2K5
             | Self::QtipV2K6
             | Self::QtipV2K7
+            | Self::T16K2
             | Self::T16K3
             | Self::T16K4
             | Self::T16K5
             | Self::T16K6
-            | Self::T16K7 => QuantEncoding::Nvfp4,
+            | Self::T16K7
+            | Self::T16K8 => QuantEncoding::Nvfp4,
         }
     }
 
@@ -230,19 +238,27 @@ impl MoeWeightEnc {
     pub const fn is_t16(self) -> bool {
         matches!(
             self,
-            Self::T16K3 | Self::T16K4 | Self::T16K5 | Self::T16K6 | Self::T16K7
+            Self::T16K2
+                | Self::T16K3
+                | Self::T16K4
+                | Self::T16K5
+                | Self::T16K6
+                | Self::T16K7
+                | Self::T16K8
         )
     }
 
-    /// Returns the `K` bit-pair width (`3`, `4`, `5`, `6`, or `7`) for `T16` encodings.
+    /// Returns the `K` bit-pair width (`2`..=`8`) for `T16` encodings.
     #[must_use]
     pub const fn t16_k_bits(self) -> Option<u32> {
         match self {
+            Self::T16K2 => Some(2),
             Self::T16K3 => Some(3),
             Self::T16K4 => Some(4),
             Self::T16K5 => Some(5),
             Self::T16K6 => Some(6),
             Self::T16K7 => Some(7),
+            Self::T16K8 => Some(8),
             _ => None,
         }
     }
@@ -701,11 +717,13 @@ impl MoeSpec {
                     | MoeWeightEnc::QtipV2K5
                     | MoeWeightEnc::QtipV2K6
                     | MoeWeightEnc::QtipV2K7
+                    | MoeWeightEnc::T16K2
                     | MoeWeightEnc::T16K3
                     | MoeWeightEnc::T16K4
                     | MoeWeightEnc::T16K5
                     | MoeWeightEnc::T16K6
-                    | MoeWeightEnc::T16K7 => {
+                    | MoeWeightEnc::T16K7
+                    | MoeWeightEnc::T16K8 => {
                         params.push(buf(
                             "w1_q",
                             ArgRole::ReadOnlyWeight,
@@ -872,11 +890,13 @@ impl MoeSpec {
                     | MoeWeightEnc::QtipV2K5
                     | MoeWeightEnc::QtipV2K6
                     | MoeWeightEnc::QtipV2K7
+                    | MoeWeightEnc::T16K2
                     | MoeWeightEnc::T16K3
                     | MoeWeightEnc::T16K4
                     | MoeWeightEnc::T16K5
                     | MoeWeightEnc::T16K6
-                    | MoeWeightEnc::T16K7 => {
+                    | MoeWeightEnc::T16K7
+                    | MoeWeightEnc::T16K8 => {
                         params.push(buf(
                             "w_gate_q",
                             ArgRole::ReadOnlyWeight,
@@ -1030,11 +1050,13 @@ impl MoeSpec {
                     | MoeWeightEnc::QtipV2K5
                     | MoeWeightEnc::QtipV2K6
                     | MoeWeightEnc::QtipV2K7
+                    | MoeWeightEnc::T16K2
                     | MoeWeightEnc::T16K3
                     | MoeWeightEnc::T16K4
                     | MoeWeightEnc::T16K5
                     | MoeWeightEnc::T16K6
-                    | MoeWeightEnc::T16K7 => {
+                    | MoeWeightEnc::T16K7
+                    | MoeWeightEnc::T16K8 => {
                         params.push(buf(
                             "w2_q",
                             ArgRole::ReadOnlyWeight,
@@ -1196,9 +1218,11 @@ impl MoeSpec {
                     11_592
                 } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K7) {
                     11_336
+                } else if matches!(self.weight_enc, MoeWeightEnc::T16K2) {
+                    9_160
                 } else if matches!(self.weight_enc, MoeWeightEnc::T16K3) {
                     10_184
-                } else if matches!(self.weight_enc, MoeWeightEnc::T16K4) {
+                } else if matches!(self.weight_enc, MoeWeightEnc::T16K4 | MoeWeightEnc::T16K8) {
                     11_208
                 } else if matches!(self.weight_enc, MoeWeightEnc::T16K5 | MoeWeightEnc::T16K6) {
                     10_952
@@ -1260,9 +1284,11 @@ impl MoeSpec {
                     9_536
                 } else if matches!(self.weight_enc, MoeWeightEnc::QtipV2K7) {
                     9_408
+                } else if matches!(self.weight_enc, MoeWeightEnc::T16K2) {
+                    8_000
                 } else if matches!(self.weight_enc, MoeWeightEnc::T16K3) {
                     8_512
-                } else if matches!(self.weight_enc, MoeWeightEnc::T16K4) {
+                } else if matches!(self.weight_enc, MoeWeightEnc::T16K4 | MoeWeightEnc::T16K8) {
                     9_024
                 } else if matches!(self.weight_enc, MoeWeightEnc::T16K5 | MoeWeightEnc::T16K6) {
                     8_896
