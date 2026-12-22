@@ -66,6 +66,15 @@ struct LaminarFp8GemmM4Params {
     uint add_inplace;
 };
 
+struct LaminarFp8GemmM4RopeParams {
+    uint m;
+    uint n;
+    uint k;
+    uint s_stride;
+    uint head_dim;
+    uint rope_dim;
+};
+
 struct LaminarGroupedFp8M4Params {
     uint m;
     uint o_groups;
@@ -400,6 +409,133 @@ kernel void laminar_fp8_b32_gemm_m4_128x64x64(
 ) {
     threadgroup bfloat s_w_all[2 * 64 * 64];
     laminar_m4_gemm::fp8_b32_gemm_m4_run<128u, 64u, 64u>(x, w, sc, y, p, s_w_all, tgid, tid);
+}
+
+kernel void laminar_fp8_b32_gemm_m4_64x32x64_rope(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* sc [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    device const float* cos_tbl [[buffer(4)]],
+    device const float* sin_tbl [[buffer(5)]],
+    device const uint* pos_ids [[buffer(6)]],
+    constant LaminarFp8GemmM4RopeParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 64u;
+    uint m0 = tgid.y * BM;
+    uint n0 = tgid.x * BN;
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    threadgroup bfloat s_w_all[2 * BN * BK];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(p.m - m0))
+    );
+    auto tB0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+        s_w_all, dextents<int, 2>(BK, BN)
+    );
+    auto tB1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+        s_w_all + BN * BK, dextents<int, 2>(BK, BN)
+    );
+    auto c_coop = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) c_coop[i] = 0.0f;
+    }
+
+    uint w_row_l = tid >> 2u;
+    uint w_col_l = (tid & 3u) * 16u;
+    uint w_row_g = n0 + w_row_l;
+    ulong ku = ulong(p.k);
+    ulong s_row = ulong(w_row_g >> 5u) * ulong(p.s_stride);
+    uint buf = 0u;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        threadgroup bfloat* s_w = s_w_all + buf * (BN * BK);
+        uint k_col = k0 + w_col_l;
+        threadgroup bfloat4* sw4 = (threadgroup bfloat4*)(&s_w[w_row_l * BK + w_col_l]);
+        if (w_row_g < p.n && k_col < p.k) {
+            float sf = laminar_m4_gemm::ue8m0_f32(sc[s_row + ulong(k_col >> 5u)]);
+            device const uchar4* wp4 = (device const uchar4*)(w + ulong(w_row_g) * ku + ulong(k_col));
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uchar4 wv = wp4[j];
+                sw4[j] = bfloat4(float4(
+                    float(laminar_m4_gemm::FP8_E4M3_H256[wv.x]),
+                    float(laminar_m4_gemm::FP8_E4M3_H256[wv.y]),
+                    float(laminar_m4_gemm::FP8_E4M3_H256[wv.z]),
+                    float(laminar_m4_gemm::FP8_E4M3_H256[wv.w])
+                ) * sf);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) sw4[j] = bfloat4(0.0bf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA = tA0.slice(int(k0), 0);
+        if (buf == 0u) op.run(tA, tB0, c_coop);
+        else           op.run(tA, tB1, c_coop);
+        buf ^= 1u;
+    }
+
+    ulong nu = ulong(p.n);
+    uint ch0 = n0 % p.head_dim;
+    uint rope_start = p.head_dim - p.rope_dim;
+    if (p.rope_dim > 0u && ch0 + BN > rope_start) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* s_c = (threadgroup float*)s_w_all;
+        auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(
+            s_c, dextents<int, 2>(int(BN), int(BM))
+        );
+        c_coop.store(tC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint half_rope = p.rope_dim >> 1u;
+        uint pairs_per_row = BN >> 1u;
+        uint m_lim = min(BM, p.m - m0);
+        for (uint pidx = tid; pidx < m_lim * pairs_per_row; pidx += 128u) {
+            uint lm = pidx >> 4u;
+            uint lp = pidx & 15u;
+            uint gn = n0 + lp * 2u;
+            if (gn < p.n) {
+                float a = s_c[lm * BN + lp * 2u];
+                float b = s_c[lm * BN + lp * 2u + 1u];
+                uint ch = ch0 + lp * 2u;
+                if (ch >= rope_start && gn + 1u < p.n) {
+                    ulong cs_idx = ulong(pos_ids[m0 + lm]) * ulong(half_rope)
+                                 + ulong((ch - rope_start) >> 1u);
+                    float c = cos_tbl[cs_idx];
+                    float s = sin_tbl[cs_idx];
+                    float ra = fma(a, c, -b * s);
+                    float rb = fma(a, s,  b * c);
+                    a = ra; b = rb;
+                }
+                ulong di = ulong(m0 + lm) * nu + ulong(gn);
+                y[di] = bfloat(a);
+                if (gn + 1u < p.n) y[di + 1ul] = bfloat(b);
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < c_coop.get_capacity(); ++i) {
+            if (c_coop.is_valid_element(i)) {
+                auto idx = c_coop.get_multidimensional_index(i);
+                uint gm = m0 + uint(idx[1]);
+                uint gn = n0 + uint(idx[0]);
+                if (gm < p.m && gn < p.n) {
+                    y[ulong(gm) * nu + ulong(gn)] = bfloat(c_coop[i]);
+                }
+            }
+        }
+    }
 }
 
 kernel void laminar_grouped_fp8_b32_m4_64x32x64(

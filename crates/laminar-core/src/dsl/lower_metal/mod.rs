@@ -23,6 +23,7 @@ mod metal4_attn;
 mod metal4_fp8_fast;
 mod metal4_gemm;
 mod metal4_macro_fused;
+mod metal4_nvfp4_fast;
 mod metal4_t16_prefill;
 mod metal4_verify;
 mod mla_recurrent;

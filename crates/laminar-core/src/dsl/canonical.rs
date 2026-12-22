@@ -867,6 +867,10 @@ impl CanonicalBundleSpec {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Fp8B32Ue8m0)
             || self.include_frontier_ops;
+        let has_nvfp4 = self
+            .weight_precisions
+            .contains(&CanonicalWeightPrecision::Nvfp4W4A16)
+            || self.include_frontier_ops;
         let has_bf16 = self
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Bf16)
@@ -878,6 +882,7 @@ impl CanonicalBundleSpec {
         Metal4FastPathFlags {
             fp8_b32: has_fp8,
             fp8_4r_h4: has_fp8,
+            nvfp4_fast: has_nvfp4,
             int8_rowwise: self.include_frontier_ops,
             bf16_scale: has_bf16,
             mhc_proj: self.include_frontier_ops,
@@ -1357,18 +1362,26 @@ mod tests {
 
     #[test]
     #[cfg(feature = "backend-metal")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates canonical Metal 4 symbol emission, minimal selection, LUT parity, and ABI sizes."
+    )]
     fn metal4_fast_paths_emit_verify_and_select_cleanly() {
         use crate::dsl::{
             CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
-            LaminarBf16GemmScaleM4Params, LaminarFp8GateUp2rH4Params, LaminarFp8GateUpM4Params,
-            LaminarFp8Gemm4rH4Params, LaminarFp8Gemm4rH4RopeParams, LaminarFp8GemmM4Params,
+            LaminarBf16GemmScaleFastParams, LaminarBf16GemmScaleM4Params,
+            LaminarFp8GateUp2rH4Params, LaminarFp8GateUpM4Params, LaminarFp8Gemm4rH4Params,
+            LaminarFp8Gemm4rH4RopeParams, LaminarFp8GemmM4Params, LaminarFp8GemmM4RopeParams,
             LaminarFwht256Params, LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params,
+            LaminarGroupedNvfp4M4Params, LaminarGroupedNvfp44rParams,
             LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params,
-            LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params,
-            LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
-            LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
-            LaminarWkvNormRopeSwaNvfp4Params, LoweredBackend,
-            build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes,
+            LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarNvfp4GateUp2rParams,
+            LaminarNvfp4GateUpM4Params, LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams,
+            LaminarNvfp4GemmM4Params, LaminarNvfp4GemmM4RopeParams,
+            LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams,
+            LaminarT16PrefillGuParams, LaminarT16PrefillW2Params, LaminarT16SlotCombineParams,
+            LaminarT16VerifyGuParams, LaminarT16VerifyW2Params, LaminarWkvNormRopeSwaNvfp4Params,
+            LoweredBackend, build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes,
             verify_lowered_source,
         };
 
@@ -1409,16 +1422,29 @@ mod tests {
             );
         }
 
-        // Dense BF16 decoder must NOT bloat with FP8, T16, or sparse NVFP4 attention fast paths.
+        // Dense BF16 decoder must NOT bloat with FP8, NVFP4, T16, or sparse NVFP4 attention fast paths.
         let bf16 = CanonicalBundleSpec::dense_bf16_decoder();
         assert_eq!(
             bf16.selected_metal4_kernel_names(),
             vec!["laminar_bf16_gemm_f32_scale_m4_64x32x64"]
         );
-        assert_eq!(bf16.selected_metal4_aux_kernel_names(), [] as [&str; 0]);
+        assert_eq!(
+            bf16.selected_metal4_aux_kernel_names(),
+            vec![
+                "laminar_bf16_gemm_f32_scale_fast_t1",
+                "laminar_bf16_gemm_f32_scale_fast_t2",
+                "laminar_bf16_gemm_f32_scale_fast_t3",
+                "laminar_bf16_gemm_f32_scale_fast_t4",
+                "laminar_bf16_gemm_f32_scale_fast_t5",
+                "laminar_bf16_gemm_f32_scale_fast_t6",
+                "laminar_bf16_gemm_f32_scale_fast_t7",
+                "laminar_bf16_gemm_f32_scale_fast_t8",
+            ]
+        );
         let bf16_src = emit_canonical_decoder_metal_source(&bf16).expect("emit dense BF16 Metal");
         assert!(bf16_src.contains("laminar_bf16_gemm_f32_scale_m4_64x32x64"));
         assert!(!bf16_src.contains("laminar_fp8_b32_gemm_m4_64x32x64"));
+        assert!(!bf16_src.contains("laminar_nvfp4_gemm_m4_64x32x64"));
         assert!(!bf16_src.contains("laminar_t16_k2_gu_prefill_m4_16"));
         assert!(!bf16_src.contains("laminar_sparse_kv_attn_32q_m4_nvfp4_hd512"));
 
@@ -1430,10 +1456,20 @@ mod tests {
 
         // Exact C ABI struct byte sizes matching Metal `constant` parameter structs.
         assert_eq!(size_of::<LaminarFp8GemmM4Params>(), 20);
+        assert_eq!(size_of::<LaminarFp8GemmM4RopeParams>(), 24);
         assert_eq!(size_of::<LaminarGroupedFp8M4Params>(), 20);
         assert_eq!(size_of::<LaminarFp8GateUpM4Params>(), 20);
         assert_eq!(size_of::<LaminarInt8RowwiseM4Params>(), 12);
         assert_eq!(size_of::<LaminarBf16GemmScaleM4Params>(), 16);
+        assert_eq!(size_of::<LaminarBf16GemmScaleFastParams>(), 12);
+        assert_eq!(size_of::<LaminarNvfp4Gemm4rParams>(), 16);
+        assert_eq!(size_of::<LaminarNvfp4Gemm4rRopeParams>(), 20);
+        assert_eq!(size_of::<LaminarGroupedNvfp44rParams>(), 16);
+        assert_eq!(size_of::<LaminarNvfp4GateUp2rParams>(), 20);
+        assert_eq!(size_of::<LaminarNvfp4GemmM4Params>(), 20);
+        assert_eq!(size_of::<LaminarNvfp4GemmM4RopeParams>(), 24);
+        assert_eq!(size_of::<LaminarGroupedNvfp4M4Params>(), 20);
+        assert_eq!(size_of::<LaminarNvfp4GateUpM4Params>(), 24);
         assert_eq!(size_of::<LaminarMhcProjM4Params>(), 16);
         assert_eq!(size_of::<LaminarT16GatherSortedParams>(), 12);
         assert_eq!(size_of::<LaminarT16PrefillGuParams>(), 36);

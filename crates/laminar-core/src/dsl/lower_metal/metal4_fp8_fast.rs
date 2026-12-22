@@ -458,11 +458,77 @@ static inline void fp8_gate_up_swiglu_2r_h4_run(
 ";
 
 const METAL4_INT8_ADD_BASE_MSL: &str = r"
-// --- Laminar MSL 3.1+ Fused T=1 4-Row-Per-SG INT8 Rowwise GEMV + F32 Base Logits Add ---
+// --- Laminar MSL 3.1+ Rowwise INT8 GEMM (t1..t8) & Fused T=1 4-Row-Per-SG + F32 Base Add ---
 struct LaminarInt8RowwiseAddBaseParams {
     uint n;
     uint k;
 };
+
+namespace laminar_m4_int8_fast {
+
+template <uint N_TOK>
+static inline void gemv_int8_rowwise_t8_f32_run(
+    device const bfloat* x,
+    device const char* w_q,
+    device const float* w_scale,
+    device float* y_f32,
+    constant LaminarInt8RowwiseAddBaseParams& p,
+    uint2 tgid,
+    uint sg,
+    uint lane
+) {
+    uint t_base = tgid.y * N_TOK;
+    uint n0 = tgid.x * 8u + sg * 2u;
+    uint n1 = n0 + 1u;
+    if (n0 >= p.n) return;
+    bool ok1 = (n1 < p.n);
+
+    ulong k_u64 = ulong(p.k);
+    ulong n_u64 = ulong(p.n);
+    ulong x_base0 = ulong(t_base) * k_u64;
+    ulong y_off0 = ulong(t_base) * n_u64 + ulong(n0);
+    ulong y_off1 = y_off0 + 1ul;
+    ulong w_base0 = ulong(n0) * k_u64;
+    ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
+    float sc0 = w_scale[n0];
+    float sc1 = ok1 ? w_scale[n1] : 0.0f;
+    uint elem_off = lane << 2u;
+
+    float a[N_TOK];
+    float b[N_TOK];
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) {
+        a[i] = 0.0f;
+        b[i] = 0.0f;
+    }
+
+    for (uint c = 0u; c < p.k; c += 128u) {
+        ulong col = ulong(c + elem_off);
+        float4 wa = float4(*(device const char4*)(w_q + w_base0 + col));
+        float4 wb = float4(*(device const char4*)(w_q + w_base1 + col));
+        ulong xo = x_base0 + col;
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            float4 xv = float4(*(device const bfloat4*)(x + xo + k_u64 * ulong(i)));
+            a[i] += dot(xv, wa);
+            b[i] += dot(xv, wb);
+        }
+    }
+
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) {
+        float sa = simd_sum(a[i]) * sc0;
+        float sb = simd_sum(b[i]) * sc1;
+        if (lane == 0u) {
+            y_f32[y_off0 + n_u64 * ulong(i)] = sa;
+            if (ok1) {
+                y_f32[y_off1 + n_u64 * ulong(i)] = sb;
+            }
+        }
+    }
+}
+
+} // namespace laminar_m4_int8_fast
 
 kernel void laminar_gemv_int8_rowwise_add_base_f32(
     device const bfloat* x [[buffer(0)]],
@@ -511,8 +577,90 @@ kernel void laminar_gemv_int8_rowwise_add_base_f32(
 }
 ";
 
-/// Emits the requested MSL 3.1+ overflow-proof `4r_h4` / `2r_h4` FP8 fast-path kernels and/or
-/// fused INT8 rowwise GEMV + F32 base logits add into `out`.
+const METAL4_BF16_SCALE_FAST_MSL: &str = r"
+// --- Laminar MSL 3.1+ Specialized BF16 GEMM -> F32 * scale (t1..t8) ---
+struct LaminarBf16GemmScaleFastParams {
+    uint n;
+    uint k;
+    float scale;
+};
+
+namespace laminar_m4_bf16_fast {
+
+template <uint N_TOK>
+static inline void bf16_gemm_f32_scale_fast_run(
+    device const bfloat* x,
+    device const bfloat* w,
+    device float* y_f32,
+    constant LaminarBf16GemmScaleFastParams& p,
+    uint2 tgid,
+    uint sg,
+    uint lane
+) {
+    uint t_base = tgid.y * N_TOK;
+    uint out_n = tgid.x * 4u + sg;
+    if (out_n >= p.n) return;
+
+    ulong k_u64 = ulong(p.k);
+    ulong n_u64 = ulong(p.n);
+    ulong x_base0 = ulong(t_base) * k_u64;
+    ulong y_off = ulong(t_base) * n_u64 + ulong(out_n);
+    ulong w_base = ulong(out_n) * k_u64;
+    uint elem_off = lane << 2u;
+
+    if (N_TOK == 1u && (p.k & 255u) == 0u) {
+        float acc_a = 0.0f;
+        uint e0 = lane << 3u;
+        for (uint c = 0u; c < p.k; c += 256u) {
+            ulong col = ulong(c + e0);
+            float4 w0 = float4(*(device const bfloat4*)(w + w_base + col));
+            float4 w1 = float4(*(device const bfloat4*)(w + w_base + col + 4ul));
+            float4 x0 = float4(*(device const bfloat4*)(x + x_base0 + col));
+            float4 x1 = float4(*(device const bfloat4*)(x + x_base0 + col + 4ul));
+            acc_a += dot(x0, w0) + dot(x1, w1);
+        }
+        float s = simd_sum(acc_a) * p.scale;
+        if (lane == 0u) {
+            y_f32[y_off] = s;
+        }
+        return;
+    }
+
+    float acc[N_TOK];
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    for (uint c = 0u; c < p.k; c += 128u) {
+        ulong col = ulong(c + elem_off);
+        float4 wv = float4(*(device const bfloat4*)(w + w_base + col));
+        ulong xo = x_base0 + col;
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            float4 xv = float4(*(device const bfloat4*)(x + xo + k_u64 * ulong(i)));
+            acc[i] += dot(xv, wv);
+        }
+    }
+
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) {
+        float s = simd_sum(acc[i]) * p.scale;
+        if (lane == 0u) {
+            y_f32[y_off + n_u64 * ulong(i)] = s;
+        }
+    }
+}
+
+} // namespace laminar_m4_bf16_fast
+";
+
+/// Emits the requested MSL 3.1+ overflow-proof `4r_h4` / `2r_h4` FP8 fast-path kernels,
+/// specialized INT8 rowwise (`t1..t8` + fused base add), and BF16 scaled (`t1..t8`) kernels.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stamps t1..t8 MSL entry wrappers for FP8, INT8 rowwise, and BF16 scaled fast paths."
+)]
 pub(super) fn emit_metal4_fp8_fast_kernels(out: &mut String, flags: Metal4FastPathFlags) {
     if flags.fp8_4r_h4 {
         out.push_str(METAL4_FP8_4R_H4_HELPERS);
@@ -604,5 +752,49 @@ kernel void laminar_fp8_gate_up_swiglu_2r_h4_bf16_t{nt}(
     }
     if flags.int8_rowwise {
         out.push_str(METAL4_INT8_ADD_BASE_MSL);
+        for nt in 1u32..=8u32 {
+            let _ = write!(
+                out,
+                r"
+kernel void laminar_gemv_int8_rowwise_t8_f32_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const char* w_q [[buffer(1)]],
+    device const float* w_scale [[buffer(2)]],
+    device float* y_f32 [[buffer(3)]],
+    constant LaminarInt8RowwiseAddBaseParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    laminar_m4_int8_fast::gemv_int8_rowwise_t8_f32_run<{nt}u>(
+        x, w_q, w_scale, y_f32, p, tgid, sg, lane
+    );
+}}
+"
+            );
+        }
+    }
+    if flags.bf16_scale {
+        out.push_str(METAL4_BF16_SCALE_FAST_MSL);
+        for nt in 1u32..=8u32 {
+            let _ = write!(
+                out,
+                r"
+kernel void laminar_bf16_gemm_f32_scale_fast_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* y_f32 [[buffer(2)]],
+    constant LaminarBf16GemmScaleFastParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    laminar_m4_bf16_fast::bf16_gemm_f32_scale_fast_run<{nt}u>(
+        x, w, y_f32, p, tgid, sg, lane
+    );
+}}
+"
+            );
+        }
     }
 }

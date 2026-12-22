@@ -10,13 +10,23 @@ use serde::{Deserialize, Serialize};
 /// Canonical names of all 23 Apple10 Metal 4 (`mpp::tensor_ops::matmul2d`) fast-path kernels
 /// emitted under `#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)`.
 pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
-    // FP8 E4M3 + Block-32x32 UE8M0 Neural Accelerator GEMMs (6)
+    // FP8 E4M3 + Block-32x32 UE8M0 Neural Accelerator GEMMs (7)
     "laminar_fp8_b32_gemm_m4_64x32x64",
     "laminar_fp8_b32_gemm_m4_128x64x64",
+    "laminar_fp8_b32_gemm_m4_64x32x64_rope",
     "laminar_grouped_fp8_b32_m4_64x32x64",
     "laminar_grouped_fp8_b32_m4_128x64x64",
     "laminar_fp8_b32_gate_up_swiglu_m4_64x32x64",
     "laminar_fp8_b32_gate_up_swiglu_m4_128x64x64",
+    // NVFP4 E2M1 + Block-16 FP8-E4M3 Neural Accelerator GEMMs (8)
+    "laminar_nvfp4_gemm_m4_64x32x64",
+    "laminar_nvfp4_gemm_m4_128x64x64",
+    "laminar_nvfp4_gemm_m4_64x32x64_f32",
+    "laminar_nvfp4_gemm_m4_64x32x64_rope",
+    "laminar_grouped_nvfp4_m4_64x32x64",
+    "laminar_grouped_nvfp4_m4_128x64x64",
+    "laminar_nvfp4_gate_up_swiglu_m4_64x32x64",
+    "laminar_nvfp4_gate_up_swiglu_m4_128x64x64",
     // Rowwise INT8 LM Head, Direct-Device BF16 Scaled GEMM, & Split-K mHC Projection (3)
     "laminar_gemm_int8_rowwise_m4_64x32x64",
     "laminar_bf16_gemm_f32_scale_m4_64x32x64",
@@ -78,8 +88,69 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_fp8_gate_up_swiglu_2r_h4_bf16_t6",
     "laminar_fp8_gate_up_swiglu_2r_h4_bf16_t7",
     "laminar_fp8_gate_up_swiglu_2r_h4_bf16_t8",
-    // Fused T=1 4r_h4 Rowwise INT8 GEMV + F32 Base Logits Add (1)
+    // Fused T=1 4r_h4 Rowwise INT8 GEMV + F32 Base Logits Add + t1..t8 Rowwise INT8 GEMM (9)
     "laminar_gemv_int8_rowwise_add_base_f32",
+    "laminar_gemv_int8_rowwise_t8_f32_t1",
+    "laminar_gemv_int8_rowwise_t8_f32_t2",
+    "laminar_gemv_int8_rowwise_t8_f32_t3",
+    "laminar_gemv_int8_rowwise_t8_f32_t4",
+    "laminar_gemv_int8_rowwise_t8_f32_t5",
+    "laminar_gemv_int8_rowwise_t8_f32_t6",
+    "laminar_gemv_int8_rowwise_t8_f32_t7",
+    "laminar_gemv_int8_rowwise_t8_f32_t8",
+    // Specialized BF16 GEMM -> F32 * scale (t1..t8) (8)
+    "laminar_bf16_gemm_f32_scale_fast_t1",
+    "laminar_bf16_gemm_f32_scale_fast_t2",
+    "laminar_bf16_gemm_f32_scale_fast_t3",
+    "laminar_bf16_gemm_f32_scale_fast_t4",
+    "laminar_bf16_gemm_f32_scale_fast_t5",
+    "laminar_bf16_gemm_f32_scale_fast_t6",
+    "laminar_bf16_gemm_f32_scale_fast_t7",
+    "laminar_bf16_gemm_f32_scale_fast_t8",
+    // High-throughput TG-LUT NVFP4 GEMM (bf16, f32, rope, grouped, gate_up_swiglu; t1..t8) (40)
+    "laminar_nvfp4_gemm_4r_h4_bf16_t1",
+    "laminar_nvfp4_gemm_4r_h4_bf16_t2",
+    "laminar_nvfp4_gemm_4r_h4_bf16_t3",
+    "laminar_nvfp4_gemm_4r_h4_bf16_t4",
+    "laminar_nvfp4_gemm_4r_h4_bf16_t5",
+    "laminar_nvfp4_gemm_4r_h4_bf16_t6",
+    "laminar_nvfp4_gemm_4r_h4_bf16_t7",
+    "laminar_nvfp4_gemm_4r_h4_bf16_t8",
+    "laminar_nvfp4_gemm_4r_h4_f32_t1",
+    "laminar_nvfp4_gemm_4r_h4_f32_t2",
+    "laminar_nvfp4_gemm_4r_h4_f32_t3",
+    "laminar_nvfp4_gemm_4r_h4_f32_t4",
+    "laminar_nvfp4_gemm_4r_h4_f32_t5",
+    "laminar_nvfp4_gemm_4r_h4_f32_t6",
+    "laminar_nvfp4_gemm_4r_h4_f32_t7",
+    "laminar_nvfp4_gemm_4r_h4_f32_t8",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t1",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t2",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t3",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t4",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t5",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t6",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t7",
+    "laminar_nvfp4_gemm_4r_h4_rope_bf16_t8",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t1",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t2",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t3",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t4",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t5",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t6",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t7",
+    "laminar_grouped_nvfp4_4r_h4_bf16_t8",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t1",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t2",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t3",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t4",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t5",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t6",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t7",
+    "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t8",
+    // Shared-KV NVFP4 LUT Attention (hd=512, 1Q & 2Q low-batch fast paths) (2)
+    "laminar_sparse_kv_attn_1q_lut_nvfp4_hd512",
+    "laminar_sparse_kv_attn_2q_lut_nvfp4_hd512",
     // Split-K mHC Row Sum-Squares Companion (1)
     "laminar_mhc_row_sumsq_bf16",
     // T16 Multi-Bucket Prefill Companions (6)
@@ -118,6 +189,9 @@ pub struct Metal4FastPathFlags {
     /// Overflow-proof MSL 3.1+ `4r_h4` / `2r_h4` FP8 GEMM (`t1..t8`), fused `4r_h4_rope` (`t1..t8`),
     /// grouped `4r_h4` (`t1..t8`), and Gate+Up+SwiGLU `2r_h4` (`t1..t8`).
     pub fp8_4r_h4: bool,
+    /// High-throughput TG-LUT `4r`/`2r` NVFP4 (`t1..t8`, BF16/F32/RoPE/grouped/Gate+Up+SwiGLU)
+    /// and Apple10 Metal 4 NVFP4 `matmul2d` (`64x32x64` & `128x64x64`) fast paths.
+    pub nvfp4_fast: bool,
     /// Rowwise INT8 LM head GEMM (`64x32x64` Metal 4) + fused T=1 `4r_h4` INT8 GEMV + F32 base add.
     pub int8_rowwise: bool,
     /// Direct-device BF16 `f32`-scaled GEMM (`64x32x64`, zero TG memory).
@@ -144,6 +218,7 @@ impl Metal4FastPathFlags {
         Self {
             fp8_b32: true,
             fp8_4r_h4: true,
+            nvfp4_fast: true,
             int8_rowwise: true,
             bf16_scale: true,
             mhc_proj: true,
@@ -159,6 +234,7 @@ impl Metal4FastPathFlags {
     pub const fn is_empty(self) -> bool {
         !(self.fp8_b32
             || self.fp8_4r_h4
+            || self.nvfp4_fast
             || self.int8_rowwise
             || self.bf16_scale
             || self.mhc_proj
@@ -176,10 +252,23 @@ impl Metal4FastPathFlags {
             names.extend_from_slice(&[
                 "laminar_fp8_b32_gemm_m4_64x32x64",
                 "laminar_fp8_b32_gemm_m4_128x64x64",
+                "laminar_fp8_b32_gemm_m4_64x32x64_rope",
                 "laminar_grouped_fp8_b32_m4_64x32x64",
                 "laminar_grouped_fp8_b32_m4_128x64x64",
                 "laminar_fp8_b32_gate_up_swiglu_m4_64x32x64",
                 "laminar_fp8_b32_gate_up_swiglu_m4_128x64x64",
+            ]);
+        }
+        if self.nvfp4_fast {
+            names.extend_from_slice(&[
+                "laminar_nvfp4_gemm_m4_64x32x64",
+                "laminar_nvfp4_gemm_m4_128x64x64",
+                "laminar_nvfp4_gemm_m4_64x32x64_f32",
+                "laminar_nvfp4_gemm_m4_64x32x64_rope",
+                "laminar_grouped_nvfp4_m4_64x32x64",
+                "laminar_grouped_nvfp4_m4_128x64x64",
+                "laminar_nvfp4_gate_up_swiglu_m4_64x32x64",
+                "laminar_nvfp4_gate_up_swiglu_m4_128x64x64",
             ]);
         }
         if self.int8_rowwise {
@@ -217,6 +306,10 @@ impl Metal4FastPathFlags {
     }
 
     /// Returns the ordered list of MSL 3.1+ companion kernel names selected.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Lists all orthogonal MSL 3.1+ companion kernel symbols selected by flags."
+    )]
     #[must_use]
     pub fn selected_aux_kernel_names(self) -> Vec<&'static str> {
         let mut names = Vec::with_capacity(CANONICAL_METAL4_AUX_KERNEL_NAMES.len());
@@ -257,7 +350,79 @@ impl Metal4FastPathFlags {
             ]);
         }
         if self.int8_rowwise {
-            names.push("laminar_gemv_int8_rowwise_add_base_f32");
+            names.extend_from_slice(&[
+                "laminar_gemv_int8_rowwise_add_base_f32",
+                "laminar_gemv_int8_rowwise_t8_f32_t1",
+                "laminar_gemv_int8_rowwise_t8_f32_t2",
+                "laminar_gemv_int8_rowwise_t8_f32_t3",
+                "laminar_gemv_int8_rowwise_t8_f32_t4",
+                "laminar_gemv_int8_rowwise_t8_f32_t5",
+                "laminar_gemv_int8_rowwise_t8_f32_t6",
+                "laminar_gemv_int8_rowwise_t8_f32_t7",
+                "laminar_gemv_int8_rowwise_t8_f32_t8",
+            ]);
+        }
+        if self.bf16_scale {
+            names.extend_from_slice(&[
+                "laminar_bf16_gemm_f32_scale_fast_t1",
+                "laminar_bf16_gemm_f32_scale_fast_t2",
+                "laminar_bf16_gemm_f32_scale_fast_t3",
+                "laminar_bf16_gemm_f32_scale_fast_t4",
+                "laminar_bf16_gemm_f32_scale_fast_t5",
+                "laminar_bf16_gemm_f32_scale_fast_t6",
+                "laminar_bf16_gemm_f32_scale_fast_t7",
+                "laminar_bf16_gemm_f32_scale_fast_t8",
+            ]);
+        }
+        if self.nvfp4_fast {
+            names.extend_from_slice(&[
+                "laminar_nvfp4_gemm_4r_h4_bf16_t1",
+                "laminar_nvfp4_gemm_4r_h4_bf16_t2",
+                "laminar_nvfp4_gemm_4r_h4_bf16_t3",
+                "laminar_nvfp4_gemm_4r_h4_bf16_t4",
+                "laminar_nvfp4_gemm_4r_h4_bf16_t5",
+                "laminar_nvfp4_gemm_4r_h4_bf16_t6",
+                "laminar_nvfp4_gemm_4r_h4_bf16_t7",
+                "laminar_nvfp4_gemm_4r_h4_bf16_t8",
+                "laminar_nvfp4_gemm_4r_h4_f32_t1",
+                "laminar_nvfp4_gemm_4r_h4_f32_t2",
+                "laminar_nvfp4_gemm_4r_h4_f32_t3",
+                "laminar_nvfp4_gemm_4r_h4_f32_t4",
+                "laminar_nvfp4_gemm_4r_h4_f32_t5",
+                "laminar_nvfp4_gemm_4r_h4_f32_t6",
+                "laminar_nvfp4_gemm_4r_h4_f32_t7",
+                "laminar_nvfp4_gemm_4r_h4_f32_t8",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t1",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t2",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t3",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t4",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t5",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t6",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t7",
+                "laminar_nvfp4_gemm_4r_h4_rope_bf16_t8",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t1",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t2",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t3",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t4",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t5",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t6",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t7",
+                "laminar_grouped_nvfp4_4r_h4_bf16_t8",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t1",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t2",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t3",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t4",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t5",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t6",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t7",
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t8",
+            ]);
+        }
+        if self.sparse_kv_attn_nvfp4_hd512 {
+            names.extend_from_slice(&[
+                "laminar_sparse_kv_attn_1q_lut_nvfp4_hd512",
+                "laminar_sparse_kv_attn_2q_lut_nvfp4_hd512",
+            ]);
         }
         if self.mhc_proj {
             names.push("laminar_mhc_row_sumsq_bf16");
@@ -603,6 +768,164 @@ pub struct LaminarMhcPostPreRmsParams {
     pub has_branch_b: u32,
     /// RMSNorm epsilon.
     pub eps: f32,
+}
+
+/// ABI parameter struct for `laminar_fp8_b32_gemm_m4_64x32x64_rope` (`[[buffer(7)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaminarFp8GemmM4RopeParams {
+    /// Batch / token count `M`.
+    pub m: u32,
+    /// Output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 64 == 0`).
+    pub k: u32,
+    /// Scale matrix row stride in UE8M0 blocks (`>= ceil(K / 32)`).
+    pub s_stride: u32,
+    /// Per-head dimension (`head_dim % 32 == 0`).
+    pub head_dim: u32,
+    /// Tail interleaved forward RoPE dimension (`0` disables; rotates `[head_dim - rope_dim .. head_dim)`).
+    pub rope_dim: u32,
+}
+
+/// ABI parameter struct for `laminar_bf16_gemm_f32_scale_fast_t1..t8` (`[[buffer(3)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarBf16GemmScaleFastParams {
+    /// Output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 128 == 0`).
+    pub k: u32,
+    /// Output scalar multiplier applied in FP32.
+    pub scale: f32,
+}
+
+/// ABI parameter struct for `laminar_nvfp4_gemm_4r_h4_{bf16,f32}_t1..t8` (`[[buffer(4)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarNvfp4Gemm4rParams {
+    /// Output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 256 == 0`).
+    pub k: u32,
+    /// Global NVFP4 tensor scale (`gs2`).
+    pub gs2: f32,
+    /// Non-zero to accumulate `y += x @ w^T` in place (BF16 only).
+    pub add_inplace: u32,
+}
+
+/// ABI parameter struct for `laminar_nvfp4_gemm_4r_h4_rope_bf16_t1..t8` (`[[buffer(7)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarNvfp4Gemm4rRopeParams {
+    /// Output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 256 == 0`).
+    pub k: u32,
+    /// Global NVFP4 tensor scale (`gs2`).
+    pub gs2: f32,
+    /// Per-head dimension.
+    pub head_dim: u32,
+    /// Tail interleaved forward RoPE dimension.
+    pub rope_dim: u32,
+}
+
+/// ABI parameter struct for `laminar_grouped_nvfp4_4r_h4_bf16_t1..t8` (`[[buffer(4)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarGroupedNvfp44rParams {
+    /// Number of independent groups (`grid.z = o_groups`).
+    pub o_groups: u32,
+    /// Output rank per group.
+    pub o_rank: u32,
+    /// Input dimension per group (`group_in % 256 == 0`).
+    pub group_in: u32,
+    /// Global NVFP4 tensor scale (`gs2`).
+    pub gs2: f32,
+}
+
+/// ABI parameter struct for `laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t1..t8` (`[[buffer(6)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarNvfp4GateUp2rParams {
+    /// Intermediate output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 256 == 0`).
+    pub k: u32,
+    /// Gate projection global NVFP4 tensor scale (`gs1`).
+    pub gs1: f32,
+    /// Up projection global NVFP4 tensor scale (`gs3`).
+    pub gs3: f32,
+    /// Clamp limit (`<= 0.0` disables; gate `<= limit`, up `[-limit, limit]`).
+    pub limit: f32,
+}
+
+/// ABI parameter struct for `laminar_nvfp4_gemm_m4_{64x32x64,128x64x64,64x32x64_f32}` (`[[buffer(4)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarNvfp4GemmM4Params {
+    /// Batch / token count `M`.
+    pub m: u32,
+    /// Output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 64 == 0`).
+    pub k: u32,
+    /// Global NVFP4 tensor scale (`gs2`).
+    pub gs2: f32,
+    /// Non-zero to accumulate `y += x @ w^T` in place (BF16 only).
+    pub add_inplace: u32,
+}
+
+/// ABI parameter struct for `laminar_nvfp4_gemm_m4_64x32x64_rope` (`[[buffer(7)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarNvfp4GemmM4RopeParams {
+    /// Batch / token count `M`.
+    pub m: u32,
+    /// Output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 64 == 0`).
+    pub k: u32,
+    /// Global NVFP4 tensor scale (`gs2`).
+    pub gs2: f32,
+    /// Per-head dimension (`head_dim % 32 == 0`).
+    pub head_dim: u32,
+    /// Tail interleaved forward RoPE dimension.
+    pub rope_dim: u32,
+}
+
+/// ABI parameter struct for `laminar_grouped_nvfp4_m4_{64x32x64,128x64x64}` (`[[buffer(4)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarGroupedNvfp4M4Params {
+    /// Batch / token count `M`.
+    pub m: u32,
+    /// Number of independent groups (`grid.z = o_groups`).
+    pub o_groups: u32,
+    /// Output rank per group.
+    pub o_rank: u32,
+    /// Input dimension per group (`group_in % 64 == 0`).
+    pub group_in: u32,
+    /// Global NVFP4 tensor scale (`gs2`).
+    pub gs2: f32,
+}
+
+/// ABI parameter struct for `laminar_nvfp4_gate_up_swiglu_m4_{64x32x64,128x64x64}` (`[[buffer(6)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarNvfp4GateUpM4Params {
+    /// Batch / token count `M`.
+    pub m: u32,
+    /// Intermediate output features `N`.
+    pub n: u32,
+    /// Input features `K` (`K % 64 == 0`).
+    pub k: u32,
+    /// Gate projection global NVFP4 tensor scale (`gs1`).
+    pub gs1: f32,
+    /// Up projection global NVFP4 tensor scale (`gs3`).
+    pub gs3: f32,
+    /// Clamp limit (`<= 0.0` disables; gate `<= limit`, up `[-limit, limit]`).
+    pub limit: f32,
 }
 
 /// ABI parameter struct for `laminar_wkv_norm_rope_swa_nvfp4_hd512` (`[[buffer(11)]]`).
