@@ -410,8 +410,8 @@ pub(crate) fn emit_t16_ldlq_chunk_cuda(
         3 => "1.00f",
         4 => "1.03f",
         5 => "1.06f",
-        6..=7 => "1.10f",
-        _ => "1.15f",
+        6..=7 => "1.14f",
+        _ => "1.20f",
     };
     let launch_attrs = if attrs.is_empty() {
         "__launch_bounds__(256, 3)"
