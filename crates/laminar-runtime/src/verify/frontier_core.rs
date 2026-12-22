@@ -1452,13 +1452,29 @@ pub(super) fn verify_frontier_core_suite(
         ));
     }
 
-    // 18. laminar_gemm_fp8_b32_ue8m0_bf16 (decode M=1, verify M=6, prefill M=3 & M=17, aligned & unaligned K)
+    // 18. laminar_gemm_fp8_b32_ue8m0_bf16 (decode M=1, verify M=2..8, prefill M=16 & M=17, aligned & unaligned K)
     if cfg.matches_kernel("laminar_gemm_fp8_b32_ue8m0_bf16") {
         for &(case_name, m, n, k, s_stride) in &[
             ("decode_m1_n37_k96", 1usize, 37usize, 96usize, 3usize),
             ("decode_m1_n37_k256", 1usize, 37usize, 256usize, 8usize),
             ("decode_m1_n37_k1056", 1usize, 37usize, 1056usize, 33usize),
+            ("verify_m2_n65_k256_pad8", 2usize, 65usize, 256usize, 8usize),
             ("prefill_m3_n65_k70_pad4", 3usize, 65usize, 70usize, 4usize),
+            (
+                "verify_m4_n65_k288_pad10",
+                4usize,
+                65usize,
+                288usize,
+                10usize,
+            ),
+            ("verify_m5_n65_k256_pad8", 5usize, 65usize, 256usize, 8usize),
+            (
+                "verify_m5_n65_k1056_pad34",
+                5usize,
+                65usize,
+                1056usize,
+                34usize,
+            ),
             ("verify_m6_n65_k256_pad8", 6usize, 65usize, 256usize, 8usize),
             (
                 "verify_m6_n65_k1056_pad34",
@@ -1466,6 +1482,15 @@ pub(super) fn verify_frontier_core_suite(
                 65usize,
                 1056usize,
                 34usize,
+            ),
+            ("verify_m7_n65_k256_pad8", 7usize, 65usize, 256usize, 8usize),
+            ("verify_m8_n65_k256_pad8", 8usize, 65usize, 256usize, 8usize),
+            (
+                "prefill_m16_n65_k256_pad8",
+                16usize,
+                65usize,
+                256usize,
+                8usize,
             ),
             (
                 "prefill_m17_n65_k160_pad6",

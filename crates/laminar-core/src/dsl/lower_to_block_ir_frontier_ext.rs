@@ -860,17 +860,24 @@ pub(crate) fn build_indexer_score_bf16(
 /// `k % 32 == 0`:
 /// `y[m, n] = bf16(sum_{k=0..K-1} bf16(x[m, k]) * fp8_e4m3(w[n, k]) * 2^(scale[(n/32)*s_stride + k/32] - 127))`.
 ///
-/// Launch: `grid = [ceil(n / 4), ceil(m / 8), 1]`, `block = [128, 1, 1]` (4 warps, 1 warp per
-/// output `n`, up to 8 tokens per CTA).
+/// Launch: `grid = [ceil(n / 4), ceil(m / 8), 1]`, `block = [128, 1, 1]` (4 warps, 4 output rows
+/// per CTA, up to 8 tokens per CTA).
+///
+/// - `n_tok == 1`: single-token low-register fast path (1 row per warp, zero SMEM/barrier).
+/// - `n_tok in 2..=8`: zero-branch-in-K-loop 4-way K-split across the 4 warps with 4-row `x` &
+///   `scale` reuse per warp (all 4 CTA rows `bid_x*4 + 0..3` share the same 32-row scale block)
+///   specialized into clean paths (`2..=4`, `5`, `6`, `7..=8`) with precomputed clamped token
+///   base offsets and a tiny 512-byte SMEM warp-partial reduction (`s_part[128]`).
 #[expect(
     clippy::too_many_lines,
-    reason = "Encodes T_TILE=8 multi-token weight-reuse vectorized FP8 E4M3 + UE8M0 GEMV/GEMM in BlockIr."
+    reason = "Encodes T_TILE=8 multi-token weight-reuse and 4-row K-split vectorized FP8 E4M3 + UE8M0 GEMV/GEMM in BlockIr."
 )]
 pub(crate) fn build_gemm_fp8_b32_ue8m0_bf16(
     name: &str,
     abi: KernelAbi,
     launch: LaunchGeometry,
 ) -> BlockKernel {
+    let disjoint = AccessScope::DisjointPerLane;
     let vec_load_u8x4 = |label: &str, index: BlockExpr| -> BlockExpr {
         BlockExpr::VecLoad(Box::new(VecLoadStore {
             label: label.to_owned(),
@@ -901,42 +908,12 @@ pub(crate) fn build_gemm_fp8_b32_ue8m0_bf16(
             },
         }))
     };
-    let tok_x_off = |t: u32| -> BlockExpr {
-        match t {
-            0 => var("x_off"),
-            1 => var("x_off") + var("k_u64"),
-            _ => var("x_off") + var("k_u64") * u64_lit(u64::from(t)),
-        }
-    };
     let tok_y_idx = |t: u32| -> BlockExpr {
         match t {
             0 => var("y_off"),
             1 => var("y_off") + var("n_u64"),
             _ => var("y_off") + var("n_u64") * u64_lit(u64::from(t)),
         }
-    };
-    let make_acc_stmts_vec4 = |t: u32| -> Vec<LaneStmt> {
-        let acc = format!("acc{t}");
-        let x4 = format!("x4_{t}");
-        let mut stmts = vec![l_let_vec(
-            x4.as_str(),
-            ScalarType::Bf16,
-            4,
-            vec_load_bf16x4("x_bf16x4", tok_x_off(t)),
-        )];
-        for lane_i in 0u8..4 {
-            stmts.push(l_fma_assign(
-                &acc,
-                var(x4.as_str())
-                    .vec_extract(ScalarType::Bf16, lane_i)
-                    .bf16_to_f32(),
-                var(format!("w{lane_i}")),
-            ));
-        }
-        stmts
-    };
-    let make_acc_stmt_scalar = |t: u32| -> LaneStmt {
-        l_fma_assign(&format!("acc{t}"), load_bf16("x", tok_x_off(t)), var("ws"))
     };
     let make_w_init = || -> Vec<LaneStmt> {
         vec![
@@ -949,104 +926,208 @@ pub(crate) fn build_gemm_fp8_b32_ue8m0_bf16(
     };
     let lane0_ok = || var("n_ok").and(lane_id().eq_val(u32_lit(0)));
 
-    // Helper building the full multi-token loop body (either unguarded 8-token or guarded 2..7-token).
-    let build_multi_token_k_loops = |max_toks: u32, guarded: bool| -> BlockStmt {
-        let mut vec_tok_body = vec![
+    // Helper building a 100% branch-free aligned-K (`k % 128 == 0`) 4-row x 4-way K-split path.
+    // All 4 warps cooperate on the 4 CTA rows `r_base + 0..3` (sharing 1 scale load + 1 x load
+    // per token across all 4 rows = 4x fewer x/scale loads and 4x fewer bf16->f32 conversions).
+    let build_ksplit4_aligned_branch = |max_toks: u32, min_toks: u32| -> Vec<BlockStmt> {
+        let mut stmts: Vec<BlockStmt> = Vec::new();
+        // Precompute clamped token base offsets ONCE before the K-loop (CTA-uniform!).
+        for t in 1u32..max_toks {
+            let row_off = if t == 1 {
+                var("x_base0") + var("k_u64")
+            } else {
+                var("x_base0") + var("k_u64") * u64_lit(u64::from(t))
+            };
+            let expr = if t < min_toks {
+                row_off
+            } else {
+                select(var("n_tok").ge(u32_lit(t + 1)), row_off, var("x_base0"))
+            };
+            stmts.push(let_u64(format!("x_base{t}"), expr));
+        }
+        for r in 0u32..4 {
+            for t in 0u32..max_toks {
+                stmts.push(let_f32(format!("a{r}_{t}"), f32_lit(0.0)));
+            }
+        }
+
+        // Vectorized fast K-loop body (k % 128 == 0): issue all 4 weight loads first so DRAM
+        // fetches overlap, decode weights * sc once, then stream x one token at a time across all 4 rows.
+        let mut vec_body = vec![
             l_let_f32(
                 "sc",
                 load_ue8m0(
                     "scale",
-                    var("s_row_base") + (var("bk4") + var("blk_off")).to_u64(),
+                    var("s_row_base_cta") + (var("bk4") + var("blk_off")).to_u64(),
                 ),
             ),
             l_let_u64(
                 "col64",
                 ((var("bk4") << u32_lit(5)) + var("elem_off")).to_u64(),
             ),
-            l_let_vec(
-                "w4",
+        ];
+        for r in 0u32..4 {
+            vec_body.push(l_let_vec(
+                format!("w4_{r}"),
                 ScalarType::U8,
                 4,
-                vec_load_u8x4("w_fp8x4", var("w_base") + var("col64")),
-            ),
-        ];
-        for i in 0u8..4 {
-            vec_tok_body.push(l_let_f32(
-                format!("w{i}"),
-                var("w4").vec_extract(ScalarType::U8, i).e4m3_to_f32() * var("sc"),
+                vec_load_u8x4("w_fp8x4", var(format!("wb{r}")) + var("col64")),
             ));
         }
-        vec_tok_body.push(l_let_u64("x_off", var("x_base0") + var("col64")));
-        for t in 0..max_toks {
-            if guarded && t >= 2 {
-                vec_tok_body.push(l_when(
-                    var("n_tok").ge(u32_lit(t + 1)),
-                    make_acc_stmts_vec4(t),
+        for r in 0u32..4 {
+            for i in 0u8..4 {
+                vec_body.push(l_let_f32(
+                    format!("w{r}_{i}"),
+                    var(format!("w4_{r}"))
+                        .vec_extract(ScalarType::U8, i)
+                        .e4m3_to_f32()
+                        * var("sc"),
                 ));
-            } else {
-                vec_tok_body.extend(make_acc_stmts_vec4(t));
+            }
+        }
+        for t in 0u32..max_toks {
+            let bx = format!("bx_{t}");
+            vec_body.push(l_let_vec(
+                bx.as_str(),
+                ScalarType::Bf16,
+                4,
+                vec_load_bf16x4("x_bf16x4", var(format!("x_base{t}")) + var("col64")),
+            ));
+            for i in 0u8..4 {
+                vec_body.push(l_let_f32(
+                    format!("x{t}_{i}"),
+                    var(bx.as_str())
+                        .vec_extract(ScalarType::Bf16, i)
+                        .bf16_to_f32(),
+                ));
+            }
+            for r in 0u32..4 {
+                let acc = format!("a{r}_{t}");
+                for i in 0u8..4 {
+                    vec_body.push(l_fma_assign(
+                        &acc,
+                        var(format!("x{t}_{i}")),
+                        var(format!("w{r}_{i}")),
+                    ));
+                }
             }
         }
 
-        let mut tail_body = vec![
-            l_let_f32(
-                "sc",
-                load_ue8m0("scale", var("s_row_base") + var("bk").to_u64()),
-            ),
-            l_let_u64("col64", ((var("bk") << u32_lit(5)) + lane_id()).to_u64()),
-            l_let_f32(
-                "ws",
-                load_e4m3("w", var("w_base") + var("col64")) * var("sc"),
-            ),
-            l_let_u64("x_off", var("x_base0") + var("col64")),
-        ];
-        for t in 0..max_toks {
-            if guarded && t >= 2 {
-                tail_body.push(l_when(
-                    var("n_tok").ge(u32_lit(t + 1)),
-                    vec![make_acc_stmt_scalar(t)],
-                ));
-            } else {
-                tail_body.push(make_acc_stmt_scalar(t));
-            }
-        }
-
-        let mut fast_k_lane = make_w_init();
-        fast_k_lane.push(l_for_u32(
+        stmts.push(grid_stride_for(
             "bk4",
-            u32_lit(0),
-            var("blk4_end"),
-            u32_lit(4),
-            vec_tok_body,
-        ));
-        fast_k_lane.push(l_for_u32(
-            "bk",
-            var("blk4_end"),
+            warp_id() << u32_lit(2),
             var("n_blk_k"),
-            u32_lit(1),
-            tail_body.clone(),
+            u32_lit(16),
+            vec_body,
         ));
 
-        let mut slow_k_lane = make_w_init();
-        slow_k_lane.push(l_for_u32(
-            "bk",
-            u32_lit(0),
-            var("n_blk_k"),
-            u32_lit(1),
-            vec![
-                l_let_u32("col", (var("bk") << u32_lit(5)) + lane_id()),
-                l_when(var("col").lt(var("k")), tail_body),
-            ],
-        ));
+        // Reduce & store one row at a time (only 4 `lane == 0` checks and max_toks live sums).
+        stmts.push(let_u32("w_slot", warp_id() << u32_lit(5)));
+        for r in 0u32..4 {
+            let mut row_writes = Vec::with_capacity(max_toks as usize);
+            for t in 0u32..max_toks {
+                let s_name = format!("s{r}_{t}");
+                stmts.push(let_f32(
+                    s_name.as_str(),
+                    warp_reduce_sum(var(format!("a{r}_{t}"))),
+                ));
+                row_writes.push(l_store_shared_f32(
+                    "s_part",
+                    var("w_slot") + u32_lit(r * 8 + t),
+                    var(s_name.as_str()),
+                    disjoint,
+                ));
+            }
+            stmts.push(lane_if(lane_id().eq_val(u32_lit(0)), row_writes, vec![]));
+        }
+        stmts.push(sync_cta());
 
-        uniform_if(
-            (var("k") & u32_lit(31)).eq_val(u32_lit(0)),
-            vec![lane_if(var("n_ok"), fast_k_lane, vec![])],
-            vec![lane_if(var("n_ok"), slow_k_lane, vec![])],
-        )
+        // Each warp `sg` owns output row `r_base + sg`: sum the 4 warp partials and store `y`.
+        let mut y_stores = vec![l_let_u32("r_slot", warp_id() << u32_lit(3))];
+        for t in 0u32..max_toks {
+            let p0 = load_shared_f32("s_part", var("r_slot") + u32_lit(t), disjoint);
+            let p1 = load_shared_f32("s_part", var("r_slot") + u32_lit(32 + t), disjoint);
+            let p2 = load_shared_f32("s_part", var("r_slot") + u32_lit(64 + t), disjoint);
+            let p3 = load_shared_f32("s_part", var("r_slot") + u32_lit(96 + t), disjoint);
+            let total = (p0 + p1) + (p2 + p3);
+            let store = l_store_bf16("y", tok_y_idx(t), total);
+            if t < min_toks {
+                y_stores.push(store);
+            } else {
+                y_stores.push(l_when(var("n_tok").ge(u32_lit(t + 1)), vec![store]));
+            }
+        }
+        stmts.push(lane_if(lane0_ok(), y_stores, vec![]));
+        stmts
     };
 
-    // Fast path 1: n_tok == 1 (M=1 single-token decode or single-token tail).
+    // Compact generic fallback for `k % 128 != 0` (handles arbitrary K with 1 accumulator and
+    // early-returns before the fast `k % 128 == 0` paths so backend register allocators never
+    // keep slow-path live ranges across the fast paths).
+    let k_unaligned = (var("k") & u32_lit(127)).ne_val(u32_lit(0));
+    let unaligned_k_branch = vec![
+        uniform_for_u32(
+            "ti",
+            u32_lit(0),
+            var("n_tok"),
+            u32_lit(1),
+            vec![
+                let_f32("au", f32_lit(0.0)),
+                let_u64("xu", var("x_base0") + var("ti").to_u64() * var("k_u64")),
+                lane_if(
+                    var("n_ok"),
+                    {
+                        let mut s = make_w_init();
+                        s.push(l_for_u32(
+                            "bk",
+                            u32_lit(0),
+                            var("n_blk_k"),
+                            u32_lit(1),
+                            vec![
+                                l_let_u32("col", (var("bk") << u32_lit(5)) + lane_id()),
+                                l_when(
+                                    var("col").lt(var("k")),
+                                    vec![
+                                        l_let_f32(
+                                            "sc",
+                                            load_ue8m0(
+                                                "scale",
+                                                var("s_row_base") + var("bk").to_u64(),
+                                            ),
+                                        ),
+                                        l_fma_assign(
+                                            "au",
+                                            load_bf16("x", var("xu") + var("col").to_u64())
+                                                * load_e4m3(
+                                                    "w",
+                                                    var("w_base") + var("col").to_u64(),
+                                                ),
+                                            var("sc"),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ));
+                        s
+                    },
+                    vec![],
+                ),
+                let_f32("su", warp_reduce_sum(var("au"))),
+                lane_if(
+                    lane0_ok(),
+                    vec![l_store_bf16(
+                        "y",
+                        var("y_off") + var("ti").to_u64() * var("n_u64"),
+                        var("su"),
+                    )],
+                    vec![],
+                ),
+            ],
+        ),
+        early_return_if(k_unaligned.clone()),
+    ];
+
+    // Fast path 1: n_tok == 1, k % 128 == 0 (M=1 single-token decode or single-token tail).
     let m1_fast_k = {
         let mut bk4_body = vec![
             l_let_f32(
@@ -1094,69 +1175,17 @@ pub(crate) fn build_gemm_fp8_b32_ue8m0_bf16(
         s.push(l_for_u32_unroll(
             "bk4",
             u32_lit(0),
-            var("blk4_end"),
+            var("n_blk_k"),
             u32_lit(4),
             2,
             bk4_body,
         ));
-        s.push(l_for_u32(
-            "bk",
-            var("blk4_end"),
-            var("n_blk_k"),
-            u32_lit(1),
-            vec![
-                l_let_f32(
-                    "sc",
-                    load_ue8m0("scale", var("s_row_base") + var("bk").to_u64()),
-                ),
-                l_let_u64("col64", ((var("bk") << u32_lit(5)) + lane_id()).to_u64()),
-                l_fma_assign(
-                    "acc0",
-                    load_bf16("x", var("x_base0") + var("col64"))
-                        * load_e4m3("w", var("w_base") + var("col64")),
-                    var("sc"),
-                ),
-            ],
-        ));
         s
     };
 
-    let m1_slow_k = {
-        let mut s = make_w_init();
-        s.push(l_for_u32(
-            "bk",
-            u32_lit(0),
-            var("n_blk_k"),
-            u32_lit(1),
-            vec![
-                l_let_u32("col", (var("bk") << u32_lit(5)) + lane_id()),
-                l_when(
-                    var("col").lt(var("k")),
-                    vec![
-                        l_let_f32(
-                            "sc",
-                            load_ue8m0("scale", var("s_row_base") + var("bk").to_u64()),
-                        ),
-                        l_fma_assign(
-                            "acc0",
-                            load_bf16("x", var("x_base0") + var("col").to_u64())
-                                * load_e4m3("w", var("w_base") + var("col").to_u64()),
-                            var("sc"),
-                        ),
-                    ],
-                ),
-            ],
-        ));
-        s
-    };
-
-    let single_tok_branch = vec![
+    let single_tok_aligned_branch = vec![
         let_f32("acc0", f32_lit(0.0)),
-        uniform_if(
-            (var("k") & u32_lit(31)).eq_val(u32_lit(0)),
-            vec![lane_if(var("n_ok"), m1_fast_k, vec![])],
-            vec![lane_if(var("n_ok"), m1_slow_k, vec![])],
-        ),
+        lane_if(var("n_ok"), m1_fast_k, vec![]),
         let_f32("sum0", warp_reduce_sum(var("acc0"))),
         lane_if(
             lane0_ok(),
@@ -1165,63 +1194,17 @@ pub(crate) fn build_gemm_fp8_b32_ue8m0_bf16(
         ),
     ];
 
-    // Fast path 2: n_tok == 8 (full 8-token prefill tile).
-    let mut full_tile_branch: Vec<BlockStmt> = (0u32..8)
-        .map(|t| let_f32(format!("acc{t}"), f32_lit(0.0)))
-        .collect();
-    full_tile_branch.push(build_multi_token_k_loops(8, false));
-    for t in 0u32..8 {
-        full_tile_branch.push(let_f32(
-            format!("sum{t}"),
-            warp_reduce_sum(var(format!("acc{t}"))),
-        ));
-    }
-    full_tile_branch.push(lane_if(
-        lane0_ok(),
-        (0u32..8)
-            .map(|t| l_store_bf16("y", tok_y_idx(t), var(format!("sum{t}"))))
-            .collect(),
-        vec![],
-    ));
-
-    // Path 3: 2 <= n_tok <= 7 (e.g. M=6 DSpark/DFly-2 speculative verify or partial prefill tail).
-    let mut partial_tile_branch: Vec<BlockStmt> = (0u32..7)
-        .map(|t| let_f32(format!("acc{t}"), f32_lit(0.0)))
-        .collect();
-    partial_tile_branch.push(build_multi_token_k_loops(7, true));
-    for t in 0u32..2 {
-        partial_tile_branch.push(let_f32(
-            format!("sum{t}"),
-            warp_reduce_sum(var(format!("acc{t}"))),
-        ));
-    }
-    partial_tile_branch.push(lane_if(
-        lane0_ok(),
-        vec![
-            l_store_bf16("y", tok_y_idx(0), var("sum0")),
-            l_store_bf16("y", tok_y_idx(1), var("sum1")),
-        ],
-        vec![],
-    ));
-    for t in 2u32..7 {
-        partial_tile_branch.push(uniform_when(
-            var("n_tok").ge(u32_lit(t + 1)),
-            vec![
-                let_f32(format!("sum{t}"), warp_reduce_sum(var(format!("acc{t}")))),
-                lane_if(
-                    lane0_ok(),
-                    vec![l_store_bf16("y", tok_y_idx(t), var(format!("sum{t}")))],
-                    vec![],
-                ),
-            ],
-        ));
-    }
+    let tok4_branch = build_ksplit4_aligned_branch(4, 2);
+    let tok5_branch = build_ksplit4_aligned_branch(5, 5);
+    let tok6_branch = build_ksplit4_aligned_branch(6, 6);
+    let tok8_branch = build_ksplit4_aligned_branch(8, 7);
 
     let body = vec![
         let_u32("t_base", bid_y() * u32_lit(8)),
+        let_u32("r_base", bid_x() * u32_lit(4)),
         early_return_if(var("t_base").ge(var("m"))),
         let_u32("n_tok", (var("m") - var("t_base")).min(u32_lit(8))),
-        let_u32("out_n", bid_x() * u32_lit(4) + warp_id()),
+        let_u32("out_n", var("r_base") + warp_id()),
         let_bool("n_ok", var("out_n").lt(var("n"))),
         let_u64("k_u64", var("k").to_u64()),
         let_u64("n_u64", var("n").to_u64()),
@@ -1231,21 +1214,62 @@ pub(crate) fn build_gemm_fp8_b32_ue8m0_bf16(
             var("t_base").to_u64() * var("n_u64") + var("out_n").to_u64(),
         ),
         let_u32("n_blk_k", (var("k") + u32_lit(31)) >> u32_lit(5)),
-        let_u32("blk4_end", var("n_blk_k") & u32_lit(!3u32)),
         let_u32("blk_off", lane_id() >> u32_lit(3)),
         let_u32("elem_off", lane_id() << u32_lit(2)),
-        uniform_if(
-            var("n_tok").eq_val(u32_lit(1)),
-            single_tok_branch,
+        uniform_when(k_unaligned, unaligned_k_branch),
+        uniform_when(
+            (var("k") & u32_lit(127)).eq_val(u32_lit(0)),
             vec![uniform_if(
-                var("n_tok").eq_val(u32_lit(8)),
-                full_tile_branch,
-                partial_tile_branch,
+                var("n_tok").eq_val(u32_lit(1)),
+                single_tok_aligned_branch,
+                vec![
+                    let_u32(
+                        "n_m1",
+                        select(var("n").gt(u32_lit(0)), var("n") - u32_lit(1), u32_lit(0)),
+                    ),
+                    let_u32("r0", var("r_base").min(var("n_m1"))),
+                    let_u64("wb0", var("r0").to_u64() * var("k_u64")),
+                    let_u64(
+                        "wb1",
+                        (var("r_base") + u32_lit(1)).min(var("n_m1")).to_u64() * var("k_u64"),
+                    ),
+                    let_u64(
+                        "wb2",
+                        (var("r_base") + u32_lit(2)).min(var("n_m1")).to_u64() * var("k_u64"),
+                    ),
+                    let_u64(
+                        "wb3",
+                        (var("r_base") + u32_lit(3)).min(var("n_m1")).to_u64() * var("k_u64"),
+                    ),
+                    let_u64(
+                        "s_row_base_cta",
+                        (var("r0") >> u32_lit(5)).to_u64() * var("s_stride").to_u64(),
+                    ),
+                    uniform_if(
+                        var("n_tok").le(u32_lit(4)),
+                        tok4_branch,
+                        vec![uniform_if(
+                            var("n_tok").eq_val(u32_lit(5)),
+                            tok5_branch,
+                            vec![uniform_if(
+                                var("n_tok").eq_val(u32_lit(6)),
+                                tok6_branch,
+                                tok8_branch,
+                            )],
+                        )],
+                    ),
+                ],
             )],
         ),
     ];
 
-    mk_kernel(name, abi, launch, Vec::new(), body)
+    mk_kernel(
+        name,
+        abi,
+        launch,
+        vec![SharedAlloc::new("s_part", ScalarType::F32, 128, 0)],
+        body,
+    )
 }
 
 // ============================================================================

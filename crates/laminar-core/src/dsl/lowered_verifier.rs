@@ -628,8 +628,20 @@ fn check_uniform_barriers(
                 }
                 single_line_if_div = Some((t_div, w_div));
             }
-        } else if is_else_branch && let Some((prev_t, prev_w)) = last_closed_if_divergence {
-            pending_if = Some((prev_t, prev_w));
+        } else if is_else_branch {
+            // If this line starts with `}` (e.g. `} else {`), the `else` belongs to the
+            // scope being closed by that leading `}`, not an inner `if` closed earlier.
+            let else_div = if line.starts_with('}') {
+                scopes
+                    .last()
+                    .filter(|s| s.thread_divergent || s.warp_divergent)
+                    .map(|s| (s.thread_divergent, s.warp_divergent))
+            } else {
+                last_closed_if_divergence
+            };
+            if let Some((prev_t, prev_w)) = else_div {
+                pending_if = Some((prev_t, prev_w));
+            }
         }
 
         // If we already handled a single-line `if (cond) stmt;` with no braces, skip general line scan.
