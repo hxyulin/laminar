@@ -4,9 +4,10 @@
 //! - `laminar_sparse_kv_attn_64q_m4_nvfp4_hd512` (`BQ=64, BKV=16, HD=512`, 8 SGs = 256 threads)
 //!
 //! Dequantizes each `BKV=16` NVFP4 KV block ONCE into `16 KiB` `threadgroup half s_kv[16 * 512]`
-//! and shares it across `32` or `64` MQA query heads for both `Q @ K^T` and `P @ V` via 8-SG
-//! `mpp::tensor_ops::matmul2d`, including SWA ring-wrap, sparse compressed top-K KV indices, and
-//! learned per-head `attn_sink` logits.
+//! and shares it across `32` or `64` MQA query heads for both `Q @ K^T` (`BK=128`) and `P @ V` via
+//! 8-SG `mpp::tensor_ops::matmul2d`, including SWA ring-wrap, sparse compressed top-K KV indices,
+//! learned per-head `attn_sink` logits, and an optional fused inverse tail interleaved RoPE
+//! epilogue (`inv_rope_dim` in `1..=64` on `[512 - inv_rope_dim .. 512)`).
 
 const METAL4_SPARSE_KV_ATTN_NVFP4_MSL: &str = r"
 // --- Laminar Apple10 Metal 4 Shared-KV NVFP4 FlashAttention (hd=512, 32Q & 64Q MQA) ---
@@ -21,6 +22,7 @@ struct LaminarSparseKvAttnNvfp4M4Params {
     uint comp_len;
     uint wrapped;
     float softmax_scale;
+    uint inv_rope_dim;
 };
 
 namespace laminar_m4_attn {
@@ -123,8 +125,11 @@ static inline void sparse_kv_attn_m4_nvfp4_hd512_run(
     device const int* active_topk,
     device const float* attn_sink,
     device bfloat* out,
+    device const float* cos_tbl,
+    device const float* sin_tbl,
+    device const uint* pos_ids,
     constant LaminarSparseKvAttnNvfp4M4Params& p,
-    threadgroup half* s_kv,
+    threadgroup float* s_kv_f32,
     threadgroup float* s_s,
     threadgroup half* s_p,
     threadgroup float* s_m,
@@ -140,13 +145,14 @@ static inline void sparse_kv_attn_m4_nvfp4_hd512_run(
     uint t = tgid.y;
     if (h0 >= p.n_heads || t >= p.n_tokens) return;
 
+    threadgroup half* s_kv = (threadgroup half*)s_kv_f32;
     if (tid < BQ) {
         s_m[tid] = -1.0000000150474662e30f;
         s_l[tid] = 0.0f;
     }
 
     constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
-        BQ, BKV, 64, false, true, false,
+        BQ, BKV, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
@@ -221,18 +227,13 @@ static inline void sparse_kv_attn_m4_nvfp4_hd512_run(
         #pragma clang loop unroll(full)
         for (int i = 0; i < cs.get_capacity(); ++i) if (cs.is_valid_element(i)) cs[i] = 0.0f;
         #pragma unroll
-        for (int d0 = 0; d0 < 512; d0 += 64) {
+        for (int d0 = 0; d0 < 512; d0 += 128) {
             auto tQ = tQ0.slice(d0, 0);
             auto tK = tK_full.slice(d0, 0);
             op_qk.run(tQ, tK, cs);
         }
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < cs.get_capacity(); ++i) {
-            if (cs.is_valid_element(i)) {
-                auto idx = cs.get_multidimensional_index(i);
-                s_s[uint(idx[1]) * BKV + uint(idx[0])] = cs[i];
-            }
-        }
+        auto tS = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_s, dextents<int, 2>(int(BKV), int(BQ)));
+        cs.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid < BQ) {
@@ -280,19 +281,13 @@ static inline void sparse_kv_attn_m4_nvfp4_hd512_run(
     if (comp_limit > 0u) {
         ulong tk_base = ulong(t) * ulong(p.n_comp_slots);
         for (uint k0 = 0u; k0 < comp_limit; k0 += BKV) {
-            if (tid == 0u) {
-                uint any = 0u;
-                for (uint r = 0u; r < BKV; ++r) {
-                    uint ki = k0 + r;
-                    int idx = (ki < comp_limit) ? active_topk[tk_base + ulong(ki)] : -1;
-                    if (idx >= 0 && uint(idx) < p.comp_len) {
-                        s_row[r] = idx;
-                        any = 1u;
-                    } else {
-                        s_row[r] = -1;
-                    }
-                }
-                s_any_valid = any;
+            if (tid < 32u) {
+                uint ki = k0 + tid;
+                int idx = (tid < BKV && ki < comp_limit) ? active_topk[tk_base + ulong(ki)] : -1;
+                int v_row = (idx >= 0 && uint(idx) < p.comp_len) ? idx : -1;
+                if (tid < BKV) s_row[tid] = v_row;
+                uint any = simd_or(v_row >= 0 ? 1u : 0u);
+                if (tid == 0u) s_any_valid = any;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (s_any_valid == 0u) break;
@@ -321,18 +316,13 @@ static inline void sparse_kv_attn_m4_nvfp4_hd512_run(
             #pragma clang loop unroll(full)
             for (int i = 0; i < cs.get_capacity(); ++i) if (cs.is_valid_element(i)) cs[i] = 0.0f;
             #pragma unroll
-            for (int d0 = 0; d0 < 512; d0 += 64) {
+            for (int d0 = 0; d0 < 512; d0 += 128) {
                 auto tQ = tQ0.slice(d0, 0);
                 auto tK = tK_full.slice(d0, 0);
                 op_qk.run(tQ, tK, cs);
             }
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cs.get_capacity(); ++i) {
-                if (cs.is_valid_element(i)) {
-                    auto idx = cs.get_multidimensional_index(i);
-                    s_s[uint(idx[1]) * BKV + uint(idx[0])] = cs[i];
-                }
-            }
+            auto tS = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_s, dextents<int, 2>(int(BKV), int(BQ)));
+            cs.store(tS);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (tid < BQ) {
@@ -406,7 +396,43 @@ static inline void sparse_kv_attn_m4_nvfp4_hd512_run(
     LAMINAR_M4_ATTN_STORE_TILE(o0, 0u);   LAMINAR_M4_ATTN_STORE_TILE(o1, 64u);
     LAMINAR_M4_ATTN_STORE_TILE(o2, 128u); LAMINAR_M4_ATTN_STORE_TILE(o3, 192u);
     LAMINAR_M4_ATTN_STORE_TILE(o4, 256u); LAMINAR_M4_ATTN_STORE_TILE(o5, 320u);
-    LAMINAR_M4_ATTN_STORE_TILE(o6, 384u); LAMINAR_M4_ATTN_STORE_TILE(o7, 448u);
+    LAMINAR_M4_ATTN_STORE_TILE(o6, 384u);
+    if (p.inv_rope_dim > 0u && p.inv_rope_dim <= 64u) {
+        // Reuse 16 KiB `s_kv_f32` (4096 floats == 64 * 64 >= BQ * 64) to apply inverse
+        // interleaved tail RoPE on `[512 - inv_rope_dim .. 512)` in a single pass.
+        auto tO7 = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(
+            s_kv_f32, dextents<int, 2>(64, int(BQ))
+        );
+        o7.store(tO7);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint rope_start = 512u - p.inv_rope_dim;
+        uint half_rope = p.inv_rope_dim >> 1u;
+        ulong cs_off = ulong(pos_ids[t]) * ulong(half_rope);
+        device const float* cr = cos_tbl + cs_off;
+        device const float* sr = sin_tbl + cs_off;
+        for (uint pidx = tid; pidx < BQ * 32u; pidx += 256u) {
+            uint lh = pidx >> 5u;
+            uint pair = pidx & 31u;
+            if (h0 + lh < p.n_heads) {
+                float al = s_alpha[lh];
+                float a = s_kv_f32[lh * 64u + pair * 2u] * al;
+                float b = s_kv_f32[lh * 64u + pair * 2u + 1u] * al;
+                uint d_abs = 448u + pair * 2u;
+                if (d_abs >= rope_start) {
+                    uint rp = (d_abs - rope_start) >> 1u;
+                    float c = cr[rp], s = sr[rp];
+                    float ra = fma(a, c, b * s);
+                    float rb = fma(-a, s, b * c);
+                    a = ra; b = rb;
+                }
+                ulong dst_off = out_base + ulong(lh) * 512ul + ulong(d_abs);
+                out[dst_off]      = bfloat(a);
+                out[dst_off + 1u] = bfloat(b);
+            }
+        }
+    } else {
+        LAMINAR_M4_ATTN_STORE_TILE(o7, 448u);
+    }
     #undef LAMINAR_M4_ATTN_STORE_TILE
 }
 
@@ -423,11 +449,14 @@ kernel void laminar_sparse_kv_attn_32q_m4_nvfp4_hd512(
     device const int* active_topk [[buffer(7)]],
     device const float* attn_sink [[buffer(8)]],
     device bfloat* out [[buffer(9)]],
-    constant LaminarSparseKvAttnNvfp4M4Params& p [[buffer(10)]],
+    device const float* cos_tbl [[buffer(10)]],
+    device const float* sin_tbl [[buffer(11)]],
+    device const uint* pos_ids [[buffer(12)]],
+    constant LaminarSparseKvAttnNvfp4M4Params& p [[buffer(13)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half s_kv[16 * 512];
+    threadgroup float s_kv_f32[4096];
     threadgroup float s_s[32 * 16];
     threadgroup half s_p[32 * 16];
     threadgroup float s_m[32];
@@ -436,8 +465,9 @@ kernel void laminar_sparse_kv_attn_32q_m4_nvfp4_hd512(
     threadgroup int s_row[16];
     threadgroup uint s_any_valid;
     laminar_m4_attn::sparse_kv_attn_m4_nvfp4_hd512_run<32u>(
-        q, swa_q, swa_s, new_q, new_s, comp_q, comp_s, active_topk, attn_sink, out, p,
-        s_kv, s_s, s_p, s_m, s_l, s_alpha, s_row, s_any_valid, tgid, tid
+        q, swa_q, swa_s, new_q, new_s, comp_q, comp_s, active_topk, attn_sink, out,
+        cos_tbl, sin_tbl, pos_ids, p,
+        s_kv_f32, s_s, s_p, s_m, s_l, s_alpha, s_row, s_any_valid, tgid, tid
     );
 }
 
@@ -452,11 +482,14 @@ kernel void laminar_sparse_kv_attn_64q_m4_nvfp4_hd512(
     device const int* active_topk [[buffer(7)]],
     device const float* attn_sink [[buffer(8)]],
     device bfloat* out [[buffer(9)]],
-    constant LaminarSparseKvAttnNvfp4M4Params& p [[buffer(10)]],
+    device const float* cos_tbl [[buffer(10)]],
+    device const float* sin_tbl [[buffer(11)]],
+    device const uint* pos_ids [[buffer(12)]],
+    constant LaminarSparseKvAttnNvfp4M4Params& p [[buffer(13)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half s_kv[16 * 512];
+    threadgroup float s_kv_f32[4096];
     threadgroup float s_s[64 * 16];
     threadgroup half s_p[64 * 16];
     threadgroup float s_m[64];
@@ -465,8 +498,9 @@ kernel void laminar_sparse_kv_attn_64q_m4_nvfp4_hd512(
     threadgroup int s_row[16];
     threadgroup uint s_any_valid;
     laminar_m4_attn::sparse_kv_attn_m4_nvfp4_hd512_run<64u>(
-        q, swa_q, swa_s, new_q, new_s, comp_q, comp_s, active_topk, attn_sink, out, p,
-        s_kv, s_s, s_p, s_m, s_l, s_alpha, s_row, s_any_valid, tgid, tid
+        q, swa_q, swa_s, new_q, new_s, comp_q, comp_s, active_topk, attn_sink, out,
+        cos_tbl, sin_tbl, pos_ids, p,
+        s_kv_f32, s_s, s_p, s_m, s_l, s_alpha, s_row, s_any_valid, tgid, tid
     );
 }
 

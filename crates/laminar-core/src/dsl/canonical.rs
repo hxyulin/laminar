@@ -877,10 +877,13 @@ impl CanonicalBundleSpec {
         ) || self.include_frontier_ops;
         Metal4FastPathFlags {
             fp8_b32: has_fp8,
+            fp8_4r_h4: has_fp8,
             int8_rowwise: self.include_frontier_ops,
             bf16_scale: has_bf16,
             mhc_proj: self.include_frontier_ops,
             t16_prefill: has_t16,
+            t16_verify: has_t16,
+            macro_fused: self.include_frontier_ops,
             sparse_kv_attn_nvfp4_hd512: self.include_frontier_ops,
         }
     }
@@ -1357,11 +1360,15 @@ mod tests {
     fn metal4_fast_paths_emit_verify_and_select_cleanly() {
         use crate::dsl::{
             CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
-            LaminarBf16GemmScaleM4Params, LaminarFp8GateUpM4Params, LaminarFp8GemmM4Params,
-            LaminarGroupedFp8M4Params, LaminarInt8RowwiseM4Params, LaminarMhcProjM4Params,
-            LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams,
-            LaminarT16PrefillGuParams, LaminarT16PrefillW2Params, LaminarT16SlotCombineParams,
-            LoweredBackend, build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes,
+            LaminarBf16GemmScaleM4Params, LaminarFp8GateUp2rH4Params, LaminarFp8GateUpM4Params,
+            LaminarFp8Gemm4rH4Params, LaminarFp8Gemm4rH4RopeParams, LaminarFp8GemmM4Params,
+            LaminarFwht256Params, LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params,
+            LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params,
+            LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params,
+            LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
+            LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
+            LaminarWkvNormRopeSwaNvfp4Params, LoweredBackend,
+            build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes,
             verify_lowered_source,
         };
 
@@ -1432,6 +1439,16 @@ mod tests {
         assert_eq!(size_of::<LaminarT16PrefillGuParams>(), 36);
         assert_eq!(size_of::<LaminarT16PrefillW2Params>(), 32);
         assert_eq!(size_of::<LaminarT16SlotCombineParams>(), 12);
-        assert_eq!(size_of::<LaminarSparseKvAttnNvfp4M4Params>(), 32);
+        assert_eq!(size_of::<LaminarSparseKvAttnNvfp4M4Params>(), 36);
+        assert_eq!(size_of::<LaminarFp8Gemm4rH4Params>(), 16);
+        assert_eq!(size_of::<LaminarFp8Gemm4rH4RopeParams>(), 20);
+        assert_eq!(size_of::<LaminarGroupedFp84rH4Params>(), 16);
+        assert_eq!(size_of::<LaminarFp8GateUp2rH4Params>(), 16);
+        assert_eq!(size_of::<LaminarInt8RowwiseAddBaseParams>(), 8);
+        assert_eq!(size_of::<LaminarT16VerifyGuParams>(), 24);
+        assert_eq!(size_of::<LaminarT16VerifyW2Params>(), 20);
+        assert_eq!(size_of::<LaminarFwht256Params>(), 8);
+        assert_eq!(size_of::<LaminarMhcPostPreRmsParams>(), 16);
+        assert_eq!(size_of::<LaminarWkvNormRopeSwaNvfp4Params>(), 40);
     }
 }

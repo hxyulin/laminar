@@ -4,13 +4,16 @@
 
 use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
-    CanonicalBundleSpec, LaminarBf16GemmScaleM4Params, LaminarFp8GateUpM4Params,
-    LaminarFp8GemmM4Params, LaminarGroupedFp8M4Params, LaminarInt8RowwiseM4Params,
-    LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams,
-    LaminarT16PrefillGuParams, LaminarT16PrefillW2Params, LaminarT16SlotCombineParams,
-    T16_INV_RMS_F64, build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes,
-    e4m3_to_f32_alu, emit_canonical_decoder_metal_source, emit_canonical_metal4_fast_paths_source,
-    t16_decode_i8,
+    CanonicalBundleSpec, LaminarBf16GemmScaleM4Params, LaminarFp8GateUp2rH4Params,
+    LaminarFp8GateUpM4Params, LaminarFp8Gemm4rH4Params, LaminarFp8Gemm4rH4RopeParams,
+    LaminarFp8GemmM4Params, LaminarFwht256Params, LaminarGroupedFp8M4Params,
+    LaminarGroupedFp84rH4Params, LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params,
+    LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params,
+    LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
+    LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
+    LaminarWkvNormRopeSwaNvfp4Params, T16_INV_RMS_F64, build_t16_metal_lut_bytes,
+    build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes, e4m3_to_f32_alu,
+    emit_canonical_decoder_metal_source, emit_canonical_metal4_fast_paths_source, t16_decode_i8,
 };
 use laminar_runtime::{KernelCache, MetalBuffer, MetalLanguageVersion, MetalRuntime};
 
@@ -131,6 +134,51 @@ fn read_bf16_as_f64(buf: &MetalBuffer, len: usize) -> Vec<f64> {
             bf16_bits_to_f64(bits)
         })
         .collect()
+}
+
+fn read_f16_as_f64(buf: &MetalBuffer, len: usize) -> Vec<f64> {
+    let bytes = buf.as_bytes();
+    (0..len)
+        .map(|i| {
+            let bits = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+            f16_bits_to_f64(bits)
+        })
+        .collect()
+}
+
+fn fwht256_in_place_f64(v: &mut [f64; 256]) {
+    let mut step = 1usize;
+    while step < 256 {
+        let mut base = 0usize;
+        while base < 256 {
+            for i in 0..step {
+                let a = v[base + i];
+                let b = v[base + i + step];
+                v[base + i] = a + b;
+                v[base + i + step] = a - b;
+            }
+            base += step * 2;
+        }
+        step *= 2;
+    }
+    for x in v.iter_mut() {
+        *x *= 0.0625;
+    }
+}
+
+fn build_rope_tables(max_pos: usize, rope_dim: usize) -> (Vec<f32>, Vec<f32>) {
+    let half = rope_dim / 2;
+    let mut cos_tbl = vec![0.0f32; max_pos * half];
+    let mut sin_tbl = vec![0.0f32; max_pos * half];
+    for pos in 0..max_pos {
+        for p in 0..half {
+            let inv_freq = 10_000.0f64.powf(-2.0 * (p as f64) / (rope_dim as f64));
+            let theta = (pos as f64) * inv_freq;
+            cos_tbl[pos * half + p] = theta.cos() as f32;
+            sin_tbl[pos * half + p] = theta.sin() as f32;
+        }
+    }
+    (cos_tbl, sin_tbl)
 }
 
 fn read_f32_as_f64(buf: &MetalBuffer, len: usize) -> Vec<f64> {
@@ -1173,7 +1221,7 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
         out
     };
 
-    for (kname, bq, n_heads, n_tokens, start_pos, win, wrapped) in [
+    for (kname, bq, n_heads, n_tokens, start_pos, win, wrapped, inv_rope_dim) in [
         (
             "laminar_sparse_kv_attn_32q_m4_nvfp4_hd512",
             32u32,
@@ -1182,6 +1230,7 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
             20usize,
             64usize,
             false,
+            0usize,
         ),
         (
             "laminar_sparse_kv_attn_32q_m4_nvfp4_hd512",
@@ -1191,6 +1240,7 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
             70usize,
             32usize,
             true,
+            64usize,
         ),
         (
             "laminar_sparse_kv_attn_64q_m4_nvfp4_hd512",
@@ -1200,6 +1250,7 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
             20usize,
             64usize,
             false,
+            32usize,
         ),
         (
             "laminar_sparse_kv_attn_64q_m4_nvfp4_hd512",
@@ -1209,6 +1260,7 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
             70usize,
             32usize,
             true,
+            64usize,
         ),
     ] {
         let pipe = rt.library_pipeline(&lib, kname).expect(kname);
@@ -1247,6 +1299,9 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
         }
         let attn_sink: Vec<f32> = (0..n_heads).map(|_| rng.next_f32(-1.5, 1.5)).collect();
         let out_zero = vec![0u16; n_tokens * n_heads * hd];
+        let rope_tbl_dim = inv_rope_dim.max(2);
+        let (cos_tbl, sin_tbl) = build_rope_tables(start_pos + n_tokens + 8, rope_tbl_dim);
+        let pos_ids: Vec<u32> = (0..n_tokens).map(|t| (start_pos + t) as u32).collect();
 
         let bq_buf = upload_slice(&rt, &q);
         let b_swaq = upload_slice(&rt, &swa_q);
@@ -1258,6 +1313,9 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
         let b_topk = upload_slice(&rt, &active_topk);
         let b_sink = upload_slice(&rt, &attn_sink);
         let b_out = upload_slice(&rt, &out_zero);
+        let b_cos = upload_slice(&rt, &cos_tbl);
+        let b_sin = upload_slice(&rt, &sin_tbl);
+        let b_pos = upload_slice(&rt, &pos_ids);
 
         let params = LaminarSparseKvAttnNvfp4M4Params {
             n_tokens: n_tokens as u32,
@@ -1268,12 +1326,13 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
             comp_len: comp_len as u32,
             wrapped: u32::from(wrapped),
             softmax_scale,
+            inv_rope_dim: inv_rope_dim as u32,
         };
         rt.dispatch_device_buffers(
             &pipe,
             &[
                 &bq_buf, &b_swaq, &b_swas, &b_newq, &b_news, &b_cmpq, &b_cmps, &b_topk, &b_sink,
-                &b_out,
+                &b_out, &b_cos, &b_sin, &b_pos,
             ],
             as_bytes(&params),
             [(n_heads as u32).div_ceil(bq), n_tokens as u32, 1],
@@ -1337,14 +1396,1097 @@ fn test_live_metal4_sparse_kv_attn_32q_and_64q_nvfp4_hd512_fp64_parity() {
                 for d in 0..hd {
                     expected[q_off + d] = acc[d] / denom;
                 }
+                if inv_rope_dim > 0 {
+                    let rope_start = hd - inv_rope_dim;
+                    let half_rope = inv_rope_dim / 2;
+                    let cs_off = (pos_ids[t] as usize) * half_rope;
+                    for pair in 0..half_rope {
+                        let d0 = rope_start + pair * 2;
+                        let v_even = expected[q_off + d0];
+                        let v_odd = expected[q_off + d0 + 1];
+                        let cos_v = f64::from(cos_tbl[cs_off + pair]);
+                        let sin_v = f64::from(sin_tbl[cs_off + pair]);
+                        expected[q_off + d0] = v_even * cos_v + v_odd * sin_v;
+                        expected[q_off + d0 + 1] = -v_even * sin_v + v_odd * cos_v;
+                    }
+                }
             }
         }
         assert_fp64_parity(
-            &format!("{kname}_wrap{wrapped}"),
+            &format!("{kname}_wrap{wrapped}_invrope{inv_rope_dim}"),
             &got,
             &expected,
             0.03,
             0.02,
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "Exercises all t1..t8 overflow-proof 4r_h4/2r_h4 FP8 fast paths + INT8 add_base vs FP64 oracles."
+)]
+fn test_live_metal4_fp8_4r_h4_and_int8_add_base_fp64_parity() {
+    let Some((_dir, rt)) = init_metal4_runtime() else {
+        return;
+    };
+    let spec = CanonicalBundleSpec::full();
+    let msl = emit_canonical_metal4_fast_paths_source(&spec).expect("emit standalone Metal 4");
+    let lib = rt
+        .compile_library_with_version(&msl, MetalLanguageVersion::Auto)
+        .expect("compile Metal 4 library");
+
+    let mut rng = Rng::new(0x4650_3834_5248_3401);
+
+    // 1. Overflow-proof 4r_h4 FP8 GEMM (t1..t8):
+    //    First test realistic activations across all t1..t8 + add_inplace in {false, true},
+    //    then explicitly verify overflow-proof extreme inputs (x ~ +120, w = +448 -> dot = 215k > 65504)
+    //    remain finite and accurate via FP8_E4M3_H256 / 16.0h + exact UE8M0 (b + 4) << 23.
+    let n_gemm = 67usize; // intentionally non-multiple of 16 and 4 to test tail ok1..ok3
+    let k_gemm = 256usize;
+    let s_stride = k_gemm / 32;
+    let s_rows = n_gemm.div_ceil(32);
+    let w_fp8: Vec<u8> = (0..n_gemm * k_gemm)
+        .map(|_| {
+            let b = (rng.next_u32() & 0xFF) as u8;
+            if (b & 0x7F) >= 120 { b & 0xBF } else { b }
+        })
+        .collect();
+    let sc_ue8m0: Vec<u8> = (0..s_rows * s_stride)
+        .map(|_| (115 + (rng.next_u32() % 8)) as u8)
+        .collect();
+    let bw = upload_slice(&rt, &w_fp8);
+    let bsc = upload_slice(&rt, &sc_ue8m0);
+
+    for nt in 1usize..=8 {
+        let m = nt;
+        let x: Vec<u16> = (0..m * k_gemm)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.5, 1.5)))
+            .collect();
+        let y_init: Vec<u16> = (0..m * n_gemm)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-2.0, 2.0)))
+            .collect();
+        let bx = upload_slice(&rt, &x);
+        let pipe = rt
+            .library_pipeline(&lib, &format!("laminar_fp8_b32_gemm_4r_h4_bf16_t{nt}"))
+            .expect("fp8 4r_h4 pipeline");
+
+        for add_inplace in [false, true] {
+            let by = upload_slice(&rt, &y_init);
+            let params = LaminarFp8Gemm4rH4Params {
+                n: n_gemm as u32,
+                k: k_gemm as u32,
+                s_stride: s_stride as u32,
+                add_inplace: u32::from(add_inplace),
+            };
+            rt.dispatch_device_buffers(
+                &pipe,
+                &[&bx, &bw, &bsc, &by],
+                as_bytes(&params),
+                [(n_gemm as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("dispatch fp8 4r_h4");
+
+            let got = read_bf16_as_f64(&by, m * n_gemm);
+            let mut expected = vec![0.0f64; m * n_gemm];
+            for mi in 0..m {
+                for ni in 0..n_gemm {
+                    let mut acc = 0.0f64;
+                    for ki in 0..k_gemm {
+                        let xv = bf16_bits_to_f64(x[mi * k_gemm + ki]);
+                        let wv = f64::from(e4m3_to_f32_alu(w_fp8[ni * k_gemm + ki]));
+                        let sv = ue8m0_to_f64(sc_ue8m0[(ni / 32) * s_stride + (ki / 32)]);
+                        acc += xv * wv * sv;
+                    }
+                    if add_inplace {
+                        acc += bf16_bits_to_f64(y_init[mi * n_gemm + ni]);
+                    }
+                    expected[mi * n_gemm + ni] = acc;
+                }
+            }
+            assert_fp64_parity(
+                &format!("fp8_4r_h4_t{nt}_add{add_inplace}"),
+                &got,
+                &expected,
+                0.25,
+                0.03,
+            );
+        }
+    }
+
+    // 1b. Explicit FP16-overflow stress test: x = +120.0, w = +448.0 (naive half4 dot = 215,040 -> Inf!)
+    {
+        let n_ovf = 32usize;
+        let k_ovf = 128usize;
+        let sr_ovf = k_ovf / 32;
+        let x_ovf = vec![f32_to_bf16_bits(120.0); k_ovf];
+        let w_ovf = vec![0x7Eu8; n_ovf * k_ovf]; // +448.0
+        let sc_ovf = vec![118u8; sr_ovf]; // 2^-9 -> exact (118 + 4) << 23 = 2^-5
+        let bx_ovf = upload_slice(&rt, &x_ovf);
+        let bw_ovf = upload_slice(&rt, &w_ovf);
+        let bsc_ovf = upload_slice(&rt, &sc_ovf);
+        let by_ovf = upload_slice(&rt, &vec![0u16; n_ovf]);
+        let pipe = rt
+            .library_pipeline(&lib, "laminar_fp8_b32_gemm_4r_h4_bf16_t1")
+            .expect("fp8 4r_h4 t1 pipeline");
+        let params = LaminarFp8Gemm4rH4Params {
+            n: n_ovf as u32,
+            k: k_ovf as u32,
+            s_stride: sr_ovf as u32,
+            add_inplace: 0,
+        };
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&bx_ovf, &bw_ovf, &bsc_ovf, &by_ovf],
+            as_bytes(&params),
+            [(n_ovf as u32).div_ceil(16), 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("dispatch fp8 4r_h4 overflow stress");
+        let got = read_bf16_as_f64(&by_ovf, n_ovf);
+        let exp_val = (k_ovf as f64) * 120.0 * 448.0 * ue8m0_to_f64(118);
+        let expected = vec![exp_val; n_ovf];
+        assert_fp64_parity("fp8_4r_h4_overflow_proof", &got, &expected, 1.0, 0.01);
+    }
+
+    // 2. Fused 4r_h4 FP8 GEMM + Tail Interleaved Forward RoPE (t1..t8)
+    let head_dim = 128usize;
+    let rope_dim = 64usize;
+    let n_rope = 256usize; // 2 heads x 128
+    let k_rope = 128usize;
+    let sr_rope = k_rope / 32;
+    let w_rope: Vec<u8> = (0..n_rope * k_rope)
+        .map(|_| {
+            let b = (rng.next_u32() & 0xFF) as u8;
+            if (b & 0x7F) >= 120 { b & 0xBF } else { b }
+        })
+        .collect();
+    let sc_rope: Vec<u8> = (0..(n_rope / 32) * sr_rope)
+        .map(|_| (115 + (rng.next_u32() % 8)) as u8)
+        .collect();
+    let (cos_tbl, sin_tbl) = build_rope_tables(64, rope_dim);
+    let bw_r = upload_slice(&rt, &w_rope);
+    let bsc_r = upload_slice(&rt, &sc_rope);
+    let b_cos = upload_slice(&rt, &cos_tbl);
+    let b_sin = upload_slice(&rt, &sin_tbl);
+
+    for nt in 1usize..=8 {
+        let x: Vec<u16> = (0..nt * k_rope)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.5, 1.5)))
+            .collect();
+        let pos_ids: Vec<u32> = (0..nt).map(|t| (7 + t * 3) as u32).collect();
+        let bx = upload_slice(&rt, &x);
+        let b_pos = upload_slice(&rt, &pos_ids);
+        let by = upload_slice(&rt, &vec![0u16; nt * n_rope]);
+        let pipe = rt
+            .library_pipeline(&lib, &format!("laminar_fp8_b32_gemm_4r_h4_rope_bf16_t{nt}"))
+            .expect("fp8 4r_h4 rope pipeline");
+        let params = LaminarFp8Gemm4rH4RopeParams {
+            n: n_rope as u32,
+            k: k_rope as u32,
+            s_stride: sr_rope as u32,
+            head_dim: head_dim as u32,
+            rope_dim: rope_dim as u32,
+        };
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&bx, &bw_r, &bsc_r, &by, &b_cos, &b_sin, &b_pos],
+            as_bytes(&params),
+            [(n_rope as u32).div_ceil(16), 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("dispatch fp8 4r_h4 rope");
+
+        let got = read_bf16_as_f64(&by, nt * n_rope);
+        let mut expected = vec![0.0f64; nt * n_rope];
+        let rope_start = head_dim - rope_dim;
+        let half_rope = rope_dim / 2;
+        for mi in 0..nt {
+            for ni in 0..n_rope {
+                let mut acc = 0.0f64;
+                for ki in 0..k_rope {
+                    let xv = bf16_bits_to_f64(x[mi * k_rope + ki]);
+                    let wv = f64::from(e4m3_to_f32_alu(w_rope[ni * k_rope + ki]));
+                    let sv = ue8m0_to_f64(sc_rope[(ni / 32) * sr_rope + (ki / 32)]);
+                    acc += xv * wv * sv;
+                }
+                expected[mi * n_rope + ni] = acc;
+            }
+            let pos = pos_ids[mi] as usize;
+            for h in 0..(n_rope / head_dim) {
+                for pair in 0..half_rope {
+                    let idx0 = mi * n_rope + h * head_dim + rope_start + pair * 2;
+                    let a = expected[idx0];
+                    let b = expected[idx0 + 1];
+                    let c = f64::from(cos_tbl[pos * half_rope + pair]);
+                    let s = f64::from(sin_tbl[pos * half_rope + pair]);
+                    expected[idx0] = a * c - b * s;
+                    expected[idx0 + 1] = a * s + b * c;
+                }
+            }
+        }
+        assert_fp64_parity(
+            &format!("fp8_4r_h4_rope_t{nt}"),
+            &got,
+            &expected,
+            0.2,
+            0.025,
+        );
+    }
+
+    // 3. Grouped 4r_h4 FP8 GEMM (t1..t8)
+    let o_groups = 4usize;
+    let o_rank = 20usize;
+    let group_in = 128usize;
+    let sr_g = group_in / 32;
+    let total_rows = o_groups * o_rank;
+    let w_grp: Vec<u8> = (0..total_rows * group_in)
+        .map(|_| {
+            let b = (rng.next_u32() & 0xFF) as u8;
+            if (b & 0x7F) >= 120 { b & 0xBF } else { b }
+        })
+        .collect();
+    let sc_grp: Vec<u8> = (0..total_rows.div_ceil(32) * sr_g)
+        .map(|_| (115 + (rng.next_u32() % 8)) as u8)
+        .collect();
+    let bw_g = upload_slice(&rt, &w_grp);
+    let bsc_g = upload_slice(&rt, &sc_grp);
+
+    for nt in 1usize..=8 {
+        let x: Vec<u16> = (0..nt * o_groups * group_in)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.5, 1.5)))
+            .collect();
+        let bx = upload_slice(&rt, &x);
+        let by = upload_slice(&rt, &vec![0u16; nt * total_rows]);
+        let pipe = rt
+            .library_pipeline(&lib, &format!("laminar_grouped_fp8_4r_h4_bf16_t{nt}"))
+            .expect("grouped fp8 4r_h4 pipeline");
+        let params = LaminarGroupedFp84rH4Params {
+            o_groups: o_groups as u32,
+            o_rank: o_rank as u32,
+            group_in: group_in as u32,
+            s_stride: sr_g as u32,
+        };
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&bx, &bw_g, &bsc_g, &by],
+            as_bytes(&params),
+            [(o_rank as u32).div_ceil(16), 1, o_groups as u32],
+            [128, 1, 1],
+            1,
+        )
+        .expect("dispatch grouped fp8 4r_h4");
+
+        let got = read_bf16_as_f64(&by, nt * total_rows);
+        let mut expected = vec![0.0f64; nt * total_rows];
+        for mi in 0..nt {
+            for g in 0..o_groups {
+                for r in 0..o_rank {
+                    let out_n = g * o_rank + r;
+                    let mut acc = 0.0f64;
+                    for ki in 0..group_in {
+                        let xv =
+                            bf16_bits_to_f64(x[mi * (o_groups * group_in) + g * group_in + ki]);
+                        let wv = f64::from(e4m3_to_f32_alu(w_grp[out_n * group_in + ki]));
+                        let sv = ue8m0_to_f64(sc_grp[(out_n / 32) * sr_g + (ki / 32)]);
+                        acc += xv * wv * sv;
+                    }
+                    expected[mi * total_rows + out_n] = acc;
+                }
+            }
+        }
+        assert_fp64_parity(
+            &format!("grouped_fp8_4r_h4_t{nt}"),
+            &got,
+            &expected,
+            0.2,
+            0.025,
+        );
+    }
+
+    // 4. Shared Gate+Up+SwiGLU 2r_h4 FP8 (t1..t8)
+    let n_gu = 35usize; // odd to test ok1 tail
+    let k_gu = 128usize;
+    let sr_gu = k_gu / 32;
+    let w1: Vec<u8> = (0..n_gu * k_gu)
+        .map(|_| {
+            let b = (rng.next_u32() & 0xFF) as u8;
+            if (b & 0x7F) >= 120 { b & 0xBF } else { b }
+        })
+        .collect();
+    let s1: Vec<u8> = (0..n_gu.div_ceil(32) * sr_gu)
+        .map(|_| (115 + (rng.next_u32() % 8)) as u8)
+        .collect();
+    let w3: Vec<u8> = (0..n_gu * k_gu)
+        .map(|_| {
+            let b = (rng.next_u32() & 0xFF) as u8;
+            if (b & 0x7F) >= 120 { b & 0xBF } else { b }
+        })
+        .collect();
+    let s3: Vec<u8> = (0..n_gu.div_ceil(32) * sr_gu)
+        .map(|_| (115 + (rng.next_u32() % 8)) as u8)
+        .collect();
+    let bw1 = upload_slice(&rt, &w1);
+    let bs1 = upload_slice(&rt, &s1);
+    let bw3 = upload_slice(&rt, &w3);
+    let bs3 = upload_slice(&rt, &s3);
+
+    for nt in 1usize..=8 {
+        let limit = if nt % 2 == 0 { 7.0f32 } else { 0.0f32 };
+        let x: Vec<u16> = (0..nt * k_gu)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.2, 1.2)))
+            .collect();
+        let bx = upload_slice(&rt, &x);
+        let by = upload_slice(&rt, &vec![0u16; nt * n_gu]);
+        let pipe = rt
+            .library_pipeline(
+                &lib,
+                &format!("laminar_fp8_gate_up_swiglu_2r_h4_bf16_t{nt}"),
+            )
+            .expect("fp8 gate_up 2r_h4 pipeline");
+        let params = LaminarFp8GateUp2rH4Params {
+            n: n_gu as u32,
+            k: k_gu as u32,
+            s_stride: sr_gu as u32,
+            limit,
+        };
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&bx, &bw1, &bs1, &bw3, &bs3, &by],
+            as_bytes(&params),
+            [(n_gu as u32).div_ceil(8), 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("dispatch fp8 gate_up 2r_h4");
+
+        let got = read_bf16_as_f64(&by, nt * n_gu);
+        let mut expected = vec![0.0f64; nt * n_gu];
+        for mi in 0..nt {
+            for ni in 0..n_gu {
+                let mut g = 0.0f64;
+                let mut u = 0.0f64;
+                for ki in 0..k_gu {
+                    let xv = bf16_bits_to_f64(x[mi * k_gu + ki]);
+                    let sb = (ni / 32) * sr_gu + (ki / 32);
+                    g += xv * f64::from(e4m3_to_f32_alu(w1[ni * k_gu + ki])) * ue8m0_to_f64(s1[sb]);
+                    u += xv * f64::from(e4m3_to_f32_alu(w3[ni * k_gu + ki])) * ue8m0_to_f64(s3[sb]);
+                }
+                let (gc, uc) = if limit > 0.0 {
+                    let lim = f64::from(limit);
+                    (g.clamp(-lim, lim), u.clamp(-lim, lim))
+                } else {
+                    (g, u)
+                };
+                expected[mi * n_gu + ni] = (gc / (1.0 + (-gc).exp())) * uc;
+            }
+        }
+        assert_fp64_parity(
+            &format!("fp8_gate_up_2r_h4_t{nt}_lim{limit}"),
+            &got,
+            &expected,
+            0.2,
+            0.03,
+        );
+    }
+
+    // 5. Fused T=1 4r_h4 Rowwise INT8 GEMV + F32 Base Logits Add
+    let n_i8 = 70usize; // non-multiple of 16 and 4 to test tail ok1..ok3
+    let k_i8 = 256usize;
+    let x_i8: Vec<u16> = (0..k_i8)
+        .map(|_| f32_to_bf16_bits(rng.next_f32(-1.5, 1.5)))
+        .collect();
+    let w_i8: Vec<i8> = (0..n_i8 * k_i8)
+        .map(|_| ((rng.next_u32() % 255).cast_signed() - 127) as i8)
+        .collect();
+    let sc_i8: Vec<f32> = (0..n_i8).map(|_| rng.next_f32(0.005, 0.05)).collect();
+    let base_f32: Vec<f32> = (0..n_i8).map(|_| rng.next_f32(-5.0, 5.0)).collect();
+    let bx_i8 = upload_slice(&rt, &x_i8);
+    let bw_i8 = upload_slice(&rt, &w_i8);
+    let bsc_i8 = upload_slice(&rt, &sc_i8);
+    let b_base = upload_slice(&rt, &base_f32);
+    let by_i8 = upload_slice(&rt, &vec![0.0f32; n_i8]);
+    let pipe_i8 = rt
+        .library_pipeline(&lib, "laminar_gemv_int8_rowwise_add_base_f32")
+        .expect("int8 add_base pipeline");
+    let params_i8 = LaminarInt8RowwiseAddBaseParams {
+        n: n_i8 as u32,
+        k: k_i8 as u32,
+    };
+    rt.dispatch_device_buffers(
+        &pipe_i8,
+        &[&bx_i8, &bw_i8, &bsc_i8, &b_base, &by_i8],
+        as_bytes(&params_i8),
+        [(n_i8 as u32).div_ceil(16), 1, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("dispatch int8 add_base");
+
+    let got_i8 = read_f32_as_f64(&by_i8, n_i8);
+    let mut exp_i8 = vec![0.0f64; n_i8];
+    for ni in 0..n_i8 {
+        let mut dot = 0.0f64;
+        for ki in 0..k_i8 {
+            dot += bf16_bits_to_f64(x_i8[ki]) * f64::from(w_i8[ni * k_i8 + ki]);
+        }
+        exp_i8[ni] = f64::from(base_f32[ni]) + dot * f64::from(sc_i8[ni]);
+    }
+    assert_fp64_parity(
+        "gemv_int8_rowwise_add_base_f32",
+        &got_i8,
+        &exp_i8,
+        0.05,
+        0.01,
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Exercises laminar_fwht256_bf16_to_f16 and T16 K=2,3 Quad-LUT verify (BC=1..8 + 10, BF16 & F16 inputs) vs FP64 oracles."
+)]
+fn test_live_metal4_t16_verify_and_fwht256_f16_fp64_parity() {
+    let Some((_dir, rt)) = init_metal4_runtime() else {
+        return;
+    };
+    let spec = CanonicalBundleSpec::full();
+    let msl = emit_canonical_metal4_fast_paths_source(&spec).expect("emit standalone Metal 4");
+    let lib = rt
+        .compile_library_with_version(&msl, MetalLanguageVersion::Auto)
+        .expect("compile Metal 4 library");
+
+    let mut rng = Rng::new(0x5431_3656_4552_4946);
+
+    // 1. Standalone parity check for `laminar_fwht256_bf16_to_f16`
+    let fwht_rows = 5usize;
+    let fwht_k = 512usize;
+    let fwht_in: Vec<u16> = (0..fwht_rows * fwht_k)
+        .map(|_| f32_to_bf16_bits(rng.next_f32(-1.5, 1.5)))
+        .collect();
+    let b_fwht_in = upload_slice(&rt, &fwht_in);
+    let b_fwht_out = upload_slice(&rt, &vec![0u16; fwht_rows * fwht_k]);
+    let pipe_fwht = rt
+        .library_pipeline(&lib, "laminar_fwht256_bf16_to_f16")
+        .expect("fwht256_bf16_to_f16 pipeline");
+    let fwht_params = LaminarFwht256Params {
+        rows: fwht_rows as u32,
+        k: fwht_k as u32,
+    };
+    rt.dispatch_device_buffers(
+        &pipe_fwht,
+        &[&b_fwht_in, &b_fwht_out],
+        as_bytes(&fwht_params),
+        [(fwht_k / 256) as u32, fwht_rows as u32, 1],
+        [32, 1, 1],
+        1,
+    )
+    .expect("dispatch fwht256_bf16_to_f16");
+
+    let got_fwht = read_f16_as_f64(&b_fwht_out, fwht_rows * fwht_k);
+    let mut exp_fwht = vec![0.0f64; fwht_rows * fwht_k];
+    for r in 0..fwht_rows {
+        for ch in 0..(fwht_k / 256) {
+            let mut buf = [0.0f64; 256];
+            for i in 0..256 {
+                buf[i] = bf16_bits_to_f64(fwht_in[r * fwht_k + ch * 256 + i]);
+            }
+            fwht256_in_place_f64(&mut buf);
+            for i in 0..256 {
+                exp_fwht[r * fwht_k + ch * 256 + i] = buf[i];
+            }
+        }
+    }
+    assert_fp64_parity("fwht256_bf16_to_f16", &got_fwht, &exp_fwht, 0.01, 0.005);
+
+    // 2. T16 K=2 and K=3 Quad-LUT Verify (BC = 1..=8 + BC = 10 to hit every hot/cold branch)
+    //    Tested with BOTH BF16 inputs and F16 inputs (produced via laminar_fwht256_bf16_to_f16).
+    let bc_list: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 10];
+    let total_slots: usize = bc_list.iter().sum(); // 46 slots
+    let topk = 2usize;
+    let num_tokens = total_slots / topk; // 23 tokens
+    let num_experts = bc_list.len();
+    let hidden_dim = 256usize;
+    let inter_dim = 256usize; // W2 requires inter_dim % 256 == 0
+    let latent_dim = 34usize; // non-multiple of 4 to test W2 tail rem_d
+    let group_shift = 5u32; // group_size = 32
+    let swiglu_limit = 7.0f32;
+
+    let mut csr_offsets = Vec::with_capacity(num_experts + 1);
+    let mut acc_off = 0u32;
+    csr_offsets.push(0u32);
+    for &bc in &bc_list {
+        acc_off += bc as u32;
+        csr_offsets.push(acc_off);
+    }
+    let unique_expert_ids: Vec<u32> = (0..num_experts as u32).collect();
+    // Permuted tok-slot mapping across tokens & slots
+    let sorted_tok_slot: Vec<u32> = (0..total_slots)
+        .map(|i| ((i * 7 + 3) % total_slots) as u32)
+        .collect();
+    let num_unique = [num_experts as u32];
+    let topk_weights: Vec<f32> = (0..total_slots).map(|_| rng.next_f32(0.15, 0.85)).collect();
+    let x_raw_bf16: Vec<u16> = (0..num_tokens * hidden_dim)
+        .map(|_| f32_to_bf16_bits(rng.next_f32(-1.2, 1.2)))
+        .collect();
+
+    // Rotate x_raw_bf16 via FP64 -> BF16 (for BF16 variant) and via GPU fwht256_bf16_to_f16 (for F16 variant)
+    let mut x_rot_f64 = vec![0.0f64; num_tokens * hidden_dim];
+    let mut x_rot_bf16 = vec![0u16; num_tokens * hidden_dim];
+    for t in 0..num_tokens {
+        let mut buf = [0.0f64; 256];
+        for c in 0..256 {
+            buf[c] = bf16_bits_to_f64(x_raw_bf16[t * hidden_dim + c]);
+        }
+        fwht256_in_place_f64(&mut buf);
+        for c in 0..256 {
+            x_rot_f64[t * hidden_dim + c] = buf[c];
+            x_rot_bf16[t * hidden_dim + c] = f32_to_bf16_bits(buf[c] as f32);
+        }
+    }
+    let b_x_raw = upload_slice(&rt, &x_raw_bf16);
+    let b_x_rot_bf16 = upload_slice(&rt, &x_rot_bf16);
+    let b_x_rot_f16 = upload_slice(&rt, &vec![0u16; num_tokens * hidden_dim]);
+    rt.dispatch_device_buffers(
+        &pipe_fwht,
+        &[&b_x_raw, &b_x_rot_f16],
+        as_bytes(&LaminarFwht256Params {
+            rows: num_tokens as u32,
+            k: hidden_dim as u32,
+        }),
+        [(hidden_dim / 256) as u32, num_tokens as u32, 1],
+        [32, 1, 1],
+        1,
+    )
+    .expect("dispatch fwht x_rot_f16");
+
+    let b_uid = upload_slice(&rt, &unique_expert_ids);
+    let b_csr = upload_slice(&rt, &csr_offsets);
+    let b_sts = upload_slice(&rt, &sorted_tok_slot);
+    let b_nu = upload_slice(&rt, &num_unique);
+    let b_tw = upload_slice(&rt, &topk_weights);
+
+    for k_bits in [2u32, 3u32] {
+        let ch_bytes = (16 * k_bits) as usize;
+        let rb_h = (hidden_dim / 256) * ch_bytes;
+        let rs_h = hidden_dim >> group_shift;
+        let rb_i = (inter_dim / 256) * ch_bytes;
+        let rs_i = inter_dim >> group_shift;
+
+        let w_gate_q: Vec<u8> = (0..num_experts * inter_dim * rb_h)
+            .map(|_| (rng.next_u32() & 0xFF) as u8)
+            .collect();
+        let w_gate_s: Vec<u16> = (0..num_experts * inter_dim * rs_h)
+            .map(|_| f32_to_f16_bits(rng.next_f32(0.05, 0.25)))
+            .collect();
+        let w_up_q: Vec<u8> = (0..num_experts * inter_dim * rb_h)
+            .map(|_| (rng.next_u32() & 0xFF) as u8)
+            .collect();
+        let w_up_s: Vec<u16> = (0..num_experts * inter_dim * rs_h)
+            .map(|_| f32_to_f16_bits(rng.next_f32(0.05, 0.25)))
+            .collect();
+        let w2_q: Vec<u8> = (0..num_experts * latent_dim * rb_i)
+            .map(|_| (rng.next_u32() & 0xFF) as u8)
+            .collect();
+        let w2_s: Vec<u16> = (0..num_experts * latent_dim * rs_i)
+            .map(|_| f32_to_f16_bits(rng.next_f32(0.05, 0.25)))
+            .collect();
+
+        let qlut = build_t16_metal_lut_bytes(k_bits);
+        let b_wgq = upload_slice(&rt, &w_gate_q);
+        let b_wgs = upload_slice(&rt, &w_gate_s);
+        let b_wuq = upload_slice(&rt, &w_up_q);
+        let b_wus = upload_slice(&rt, &w_up_s);
+        let b_w2q = upload_slice(&rt, &w2_q);
+        let b_w2s = upload_slice(&rt, &w2_s);
+        let b_qlut = upload_slice(&rt, &qlut);
+
+        // FP64 reference oracle for GU and W2
+        let mut ref_eh = vec![0.0f64; total_slots * inter_dim];
+        let mut ref_eh_rot = vec![0.0f64; total_slots * inter_dim];
+        let mut ref_eh_rot_bf16 = vec![0u16; total_slots * inter_dim];
+        let mut ref_slot_out = vec![0.0f64; total_slots * latent_dim];
+
+        for u in 0..num_experts {
+            let e = unique_expert_ids[u] as usize;
+            let lo = csr_offsets[u] as usize;
+            let hi = csr_offsets[u + 1] as usize;
+            let wg: Vec<Vec<f64>> = (0..inter_dim)
+                .map(|n| {
+                    let er = e * inter_dim + n;
+                    t16_dequant_row_f64(
+                        &w_gate_q[er * rb_h..(er + 1) * rb_h],
+                        &w_gate_s[er * rs_h..(er + 1) * rs_h],
+                        k_bits,
+                        hidden_dim,
+                        group_shift,
+                    )
+                })
+                .collect();
+            let wu: Vec<Vec<f64>> = (0..inter_dim)
+                .map(|n| {
+                    let er = e * inter_dim + n;
+                    t16_dequant_row_f64(
+                        &w_up_q[er * rb_h..(er + 1) * rb_h],
+                        &w_up_s[er * rs_h..(er + 1) * rs_h],
+                        k_bits,
+                        hidden_dim,
+                        group_shift,
+                    )
+                })
+                .collect();
+            let w2: Vec<Vec<f64>> = (0..latent_dim)
+                .map(|d| {
+                    let er = e * latent_dim + d;
+                    t16_dequant_row_f64(
+                        &w2_q[er * rb_i..(er + 1) * rb_i],
+                        &w2_s[er * rs_i..(er + 1) * rs_i],
+                        k_bits,
+                        inter_dim,
+                        group_shift,
+                    )
+                })
+                .collect();
+
+            for &ts_u32 in &sorted_tok_slot[lo..hi] {
+                let ts = ts_u32 as usize;
+                let tok = ts / topk;
+                let mut eh_row = [0.0f64; 256];
+                for n in 0..inter_dim {
+                    let mut gv = 0.0f64;
+                    let mut uv = 0.0f64;
+                    for c in 0..hidden_dim {
+                        let xv = x_rot_f64[tok * hidden_dim + c];
+                        gv += xv * wg[n][c];
+                        uv += xv * wu[n][c];
+                    }
+                    let lim = f64::from(swiglu_limit);
+                    let gv = gv.min(lim);
+                    let uv = uv.clamp(-lim, lim);
+                    let sw = (gv / (1.0 + (-gv).exp())) * uv;
+                    let sw_bf16 = bf16_bits_to_f64(f32_to_bf16_bits(sw as f32));
+                    ref_eh[ts * inter_dim + n] = sw_bf16;
+                    eh_row[n] = sw_bf16;
+                }
+                fwht256_in_place_f64(&mut eh_row);
+                for n in 0..inter_dim {
+                    ref_eh_rot[ts * inter_dim + n] = eh_row[n];
+                    ref_eh_rot_bf16[ts * inter_dim + n] = f32_to_bf16_bits(eh_row[n] as f32);
+                }
+                let tw = f64::from(topk_weights[ts]);
+                for d in 0..latent_dim {
+                    let mut acc = 0.0f64;
+                    for n in 0..inter_dim {
+                        acc += ref_eh_rot[ts * inter_dim + n] * w2[d][n];
+                    }
+                    ref_slot_out[ts * latent_dim + d] = acc * tw;
+                }
+            }
+        }
+
+        let gu_params = LaminarT16VerifyGuParams {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            hidden_dim: hidden_dim as u32,
+            inter_dim: inter_dim as u32,
+            group_shift,
+            swiglu_limit,
+        };
+        let w2_params = LaminarT16VerifyW2Params {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: inter_dim as u32,
+            group_shift,
+        };
+
+        for (suffix, is_f16) in [("", false), ("_f16", true)] {
+            let b_eh = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+            let pipe_gu = rt
+                .library_pipeline(
+                    &lib,
+                    &format!("laminar_t16_k{k_bits}_gu_verify_quad_r2{suffix}"),
+                )
+                .expect("t16 verify gu pipeline");
+            let x_buf = if is_f16 { &b_x_rot_f16 } else { &b_x_rot_bf16 };
+            rt.dispatch_device_buffers(
+                &pipe_gu,
+                &[
+                    x_buf, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs, &b_wuq, &b_wus, &b_qlut,
+                    &b_eh,
+                ],
+                as_bytes(&gu_params),
+                [(inter_dim as u32).div_ceil(8), num_experts as u32, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("dispatch t16 verify gu");
+
+            let got_eh = read_bf16_as_f64(&b_eh, total_slots * inter_dim);
+            assert_fp64_parity(
+                &format!("t16_k{k_bits}_gu_verify_quad_r2{suffix}"),
+                &got_eh,
+                &ref_eh,
+                0.2,
+                0.03,
+            );
+
+            // Feed rotated expert_hidden into W2 (via GPU fwht256_bf16_to_f16 for f16 variant)
+            let b_eh_rot_f16 = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+            let b_eh_rot_bf16 = upload_slice(&rt, &ref_eh_rot_bf16);
+            if is_f16 {
+                rt.dispatch_device_buffers(
+                    &pipe_fwht,
+                    &[&b_eh, &b_eh_rot_f16],
+                    as_bytes(&LaminarFwht256Params {
+                        rows: total_slots as u32,
+                        k: inter_dim as u32,
+                    }),
+                    [(inter_dim / 256) as u32, total_slots as u32, 1],
+                    [32, 1, 1],
+                    1,
+                )
+                .expect("dispatch fwht eh_rot_f16");
+            }
+            let b_slot_out = upload_slice(&rt, &vec![0u16; total_slots * latent_dim]);
+            let pipe_w2 = rt
+                .library_pipeline(
+                    &lib,
+                    &format!("laminar_t16_k{k_bits}_w2_ep_verify_quad_r4{suffix}"),
+                )
+                .expect("t16 verify w2 pipeline");
+            let eh_rot_buf = if is_f16 {
+                &b_eh_rot_f16
+            } else {
+                &b_eh_rot_bf16
+            };
+            rt.dispatch_device_buffers(
+                &pipe_w2,
+                &[
+                    eh_rot_buf,
+                    &b_tw,
+                    &b_uid,
+                    &b_csr,
+                    &b_sts,
+                    &b_nu,
+                    &b_w2q,
+                    &b_w2s,
+                    &b_qlut,
+                    &b_slot_out,
+                ],
+                as_bytes(&w2_params),
+                [(latent_dim as u32).div_ceil(16), num_experts as u32, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("dispatch t16 verify w2");
+
+            let got_slot = read_bf16_as_f64(&b_slot_out, total_slots * latent_dim);
+            assert_fp64_parity(
+                &format!("t16_k{k_bits}_w2_ep_verify_quad_r4{suffix}"),
+                &got_slot,
+                &ref_slot_out,
+                0.25,
+                0.035,
+            );
+        }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Exercises macro-fused mhc_post_and_pre_rmsnorm_hc4_bf16 (1- & 2-branch, normal & >8192) and wkv_norm_rope_swa_nvfp4_hd512 vs FP64 oracles."
+)]
+fn test_live_metal4_macro_fused_fp64_parity() {
+    let Some((_dir, rt)) = init_metal4_runtime() else {
+        return;
+    };
+    let spec = CanonicalBundleSpec::full();
+    let msl = emit_canonical_metal4_fast_paths_source(&spec).expect("emit standalone Metal 4");
+    let lib = rt
+        .compile_library_with_version(&msl, MetalLanguageVersion::Auto)
+        .expect("compile Metal 4 library");
+
+    let mut rng = Rng::new(0x4D41_4352_4F46_5553);
+
+    // 1. `laminar_mhc_post_and_pre_rmsnorm_hc4_bf16`:
+    //    test 1-branch & 2-branch, normal dim (1280 <= 8192) AND reload path (8704 > 8192).
+    let pipe_mhc = rt
+        .library_pipeline(&lib, "laminar_mhc_post_and_pre_rmsnorm_hc4_bf16")
+        .expect("mhc macro fused pipeline");
+    let eps = 1e-6f32;
+    for (dim, has_branch_b) in [(1280usize, false), (1280usize, true), (8704usize, true)] {
+        let n_tokens = 3usize;
+        let h_in: Vec<u16> = (0..n_tokens * 4 * dim)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.5, 1.5)))
+            .collect();
+        let branch_a: Vec<u16> = (0..n_tokens * dim)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.0, 1.0)))
+            .collect();
+        let branch_b: Vec<u16> = (0..n_tokens * dim)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.0, 1.0)))
+            .collect();
+        let post: Vec<f32> = (0..n_tokens * 4).map(|_| rng.next_f32(-0.5, 1.5)).collect();
+        let comb: Vec<f32> = (0..n_tokens * 16)
+            .map(|_| rng.next_f32(-0.4, 0.8))
+            .collect();
+        let pre_mix: Vec<f32> = (0..n_tokens * 4).map(|_| rng.next_f32(0.1, 0.9)).collect();
+        let norm_w: Vec<u16> = (0..dim)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(0.5, 1.5)))
+            .collect();
+
+        let bh_in = upload_slice(&rt, &h_in);
+        let b_bra = upload_slice(&rt, &branch_a);
+        let b_brb = upload_slice(&rt, &branch_b);
+        let b_post = upload_slice(&rt, &post);
+        let b_comb = upload_slice(&rt, &comb);
+        let b_pre = upload_slice(&rt, &pre_mix);
+        let b_nw = upload_slice(&rt, &norm_w);
+        let bh_out = upload_slice(&rt, &vec![0u16; n_tokens * 4 * dim]);
+        let bx_out = upload_slice(&rt, &vec![0u16; n_tokens * dim]);
+
+        let params = LaminarMhcPostPreRmsParams {
+            n_tokens: n_tokens as u32,
+            dim: dim as u32,
+            has_branch_b: u32::from(has_branch_b),
+            eps,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_mhc,
+            &[
+                &bh_in, &b_bra, &b_brb, &b_post, &b_comb, &b_pre, &b_nw, &bh_out, &bx_out,
+            ],
+            as_bytes(&params),
+            [n_tokens as u32, 1, 1],
+            [256, 1, 1],
+            1,
+        )
+        .expect("dispatch mhc_post_and_pre_rmsnorm");
+
+        let got_h = read_bf16_as_f64(&bh_out, n_tokens * 4 * dim);
+        let got_x = read_bf16_as_f64(&bx_out, n_tokens * dim);
+
+        let mut exp_h = vec![0.0f64; n_tokens * 4 * dim];
+        let mut exp_x = vec![0.0f64; n_tokens * dim];
+        for t in 0..n_tokens {
+            let mut pre_vec = vec![0.0f64; dim];
+            let mut ss = 0.0f64;
+            for d in 0..dim {
+                let mut br = bf16_bits_to_f64(branch_a[t * dim + d]);
+                if has_branch_b {
+                    br += bf16_bits_to_f64(branch_b[t * dim + d]);
+                }
+                let mut r = [0.0f64; 4];
+                for s in 0..4 {
+                    r[s] = bf16_bits_to_f64(h_in[(t * 4 + s) * dim + d]);
+                }
+                let mut o = [0.0f64; 4];
+                for j in 0..4 {
+                    let mut val = br * f64::from(post[t * 4 + j]);
+                    for s in 0..4 {
+                        val += r[s] * f64::from(comb[t * 16 + s * 4 + j]);
+                    }
+                    let o_bf = bf16_bits_to_f64(f32_to_bf16_bits(val as f32));
+                    o[j] = o_bf;
+                    exp_h[(t * 4 + j) * dim + d] = o_bf;
+                }
+                let mut pv = 0.0f64;
+                for j in 0..4 {
+                    pv += o[j] * f64::from(pre_mix[t * 4 + j]);
+                }
+                let pv_bf = bf16_bits_to_f64(f32_to_bf16_bits(pv as f32));
+                pre_vec[d] = pv_bf;
+                ss += pv_bf * pv_bf;
+            }
+            let inv = 1.0 / (ss / (dim as f64) + f64::from(eps)).sqrt();
+            for d in 0..dim {
+                exp_x[t * dim + d] = (pre_vec[d] * inv) * bf16_bits_to_f64(norm_w[d]);
+            }
+        }
+        assert_fp64_parity(
+            &format!("mhc_post_pre_rmsnorm_h_d{dim}_b{has_branch_b}"),
+            &got_h,
+            &exp_h,
+            0.03,
+            0.015,
+        );
+        assert_fp64_parity(
+            &format!("mhc_post_pre_rmsnorm_x_d{dim}_b{has_branch_b}"),
+            &got_x,
+            &exp_x,
+            0.03,
+            0.015,
+        );
+    }
+
+    // 2. `laminar_wkv_norm_rope_swa_nvfp4_hd512`:
+    //    Tests RMSNorm + tail interleaved RoPE [448..512) + block-16 NVFP4 quant + ring wrap + undo + stage.
+    let pipe_wkv = rt
+        .library_pipeline(&lib, "laminar_wkv_norm_rope_swa_nvfp4_hd512")
+        .expect("wkv_norm_rope_swa_nvfp4 pipeline");
+    let n_rows = 4usize;
+    let hd = 512usize;
+    let rope_dim = 64usize;
+    let win_size = 6usize;
+    let start_pos = 4usize; // wraps slots 4, 5, 0, 1
+    let stage_row_offset = 2usize;
+
+    let wkv_raw: Vec<u16> = (0..n_rows * hd)
+        .map(|_| f32_to_bf16_bits(rng.next_f32(-2.0, 2.0)))
+        .collect();
+    let kv_norm_w: Vec<u16> = (0..hd)
+        .map(|_| f32_to_bf16_bits(rng.next_f32(0.5, 1.5)))
+        .collect();
+    let (cos_tbl, sin_tbl) = build_rope_tables(32, rope_dim);
+    let pos_ids: Vec<u32> = (0..n_rows).map(|t| (start_pos + t) as u32).collect();
+
+    // Seed ring with distinctive pre-existing bytes to verify undo captures them bit-for-bit!
+    let ring_q_init: Vec<u8> = (0..win_size * 256)
+        .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+        .collect();
+    let ring_s_init: Vec<u8> = (0..win_size * 32).map(|i| (32 + (i % 40)) as u8).collect();
+
+    let b_wkv = upload_slice(&rt, &wkv_raw);
+    let b_kvnw = upload_slice(&rt, &kv_norm_w);
+    let b_cos = upload_slice(&rt, &cos_tbl);
+    let b_sin = upload_slice(&rt, &sin_tbl);
+    let b_pos = upload_slice(&rt, &pos_ids);
+    let b_rq = upload_slice(&rt, &ring_q_init);
+    let b_rs = upload_slice(&rt, &ring_s_init);
+    let b_uq = upload_slice(&rt, &vec![0u8; n_rows * 256]);
+    let b_us = upload_slice(&rt, &vec![0u8; n_rows * 32]);
+    let b_sq = upload_slice(&rt, &vec![0u8; (stage_row_offset + n_rows) * 256]);
+    let b_ss = upload_slice(&rt, &vec![0u8; (stage_row_offset + n_rows) * 32]);
+
+    let params_wkv = LaminarWkvNormRopeSwaNvfp4Params {
+        n_rows: n_rows as u32,
+        head_dim: hd as u32,
+        rope_dim: rope_dim as u32,
+        start_pos: start_pos as u32,
+        win_size: win_size as u32,
+        write_ring: 1,
+        record_undo: 1,
+        do_stage: 1,
+        stage_row_offset: stage_row_offset as u32,
+        eps,
+    };
+    rt.dispatch_device_buffers(
+        &pipe_wkv,
+        &[
+            &b_wkv, &b_kvnw, &b_cos, &b_sin, &b_pos, &b_rq, &b_rs, &b_uq, &b_us, &b_sq, &b_ss,
+        ],
+        as_bytes(&params_wkv),
+        [n_rows as u32, 1, 1],
+        [256, 1, 1],
+        1,
+    )
+    .expect("dispatch wkv_norm_rope_swa_nvfp4");
+
+    let ring_q_after = b_rq.as_bytes();
+    let ring_s_after = b_rs.as_bytes();
+    let undo_q_after = b_uq.as_bytes();
+    let undo_s_after = b_us.as_bytes();
+    let stage_q_after = b_sq.as_bytes();
+    let stage_s_after = b_ss.as_bytes();
+
+    for t in 0..n_rows {
+        let slot = (start_pos + t) % win_size;
+        // 1. Undo must exactly equal pre-existing ring row
+        assert_eq!(
+            &undo_q_after[t * 256..(t + 1) * 256],
+            &ring_q_init[slot * 256..(slot + 1) * 256],
+            "undo_q mismatch at row {t}"
+        );
+        assert_eq!(
+            &undo_s_after[t * 32..(t + 1) * 32],
+            &ring_s_init[slot * 32..(slot + 1) * 32],
+            "undo_s mismatch at row {t}"
+        );
+        // 2. Stage row must bit-for-bit match updated ring row
+        let sr = stage_row_offset + t;
+        assert_eq!(
+            &stage_q_after[sr * 256..(sr + 1) * 256],
+            &ring_q_after[slot * 256..(slot + 1) * 256],
+            "stage_q vs ring_q mismatch at row {t}"
+        );
+        assert_eq!(
+            &stage_s_after[sr * 32..(sr + 1) * 32],
+            &ring_s_after[slot * 32..(slot + 1) * 32],
+            "stage_s vs ring_s mismatch at row {t}"
+        );
+
+        // 3. Dequantize ring row and verify against FP64 RMSNorm + tail interleaved RoPE oracle
+        let mut deq = vec![0.0f64; hd];
+        for b in 0..32usize {
+            let sc = f64::from(e4m3_to_f32_alu(ring_s_after[slot * 32 + b] & 0x7F));
+            for j in 0..8usize {
+                let packed = ring_q_after[slot * 256 + b * 8 + j];
+                deq[b * 16 + j * 2] = e2m1_nib_to_f64(packed & 0x0F) * sc;
+                deq[b * 16 + j * 2 + 1] = e2m1_nib_to_f64(packed >> 4) * sc;
+            }
+        }
+        let mut ss = 0.0f64;
+        for d in 0..hd {
+            let v = bf16_bits_to_f64(wkv_raw[t * hd + d]);
+            ss += v * v;
+        }
+        let inv = 1.0 / (ss / (hd as f64) + f64::from(eps)).sqrt();
+        let mut exp_row = vec![0.0f64; hd];
+        for d in 0..hd {
+            let normed =
+                (bf16_bits_to_f64(wkv_raw[t * hd + d]) * inv) * bf16_bits_to_f64(kv_norm_w[d]);
+            exp_row[d] = bf16_bits_to_f64(f32_to_bf16_bits(normed as f32));
+        }
+        let rope_start = hd - rope_dim;
+        let half_rope = rope_dim / 2;
+        let pos = pos_ids[t] as usize;
+        for pair in 0..half_rope {
+            let idx0 = rope_start + pair * 2;
+            let a = exp_row[idx0];
+            let b = exp_row[idx0 + 1];
+            let c = f64::from(cos_tbl[pos * half_rope + pair]);
+            let s = f64::from(sin_tbl[pos * half_rope + pair]);
+            exp_row[idx0] = a * c - b * s;
+            exp_row[idx0 + 1] = a * s + b * c;
+        }
+
+        // Check cosine similarity > 0.99 and per-block bounded NVFP4 quantization error
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for d in 0..hd {
+            dot += deq[d] * exp_row[d];
+            na += deq[d] * deq[d];
+            nb += exp_row[d] * exp_row[d];
+        }
+        let cos_sim = dot / (na.sqrt() * nb.sqrt());
+        assert!(
+            cos_sim > 0.99,
+            "wkv_norm_rope_swa_nvfp4 row {t} cosine similarity too low: {cos_sim:.6}"
+        );
+        // Also verify tail RoPE region specifically has cosine similarity > 0.99!
+        let mut r_dot = 0.0f64;
+        let mut r_na = 0.0f64;
+        let mut r_nb = 0.0f64;
+        for d in rope_start..hd {
+            r_dot += deq[d] * exp_row[d];
+            r_na += deq[d] * deq[d];
+            r_nb += exp_row[d] * exp_row[d];
+        }
+        let rope_cos = r_dot / (r_na.sqrt() * r_nb.sqrt());
+        assert!(
+            rope_cos > 0.99,
+            "wkv_norm_rope_swa_nvfp4 row {t} tail RoPE cosine similarity too low: {rope_cos:.6}"
         );
     }
 }

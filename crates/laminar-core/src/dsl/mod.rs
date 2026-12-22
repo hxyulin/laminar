@@ -232,10 +232,13 @@ pub use memory_model::{
 };
 pub use metal4_abi::{
     CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES, LaminarBf16GemmScaleM4Params,
-    LaminarFp8GateUpM4Params, LaminarFp8GemmM4Params, LaminarGroupedFp8M4Params,
-    LaminarInt8RowwiseM4Params, LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params,
-    LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
-    LaminarT16SlotCombineParams, Metal4FastPathFlags,
+    LaminarFp8GateUp2rH4Params, LaminarFp8GateUpM4Params, LaminarFp8Gemm4rH4Params,
+    LaminarFp8Gemm4rH4RopeParams, LaminarFp8GemmM4Params, LaminarFwht256Params,
+    LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params, LaminarInt8RowwiseAddBaseParams,
+    LaminarInt8RowwiseM4Params, LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params,
+    LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams, LaminarT16PrefillGuParams,
+    LaminarT16PrefillW2Params, LaminarT16SlotCombineParams, LaminarT16VerifyGuParams,
+    LaminarT16VerifyW2Params, LaminarWkvNormRopeSwaNvfp4Params, Metal4FastPathFlags,
 };
 pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
