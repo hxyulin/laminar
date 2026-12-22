@@ -75,6 +75,16 @@ fn emit_needed_metal_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_attention_metal::emit_attention_metal_prelude(out);
     }
+    if programs.iter().any(|p| {
+        matches!(
+            &p.body,
+            KernelBody::AttentionDesc(a)
+                if a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
+                    && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16)
+        )
+    }) {
+        super::lower_sparse_attn_metal::emit_sparse_attn_metal_prelude(out);
+    }
     if programs
         .iter()
         .any(|p| matches!(p.body, KernelBody::MoeDesc(_)))
@@ -207,6 +217,17 @@ fn emit_metal_body(
     entry_symbol: &str,
     bundle_idx: Option<usize>,
 ) -> anyhow::Result<[u32; 3]> {
+    if let KernelBody::AttentionDesc(a) = &program.body
+        && a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
+        && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16)
+    {
+        return Ok(super::lower_attention_metal::emit_attention_desc_metal(
+            src,
+            entry_symbol,
+            a,
+            program,
+        ));
+    }
     if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
         let (mut kernel, _report) = res?;
         entry_symbol.clone_into(&mut kernel.name);

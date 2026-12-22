@@ -839,13 +839,7 @@ impl AttentionSpec {
             AttentionOp::DsaIndexerTopk => 9 * 4,
             AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
             AttentionOp::GqaAttnSink => (256 * 2 + 8) * 4,
-            AttentionOp::SparseKvAttnSink => {
-                if matches!(self.kv_enc, QuantEncoding::Nvfp4) {
-                    (1024 * 3 + 128) * 4
-                } else {
-                    (1024 * 2 + 128) * 4
-                }
-            }
+            AttentionOp::SparseKvAttnSink => 4 * 1024 * 4 + 48,
             AttentionOp::IndexerScore => 128 * 4,
         }
     }
@@ -881,13 +875,7 @@ impl AttentionSpec {
                 AttentionOp::DsaIndexerTopk => 9 * 4,
                 AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
                 AttentionOp::GqaAttnSink => (256 * 2 + 8) * 4,
-                AttentionOp::SparseKvAttnSink => {
-                    if matches!(self.kv_enc, QuantEncoding::Nvfp4) {
-                        (1024 * 3 + 128) * 4
-                    } else {
-                        (1024 * 2 + 128) * 4
-                    }
-                }
+                AttentionOp::SparseKvAttnSink => 4 * 1024 * 4 + 48,
                 AttentionOp::IndexerScore => 128 * 4,
             };
         }

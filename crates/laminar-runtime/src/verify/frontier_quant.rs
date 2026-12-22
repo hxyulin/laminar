@@ -126,77 +126,159 @@ pub(super) fn verify_frontier_quant_suite(
         }
     }
 
-    // 38. laminar_sparse_kv_attn_sink_nvfp4 (shared packed NVFP4 KV + attention sink + -1 sentinel)
+    // 38. laminar_sparse_kv_attn_sink_nvfp4 (shared packed NVFP4 KV + attention sink + -1/OOB sentinel)
     if cfg.matches_kernel("laminar_sparse_kv_attn_sink_nvfp4") {
-        let (n_tokens, n_heads, head_dim, kv_len, max_k) =
-            (2usize, 4usize, 512usize, 12usize, 6usize);
-        let q = synth_bf16(
-            n_tokens * n_heads * head_dim,
-            TestInputSuite::NormalRandom,
-            6210,
-        );
-        let kv_bf16 = synth_bf16(kv_len * head_dim, TestInputSuite::NormalRandom, 6211);
-        let (kv_q, kv_s) = ref_quant_pack_nvfp4_b16_bf16(&kv_bf16, kv_len, head_dim);
-        let topk_idxs: Vec<i32> = vec![0, 3, 5, 7, 11, -1, 1, 2, 4, -1, 9, 10];
-        let topk_u32: Vec<u32> = topk_idxs.iter().map(|&v| v.cast_unsigned()).collect();
-        let attn_sink = vec![-0.25_f32, 0.5, -1.0, 0.125];
-        let softmax_scale = 1.0_f32 / (head_dim as f32).sqrt();
-        let expected: Vec<f64> = ref_sparse_kv_attn_sink_nvfp4(
-            &q,
-            &kv_q,
-            &kv_s,
-            &topk_idxs,
-            &attn_sink,
-            n_tokens,
-            n_heads,
-            head_dim,
-            kv_len,
-            max_k,
-            f64::from(softmax_scale),
-        )
-        .into_iter()
-        .map(bf16_to_f64)
-        .collect();
-        let bufs = vec![
-            GuardedBufArg::input_bf16(&q),
-            GuardedBufArg::input_u8(kv_q),
-            GuardedBufArg::input_u8(kv_s),
-            GuardedBufArg::input_u32(&topk_u32),
-            GuardedBufArg::input_f32(&attn_sink),
-            GuardedBufArg::output_bf16(n_tokens * n_heads * head_dim),
-        ];
-        let steps = vec![DispatchStep {
-            symbol: "laminar_sparse_kv_attn_sink_nvfp4",
-            buf_indices: vec![0, 1, 2, 3, 4, 5],
-            scalars: vec![
-                ScalarArg::U32(n_tokens as u32),
-                ScalarArg::U32(n_heads as u32),
-                ScalarArg::U32(head_dim as u32),
-                ScalarArg::U32(kv_len as u32),
-                ScalarArg::U32(max_k as u32),
-                ScalarArg::F32(softmax_scale),
-            ],
-            grid: [n_heads as u32, n_tokens as u32, 1],
-            block: [128, 1, 1],
-        }];
-        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-        results.push(evaluate_output_contract(
-            "laminar_sparse_kv_attn_sink_nvfp4",
-            "d512_k6_sink_masked",
-            VerifyInputSuite::NormalRandom,
-            &backend,
-            OutputElemFormat::Bf16,
-            &expected,
-            &out.run1[5],
-            &out.run2[5],
-            out.guard_corrupted,
-            &VerifyContract {
-                max_abs_err: 0.05,
-                max_rel_l2_err: 1.5e-2,
-                guard_canary_bytes: guard,
-                ..VerifyContract::default()
+        struct SparseNvfp4Case {
+            name: &'static str,
+            n_tokens: usize,
+            n_heads: usize,
+            head_dim: usize,
+            kv_len: usize,
+            max_k: usize,
+            topk_idxs: Vec<i32>,
+        }
+        let cases = [
+            SparseNvfp4Case {
+                name: "d512_k6_sink_masked",
+                n_tokens: 2,
+                n_heads: 4,
+                head_dim: 512,
+                kv_len: 12,
+                max_k: 6,
+                topk_idxs: vec![0, 3, 5, 7, 11, -1, 1, 2, 4, -1, 9, 10],
             },
-        ));
+            SparseNvfp4Case {
+                name: "d576_k21_sink_4key_oob",
+                n_tokens: 2,
+                n_heads: 4,
+                head_dim: 576,
+                kv_len: 24,
+                max_k: 21,
+                topk_idxs: vec![
+                    0, 3, 5, 7, 11, 13, 17, 19, 2, 4, 6, 8, 10, 12, 14, 16, 18, -1, 24, 21, 23,
+                    // token 1
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, -1, 18, 25, 20, -2,
+                ],
+            },
+            SparseNvfp4Case {
+                name: "d576_zero_valid_out0",
+                n_tokens: 2,
+                n_heads: 4,
+                head_dim: 576,
+                kv_len: 16,
+                max_k: 8,
+                topk_idxs: vec![
+                    -1, 16, -5, 99, -1, -1, 17, -1, // token 0: all invalid
+                    -1, -1, 20, -3, 16, -1, -1, -1, // token 1: all invalid
+                ],
+            },
+            SparseNvfp4Case {
+                name: "d576_k0_out0",
+                n_tokens: 2,
+                n_heads: 4,
+                head_dim: 576,
+                kv_len: 16,
+                max_k: 0,
+                topk_idxs: vec![],
+            },
+            SparseNvfp4Case {
+                name: "d128_k10_generic_b16",
+                n_tokens: 2,
+                n_heads: 4,
+                head_dim: 128,
+                kv_len: 16,
+                max_k: 10,
+                topk_idxs: vec![
+                    0, 2, 4, -1, 8, 10, 12, 14, 15, 16, // token 0
+                    1, 3, 5, 7, -1, 11, 13, 0, 9, -2, // token 1
+                ],
+            },
+        ];
+        for (case_idx, case) in cases.iter().enumerate() {
+            let (case_name, n_tokens, n_heads, head_dim, kv_len, max_k, topk_idxs) = (
+                case.name,
+                case.n_tokens,
+                case.n_heads,
+                case.head_dim,
+                case.kv_len,
+                case.max_k,
+                &case.topk_idxs,
+            );
+            let q = synth_bf16(
+                n_tokens * n_heads * head_dim,
+                TestInputSuite::NormalRandom,
+                6210 + (case_idx as u64) * 10,
+            );
+            let kv_bf16 = synth_bf16(
+                kv_len * head_dim,
+                TestInputSuite::NormalRandom,
+                6211 + (case_idx as u64) * 10,
+            );
+            let (kv_q, kv_s) = ref_quant_pack_nvfp4_b16_bf16(&kv_bf16, kv_len, head_dim);
+            let topk_u32: Vec<u32> = if topk_idxs.is_empty() {
+                vec![0u32]
+            } else {
+                topk_idxs.iter().map(|&v| v.cast_unsigned()).collect()
+            };
+            let attn_sink = vec![-0.25_f32, 0.5, -1.0, 0.125];
+            let softmax_scale = 1.0_f32 / (head_dim as f32).sqrt();
+            let expected: Vec<f64> = ref_sparse_kv_attn_sink_nvfp4(
+                &q,
+                &kv_q,
+                &kv_s,
+                topk_idxs,
+                &attn_sink,
+                n_tokens,
+                n_heads,
+                head_dim,
+                kv_len,
+                max_k,
+                f64::from(softmax_scale),
+            )
+            .into_iter()
+            .map(bf16_to_f64)
+            .collect();
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&q),
+                GuardedBufArg::input_u8(kv_q),
+                GuardedBufArg::input_u8(kv_s),
+                GuardedBufArg::input_u32(&topk_u32),
+                GuardedBufArg::input_f32(&attn_sink),
+                GuardedBufArg::output_bf16(n_tokens * n_heads * head_dim),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_sparse_kv_attn_sink_nvfp4",
+                buf_indices: vec![0, 1, 2, 3, 4, 5],
+                scalars: vec![
+                    ScalarArg::U32(n_tokens as u32),
+                    ScalarArg::U32(n_heads as u32),
+                    ScalarArg::U32(head_dim as u32),
+                    ScalarArg::U32(kv_len as u32),
+                    ScalarArg::U32(max_k as u32),
+                    ScalarArg::F32(softmax_scale),
+                ],
+                grid: [n_heads as u32, n_tokens as u32, 1],
+                block: [128, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            results.push(evaluate_output_contract(
+                "laminar_sparse_kv_attn_sink_nvfp4",
+                case_name,
+                VerifyInputSuite::NormalRandom,
+                &backend,
+                OutputElemFormat::Bf16,
+                &expected,
+                &out.run1[5],
+                &out.run2[5],
+                out.guard_corrupted,
+                &VerifyContract {
+                    max_abs_err: 0.05,
+                    max_rel_l2_err: 1.5e-2,
+                    guard_canary_bytes: guard,
+                    ..VerifyContract::default()
+                },
+            ));
+        }
     }
 
     // 39. laminar_quant_pack_nvfp4_b16_bf16 (block-16 E2M1 + E4M3 with 6*2^-9 floor)

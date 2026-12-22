@@ -164,6 +164,16 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_attention_cuda::emit_attention_cuda_prelude(out);
     }
+    if programs.iter().any(|p| {
+        matches!(
+            &p.body,
+            KernelBody::AttentionDesc(a)
+                if a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
+                    && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16)
+        )
+    }) {
+        super::lower_sparse_attn_cuda::emit_sparse_attn_cuda_prelude(out);
+    }
     if programs
         .iter()
         .any(|p| matches!(p.body, KernelBody::MoeDesc(_)))
@@ -370,6 +380,20 @@ fn emit_cuda_body(
             entry_symbol,
             u,
             program,
+            is_sm89,
+            pdl_enabled,
+        ));
+    }
+    if let KernelBody::AttentionDesc(a) = &program.body
+        && a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
+        && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16)
+    {
+        return Ok(super::lower_attention_cuda::emit_attention_desc_cuda(
+            src,
+            entry_symbol,
+            a,
+            program,
+            arch,
             is_sm89,
             pdl_enabled,
         ));

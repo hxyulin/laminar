@@ -645,10 +645,12 @@ pub fn emit_attention_desc_metal(
             );
             [512, 1, 1]
         }
+        AttentionOp::SparseKvAttnSink => {
+            super::lower_sparse_attn_metal::emit_sparse_kv_attn_sink_metal_body(out, spec)
+        }
         AttentionOp::DsaIdxKNormAppend
         | AttentionOp::GqaAttnSink
         | AttentionOp::RopeInterleavedPartial
-        | AttentionOp::SparseKvAttnSink
         | AttentionOp::IndexerScore => {
             unreachable!("AttentionOp is lowered by BlockIr")
         }

@@ -1155,10 +1155,16 @@ pub fn emit_attention_desc_cuda(
             );
             [512, 1, 1]
         }
+        AttentionOp::SparseKvAttnSink => {
+            super::lower_sparse_attn_cuda::emit_sparse_kv_attn_sink_cuda_body(
+                out,
+                spec,
+                pdl_enabled,
+            )
+        }
         AttentionOp::DsaIdxKNormAppend
         | AttentionOp::GqaAttnSink
         | AttentionOp::RopeInterleavedPartial
-        | AttentionOp::SparseKvAttnSink
         | AttentionOp::IndexerScore => {
             unreachable!("AttentionOp is lowered by BlockIr")
         }

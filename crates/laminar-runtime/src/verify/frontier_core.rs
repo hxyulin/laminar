@@ -1312,31 +1312,41 @@ pub(super) fn verify_frontier_core_suite(
         }
     }
 
-    // 16. laminar_sparse_kv_attn_sink_bf16 (head_dim=512 sparse + sink, plus zero-valid-index case)
+    // 16. laminar_sparse_kv_attn_sink_bf16 (head_dim=512/576/128 sparse + sink + zero-valid-index case)
     if cfg.matches_kernel("laminar_sparse_kv_attn_sink_bf16") {
-        for &(case_name, all_invalid) in
-            &[("d512_sparse_sink", false), ("d512_zero_valid_out0", true)]
-        {
-            let (n_tokens, n_heads, head_dim, kv_len, max_k) =
-                (2usize, 4usize, 512usize, 16usize, 8usize);
+        for &(case_name, head_dim, max_k, all_invalid) in &[
+            ("d512_sparse_sink", 512usize, 8usize, false),
+            ("d512_zero_valid_out0", 512usize, 8usize, true),
+            ("d576_k20_sparse_sink", 576usize, 20usize, false),
+            ("d128_generic_sparse_sink", 128usize, 8usize, false),
+        ] {
+            let (n_tokens, n_heads, kv_len) = (2usize, 4usize, 24usize);
             let softmax_scale = 1.0_f32 / (head_dim as f32).sqrt();
+            let seed_off = (head_dim as u64) + u64::from(all_invalid);
             let q = synth_bf16(
                 n_tokens * n_heads * head_dim,
                 TestInputSuite::NormalRandom,
-                6110 + u64::from(all_invalid),
+                6110 + seed_off,
             );
             let kv = synth_bf16(
                 kv_len * head_dim,
                 TestInputSuite::NormalRandom,
-                6112 + u64::from(all_invalid),
+                6112 + seed_off,
             );
             let topk_idxs: Vec<i32> = if all_invalid {
                 vec![-1i32; n_tokens * max_k]
             } else {
-                vec![
-                    0, 3, -1, 7, 11, -1, 15, 2, // token 0: 6 valid, 2 sentinels
-                    5, -1, -1, 1, 14, 9, -1, 6, // token 1: 5 valid, 3 sentinels
-                ]
+                (0..n_tokens * max_k)
+                    .map(|i| {
+                        if i % 7 == 2 {
+                            -1
+                        } else if i % 19 == 18 {
+                            i32::try_from(kv_len).unwrap_or(0)
+                        } else {
+                            i32::try_from((i * 5 + 3) % kv_len).unwrap_or(0)
+                        }
+                    })
+                    .collect()
             };
             let topk_idxs_u32: Vec<u32> = topk_idxs.iter().map(|&v| v.cast_unsigned()).collect();
             let attn_sink: Vec<f32> = (0..n_heads).map(|h| -1.0 + (h as f32) * 0.8).collect();

@@ -74,6 +74,10 @@ pub mod lower_scan_cuda;
 mod lower_scan_cuda_gdn;
 #[cfg(feature = "backend-metal")]
 pub mod lower_scan_metal;
+#[cfg(feature = "backend-cuda")]
+mod lower_sparse_attn_cuda;
+#[cfg(feature = "backend-metal")]
+mod lower_sparse_attn_metal;
 mod lower_t16_cuda;
 mod lower_t16_metal;
 #[cfg(feature = "backend-cuda")]
