@@ -75,7 +75,6 @@ mod lower_scan_cuda_gdn;
 #[cfg(feature = "backend-metal")]
 pub mod lower_scan_metal;
 mod lower_t16_cuda;
-#[cfg(feature = "backend-metal")]
 mod lower_t16_metal;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_tiled_gemm_cuda;
@@ -202,6 +201,10 @@ pub use lower_level_zero::{
 };
 pub use lower_qtip_cuda::QTIP_GAUSS_LUT_256_F16_BITS;
 pub use lower_t16_cuda::{T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS};
+pub use lower_t16_metal::{
+    T16_METAL_PAIR_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, build_t16_metal_lut_bytes,
+    build_t16_metal_pair_lut_bytes,
+};
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
     BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES,
