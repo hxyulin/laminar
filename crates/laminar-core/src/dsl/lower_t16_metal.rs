@@ -89,6 +89,25 @@ pub fn build_t16_metal_pair_lut_bytes(k_bits: u32) -> Vec<u8> {
     out
 }
 
+/// Builds the L1-resident raw headerless `8 KiB` Pair `half2` LUT (`2048 * [f16; 2]`) shared by
+/// `T16` `K=2` and `K=3` prefill kernels (`laminar_t16_k{2,3}_{gu,w2}_prefill_*`).
+///
+/// Note that the canonical prefill kernels accept BOTH this raw `8 KiB` buffer AND the headered
+/// `T16_METAL_PAIR_LUT_MAGIC` buffer produced by [`build_t16_metal_pair_lut_bytes`].
+#[must_use]
+pub fn build_t16_metal_pair_lut_8k_raw_bytes() -> Vec<u8> {
+    let n_entries = 1usize << (T16_STATE_BITS + 1);
+    let mut out = Vec::with_capacity(n_entries * 4);
+    for idx in 0..n_entries {
+        let u = idx as u32;
+        let h0 = i8_to_f16_bits(t16_decode_i8_const(u & 0x3FF));
+        let h1 = i8_to_f16_bits(t16_decode_i8_const((u >> 1) & 0x3FF));
+        out.extend_from_slice(&h0.to_le_bytes());
+        out.extend_from_slice(&h1.to_le_bytes());
+    }
+    out
+}
+
 /// Builds the optimal Apple Silicon Metal `cb_u8` LUT buffer for `T16` (`S=10`, `MUL=0x9597`,
 /// `k_bits in 2..=8`), generated on the host at load time (`0 B` on disk).
 ///

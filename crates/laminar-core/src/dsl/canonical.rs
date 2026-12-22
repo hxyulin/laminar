@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsl::{
         KernelProgram, TargetArch, embedded_program, emit_cuda_bundle, emit_level_zero_bundle,
-        emit_metal_bundle, emit_vulkan,
+        emit_metal_bundle, emit_vulkan, metal4_abi::Metal4FastPathFlags,
     },
     target::TargetSpec,
 };
@@ -858,6 +858,46 @@ impl CanonicalBundleSpec {
             .filter(|name| selected.contains(name))
             .collect()
     }
+
+    /// Resolves which Apple10 Metal 4 (`__METAL_VERSION__ >= 400`, `mpp::tensor_ops::matmul2d`)
+    /// fast-path families apply to this bundle specification.
+    #[must_use]
+    pub fn metal4_fast_path_flags(&self) -> Metal4FastPathFlags {
+        let has_fp8 = self
+            .weight_precisions
+            .contains(&CanonicalWeightPrecision::Fp8B32Ue8m0)
+            || self.include_frontier_ops;
+        let has_bf16 = self
+            .weight_precisions
+            .contains(&CanonicalWeightPrecision::Bf16)
+            || self.include_frontier_ops;
+        let has_t16 = matches!(
+            self.moe,
+            CanonicalMoeKind::AbsVqSwiGlu | CanonicalMoeKind::All
+        ) || self.include_frontier_ops;
+        Metal4FastPathFlags {
+            fp8_b32: has_fp8,
+            int8_rowwise: self.include_frontier_ops,
+            bf16_scale: has_bf16,
+            mhc_proj: self.include_frontier_ops,
+            t16_prefill: has_t16,
+            sparse_kv_attn_nvfp4_hd512: self.include_frontier_ops,
+        }
+    }
+
+    /// Returns the ordered list of Apple10 Metal 4 (`mpp::tensor_ops::matmul2d`) kernel names
+    /// emitted by [`emit_canonical_decoder_metal_source`] for this bundle specification.
+    #[must_use]
+    pub fn selected_metal4_kernel_names(&self) -> Vec<&'static str> {
+        self.metal4_fast_path_flags().selected_metal4_kernel_names()
+    }
+
+    /// Returns the ordered list of MSL 3.1+ companion kernel names emitted alongside the Metal 4
+    /// fast paths by [`emit_canonical_decoder_metal_source`] for this bundle specification.
+    #[must_use]
+    pub fn selected_metal4_aux_kernel_names(&self) -> Vec<&'static str> {
+        self.metal4_fast_path_flags().selected_aux_kernel_names()
+    }
 }
 
 /// Registry wrapper around `stdlib/core/mod.lam` supporting symbol lookup and alias resolution.
@@ -938,13 +978,49 @@ pub fn emit_canonical_decoder_cuda_source(
 }
 
 /// Emits one minimal, self-contained Apple Silicon Metal Shading Language (MSL 3.1/4.0) source
-/// bundle for `spec`.
+/// bundle for `spec`, including guarded Apple10 Metal 4 (`__METAL_VERSION__ >= 400`,
+/// `mpp::tensor_ops::matmul2d`) fast-path kernels matching `spec.metal4_fast_path_flags()`.
 ///
 /// # Errors
 /// Returns an error if any selected kernel fails validation or Metal lowering.
 pub fn emit_canonical_decoder_metal_source(spec: &CanonicalBundleSpec) -> anyhow::Result<String> {
     let programs = select_canonical_decoder_programs(spec);
-    emit_metal_bundle(&programs)
+    #[cfg(feature = "backend-metal")]
+    {
+        let mut src = emit_metal_bundle(&programs)?;
+        crate::dsl::lower_metal::append_canonical_metal4_fast_paths(
+            &mut src,
+            spec.metal4_fast_path_flags(),
+        );
+        Ok(src)
+    }
+    #[cfg(not(feature = "backend-metal"))]
+    {
+        emit_metal_bundle(&programs)
+    }
+}
+
+/// Emits a standalone Apple10 Metal 4 (`__METAL_VERSION__ >= 400`, `mpp::tensor_ops::matmul2d`)
+/// fast-path MSL source bundle for the families selected by `spec`.
+///
+/// # Errors
+/// Returns an error if `laminar-core` was built without the `backend-metal` feature.
+pub fn emit_canonical_metal4_fast_paths_source(
+    spec: &CanonicalBundleSpec,
+) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-metal")]
+    {
+        Ok(
+            crate::dsl::lower_metal::emit_canonical_metal4_fast_paths_source(
+                spec.metal4_fast_path_flags(),
+            ),
+        )
+    }
+    #[cfg(not(feature = "backend-metal"))]
+    {
+        let _ = spec;
+        anyhow::bail!("laminar-core was built without the `backend-metal` feature")
+    }
 }
 
 /// Emits one GLSL 4.60 / SPIR-V 1.3 compute shader per selected canonical kernel in `spec`,
@@ -1274,5 +1350,88 @@ mod tests {
         assert!(!rms_cu.source.contains("siphon_t16_cuda"));
         let rms_mtl = rms.emit(TargetArch::Metal).expect("rmsnorm metal");
         assert!(!rms_mtl.source.contains("laminar_t16_metal"));
+    }
+
+    #[test]
+    #[cfg(feature = "backend-metal")]
+    fn metal4_fast_paths_emit_verify_and_select_cleanly() {
+        use crate::dsl::{
+            CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
+            LaminarBf16GemmScaleM4Params, LaminarFp8GateUpM4Params, LaminarFp8GemmM4Params,
+            LaminarGroupedFp8M4Params, LaminarInt8RowwiseM4Params, LaminarMhcProjM4Params,
+            LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams,
+            LaminarT16PrefillGuParams, LaminarT16PrefillW2Params, LaminarT16SlotCombineParams,
+            LoweredBackend, build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes,
+            verify_lowered_source,
+        };
+
+        let full = CanonicalBundleSpec::full();
+        assert_eq!(
+            full.selected_metal4_kernel_names(),
+            CANONICAL_METAL4_KERNEL_NAMES
+        );
+        assert_eq!(
+            full.selected_metal4_aux_kernel_names(),
+            CANONICAL_METAL4_AUX_KERNEL_NAMES
+        );
+
+        let full_src =
+            emit_canonical_decoder_metal_source(&full).expect("emit full canonical Metal bundle");
+        let standalone_src = emit_canonical_metal4_fast_paths_source(&full)
+            .expect("emit standalone Metal 4 fast paths");
+        for src in [&full_src, &standalone_src] {
+            assert!(src.contains("__METAL_VERSION__ >= 400"));
+            assert!(src.contains("mpp::tensor_ops::matmul2d"));
+            for &name in CANONICAL_METAL4_KERNEL_NAMES {
+                assert!(
+                    src.contains(&format!("kernel void {name}(")),
+                    "Metal 4 bundle missing `kernel void {name}(`"
+                );
+            }
+            for &name in CANONICAL_METAL4_AUX_KERNEL_NAMES {
+                assert!(
+                    src.contains(&format!("kernel void {name}(")),
+                    "Metal 4 bundle missing companion `kernel void {name}(`"
+                );
+            }
+            let report = verify_lowered_source(LoweredBackend::Metal, "canonical_metal4", src);
+            assert!(
+                report.hazards.is_empty(),
+                "Metal 4 lowered verifier reported hazards: {:#?}",
+                report.hazards
+            );
+        }
+
+        // Dense BF16 decoder must NOT bloat with FP8, T16, or sparse NVFP4 attention fast paths.
+        let bf16 = CanonicalBundleSpec::dense_bf16_decoder();
+        assert_eq!(
+            bf16.selected_metal4_kernel_names(),
+            vec!["laminar_bf16_gemm_f32_scale_m4_64x32x64"]
+        );
+        assert_eq!(bf16.selected_metal4_aux_kernel_names(), [] as [&str; 0]);
+        let bf16_src = emit_canonical_decoder_metal_source(&bf16).expect("emit dense BF16 Metal");
+        assert!(bf16_src.contains("laminar_bf16_gemm_f32_scale_m4_64x32x64"));
+        assert!(!bf16_src.contains("laminar_fp8_b32_gemm_m4_64x32x64"));
+        assert!(!bf16_src.contains("laminar_t16_k2_gu_prefill_m4_16"));
+        assert!(!bf16_src.contains("laminar_sparse_kv_attn_32q_m4_nvfp4_hd512"));
+
+        // Raw 8 KiB T16 Pair-LUT must match payload of headered Pair-LUT for both K=2 and K=3.
+        let raw_8k = build_t16_metal_pair_lut_8k_raw_bytes();
+        assert_eq!(raw_8k.len(), 2048 * 4);
+        assert_eq!(&build_t16_metal_pair_lut_bytes(2)[16..], raw_8k.as_slice());
+        assert_eq!(&build_t16_metal_pair_lut_bytes(3)[16..], raw_8k.as_slice());
+
+        // Exact C ABI struct byte sizes matching Metal `constant` parameter structs.
+        assert_eq!(size_of::<LaminarFp8GemmM4Params>(), 20);
+        assert_eq!(size_of::<LaminarGroupedFp8M4Params>(), 20);
+        assert_eq!(size_of::<LaminarFp8GateUpM4Params>(), 20);
+        assert_eq!(size_of::<LaminarInt8RowwiseM4Params>(), 12);
+        assert_eq!(size_of::<LaminarBf16GemmScaleM4Params>(), 16);
+        assert_eq!(size_of::<LaminarMhcProjM4Params>(), 16);
+        assert_eq!(size_of::<LaminarT16GatherSortedParams>(), 12);
+        assert_eq!(size_of::<LaminarT16PrefillGuParams>(), 36);
+        assert_eq!(size_of::<LaminarT16PrefillW2Params>(), 32);
+        assert_eq!(size_of::<LaminarT16SlotCombineParams>(), 12);
+        assert_eq!(size_of::<LaminarSparseKvAttnNvfp4M4Params>(), 32);
     }
 }

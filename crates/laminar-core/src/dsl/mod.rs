@@ -109,6 +109,7 @@ pub mod lower_wgsl;
 pub mod lowered_verifier;
 pub mod manifest;
 pub mod memory_model;
+pub mod metal4_abi;
 pub mod moe_ir;
 pub mod presets;
 pub mod quant;
@@ -161,8 +162,8 @@ pub use canonical::{
     CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements, canonical_core_programs,
     canonical_spatial_programs, emit_canonical_decoder_cuda_source,
     emit_canonical_decoder_level_zero_source, emit_canonical_decoder_metal_source,
-    emit_canonical_decoder_vulkan_shaders, kernel_pattern_matches,
-    select_canonical_decoder_programs,
+    emit_canonical_decoder_vulkan_shaders, emit_canonical_metal4_fast_paths_source,
+    kernel_pattern_matches, select_canonical_decoder_programs,
 };
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use codec_proofs::{
@@ -211,7 +212,7 @@ pub use lower_t16_cuda::{
 };
 pub use lower_t16_metal::{
     T16_METAL_PAIR_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, build_t16_metal_lut_bytes,
-    build_t16_metal_pair_lut_bytes,
+    build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes,
 };
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
@@ -228,6 +229,13 @@ pub use memory_model::{
     BackendSyncOp, BackendSyncRule, BackendViolationKind, BarrierScope, CtaMemoryModel, HazardKind,
     MemoryProxy, MemoryRace, MemorySpace, MetalMemFlags, SharedAccess, SharedRegion, SyncOp,
     VulkanMemoryBarrier, verify_program_memory_model,
+};
+pub use metal4_abi::{
+    CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES, LaminarBf16GemmScaleM4Params,
+    LaminarFp8GateUpM4Params, LaminarFp8GemmM4Params, LaminarGroupedFp8M4Params,
+    LaminarInt8RowwiseM4Params, LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params,
+    LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
+    LaminarT16SlotCombineParams, Metal4FastPathFlags,
 };
 pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};

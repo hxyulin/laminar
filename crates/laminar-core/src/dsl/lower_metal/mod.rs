@@ -18,10 +18,16 @@ use crate::dsl::{
 mod attention;
 mod gemm;
 mod hint4xl;
+mod metal4;
+mod metal4_attn;
+mod metal4_gemm;
+mod metal4_t16_prefill;
 mod mla_recurrent;
 mod moe;
 mod norm_elem;
 mod train;
+
+pub use metal4::{append_canonical_metal4_fast_paths, emit_canonical_metal4_fast_paths_source};
 
 use attention::{emit_attention_decode, emit_attention_prefill, emit_attention_split_reduce};
 use gemm::{emit_quant_gemv, emit_tiled_gemm};
