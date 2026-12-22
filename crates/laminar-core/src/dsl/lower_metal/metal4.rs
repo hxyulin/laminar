@@ -1,16 +1,17 @@
 //! Apple10 Metal 4 (`__METAL_VERSION__ >= 400`, `mpp::tensor_ops::matmul2d`) and MSL 3.1+
 //! canonical fast-path coordinator.
 //!
-//! Dispatches modular emitters in [`super::metal4_gemm`], [`super::metal4_fp8_fast`],
-//! [`super::metal4_t16_prefill`], [`super::metal4_verify`], [`super::metal4_macro_fused`], and
-//! [`super::metal4_attn`] into either a standalone MSL translation unit or an existing
-//! [`super::emit_metal_bundle`] canonical decoder bundle.
+//! Dispatches the unified [`super::parametric_gemm`] quantized GEMM/GEMV engine alongside
+//! [`super::metal4_gemm`] (mHC projection), [`super::metal4_t16_prefill`],
+//! [`super::metal4_verify`], [`super::metal4_macro_fused`], and [`super::metal4_attn`] into
+//! either a standalone MSL translation unit or an existing [`super::emit_metal_bundle`]
+//! canonical decoder bundle.
 
 use crate::dsl::metal4_abi::Metal4FastPathFlags;
 
 use super::{
-    metal4_attn, metal4_fp8_fast, metal4_gemm, metal4_macro_fused, metal4_nvfp4_fast,
-    metal4_t16_prefill, metal4_verify,
+    metal4_attn, metal4_gemm, metal4_macro_fused, metal4_t16_prefill, metal4_verify,
+    parametric_gemm,
 };
 
 /// Appends the selected canonical Apple10 Metal 4 fast-path kernels (plus MSL 3.1+ companion
@@ -20,14 +21,16 @@ pub fn append_canonical_metal4_fast_paths(out: &mut String, flags: Metal4FastPat
     if flags.is_empty() {
         return;
     }
-    if flags.fp8_b32 || flags.int8_rowwise || flags.bf16_scale || flags.mhc_proj {
-        metal4_gemm::emit_metal4_gemm_kernels(out, flags);
+    if flags.fp8_b32
+        || flags.fp8_4r_h4
+        || flags.nvfp4_fast
+        || flags.int8_rowwise
+        || flags.bf16_scale
+    {
+        parametric_gemm::emit_parametric_metal_gemm_kernels(out, flags);
     }
-    if flags.fp8_4r_h4 || flags.int8_rowwise || flags.bf16_scale {
-        metal4_fp8_fast::emit_metal4_fp8_fast_kernels(out, flags);
-    }
-    if flags.nvfp4_fast {
-        metal4_nvfp4_fast::emit_metal4_nvfp4_fast_kernels(out);
+    if flags.mhc_proj {
+        metal4_gemm::emit_metal4_mhc_proj_kernels(out);
     }
     if flags.t16_prefill {
         metal4_t16_prefill::emit_metal4_t16_prefill_kernels(out);

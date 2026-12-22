@@ -20,18 +20,21 @@ mod gemm;
 mod hint4xl;
 mod metal4;
 mod metal4_attn;
-mod metal4_fp8_fast;
 mod metal4_gemm;
 mod metal4_macro_fused;
-mod metal4_nvfp4_fast;
 mod metal4_t16_prefill;
 mod metal4_verify;
 mod mla_recurrent;
 mod moe;
 mod norm_elem;
+mod parametric_gemm;
 mod train;
 
 pub use metal4::{append_canonical_metal4_fast_paths, emit_canonical_metal4_fast_paths_source};
+pub use parametric_gemm::{
+    Bf16ScaleCodec, Fp8B32Ue8m0Codec, Int8RowwiseCodec, MetalWeightCodec, Nvfp4E4m3Gs2Codec,
+    registered_metal_weight_codecs,
+};
 
 use attention::{emit_attention_decode, emit_attention_prefill, emit_attention_split_reduce};
 use gemm::{emit_quant_gemv, emit_tiled_gemm};
