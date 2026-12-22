@@ -151,7 +151,7 @@ pub use block_ir::{
     BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
     LaunchGeometry, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, QuantDecodeMode,
     ScalarType, SharedAlloc, SyncKind, SyncOp as BlockSyncOp, SyncScope, SynthesizedBarrier,
-    TileMmaCompute, Uniformity, VecLoadStore,
+    TileMmaCompute, TileMmaDirectDst, Uniformity, VecLoadStore,
 };
 pub use block_passes::{
     BlockPassError, BlockPassReport, run_block_passes, synthesize_memory_barriers,

@@ -13,7 +13,8 @@ use anyhow::{Result, bail, ensure};
 
 use super::block_ir::{
     AsyncCopyOp, BlockBinaryOp, BlockExpr, BlockKernel, BlockQuantAccess, BlockStmt, BlockUnaryOp,
-    ForStep, LaneStmt, MmaTailGuard, MmaTileOp, ScalarType, TileMmaCompute, VecLoadStore,
+    ForStep, LaneStmt, MmaTailGuard, MmaTileOp, ScalarType, TileMmaCompute, TileMmaDirectDst,
+    VecLoadStore,
 };
 
 /// Maximum static unroll count permitted for a single `ComptimeFor` loop.
@@ -447,6 +448,13 @@ fn spec_mma_tile(mma: &MmaTileOp, env: &BTreeMap<String, BlockComptimeValue>) ->
     let compute = mma.compute.as_ref().map(|c| {
         Box::new(TileMmaCompute {
             c_shared: c.c_shared.clone(),
+            direct_dst: c.direct_dst.as_ref().map(|d| TileMmaDirectDst {
+                dst_buf: d.dst_buf.clone(),
+                dst_ty: d.dst_ty,
+                ldc: spec_expr(&d.ldc, env),
+                c_offset: spec_expr(&d.c_offset, env),
+                add_inplace: d.add_inplace,
+            }),
             a_ty: c.a_ty,
             b_ty: c.b_ty,
             transpose_b: c.transpose_b,
@@ -795,6 +803,10 @@ fn alpha_rename_block_stmts(
                     alpha_rename_expr(&mut comp.b_offset, renames);
                     alpha_rename_expr(&mut comp.m_valid, renames);
                     alpha_rename_expr(&mut comp.n_valid, renames);
+                    if let Some(d) = &mut comp.direct_dst {
+                        alpha_rename_expr(&mut d.ldc, renames);
+                        alpha_rename_expr(&mut d.c_offset, renames);
+                    }
                 }
                 alpha_rename_block_stmts(&mut mma.fast_body, suffix, &mut renames.clone());
                 if let MmaTailGuard::UniformGuarded {

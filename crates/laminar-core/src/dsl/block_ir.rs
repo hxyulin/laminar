@@ -515,19 +515,42 @@ pub enum MmaTailGuard {
     },
 }
 
+/// Optional direct device-memory output destination for [`TileMmaCompute`].
+///
+/// When present, the MMA result is written directly from register / Metal 4 `c_coop` fragments
+/// to global `dst_buf`, eliminating the `c_shared` threadgroup round-trip and trailing CTA barrier.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TileMmaDirectDst {
+    /// Target global output buffer name.
+    pub dst_buf: String,
+    /// Output element scalar type (`F32`, `Bf16`, or `F16`).
+    pub dst_ty: ScalarType,
+    /// Row stride (leading dimension) of `dst_buf` in elements (`CtaUniform`).
+    pub ldc: BlockExpr,
+    /// Base element offset into `dst_buf` (`CtaUniform`).
+    pub c_offset: BlockExpr,
+    /// When `true`, adds into existing `dst_buf` values (`+=`); when `false`, overwrites (`=`).
+    pub add_inplace: bool,
+}
+
 /// First-class tile matrix multiply-accumulate compute payload lowered natively per backend:
 /// `c_shared[0..m_valid, 0..n_valid] (+)= A[0..m_valid, 0..K] @ B^T` (or `@ B` when
 /// `!transpose_b`).
 ///
 /// - **Apple Metal 4 (`__METAL_VERSION__ >= 400 && __HAVE_TENSOR__`)**:
-///   lowers directly to `mpp::tensor_ops::matmul2d` + `c_coop.store(...)` into `c_shared`!
+///   lowers directly to `mpp::tensor_ops::matmul2d` + direct `c_coop` -> `device` write when
+///   `direct_dst` is `Some(...)`, or `c_coop` -> `c_shared` otherwise!
 /// - **Apple Metal 3 / CUDA / Vulkan / Level Zero / CPU / Keel / WGSL**:
 ///   lowers to deterministic CTA cooperative tiled FMA across all lanes.
 /// - **`eval_block_ir`**: executes exact `F32` / `F64` reference matrix multiply-accumulate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TileMmaCompute {
     /// Destination CTA [`SharedAlloc`] accumulator (`ScalarType::F32`, length `>= m * n`).
+    /// Ignored when `direct_dst` is `Some(...)`.
     pub c_shared: String,
+    /// Optional direct device-memory destination (skips `c_shared` round-trip & barrier on Metal 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_dst: Option<TileMmaDirectDst>,
     /// Element scalar type of operand A (`Bf16`, `F16`, or `F32`).
     pub a_ty: ScalarType,
     /// Element scalar type of operand B (`Bf16`, `F16`, or `F32`).

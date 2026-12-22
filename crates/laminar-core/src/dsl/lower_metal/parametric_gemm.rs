@@ -1154,6 +1154,7 @@ static inline void gemv_int8_rowwise_t8_f32_run(
 
 } // namespace laminar_pgemm
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemv_int8_rowwise_add_base_f32(
     device const bfloat* x [[buffer(0)]],
     device const char* w_q [[buffer(1)]],
@@ -1207,6 +1208,7 @@ struct LaminarInt8RowwiseM4Params {
     uint k;
 };
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemm_int8_rowwise_m4_64x32x64(
     device const bfloat* x [[buffer(0)]],
     device const char* w_q [[buffer(1)]],
@@ -1351,6 +1353,7 @@ struct LaminarBf16GemmScaleM4Params {
     float scale;
 };
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_bf16_gemm_f32_scale_m4_64x32x64(
     device const bfloat* x [[buffer(0)]],
     device const bfloat* w [[buffer(1)]],
@@ -1499,6 +1502,7 @@ fn emit_decode_entrypoints(out: &mut String, c: &CodecEntrypointCfg) {
             let _ = write!(
                 out,
                 r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {lp}_{suffix}_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1532,6 +1536,7 @@ kernel void {lp}_{suffix}_t{nt}(
         let _ = write!(
             out,
             r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {lp}_rope_bf16_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1567,6 +1572,7 @@ kernel void {lp}_rope_bf16_t{nt}(
         let _ = write!(
             out,
             r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {gp}_bf16_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1603,6 +1609,7 @@ kernel void {gp}_bf16_t{nt}(
         let _ = write!(
             out,
             r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {gup}_bf16_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w1 [[buffer(1)]],
@@ -1638,10 +1645,15 @@ kernel void {gup}_bf16_t{nt}(
 )]
 fn emit_m4_entrypoints(out: &mut String, c: &CodecEntrypointCfg) {
     out.push_str("\n#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)\n");
-    for (bm, bn, bk) in [(64u32, 32u32, 64u32), (128u32, 64u32, 64u32)] {
+    for (bm, bn, bk) in [
+        (16u32, 32u32, 64u32),
+        (64u32, 32u32, 64u32),
+        (128u32, 64u32, 64u32),
+    ] {
         let _ = write!(
             out,
             r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {mp}_{bm}x{bn}x{bk}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1672,6 +1684,7 @@ kernel void {mp}_{bm}x{bn}x{bk}(
         let _ = write!(
             out,
             r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {mp}_64x32x64_f32(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1701,6 +1714,7 @@ kernel void {mp}_64x32x64_f32(
     let _ = write!(
         out,
         r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {mp}_64x32x64_rope(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1729,10 +1743,15 @@ kernel void {mp}_64x32x64_rope(
         la = c.lut_arg,
     );
 
-    for (bm, bn, bk) in [(64u32, 32u32, 64u32), (128u32, 64u32, 64u32)] {
+    for (bm, bn, bk) in [
+        (16u32, 32u32, 64u32),
+        (64u32, 32u32, 64u32),
+        (128u32, 64u32, 64u32),
+    ] {
         let _ = write!(
             out,
             r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {gp}_{bm}x{bn}x{bk}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1764,10 +1783,15 @@ kernel void {gp}_{bm}x{bn}x{bk}(
         );
     }
 
-    for (bm, bn, bk) in [(64u32, 32u32, 64u32), (128u32, 64u32, 64u32)] {
+    for (bm, bn, bk) in [
+        (16u32, 32u32, 64u32),
+        (64u32, 32u32, 64u32),
+        (128u32, 64u32, 64u32),
+    ] {
         let _ = write!(
             out,
             r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void {gup}_{bm}x{bn}x{bk}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w1 [[buffer(1)]],
@@ -1798,6 +1822,134 @@ kernel void {gup}_{bm}x{bn}x{bk}(
     }
     out.push_str("\n#endif\n");
 }
+
+const PGEMM_NVFP4_FC_AND_SPLITK_MSL: &str = r"
+// --- Laminar Metal function_constant & Split-K NVFP4 Fast Paths ---
+constant uint kLaminarFcK [[function_constant(0)]];
+constant bool kLaminarFcAddInplace [[function_constant(1)]];
+constant bool kLaminarFcHasK = is_function_constant_defined(kLaminarFcK);
+constant bool kLaminarFcHasAdd = is_function_constant_defined(kLaminarFcAddInplace);
+
+struct LaminarNvfp4SplitKParams {
+    uint n;
+    uint k;
+    uint split_k;
+    float gs2;
+};
+
+struct LaminarSplitKReduceParams {
+    uint n;
+    uint split_k;
+};
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_nvfp4_gemm_4r_h4_fc_bf16_t1(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* scale [[buffer(2)]],
+    device void* y_void [[buffer(3)]],
+    constant LaminarNvfp4Gemm4rParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half lut[16];
+    const uint eff_k = kLaminarFcHasK ? kLaminarFcK : p.k;
+    const uint eff_add = kLaminarFcHasAdd ? uint(kLaminarFcAddInplace) : p.add_inplace;
+    laminar_pgemm::pgemm_decode_run<laminar_pgemm::Nvfp4E4m3Gs2Codec, 1u, 4u, false, false>(
+        x,
+        laminar_pgemm::Nvfp4E4m3Gs2Codec::WeightDesc{w, scale, ulong(eff_k) >> 1u, ulong(eff_k) >> 4u, p.gs2},
+        y_void, nullptr, nullptr, nullptr,
+        p.n, eff_k, 0u, ulong(eff_k), 0ul, ulong(p.n), eff_add, 0u, 0u,
+        lut, tgid.x, tgid.y, tid, sg, lane
+    );
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_nvfp4_gemm_splitk_f32_t1(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* scale [[buffer(2)]],
+    device float* partial_f32 [[buffer(3)]],
+    constant LaminarNvfp4SplitKParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half lut[16];
+    laminar_pgemm::Nvfp4E4m3Gs2Codec::init_lut(lut, tid);
+    uint n0 = tgid.x * 8u + sg * 2u;
+    if (n0 >= p.n) return;
+    bool ok1 = (n0 + 1u) < p.n;
+    uint row0 = n0;
+    uint row1 = ok1 ? (n0 + 1u) : n0;
+    uint split = tgid.z;
+    uint total_steps = p.k >> 8u;
+    uint steps_per_split = (total_steps + p.split_k - 1u) / p.split_k;
+    uint st_lo = split * steps_per_split;
+    uint st_hi = min(st_lo + steps_per_split, total_steps);
+    laminar_pgemm::Nvfp4E4m3Gs2Codec::WeightDesc wd{w, scale, ulong(p.k) >> 1u, ulong(p.k) >> 4u, p.gs2};
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (uint st = st_lo; st < st_hi; ++st) {
+        auto xt = laminar_pgemm::Nvfp4E4m3Gs2Codec::load_x(x, st, lane);
+        auto w0 = laminar_pgemm::Nvfp4E4m3Gs2Codec::load_w_row(wd, row0, st, lane, lut);
+        a0 = laminar_pgemm::Nvfp4E4m3Gs2Codec::fma_dot(w0, xt, a0);
+        auto w1 = laminar_pgemm::Nvfp4E4m3Gs2Codec::load_w_row(wd, row1, st, lane, lut);
+        a1 = laminar_pgemm::Nvfp4E4m3Gs2Codec::fma_dot(w1, xt, a1);
+    }
+    float ps = laminar_pgemm::Nvfp4E4m3Gs2Codec::post_scale(wd);
+    float s0 = simd_sum(a0) * ps;
+    float s1 = simd_sum(a1) * ps;
+    if (lane == 0u) {
+        ulong base = ulong(split) * ulong(p.n) + ulong(n0);
+        partial_f32[base] = s0;
+        if (ok1) partial_f32[base + 1ul] = s1;
+    }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void laminar_splitk_reduce_f32_to_bf16(
+    device const float* partial_f32 [[buffer(0)]],
+    device bfloat* y [[buffer(1)]],
+    constant LaminarSplitKReduceParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n) return;
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.split_k; ++s) {
+        acc += partial_f32[ulong(s) * ulong(p.n) + ulong(gid)];
+    }
+    y[gid] = bfloat(acc);
+}
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_nvfp4_gemm_m4_fc_64x32x64(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* scale [[buffer(2)]],
+    device void* y_void [[buffer(3)]],
+    constant LaminarNvfp4GemmM4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half lut[16];
+    threadgroup bfloat s_w_all[2 * 32 * 64];
+    const uint eff_k = kLaminarFcHasK ? kLaminarFcK : p.k;
+    const uint eff_add = kLaminarFcHasAdd ? uint(kLaminarFcAddInplace) : p.add_inplace;
+    laminar_pgemm::pgemm_m4_run<laminar_pgemm::Nvfp4E4m3Gs2Codec, 64u, 32u, 64u, false, false>(
+        x,
+        laminar_pgemm::Nvfp4E4m3Gs2Codec::WeightDesc{w, scale, ulong(eff_k) >> 1u, ulong(eff_k) >> 4u, p.gs2},
+        y_void, nullptr, nullptr, nullptr,
+        p.m, p.n, eff_k, 0u, eff_k, 0u, ulong(p.n), 0u, eff_add, 0u, 0u,
+        lut, s_w_all, tgid.x, tgid.y, tid
+    );
+}
+#endif
+";
 
 /// Emits all requested parametric quantized GEMM kernels (FP8 B32 UE8M0, NVFP4 E4M3 GS2,
 /// INT8 Rowwise, and BF16 Scaled) across both MSL 3.1+ decode/verify (`t1..t8`) and
@@ -1836,6 +1988,7 @@ pub(super) fn emit_parametric_metal_gemm_kernels(out: &mut String, flags: Metal4
     if need_nvfp4 {
         emit_decode_entrypoints(out, &NVFP4_ENTRY_CFG);
         emit_m4_entrypoints(out, &NVFP4_ENTRY_CFG);
+        out.push_str(PGEMM_NVFP4_FC_AND_SPLITK_MSL);
     }
 
     if flags.int8_rowwise {
@@ -1844,6 +1997,7 @@ pub(super) fn emit_parametric_metal_gemm_kernels(out: &mut String, flags: Metal4
             let _ = write!(
                 out,
                 r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemv_int8_rowwise_t8_f32_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const char* w_q [[buffer(1)]],
@@ -1869,6 +2023,7 @@ kernel void laminar_gemv_int8_rowwise_t8_f32_t{nt}(
             let _ = write!(
                 out,
                 r"
+[[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_bf16_gemm_f32_scale_fast_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const bfloat* w [[buffer(1)]],
@@ -1930,7 +2085,7 @@ mod tests {
         );
         assert_eq!(
             src.matches("pgemm_decode_run<").count(),
-            8 * 7, // 56 call sites (FP8: 24 + NVFP4: 32)
+            8 * 7 + 1, // 57 call sites (FP8: 24 + NVFP4: 32 + NVFP4 function_constant: 1)
         );
     }
 }

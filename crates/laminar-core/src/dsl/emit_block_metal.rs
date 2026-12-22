@@ -75,10 +75,17 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
     sig_parts.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
     sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
 
+    let launch_threads =
+        kernel.launch.block_dim[0] * kernel.launch.block_dim[1] * kernel.launch.block_dim[2];
+    let max_tg_attr = if launch_threads > 0 && launch_threads <= 1024 {
+        format!("[[max_total_threads_per_threadgroup({launch_threads})]]\n")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
         "// Lowered via Laminar BlockIr (4-pass verified)\n\
-         kernel void {}(\n    {}\n) {{",
+         {max_tg_attr}kernel void {}(\n    {}\n) {{",
         kernel.name,
         sig_parts.join(",\n    ")
     );
@@ -546,6 +553,12 @@ impl MetalPrinter {
         let _ = writeln!(out, "{pad1}const ulong _b_off = ulong({b_off});");
         let _ = writeln!(out, "{pad1}const uint _mv = min(uint({mv}), {m}u);");
         let _ = writeln!(out, "{pad1}const uint _nv = min(uint({nv}), {n}u);");
+        if let Some(d) = &comp.direct_dst {
+            let ldc = self.emit_expr(&d.ldc);
+            let c_off = self.emit_expr(&d.c_offset);
+            let _ = writeln!(out, "{pad1}const uint _ldc = uint({ldc});");
+            let _ = writeln!(out, "{pad1}const ulong _c_off = ulong({c_off});");
+        }
 
         if can_metal4 {
             let sgs = self.launch_threads / 32;
@@ -596,7 +609,7 @@ impl MetalPrinter {
                  {pad1}auto _tB = _tB0.slice(0, 0);\n\
                  {pad1}auto _c_coop = _op.get_destination_cooperative_tensor<decltype(_tA), decltype(_tB), float>();"
             );
-            if comp.zero_init_c {
+            if comp.direct_dst.is_some() || comp.zero_init_c {
                 let _ = writeln!(
                     out,
                     "{pad1}#pragma clang loop unroll(full)\n\
@@ -619,25 +632,52 @@ impl MetalPrinter {
                 );
             }
             let _ = writeln!(out, "{pad1}_op.run(_tA, _tB, _c_coop);");
-            let else_zero = if comp.zero_init_c {
-                format!(" else if (_r < {m}u && _c < {n}u) {{ {c_buf}[_r * {n}u + _c] = 0.0f; }}")
+            if let Some(d) = &comp.direct_dst {
+                let d_buf = metal_safe_ident(&d.dst_buf);
+                let d_ty = metal_scalar_type(d.dst_ty);
+                let write_stmt = if d.add_inplace {
+                    format!("{d_buf}[_di] = {d_ty}(float({d_buf}[_di]) + _c_coop[_ci]);")
+                } else {
+                    format!("{d_buf}[_di] = {d_ty}(_c_coop[_ci]);")
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad1}#pragma clang loop unroll(full)\n\
+                     {pad1}for (int _ci = 0; _ci < _c_coop.get_capacity(); ++_ci) {{\n\
+                     {pad1}    if (_c_coop.is_valid_element(_ci)) {{\n\
+                     {pad1}        auto _idx = _c_coop.get_multidimensional_index(_ci);\n\
+                     {pad1}        uint _r = uint(_idx[1]);\n\
+                     {pad1}        uint _c = uint(_idx[0]);\n\
+                     {pad1}        if (_r < _mv && _c < _nv) {{\n\
+                     {pad1}            ulong _di = _c_off + ulong(_r) * ulong(_ldc) + ulong(_c);\n\
+                     {pad1}            {write_stmt}\n\
+                     {pad1}        }}\n\
+                     {pad1}    }}\n\
+                     {pad1}}}"
+                );
             } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "{pad1}#pragma clang loop unroll(full)\n\
-                 {pad1}for (int _ci = 0; _ci < _c_coop.get_capacity(); ++_ci) {{\n\
-                 {pad1}    if (_c_coop.is_valid_element(_ci)) {{\n\
-                 {pad1}        auto _idx = _c_coop.get_multidimensional_index(_ci);\n\
-                 {pad1}        uint _r = uint(_idx[1]);\n\
-                 {pad1}        uint _c = uint(_idx[0]);\n\
-                 {pad1}        if (_r < _mv && _c < _nv) {{\n\
-                 {pad1}            {c_buf}[_r * {n}u + _c] = _c_coop[_ci];\n\
-                 {pad1}        }}{else_zero}\n\
-                 {pad1}    }}\n\
-                 {pad1}}}"
-            );
+                let else_zero = if comp.zero_init_c {
+                    format!(
+                        " else if (_r < {m}u && _c < {n}u) {{ {c_buf}[_r * {n}u + _c] = 0.0f; }}"
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad1}#pragma clang loop unroll(full)\n\
+                     {pad1}for (int _ci = 0; _ci < _c_coop.get_capacity(); ++_ci) {{\n\
+                     {pad1}    if (_c_coop.is_valid_element(_ci)) {{\n\
+                     {pad1}        auto _idx = _c_coop.get_multidimensional_index(_ci);\n\
+                     {pad1}        uint _r = uint(_idx[1]);\n\
+                     {pad1}        uint _c = uint(_idx[0]);\n\
+                     {pad1}        if (_r < _mv && _c < _nv) {{\n\
+                     {pad1}            {c_buf}[_r * {n}u + _c] = _c_coop[_ci];\n\
+                     {pad1}        }}{else_zero}\n\
+                     {pad1}    }}\n\
+                     {pad1}}}"
+                );
+            }
             let _ = writeln!(out, "#else");
         }
 
@@ -647,15 +687,32 @@ impl MetalPrinter {
         } else {
             "_b_off + ulong(_kk) * ulong(_ldb) + ulong(_c)"
         };
-        let init_acc = if comp.zero_init_c {
-            "0.0f".to_owned()
+        let (init_acc, store_line, oob_else) = if let Some(d) = &comp.direct_dst {
+            let d_buf = metal_safe_ident(&d.dst_buf);
+            let d_ty = metal_scalar_type(d.dst_ty);
+            let di = "_c_off + ulong(_r) * ulong(_ldc) + ulong(_c)";
+            let init = if d.add_inplace {
+                format!("float({d_buf}[{di}])")
+            } else {
+                "0.0f".to_owned()
+            };
+            (
+                init,
+                format!("{d_buf}[{di}] = {d_ty}(_acc);"),
+                String::new(),
+            )
         } else {
-            format!("{c_buf}[_mn]")
-        };
-        let oob_else = if comp.zero_init_c {
-            format!(" else {{ {c_buf}[_mn] = 0.0f; }}")
-        } else {
-            String::new()
+            let init = if comp.zero_init_c {
+                "0.0f".to_owned()
+            } else {
+                format!("{c_buf}[_mn]")
+            };
+            let oob = if comp.zero_init_c {
+                format!(" else {{ {c_buf}[_mn] = 0.0f; }}")
+            } else {
+                String::new()
+            };
+            (init, format!("{c_buf}[_mn] = _acc;"), oob)
         };
         let mn_total = m * n;
         let _ = writeln!(
@@ -671,7 +728,7 @@ impl MetalPrinter {
              {pad1}            float _bv = float({b_buf}[{b_index}]);\n\
              {pad1}            _acc = fma(_av, _bv, _acc);\n\
              {pad1}        }}\n\
-             {pad1}        {c_buf}[_mn] = _acc;\n\
+             {pad1}        {store_line}\n\
              {pad1}    }}{oob_else}\n\
              {pad1}}}"
         );

@@ -584,6 +584,20 @@ fn check_block_stmts_uniformity(
                             });
                         }
                     }
+                    if let Some(d) = &comp.direct_dst {
+                        for (field, expr) in [("ldc", &d.ldc), ("c_offset", &d.c_offset)] {
+                            let u = expr_uniformity(expr, env).join(ctrl);
+                            if u != Uniformity::CtaUniform {
+                                return Err(BlockPassError::NonUniformControlFlow {
+                                    construct: format!("MmaTile::compute::direct_dst::{field}"),
+                                    detail: format!(
+                                        "MMA direct_dst `{}` field `{field}` has uniformity {u:?} (expected CtaUniform)",
+                                        mma.label
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
                 check_block_stmts_uniformity(&mma.fast_body, ctrl, env)?;
                 if let MmaTailGuard::UniformGuarded {
@@ -1048,7 +1062,13 @@ fn synth_block_stmts(
                     check_expr_mem_reads(&comp.b_offset, state, pdl_enabled, pdl_ro)?;
                     check_expr_mem_reads(&comp.m_valid, state, pdl_enabled, pdl_ro)?;
                     check_expr_mem_reads(&comp.n_valid, state, pdl_enabled, pdl_ro)?;
-                    state.dirty_shared = true;
+                    if let Some(d) = &comp.direct_dst {
+                        check_expr_mem_reads(&d.ldc, state, pdl_enabled, pdl_ro)?;
+                        check_expr_mem_reads(&d.c_offset, state, pdl_enabled, pdl_ro)?;
+                        state.dirty_global = true;
+                    } else {
+                        state.dirty_shared = true;
+                    }
                 }
                 if !mma.fast_body.is_empty() {
                     let mut fast_state = state.clone();
@@ -1584,6 +1604,10 @@ fn verify_block_stmts_pass3(
                     verify_expr_pass3(&comp.b_offset, env, vec_count, quant_count)?;
                     verify_expr_pass3(&comp.m_valid, env, vec_count, quant_count)?;
                     verify_expr_pass3(&comp.n_valid, env, vec_count, quant_count)?;
+                    if let Some(d) = &comp.direct_dst {
+                        verify_expr_pass3(&d.ldc, env, vec_count, quant_count)?;
+                        verify_expr_pass3(&d.c_offset, env, vec_count, quant_count)?;
+                    }
                 }
                 verify_block_stmts_pass3(&mma.fast_body, env, vec_count, quant_count, mma_count)?;
                 verify_mma_tail_guard(mma, env, vec_count, quant_count, mma_count)?;
@@ -2663,28 +2687,42 @@ fn collect_backend_ops_block(
                             scope: AccessScope::CrossWarp,
                         }));
                     }
-                    let c_reg = *regions.get(&comp.c_shared).ok_or_else(|| {
-                        BlockPassError::UndeclaredSharedAlloc {
-                            name: comp.c_shared.clone(),
+                    if let Some(d) = &comp.direct_dst {
+                        for expr in [&d.ldc, &d.c_offset] {
+                            collect_backend_ops_expr(
+                                backend,
+                                expr,
+                                &mma.label,
+                                regions,
+                                pdl_enabled,
+                                pdl_ro,
+                                out,
+                            )?;
                         }
-                    })?;
-                    let c_count = alloc_counts.get(&comp.c_shared).copied().unwrap_or(0);
-                    let required_c = (mma.m as usize) * (mma.n as usize);
-                    if c_count < required_c {
-                        return Err(BlockPassError::InvalidSharedInit {
-                            name: comp.c_shared.clone(),
-                            detail: format!(
-                                "MmaTile `{}` requires at least {} ({}x{}) f32 slots in `{}`, found {}",
-                                mma.label, required_c, mma.m, mma.n, comp.c_shared, c_count
-                            ),
-                        });
+                    } else {
+                        let c_reg = *regions.get(&comp.c_shared).ok_or_else(|| {
+                            BlockPassError::UndeclaredSharedAlloc {
+                                name: comp.c_shared.clone(),
+                            }
+                        })?;
+                        let c_count = alloc_counts.get(&comp.c_shared).copied().unwrap_or(0);
+                        let required_c = (mma.m as usize) * (mma.n as usize);
+                        if c_count < required_c {
+                            return Err(BlockPassError::InvalidSharedInit {
+                                name: comp.c_shared.clone(),
+                                detail: format!(
+                                    "MmaTile `{}` requires at least {} ({}x{}) f32 slots in `{}`, found {}",
+                                    mma.label, required_c, mma.m, mma.n, comp.c_shared, c_count
+                                ),
+                            });
+                        }
+                        out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                            label: format!("mma_write_c_{}", mma.label),
+                            region: c_reg,
+                            kind: AccessKind::Write,
+                            scope: AccessScope::CrossWarp,
+                        }));
                     }
-                    out.push(BackendSyncOp::GenericAccess(SharedAccess {
-                        label: format!("mma_write_c_{}", mma.label),
-                        region: c_reg,
-                        kind: AccessKind::Write,
-                        scope: AccessScope::CrossWarp,
-                    }));
                 }
                 if !mma.fast_body.is_empty() {
                     collect_backend_ops_block(

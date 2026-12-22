@@ -83,8 +83,8 @@ pub use level_zero::{
     compile_opencl_cached, compile_opencl_to_spirv, find_opencl_spirv_compiler,
 };
 pub use metal::{
-    MetalBuffer, MetalLanguageVersion, MetalLibrary, MetalPipeline, MetalPipelineStats,
-    MetalRuntime,
+    MetalBuffer, MetalFnConstant, MetalLanguageVersion, MetalLibrary, MetalPipeline,
+    MetalPipelineOptions, MetalPipelineStats, MetalRuntime,
 };
 #[cfg(feature = "autotune")]
 pub use metal_tools::{

@@ -559,6 +559,10 @@ impl CudaPrinter {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits CUDA cooperative tiled FMA for both SharedTile and direct device destinations."
+    )]
     fn emit_tile_mma_compute(
         &self,
         out: &mut String,
@@ -618,8 +622,42 @@ impl CudaPrinter {
              {pad1}const size_t _a_off = static_cast<size_t>({a_off});\n\
              {pad1}const size_t _b_off = static_cast<size_t>({b_off});\n\
              {pad1}const uint32_t _mv = min(static_cast<uint32_t>({mv}), {m}u);\n\
-             {pad1}const uint32_t _nv = min(static_cast<uint32_t>({nv}), {n}u);\n\
-             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nv = min(static_cast<uint32_t>({nv}), {n}u);"
+        );
+        let (init_acc, store_stmt, oob_else) = if let Some(d) = &comp.direct_dst {
+            let ldc = self.emit_expr(&d.ldc);
+            let c_off = self.emit_expr(&d.c_offset);
+            let _ = writeln!(
+                out,
+                "{pad1}const uint32_t _ldc = static_cast<uint32_t>({ldc});"
+            );
+            let _ = writeln!(
+                out,
+                "{pad1}const size_t _c_off = static_cast<size_t>({c_off});"
+            );
+            let d_buf = cuda_safe_ident(&d.dst_buf);
+            let di = "_c_off + static_cast<size_t>(_r) * static_cast<size_t>(_ldc) + static_cast<size_t>(_c)";
+            let init = if d.add_inplace {
+                match d.dst_ty {
+                    ScalarType::F16 => format!("__half2float({d_buf}[{di}])"),
+                    ScalarType::Bf16 => format!("__bfloat162float({d_buf}[{di}])"),
+                    _ => format!("static_cast<float>({d_buf}[{di}])"),
+                }
+            } else {
+                "0.0f".to_owned()
+            };
+            let store = match d.dst_ty {
+                ScalarType::F16 => format!("{d_buf}[{di}] = __float2half_rn(_acc);"),
+                ScalarType::Bf16 => format!("{d_buf}[{di}] = __float2bfloat16(_acc);"),
+                _ => format!("{d_buf}[{di}] = _acc;"),
+            };
+            (init, store, String::new())
+        } else {
+            (init_acc, format!("{c_buf}[_mn] = _acc;"), oob_else)
+        };
+        let _ = writeln!(
+            out,
+            "{pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
              {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
              {pad1}for (uint32_t _mn = _tid; _mn < {mn_total}u; _mn += _nt) {{\n\
              {pad1}    uint32_t _r = _mn / {n}u;\n\
@@ -629,7 +667,7 @@ impl CudaPrinter {
              {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
              {pad1}            _acc = fmaf({a_elem}, {b_elem}, _acc);\n\
              {pad1}        }}\n\
-             {pad1}        {c_buf}[_mn] = _acc;\n\
+             {pad1}        {store_stmt}\n\
              {pad1}    }}{oob_else}\n\
              {pad1}}}\n\
              {pad}}}"

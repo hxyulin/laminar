@@ -1578,6 +1578,7 @@ pub fn tile_mma_shared(
         in_dynamic_loop: false,
         compute: Some(Box::new(TileMmaCompute {
             c_shared: c_shared.into(),
+            direct_dst: None,
             a_ty,
             b_ty,
             transpose_b,

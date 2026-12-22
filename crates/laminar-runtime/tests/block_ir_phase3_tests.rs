@@ -453,6 +453,7 @@ fn test_live_metal4_and_msl31_device_tensor_partial_tail_mma() {
             in_dynamic_loop: false,
             compute: Some(Box::new(TileMmaCompute {
                 c_shared: "s_c".to_owned(),
+                direct_dst: None,
                 a_ty: ScalarType::F16,
                 b_ty: ScalarType::F16,
                 transpose_b: false,

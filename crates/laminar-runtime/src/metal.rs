@@ -126,27 +126,90 @@ void laminar_metal_destroy_library(void* raw) {
     delete reinterpret_cast<LaminarMetalLibrary*>(raw);
 }
 
-void* laminar_metal_library_pipeline(void* raw_ctx, void* raw_lib, const char* entry_name) {
+struct LaminarMetalFnConst {
+    uint32_t index;
+    uint32_t kind; // 0 = bool, 1 = u32, 2 = i32, 3 = f32
+    uint32_t bits;
+};
+
+void* laminar_metal_library_pipeline_opts(
+    void* raw_ctx,
+    void* raw_lib,
+    const char* entry_name,
+    uint32_t tg_mult_simd,
+    uint32_t max_tg,
+    uint32_t immutable_buf_mask,
+    const LaminarMetalFnConst* consts,
+    uint32_t num_consts
+) {
     @autoreleasepool {
         auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw_ctx);
         auto* lib = reinterpret_cast<LaminarMetalLibrary*>(raw_lib);
         if (!ctx || !lib) return nullptr;
         NSError* err = nil;
         NSString* fn_name = [NSString stringWithUTF8String:entry_name];
-        id<MTLFunction> fn = [lib->lib newFunctionWithName:fn_name];
+        id<MTLFunction> fn = nil;
+        if (consts != nullptr && num_consts > 0) {
+            MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+            for (uint32_t i = 0; i < num_consts; ++i) {
+                const auto& c = consts[i];
+                if (c.kind == 0) {
+                    bool bv = (c.bits != 0);
+                    [fcv setConstantValue:&bv type:MTLDataTypeBool atIndex:c.index];
+                } else if (c.kind == 1) {
+                    uint32_t uv = c.bits;
+                    [fcv setConstantValue:&uv type:MTLDataTypeUInt atIndex:c.index];
+                } else if (c.kind == 2) {
+                    int32_t iv = static_cast<int32_t>(c.bits);
+                    [fcv setConstantValue:&iv type:MTLDataTypeInt atIndex:c.index];
+                } else if (c.kind == 3) {
+                    float fv = 0.0f;
+                    std::memcpy(&fv, &c.bits, sizeof(float));
+                    [fcv setConstantValue:&fv type:MTLDataTypeFloat atIndex:c.index];
+                }
+            }
+            fn = [lib->lib newFunctionWithName:fn_name constantValues:fcv error:&err];
+        } else {
+            fn = [lib->lib newFunctionWithName:fn_name];
+        }
         if (fn == nil) {
-            ctx->last_error = std::string("MTLFunction not found: ") + entry_name;
+            ctx->last_error = err
+                ? [[err localizedDescription] UTF8String]
+                : (std::string("MTLFunction not found: ") + entry_name);
             return nullptr;
         }
-        id<MTLComputePipelineState> pso = [ctx->device newComputePipelineStateWithFunction:fn error:&err];
+        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fn;
+        if (tg_mult_simd != 0) {
+            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        }
+        if (max_tg > 0) {
+            desc.maxTotalThreadsPerThreadgroup = static_cast<NSUInteger>(max_tg);
+        }
+        if (immutable_buf_mask != 0) {
+            for (uint32_t i = 0; i < 31; ++i) {
+                if ((immutable_buf_mask >> i) & 1u) {
+                    desc.buffers[i].mutability = MTLMutabilityImmutable;
+                }
+            }
+        }
+        id<MTLComputePipelineState> pso =
+            [ctx->device newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&err];
         if (pso == nil) {
-            ctx->last_error = err ? [[err localizedDescription] UTF8String] : "newComputePipelineState failed";
+            ctx->last_error = err ? [[err localizedDescription] UTF8String] : "newComputePipelineStateWithDescriptor failed";
             return nullptr;
         }
         auto* pipe = new LaminarMetalPipeline();
         pipe->pso = pso;
         return pipe;
     }
+}
+
+void* laminar_metal_library_pipeline(void* raw_ctx, void* raw_lib, const char* entry_name) {
+    return laminar_metal_library_pipeline_opts(raw_ctx, raw_lib, entry_name, 0, 0, 0, nullptr, 0);
 }
 
 void* laminar_metal_compile_msl(void* raw, const char* source, const char* entry_name) {
@@ -377,6 +440,67 @@ pub struct MetalPipelineStats {
     pub static_threadgroup_memory_length: u64,
 }
 
+/// Compile-time Metal `[[function_constant(index)]]` specialization value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MetalFnConstant {
+    /// `constant bool ... [[function_constant(index)]]`
+    Bool(u32, bool),
+    /// `constant uint ... [[function_constant(index)]]`
+    U32(u32, u32),
+    /// `constant int ... [[function_constant(index)]]`
+    I32(u32, i32),
+    /// `constant float ... [[function_constant(index)]]`
+    F32(u32, f32),
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawMetalFnConst {
+    index: u32,
+    kind: u32,
+    bits: u32,
+}
+
+impl MetalFnConstant {
+    const fn to_raw(self) -> RawMetalFnConst {
+        match self {
+            Self::Bool(index, v) => RawMetalFnConst {
+                index,
+                kind: 0,
+                bits: v as u32,
+            },
+            Self::U32(index, v) => RawMetalFnConst {
+                index,
+                kind: 1,
+                bits: v,
+            },
+            Self::I32(index, v) => RawMetalFnConst {
+                index,
+                kind: 2,
+                bits: v.cast_unsigned(),
+            },
+            Self::F32(index, v) => RawMetalFnConst {
+                index,
+                kind: 3,
+                bits: v.to_bits(),
+            },
+        }
+    }
+}
+
+/// Compiler optimization hints passed to `MTLComputePipelineDescriptor`.
+#[derive(Clone, Debug, Default)]
+pub struct MetalPipelineOptions<'a> {
+    /// Assert every dispatch's threadgroup size is a multiple of `threadExecutionWidth` (32).
+    pub tg_size_multiple_of_simd: bool,
+    /// Optional exact maximum threads per threadgroup (`0` = compiler default).
+    pub max_total_threads_per_tg: u32,
+    /// Bitmask of buffer indices `0..31` whose contents are read-only (`MTLBufferMutabilityImmutable`).
+    pub immutable_buffer_mask: u32,
+    /// Optional `[[function_constant(index)]]` specialization values.
+    pub function_constants: &'a [MetalFnConstant],
+}
+
 /// Live Apple Silicon Metal execution runtime.
 pub struct MetalRuntime {
     _lib: DynLib,
@@ -389,6 +513,16 @@ pub struct MetalRuntime {
     destroy_library_fn: unsafe extern "C" fn(*mut c_void),
     library_pipeline_fn:
         unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void,
+    library_pipeline_opts_fn: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_char,
+        u32,
+        u32,
+        u32,
+        *const RawMetalFnConst,
+        u32,
+    ) -> *mut c_void,
     compile_msl_fn: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void,
     destroy_pipe_fn: unsafe extern "C" fn(*mut c_void),
     pipeline_stats_fn: unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32, *mut u64),
@@ -655,6 +789,20 @@ impl MetalRuntime {
             "laminar_metal_library_pipeline",
             unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void
         );
+        let library_pipeline_opts_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_library_pipeline_opts",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+                u32,
+                u32,
+                u32,
+                *const RawMetalFnConst,
+                u32,
+            ) -> *mut c_void
+        );
         let compile_msl_fn = load_metal_sym!(
             lib,
             "laminar_metal_compile_msl",
@@ -743,6 +891,7 @@ impl MetalRuntime {
             compile_library_ver_fn,
             destroy_library_fn,
             library_pipeline_fn,
+            library_pipeline_opts_fn,
             compile_msl_fn,
             destroy_pipe_fn,
             pipeline_stats_fn,
@@ -799,6 +948,53 @@ impl MetalRuntime {
             thread_execution_width: simd_w,
             static_threadgroup_memory_length: static_tg,
         }
+    }
+
+    /// Instantiates a compute pipeline from a previously compiled [`MetalLibrary`] using
+    /// explicit `MTLComputePipelineDescriptor` hints and optional `[[function_constant]]` values.
+    pub fn library_pipeline_with_options(
+        &self,
+        library: &MetalLibrary,
+        entry_name: &str,
+        options: &MetalPipelineOptions<'_>,
+    ) -> anyhow::Result<MetalPipeline> {
+        let c_entry = CString::new(entry_name)?;
+        let raw_consts: Vec<RawMetalFnConst> = options
+            .function_constants
+            .iter()
+            .copied()
+            .map(MetalFnConstant::to_raw)
+            .collect();
+        let ptr = if raw_consts.is_empty() {
+            std::ptr::null()
+        } else {
+            raw_consts.as_ptr()
+        };
+        // SAFETY: Valid C string, live Metal context & library, and valid const slice pointer.
+        let raw = unsafe {
+            (self.library_pipeline_opts_fn)(
+                self.ctx,
+                library.raw,
+                c_entry.as_ptr(),
+                u32::from(options.tg_size_multiple_of_simd),
+                options.max_total_threads_per_tg,
+                options.immutable_buffer_mask,
+                ptr,
+                u32::try_from(raw_consts.len()).unwrap_or(0),
+            )
+        };
+        if raw.is_null() {
+            bail!(
+                "Metal specialized pipeline `{entry_name}` creation failed: {}",
+                self.last_error()
+            );
+        }
+        let stats = self.query_pipeline_stats(raw);
+        Ok(MetalPipeline {
+            raw,
+            stats,
+            destroy_fn: self.destroy_pipe_fn,
+        })
     }
 
     /// Compiles a multi-kernel MSL source string into a reusable [`MetalLibrary`].

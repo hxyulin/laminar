@@ -528,6 +528,15 @@ enum CBlockStmt {
 }
 
 #[derive(Clone, Debug)]
+struct CTileMmaDirectDst {
+    buf_id: usize,
+    dst_ty: ScalarType,
+    ldc: CExpr,
+    c_offset: CExpr,
+    add_inplace: bool,
+}
+
+#[derive(Clone, Debug)]
 struct CTileMmaCompute {
     m: usize,
     n: usize,
@@ -537,6 +546,7 @@ struct CTileMmaCompute {
     a_slot: usize,
     b_slot: usize,
     c_base: usize,
+    direct_dst: Option<CTileMmaDirectDst>,
     a_ty: ScalarType,
     b_ty: ScalarType,
     transpose_b: bool,
@@ -1249,16 +1259,31 @@ impl Compiler {
                                 })?
                             }
                         };
-                        let c_base = self
-                            .shared_map
-                            .get(&c.c_shared)
-                            .with_context(|| {
-                                format!(
-                                    "eval_block_ir(`{}`): MmaTile `{}` unknown c_shared `{}`",
-                                    self.kernel_name, mma.label, c.c_shared
-                                )
-                            })?
-                            .0;
+                        let (c_base, direct_dst) = if let Some(d) = &c.direct_dst {
+                            let buf_id = self.lookup_buf(&d.dst_buf)?;
+                            (
+                                0usize,
+                                Some(CTileMmaDirectDst {
+                                    buf_id,
+                                    dst_ty: d.dst_ty,
+                                    ldc: self.compile_expr(&d.ldc)?,
+                                    c_offset: self.compile_expr(&d.c_offset)?,
+                                    add_inplace: d.add_inplace,
+                                }),
+                            )
+                        } else {
+                            let base = self
+                                .shared_map
+                                .get(&c.c_shared)
+                                .with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): MmaTile `{}` unknown c_shared `{}`",
+                                        self.kernel_name, mma.label, c.c_shared
+                                    )
+                                })?
+                                .0;
+                            (base, None)
+                        };
                         Some(Box::new(CTileMmaCompute {
                             m: mma.m as usize,
                             n: mma.n as usize,
@@ -1268,6 +1293,7 @@ impl Compiler {
                             a_slot,
                             b_slot,
                             c_base,
+                            direct_dst,
                             a_ty: c.a_ty,
                             b_ty: c.b_ty,
                             transpose_b: c.transpose_b,
@@ -2774,23 +2800,51 @@ fn exec_tile_mma_compute(
         .eval_expr(&comp.n_valid, regs0, vec0, local0, coord0)?
         .as_usize()
         .min(comp.n);
+    let direct_info = if let Some(d) = &comp.direct_dst {
+        let ldc = ctx
+            .eval_expr(&d.ldc, regs0, vec0, local0, coord0)?
+            .as_usize();
+        let c_off = ctx
+            .eval_expr(&d.c_offset, regs0, vec0, local0, coord0)?
+            .as_usize();
+        Some((d.buf_id, d.dst_ty, ldc, c_off, d.add_inplace))
+    } else {
+        None
+    };
 
     for r in 0..comp.m {
         for c in 0..comp.n {
             let c_idx = comp.c_base + r * comp.n + c;
             if r >= m_valid || c >= n_valid {
-                if comp.zero_init_c {
+                if direct_info.is_none() && comp.zero_init_c {
                     ctx.shared[c_idx] = Val::zero_for(ScalarType::F32, ctx.prec);
                 }
                 continue;
             }
-            match ctx.prec {
+            let out_val = match ctx.prec {
                 EvalPrecision::F32 => {
-                    let mut acc = if comp.zero_init_c {
-                        0.0_f32
-                    } else {
-                        ctx.shared[c_idx].as_f32()
-                    };
+                    let mut acc =
+                        if let Some((buf_id, dst_ty, ldc, c_off, add_inplace)) = direct_info {
+                            if add_inplace {
+                                val_to_f64_with_ty(
+                                    read_global_elem(
+                                        &ctx.kernel.name,
+                                        &ctx.kernel.buffer_names[buf_id],
+                                        ctx.bufs[buf_id],
+                                        dst_ty,
+                                        c_off + r * ldc + c,
+                                        ctx.prec,
+                                    )?,
+                                    dst_ty,
+                                ) as f32
+                            } else {
+                                0.0_f32
+                            }
+                        } else if comp.zero_init_c {
+                            0.0_f32
+                        } else {
+                            ctx.shared[c_idx].as_f32()
+                        };
                     for kk in 0..comp.k {
                         let a_idx = a_off + r * lda + kk;
                         let b_idx = if comp.transpose_b {
@@ -2834,14 +2888,31 @@ fn exec_tile_mma_compute(
                         };
                         acc = av.mul_add(bv, acc);
                     }
-                    ctx.shared[c_idx] = Val::F32(acc);
+                    Val::F32(acc)
                 }
                 EvalPrecision::F64 => {
-                    let mut acc = if comp.zero_init_c {
-                        0.0_f64
-                    } else {
-                        ctx.shared[c_idx].as_f64()
-                    };
+                    let mut acc =
+                        if let Some((buf_id, dst_ty, ldc, c_off, add_inplace)) = direct_info {
+                            if add_inplace {
+                                val_to_f64_with_ty(
+                                    read_global_elem(
+                                        &ctx.kernel.name,
+                                        &ctx.kernel.buffer_names[buf_id],
+                                        ctx.bufs[buf_id],
+                                        dst_ty,
+                                        c_off + r * ldc + c,
+                                        ctx.prec,
+                                    )?,
+                                    dst_ty,
+                                )
+                            } else {
+                                0.0_f64
+                            }
+                        } else if comp.zero_init_c {
+                            0.0_f64
+                        } else {
+                            ctx.shared[c_idx].as_f64()
+                        };
                     for kk in 0..comp.k {
                         let a_idx = a_off + r * lda + kk;
                         let b_idx = if comp.transpose_b {
@@ -2883,8 +2954,25 @@ fn exec_tile_mma_compute(
                         };
                         acc = av.mul_add(bv, acc);
                     }
-                    ctx.shared[c_idx] = Val::F64(acc);
+                    Val::F64(acc)
                 }
+            };
+            if let Some((buf_id, dst_ty, ldc, c_off, _)) = direct_info {
+                let stored = match dst_ty {
+                    ScalarType::F16 => Val::U32(u32::from(f64_to_f16(out_val.as_f64()))),
+                    ScalarType::Bf16 => Val::U32(u32::from(f64_to_bf16(out_val.as_f64()))),
+                    _ => out_val,
+                };
+                write_global_elem(
+                    &ctx.kernel.name,
+                    &ctx.kernel.buffer_names[buf_id],
+                    ctx.bufs[buf_id],
+                    dst_ty,
+                    c_off + r * ldc + c,
+                    stored,
+                )?;
+            } else {
+                ctx.shared[c_idx] = out_val;
             }
         }
     }
