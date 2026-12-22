@@ -25,7 +25,7 @@ use crate::dsl::{
 };
 
 use super::{
-    ParseError, Span,
+    ParseError, Span, generics,
     graph_ast::{
         GraphAttrValue, GraphBinSugar, GraphDef, GraphParam, GraphStmt, GraphTypeRef, LamModule,
         PatternExpr, PreludeDef, RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam,
@@ -63,8 +63,35 @@ fn parse_module_unresolved_with_spans(
     let mut parser = Parser::new(tokens, source_file.map(ToOwned::to_owned));
     let mut module = LamModule::default();
     let mut prelude_spans: BTreeMap<String, Span> = BTreeMap::new();
+    let mut template_spans: BTreeMap<String, Span> = BTreeMap::new();
+    let mut deferred_exports: Vec<(generics::ExportItem, Span)> = Vec::new();
     let mut kernel_use_spans: Vec<(usize, Span)> = Vec::new();
+    let mut known_kernel_names: BTreeSet<String> = BTreeSet::new();
     while !parser.at_eof() {
+        let item_start = parser.pos;
+        let kw_pos = generics::skip_attr_tokens(&parser.tokens, item_start);
+        if generics::is_generic_kernel_at(&parser.tokens, kw_pos) {
+            let tmpl_span = parser.tokens[kw_pos].span;
+            let tmpl = generics::parse_kernel_template(&parser.tokens, &mut parser.pos, src)?;
+            if template_spans
+                .insert(tmpl.name.clone(), tmpl_span)
+                .is_some()
+            {
+                return Err(ParseError::new(
+                    tmpl_span,
+                    format!("duplicate generic kernel template `{}`", tmpl.name),
+                ));
+            }
+            module.kernel_templates.push(tmpl);
+            continue;
+        }
+        if generics::is_export_item_at(&parser.tokens, kw_pos) {
+            let exp_span = parser.tokens[kw_pos].span;
+            let item = generics::parse_export_item(&parser.tokens, &mut parser.pos)?;
+            module.exports.push(item.clone());
+            deferred_exports.push((item, exp_span));
+            continue;
+        }
         let attrs = parser.parse_attrs()?;
         let tok = parser.peek().clone();
         match &tok.kind {
@@ -155,7 +182,22 @@ fn parse_module_unresolved_with_spans(
             }
             TokenKind::Ident(kw) if kw == "kernel" => {
                 let idx = module.kernels.len();
-                module.kernels.push(parser.parse_kernel_with_attrs(attrs)?);
+                let prog = parser.parse_kernel_with_attrs(attrs)?;
+                known_kernel_names.insert(prog.name.clone());
+                module.symbol_provenance.insert(
+                    prog.name.clone(),
+                    generics::SymbolProvenance {
+                        name: prog.name.clone(),
+                        entry_symbol: prog.entry_symbol.clone(),
+                        file: source_file.map(ToOwned::to_owned),
+                        line: tok.span.line,
+                        col: tok.span.col,
+                        template: None,
+                        template_line: None,
+                        bound_args: Vec::new(),
+                    },
+                );
+                module.kernels.push(prog);
                 kernel_use_spans.push((idx, tok.span));
             }
             TokenKind::Ident(kw) if kw == "graph" => {
@@ -170,10 +212,64 @@ fn parse_module_unresolved_with_spans(
                 return Err(ParseError::new(
                     tok.span,
                     format!(
-                        "expected `mod`, `import`, `prelude`, `type`, `kernel`, `graph`, or `rewrite`, found {}",
+                        "expected `mod`, `import`, `prelude`, `type`, `kernel`, `export`, `for comptime`, `comptime if`, `graph`, or `rewrite`, found {}",
                         tok.kind.describe()
                     ),
                 ));
+            }
+        }
+    }
+    if !deferred_exports.is_empty() {
+        let tmpl_map: BTreeMap<String, &generics::KernelTemplateDef> = module
+            .kernel_templates
+            .iter()
+            .map(|t| (t.name.clone(), t))
+            .collect();
+        for (item, exp_span) in &deferred_exports {
+            let expanded_list =
+                generics::expand_export_items(std::slice::from_ref(item), &tmpl_map, *exp_span)?;
+            for expanded in expanded_list {
+                let mut sub_parser =
+                    Parser::new(expanded.tokens, source_file.map(ToOwned::to_owned));
+                sub_parser
+                    .module_type_aliases
+                    .clone_from(&parser.module_type_aliases);
+                let sub_attrs = sub_parser.parse_attrs().map_err(|e| {
+                    ParseError::new(
+                        e.span,
+                        format!("in exported kernel `{}`: {}", expanded.name, e.message),
+                    )
+                })?;
+                let prog = sub_parser.parse_kernel_with_attrs(sub_attrs).map_err(|e| {
+                    ParseError::new(
+                        e.span,
+                        format!("in exported kernel `{}`: {}", expanded.name, e.message),
+                    )
+                })?;
+                if !known_kernel_names.insert(prog.name.clone()) {
+                    return Err(ParseError::new(
+                        expanded.span,
+                        format!("duplicate exported kernel name `{}`", prog.name),
+                    ));
+                }
+                let idx = module.kernels.len();
+                module.expanded_kernel_names.insert(prog.name.clone());
+                module.symbol_provenance.insert(
+                    prog.name.clone(),
+                    generics::SymbolProvenance {
+                        name: prog.name.clone(),
+                        entry_symbol: prog.entry_symbol.clone(),
+                        file: source_file.map(ToOwned::to_owned),
+                        line: expanded.span.line,
+                        col: expanded.span.col,
+                        template: Some(expanded.template),
+                        template_line: (expanded.template_line > 0)
+                            .then_some(expanded.template_line),
+                        bound_args: expanded.bound_args,
+                    },
+                );
+                module.kernels.push(prog);
+                kernel_use_spans.push((idx, expanded.span));
             }
         }
     }
@@ -278,6 +374,12 @@ pub fn parse_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
         }
         merged.type_aliases.append(&mut parsed.type_aliases);
         merged.kernels.append(&mut parsed.kernels);
+        merged.kernel_templates.append(&mut parsed.kernel_templates);
+        merged.exports.append(&mut parsed.exports);
+        merged
+            .expanded_kernel_names
+            .extend(parsed.expanded_kernel_names);
+        merged.symbol_provenance.extend(parsed.symbol_provenance);
         merged.graphs.append(&mut parsed.graphs);
         merged.rewrites.append(&mut parsed.rewrites);
     }
@@ -412,6 +514,16 @@ impl ImportLoaderState {
         }
         self.merged.type_aliases.append(&mut parsed.type_aliases);
         self.merged.kernels.append(&mut parsed.kernels);
+        self.merged
+            .kernel_templates
+            .append(&mut parsed.kernel_templates);
+        self.merged.exports.append(&mut parsed.exports);
+        self.merged
+            .expanded_kernel_names
+            .extend(parsed.expanded_kernel_names);
+        self.merged
+            .symbol_provenance
+            .extend(parsed.symbol_provenance);
         self.merged.graphs.append(&mut parsed.graphs);
         self.merged.rewrites.append(&mut parsed.rewrites);
         Ok(())

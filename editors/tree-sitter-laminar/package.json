@@ -1,0 +1,17 @@
+{
+  "name": "tree-sitter-laminar",
+  "version": "0.3.0",
+  "description": "Tree-sitter grammar for Laminar (.lam) GPU kernel and graph DSL",
+  "main": "grammar.js",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["tree-sitter", "laminar", "gpu", "dsl", "cuda", "metal"],
+  "tree-sitter": [
+    {
+      "scope": "source.laminar",
+      "file-types": ["lam"],
+      "highlights": ["queries/highlights.scm"],
+      "injections": ["queries/injections.scm"],
+      "locals": ["queries/locals.scm"]
+    }
+  ]
+}

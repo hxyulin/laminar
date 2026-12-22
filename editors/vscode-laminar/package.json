@@ -1,0 +1,28 @@
+{
+  "name": "laminar-lang",
+  "displayName": "Laminar (.lam) Language Support",
+  "description": "Syntax highlighting and LSP integration (`laminar lsp`) for Laminar's .lam GPU kernel and graph DSL",
+  "version": "0.3.0",
+  "publisher": "laminar",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "laminar",
+        "aliases": ["Laminar", "lam"],
+        "extensions": [".lam"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "laminar",
+        "scopeName": "source.laminar",
+        "path": "./syntaxes/laminar.tmLanguage.json"
+      }
+    ]
+  }
+}

@@ -12,12 +12,13 @@ mod commands;
 use commands::{
     GraphPlanOptions, SolveCliOptions, audit_command, auto_schedule_command, autotune_command,
     compile_graph_command, compile_model_command, coopt_command, doctor_command,
-    eval_graph_command, graph_command, inspect_command, jit_command, load_stdlib, manifest_command,
-    recipes_command, run_audit, run_audit_lowered, run_auto_schedule, run_autotune, run_bindgen,
-    run_build, run_check_with_options, run_compile_graph, run_compile_model, run_coopt, run_doctor,
-    run_emit, run_emit_keel, run_eval_graph, run_export_stdlib, run_fmt, run_graph, run_inspect,
-    run_jit, run_list, run_manifest, run_recipes, run_solve, run_targets, run_verify,
-    solve_command, stdlib_arg, targets_command, verify_command,
+    eval_graph_command, expand_command, graph_command, inspect_command, jit_command, load_stdlib,
+    lsp_command, manifest_command, recipes_command, run_audit, run_audit_lowered,
+    run_auto_schedule, run_autotune, run_bindgen, run_build, run_check_with_options,
+    run_compile_graph, run_compile_model, run_coopt, run_doctor, run_emit, run_emit_keel,
+    run_eval_graph, run_expand, run_export_stdlib, run_fmt, run_graph, run_inspect, run_jit,
+    run_list, run_lsp, run_manifest, run_recipes, run_solve, run_symbols, run_targets, run_verify,
+    solve_command, stdlib_arg, symbols_command, targets_command, verify_command,
 };
 
 #[expect(
@@ -31,7 +32,7 @@ fn command() -> Command {
         .about("Laminar .lam kernel compiler, formatter, and ModelGraph fusion/arena planner")
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .subcommands([
+        .subcommands(vec![
             Command::new("list")
                 .about("List registered KernelStdlib programs and supported target architectures")
                 .arg(stdlib_arg()),
@@ -314,6 +315,9 @@ fn command() -> Command {
             compile_graph_command(),
             eval_graph_command(),
             verify_command(),
+            symbols_command(),
+            expand_command(),
+            lsp_command(),
         ])
 }
 
@@ -1009,6 +1013,25 @@ fn main() -> ExitCode {
                 files,
             )
         }
+        "symbols" => {
+            let pattern = sub_m.remove_one::<String>("pattern");
+            let paths: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("paths")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            let templates = sub_m.get_flag("templates");
+            let json = sub_m.get_flag("json");
+            run_symbols(pattern.as_deref(), &paths, templates, json)
+        }
+        "expand" => {
+            let file = sub_m
+                .remove_one::<PathBuf>("file")
+                .expect("FILE is required");
+            let kernel = sub_m.remove_one::<String>("kernel");
+            let out = sub_m.remove_one::<PathBuf>("out");
+            run_expand(&file, kernel.as_deref(), out.as_deref())
+        }
+        "lsp" => run_lsp(),
         other => unreachable!("clap accepted unknown subcommand {other}"),
     };
 

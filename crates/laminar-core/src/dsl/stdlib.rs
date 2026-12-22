@@ -290,8 +290,12 @@ fn scan_suite_names_recursive(
     let file_name = file.rsplit_once('/').map_or(file, |(_, f)| f);
     let stem = file_name.strip_suffix(".lam").unwrap_or(file_name);
 
+    let mut has_exports = false;
     for line in src.lines() {
         let trimmed = line.trim_start();
+        if trimmed.starts_with("export ") || trimmed.starts_with("for comptime ") {
+            has_exports = true;
+        }
         if let Some(rest) = trimmed.strip_prefix("kernel ") {
             let ident: String = rest
                 .chars()
@@ -355,6 +359,14 @@ fn scan_suite_names_recursive(
             };
             if let Some(sub_src) = embedded_stdlib_vfs_lookup(&cand) {
                 scan_suite_names_recursive(&cand, sub_src, idx, visited, map);
+            }
+        }
+    }
+    if has_exports && let Ok(parsed) = crate::lang::parse_lam_module_unresolved(src, Some(file)) {
+        for prog in &parsed.kernels {
+            map.entry(prog.name.clone()).or_insert(idx);
+            if let Some(sym) = &prog.entry_symbol {
+                map.entry(sym.clone()).or_insert(idx);
             }
         }
     }

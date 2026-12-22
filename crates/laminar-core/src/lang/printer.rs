@@ -17,6 +17,7 @@ use crate::dsl::{
 };
 
 use super::{
+    generics,
     graph_ast::{
         GraphAttrValue, GraphBinSugar, GraphDef, LamModule, PatternExpr, RewriteDef, RewriteGuard,
         RewriteParamType, TypeAliasDef,
@@ -33,6 +34,8 @@ pub fn format_module(module: &LamModule) -> String {
         && module.preludes.is_empty()
         && module.type_aliases.is_empty()
         && module.kernels.is_empty()
+        && module.kernel_templates.is_empty()
+        && module.exports.is_empty()
         && module.graphs.is_empty()
         && module.rewrites.is_empty()
     {
@@ -75,11 +78,28 @@ pub fn format_module(module: &LamModule) -> String {
         }
     }
     for program in &module.kernels {
+        if module.expanded_kernel_names.contains(&program.name) {
+            continue;
+        }
         if !first {
             out.push_str("\n\n");
         }
         first = false;
         write_program(&mut out, program);
+    }
+    for tmpl in &module.kernel_templates {
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        generics::format_kernel_template(&mut out, tmpl);
+    }
+    for item in &module.exports {
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        generics::format_export_item(&mut out, item, "");
     }
     for graph in &module.graphs {
         if !first {

@@ -1,0 +1,84 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Laminar",
+  "scopeName": "source.laminar",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#raw_strings" },
+    { "include": "#strings" },
+    { "include": "#comptime" },
+    { "include": "#keywords" },
+    { "include": "#roles" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#numbers" },
+    { "include": "#declarations" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.laminar", "match": "//.*$" },
+        { "name": "comment.block.laminar", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "attributes": {
+      "name": "meta.attribute.laminar",
+      "begin": "#\\[",
+      "end": "\\]",
+      "patterns": [
+        { "name": "entity.name.tag.laminar", "match": "\\b(doc|occupancy|pdl|entry|op_doc)\\b" },
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        { "include": "#comptime" }
+      ]
+    },
+    "raw_strings": {
+      "patterns": [
+        { "name": "string.quoted.raw.laminar", "begin": "r##\"", "end": "\"##" },
+        { "name": "string.quoted.raw.laminar", "begin": "r#\"", "end": "\"#" },
+        { "name": "string.quoted.raw.laminar", "begin": "r\"", "end": "\"" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.laminar",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.laminar", "match": "\\\\." },
+        { "name": "meta.embedded.expression.laminar", "match": "\\{[^{}\"\\n]+\\}" }
+      ]
+    },
+    "comptime": {
+      "name": "keyword.control.directive.laminar",
+      "match": "\\b(comptime|export|ident)\\b"
+    },
+    "keywords": {
+      "name": "keyword.control.laminar",
+      "match": "\\b(kernel|graph|rewrite|prelude|type|mod|import|uses|map|reduce_rows|once|schedule|tune|epilogue|intrinsic|let|mut|return|if|else|for|in|as|true|false)\\b"
+    },
+    "roles": {
+      "name": "storage.modifier.laminar",
+      "match": "\\b(act|weight|out|state|meta|scratch|param)\\b"
+    },
+    "types": {
+      "name": "storage.type.laminar",
+      "match": "\\b(bf16|f16|f32|f64|i8|u8|i16|u16|i32|u32|i64|u64|int8|fp8_e4m3|nvfp4|mxfp8|int4_g64|int4_g32|dtype|dim|bool|str|Tensor)\\b"
+    },
+    "builtins": {
+      "name": "support.function.laminar",
+      "match": "\\b(moe_desc|utility_desc|tiled_gemm|attention_desc|dflash_desc|scan|contract|silu|sigmoid|gelu|relu|relu2|erf|sign|exp|log|sqrt|rsqrt|abs|tanh|floor|ceil|sin|cos|round_to|max|min|pow|clamp|fma|select|sum|mean)\\b"
+    },
+    "numbers": {
+      "name": "constant.numeric.laminar",
+      "match": "\\b(0x[0-9a-fA-F_]+|[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?)\\b"
+    },
+    "declarations": {
+      "match": "\\b(kernel|graph|rewrite|export)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.control.laminar" },
+        "2": { "name": "entity.name.function.laminar" }
+      }
+    }
+  }
+}

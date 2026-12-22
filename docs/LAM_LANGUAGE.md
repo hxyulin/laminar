@@ -108,6 +108,14 @@ Used for kernels requiring explicit SMEM tiling, `mma.sync`, CSR routing, FWHT, 
 - Optional `schedule { threads: 256, tile: (1, 1, 256), unroll: 4, reduce: block, ... }`.
 - Legacy `op ...;` form is still parsed for older `stdlib/qwen4_*.lam` files.
 
+### Generics & `comptime` Metaprogramming (Frontend Monomorphization)
+Both Style 1 (`ScalarKernel`) and Style 2 (hardware descriptors) support generic dtype and `comptime` value parameters monomorphized before `BlockIr` lowering (zero runtime overhead; full `BlockIr` verifier + FP64 oracle coverage on every instantiation; lossless `laminar fmt` round-tripping):
+
+- **Generic kernel templates**: `kernel name<In: dtype, Out: dtype = In, comptime K: u32 = 4, comptime IsCsr: bool = false, comptime W: ident, comptime S: str>(...) { ... }` (distinguished from concrete `<N: dim = 1>` kernels by the presence of `: dtype` or `comptime` params).
+- **Explicit exports**: `export name<bf16, f32> as my_kernel;` or interpolated string names `export name<T> as "laminar_swiglu_{T}";` (with optional `#[doc("...")]` override).
+- **Top-level `for comptime` & `comptime if`**: supports ranges (`2..=8`, `0..4`), lists (`[bf16, f16, f32]`), and tuple lists (`for comptime (W, Slug) in [(absvq_4d256, "absvq4d256"), ...] { ... }`).
+- **Template body metaprogramming**: `comptime if <cond> { ... } else { ... }` (dead-branch elimination in parameter lists, descriptor fields, and statements), `comptime for i in 0..N { ... }` (static unrolling), `comptime(expr)`, `ident("prefix_{K}")` (identifier synthesis), and `{expr}` interpolation in template strings/docs (`{{`/`}}` escape literal braces).
+
 ### Modules & Imports
 `stdlib/core/mod.lam` composes submodules via `mod activation; mod attention; ...; mod spatial; mod ssm;`.
 
@@ -147,6 +155,9 @@ Builtin graph ops: `rms_norm`, `linear`, `add` (`+`), `mul` (`*`), `silu_mul`, `
 | `laminar check <files...>` | Parse & validate `.lam` files with `line:col` diagnostics |
 | `laminar fmt [--check\|--write] <files...>` | Canonical idempotent `.lam` formatter |
 | `laminar list` | List registered `KernelStdlib` kernels & target architectures |
+| `laminar symbols [pat] [--path <file\|dir>] [--templates] [--json]` | Search concrete and `comptime`-monomorphized `.lam` kernel symbols with exact `export` + `template` provenance |
+| `laminar expand <file.lam> [--kernel <pat>] [--out <file>]` | Expand generic templates, `export`, and `for comptime` blocks into concrete `.lam` source |
+| `laminar lsp` | Built-in stdio Language Server (live diagnostics, hover expansion previews, go-to-def, workspace symbols, semantic tokens, formatting) |
 | `laminar emit <file\|kernel> --target <arch>` | Emit CUDA / Metal / Vulkan / CPU / Level Zero / Keel source |
 | `laminar build <files...>` | Compile `.lam` modules into a drop-in bundle + `manifest.json` + optional Rust bindings |
 | `laminar jit <file\|kernel> --out-dir <dir>` | Compile single `.lam` kernel to `.cubin` / `.metal` for `SIPHON_JIT_DIR` hot-swap |

@@ -22,6 +22,8 @@ pub(crate) mod autotune;
 pub(crate) mod emit_build;
 pub(crate) mod graph_solve;
 pub(crate) mod inspect_manifest;
+pub(crate) mod lsp;
+pub(crate) mod symbols_expand;
 pub(crate) mod verify;
 
 pub(crate) use audit_jit::{audit_command, jit_command, run_audit, run_audit_lowered, run_jit};
@@ -42,6 +44,8 @@ pub(crate) use inspect_manifest::{
     doctor_command, inspect_command, manifest_command, run_doctor, run_inspect, run_manifest,
     run_targets, targets_command,
 };
+pub(crate) use lsp::{lsp_command, run_lsp};
+pub(crate) use symbols_expand::{expand_command, run_expand, run_symbols, symbols_command};
 pub(crate) use verify::{run_verify, verify_command};
 
 pub(crate) fn stdlib_arg() -> Arg {

@@ -38,171 +38,11 @@ kernel laminar_quant_pack_nvfp4_b16_bf16 {
     );
 }
 
-#[doc("Canonical GPU NVFP4 -> AbsVQ-4D-256 (96 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_quant_nvfp4_to_absvq4d256 {
-    utility_desc(
-        op = quant_nvfp4_to_absvq4d256,
-    );
-}
-
-#[doc("Canonical GPU NVFP4 -> AbsVQ-8D-4096 (80 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_quant_nvfp4_to_absvq4096 {
-    utility_desc(
-        op = quant_nvfp4_to_absvq4096,
-    );
-}
-
-#[doc("Canonical GPU NVFP4 -> AbsVQ-8D-256 (64 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_quant_nvfp4_to_absvq8d256 {
-    utility_desc(
-        op = quant_nvfp4_to_absvq8d256,
-    );
-}
-
-#[doc("Canonical GPU NVFP4 -> AbsVQ-8D-16 (48 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_quant_nvfp4_to_absvq8d16 {
-    utility_desc(
-        op = quant_nvfp4_to_absvq8d16,
-    );
-}
-
 #[doc("Canonical GPU Hybrid LDLQ NVFP4 expert slab dequant (+ optional active_list compaction) + H_256 FWHT -> f32 w_rot[rows, in_dim].")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_ldlq_dequant_fwht256_nvfp4 {
     utility_desc(
         op = ldlq_dequant_fwht256_nvfp4,
-    );
-}
-
-#[doc("Canonical GPU Hybrid LDLQ Block-4 AbsVQ-4D-256 chunk encoder (96 B / 256w + f16 scales, exact FP32).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_ldlq_chunk_absvq4d256 {
-    utility_desc(
-        op = ldlq_chunk_absvq4d256,
-    );
-}
-
-#[doc("Canonical GPU Hybrid LDLQ Block-8 AbsVQ-8D-4096 chunk encoder (80 B / 256w + f16 scales, FP16 Tensor Core m16n8k8).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_ldlq_chunk_absvq4096 {
-    utility_desc(
-        op = ldlq_chunk_absvq4096,
-    );
-}
-
-#[doc("Canonical GPU Hybrid LDLQ Block-8 AbsVQ-8D-256 chunk encoder (64 B / 256w + f16 scales, FP16 Tensor Core m16n8k8).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_ldlq_chunk_absvq8d256 {
-    utility_desc(
-        op = ldlq_chunk_absvq8d256,
-    );
-}
-
-#[doc("Canonical GPU Hybrid LDLQ Block-8 AbsVQ-8D-16 chunk encoder (48 B / 256w + f16 scales, FP16 Tensor Core m16n8k8).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_ldlq_chunk_absvq8d16 {
-    utility_desc(
-        op = ldlq_chunk_absvq8d16,
-    );
-}
-
-#[doc("Canonical GPU 64-state QTIP V=2 (K=3, 48 B / 256w, 1.5625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 5, max_spills = 0)]
-kernel laminar_ldlq_chunk_qtip_v2_k3 {
-    utility_desc(
-        op = ldlq_chunk_qtip_v2_k3,
-    );
-}
-
-#[doc("Canonical GPU 64-state QTIP V=2 (K=4, 64 B / 256w, 2.0625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 5, max_spills = 0)]
-kernel laminar_ldlq_chunk_qtip_v2_k4 {
-    utility_desc(
-        op = ldlq_chunk_qtip_v2_k4,
-    );
-}
-
-#[doc("Canonical GPU 64-state QTIP V=2 (K=5, 80 B / 256w, 2.5625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel laminar_ldlq_chunk_qtip_v2_k5 {
-    utility_desc(
-        op = ldlq_chunk_qtip_v2_k5,
-    );
-}
-
-#[doc("Canonical GPU 64-state QTIP V=2 (K=6, 96 B / 256w, 3.0625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel laminar_ldlq_chunk_qtip_v2_k6 {
-    utility_desc(
-        op = ldlq_chunk_qtip_v2_k6,
-    );
-}
-
-#[doc("Canonical GPU 64-state QTIP V=2 (K=7, 112 B / 256w, 3.5625 bpw + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel laminar_ldlq_chunk_qtip_v2_k7 {
-    utility_desc(
-        op = ldlq_chunk_qtip_v2_k7,
-    );
-}
-
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=2, 32 B / 256w, 1.0625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel laminar_ldlq_chunk_t16_k2 {
-    utility_desc(
-        op = ldlq_chunk_t16_k2,
-    );
-}
-
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=3, 48 B / 256w, 1.5625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel laminar_ldlq_chunk_t16_k3 {
-    utility_desc(
-        op = ldlq_chunk_t16_k3,
-    );
-}
-
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=4, 64 B / 256w, 2.0625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel laminar_ldlq_chunk_t16_k4 {
-    utility_desc(
-        op = ldlq_chunk_t16_k4,
-    );
-}
-
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=5, 80 B / 256w, 2.5625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel laminar_ldlq_chunk_t16_k5 {
-    utility_desc(
-        op = ldlq_chunk_t16_k5,
-    );
-}
-
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=6, 96 B / 256w, 3.0625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel laminar_ldlq_chunk_t16_k6 {
-    utility_desc(
-        op = ldlq_chunk_t16_k6,
-    );
-}
-
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=7, 112 B / 256w, 3.5625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel laminar_ldlq_chunk_t16_k7 {
-    utility_desc(
-        op = ldlq_chunk_t16_k7,
-    );
-}
-
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K=8, 128 B / 256w, 4.0625 bpw + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel laminar_ldlq_chunk_t16_k8 {
-    utility_desc(
-        op = ldlq_chunk_t16_k8,
     );
 }
 
@@ -228,4 +68,46 @@ kernel laminar_ldlq_cross_chunk_gemm_f32 {
     utility_desc(
         op = ldlq_cross_chunk_gemm_f32,
     );
+}
+
+#[doc("{Desc}")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel absvq_util_op<comptime Prefix: str, comptime Slug: str, comptime Desc: str> {
+    utility_desc(
+        op = ident("{Prefix}{Slug}"),
+    );
+}
+
+#[doc("Canonical GPU 64-state QTIP V=2 (K={K}, {K * 16} B / 256w + f16 scales) Per-State Viterbi-LDLQ chunk encoder.")]
+#[occupancy(min_blocks = MinBlocks, max_spills = 0)]
+kernel ldlq_chunk_qtip_v2<comptime K: u32, comptime MinBlocks: u32> {
+    utility_desc(
+        op = ident("ldlq_chunk_qtip_v2_k{K}"),
+    );
+}
+
+#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K={K}, {K * 16} B / 256w + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel ldlq_chunk_t16<comptime K: u32> {
+    utility_desc(
+        op = ident("ldlq_chunk_t16_k{K}"),
+    );
+}
+
+for comptime (Slug, Label) in [
+    ("absvq4d256", "AbsVQ-4D-256 (96 B / 256w + f16 scales)"),
+    ("absvq4096", "AbsVQ-8D-4096 (80 B / 256w + f16 scales)"),
+    ("absvq8d256", "AbsVQ-8D-256 (64 B / 256w + f16 scales)"),
+    ("absvq8d16", "AbsVQ-8D-16 (48 B / 256w + f16 scales)"),
+] {
+    export absvq_util_op<"quant_nvfp4_to_", Slug, "Canonical GPU NVFP4 -> {Label} quantizer via H_256 FWHT + GRID=9, CD=2."> as "laminar_quant_nvfp4_to_{Slug}";
+    export absvq_util_op<"ldlq_chunk_", Slug, "Canonical GPU Hybrid LDLQ {Label} chunk encoder."> as "laminar_ldlq_chunk_{Slug}";
+}
+
+for comptime K in 3..=7 {
+    export ldlq_chunk_qtip_v2<K, if K <= 4 { 5 } else { 4 }> as "laminar_ldlq_chunk_qtip_v2_k{K}";
+}
+
+for comptime K in 2..=8 {
+    export ldlq_chunk_t16<K> as "laminar_ldlq_chunk_t16_k{K}";
 }

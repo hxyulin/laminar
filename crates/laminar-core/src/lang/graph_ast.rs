@@ -3,13 +3,19 @@
 //! Unifies Laminar's low-level `kernel` definitions and high-level [`crate::graph::ModelGraph`]
 //! dataflow pipelines inside a single `.lam` source file.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{ArgRole, KernelProgram, QuantEncoding};
 
-use super::types::{DimExpr, DimParam, TensorType};
+use super::{
+    generics::{ExportItem, KernelTemplateDef, SymbolProvenance},
+    types::{DimExpr, DimParam, TensorType},
+};
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,
@@ -119,8 +125,22 @@ pub struct LamModule {
     /// Module-level `type` alias declarations in source order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_aliases: Vec<TypeAliasDef>,
-    /// Kernel definitions in source order.
+    /// Concrete kernel definitions in source order (includes monomorphized `export` instances).
     pub kernels: Vec<KernelProgram>,
+    /// Generic kernel templates (`kernel foo<T: dtype, comptime K: u32>`) in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_templates: Vec<KernelTemplateDef>,
+    /// Top-level monomorphization directives (`export`, `for comptime`, `comptime if`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<ExportItem>,
+    /// Names of kernels in `kernels` that were produced by expanding `exports` (skipped when
+    /// formatting so `laminar fmt` round-trips generic templates + exports losslessly).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub expanded_kernel_names: BTreeSet<String>,
+    /// Source provenance for every concrete and monomorphized kernel in `kernels`, keyed by
+    /// kernel name (powers `laminar symbols`, `laminar expand`, and `laminar lsp`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_provenance: BTreeMap<String, SymbolProvenance>,
     /// High-level typed SSA dataflow graphs in source order.
     pub graphs: Vec<GraphDef>,
     /// Declarative algebraic/fusion `rewrite` rules in source order.
