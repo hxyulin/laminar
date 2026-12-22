@@ -11,9 +11,11 @@ use laminar_core::dsl::{
     LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params,
     LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
     LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
-    LaminarWkvNormRopeSwaNvfp4Params, T16_INV_RMS_F64, build_t16_metal_lut_bytes,
-    build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_bytes, e4m3_to_f32_alu,
-    emit_canonical_decoder_metal_source, emit_canonical_metal4_fast_paths_source, t16_decode_i8,
+    LaminarWkvNormRopeSwaNvfp4Params, T16_INV_RMS_F64, T16_SCALE_UE4M4_FLAG,
+    build_t16_metal_lut_bytes, build_t16_metal_pair_lut_8k_raw_bytes,
+    build_t16_metal_pair_lut_bytes, e4m3_to_f32_alu, emit_canonical_decoder_metal_source,
+    emit_canonical_metal4_fast_paths_source, t16_decode_i8, t16_f32_to_ue4m4,
+    t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32,
 };
 use laminar_runtime::{KernelCache, MetalBuffer, MetalLanguageVersion, MetalRuntime};
 
@@ -2487,6 +2489,467 @@ fn test_live_metal4_macro_fused_fp64_parity() {
         assert!(
             rope_cos > 0.99,
             "wkv_norm_rope_swa_nvfp4 row {t} tail RoPE cosine similarity too low: {rope_cos:.6}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    reason = "parity test covers verify/prefill/CSR F16 vs UE4M4 kernels in one fixture"
+)]
+fn metal4_t16_ue4m4_scale_bit_exact_parity() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CsrGuParams {
+        num_tokens: u32,
+        topk: u32,
+        hidden_dim: u32,
+        inter_dim: u32,
+        group_shift: u32,
+        swiglu_limit: f32,
+        pre_rotated: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CsrW2Params {
+        num_tokens: u32,
+        topk: u32,
+        latent_dim: u32,
+        hidden_dim: u32,
+        group_shift: u32,
+        pre_rotated: u32,
+    }
+
+    // 1. Pure-Rust UE4M4 codec roundtrip across all 256 byte values.
+    assert_eq!(t16_ue4m4_to_f16_bits(0), 0);
+    assert_eq!(t16_ue4m4_to_f32(0), 0.0);
+    for b in 1u8..=255 {
+        let f = t16_ue4m4_to_f32(b);
+        assert!(f > 0.0 && f.is_finite(), "invalid ue4m4({b})={f}");
+        assert_eq!(
+            t16_f32_to_ue4m4(f),
+            b,
+            "UE4M4 roundtrip mismatch for b={b}, f={f}"
+        );
+    }
+
+    let Some((_dir, rt)) = init_metal4_runtime() else {
+        return;
+    };
+    let spec = CanonicalBundleSpec::full();
+    let m4_src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit standalone Metal 4");
+    let lib_m4 = rt
+        .compile_library_with_version(&m4_src, MetalLanguageVersion::Auto)
+        .expect("compile Metal 4 library");
+    let core_src = emit_canonical_decoder_metal_source(&spec).expect("emit canonical metal core");
+    let lib_core = rt
+        .compile_library(&core_src)
+        .expect("compile canonical metal core");
+
+    let mut rng = Rng::new(0x51a7_cafe_0044);
+    let num_tokens = 6usize;
+    let topk = 2usize;
+    let total_slots = num_tokens * topk;
+    let num_experts = 2usize;
+    let hidden_dim = 512usize;
+    let inter_dim = 256usize;
+    let latent_dim = 64usize;
+    let group_shift = 8u32;
+    let swiglu_limit = 7.0f32;
+    let k_bits = 3u32;
+    let rb_h = (hidden_dim / 256) * (16 * k_bits as usize);
+    let rs_h = hidden_dim >> group_shift;
+    let rb_i = (inter_dim / 256) * (16 * k_bits as usize);
+    let rs_i = inter_dim >> group_shift;
+
+    let x_rot: Vec<u16> = (0..num_tokens * hidden_dim)
+        .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+        .collect();
+    let eh_rot: Vec<u16> = (0..total_slots * inter_dim)
+        .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+        .collect();
+    let unique_expert_ids: Vec<u32> = vec![0, 1];
+    let csr_offsets: Vec<u32> = vec![0, 6, 12];
+    let sorted_tok_slot: Vec<u32> = vec![0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11];
+    let num_unique: Vec<u32> = vec![2];
+    let topk_weights: Vec<f32> = (0..total_slots).map(|_| rng.next_f32(0.1, 0.9)).collect();
+
+    let w_gate_q: Vec<u8> = (0..num_experts * inter_dim * rb_h)
+        .map(|_| (rng.next_u32() & 0xFF) as u8)
+        .collect();
+    let w_up_q: Vec<u8> = (0..num_experts * inter_dim * rb_h)
+        .map(|_| (rng.next_u32() & 0xFF) as u8)
+        .collect();
+    let w2_q: Vec<u8> = (0..num_experts * latent_dim * rb_i)
+        .map(|_| (rng.next_u32() & 0xFF) as u8)
+        .collect();
+
+    let w_gate_s_u8: Vec<u8> = (0..num_experts * inter_dim * rs_h)
+        .map(|_| t16_f32_to_ue4m4(rng.next_f32(0.01, 0.4)))
+        .collect();
+    let w_up_s_u8: Vec<u8> = (0..num_experts * inter_dim * rs_h)
+        .map(|_| t16_f32_to_ue4m4(rng.next_f32(0.01, 0.4)))
+        .collect();
+    let w2_s_u8: Vec<u8> = (0..num_experts * latent_dim * rs_i)
+        .map(|_| t16_f32_to_ue4m4(rng.next_f32(0.01, 0.4)))
+        .collect();
+    let w_gate_s_f16: Vec<u16> = w_gate_s_u8
+        .iter()
+        .map(|&b| t16_ue4m4_to_f16_bits(b))
+        .collect();
+    let w_up_s_f16: Vec<u16> = w_up_s_u8
+        .iter()
+        .map(|&b| t16_ue4m4_to_f16_bits(b))
+        .collect();
+    let w2_s_f16: Vec<u16> = w2_s_u8.iter().map(|&b| t16_ue4m4_to_f16_bits(b)).collect();
+
+    let qlut = build_t16_metal_lut_bytes(k_bits);
+    let plut = build_t16_metal_pair_lut_8k_raw_bytes();
+    let b_x = upload_slice(&rt, &x_rot);
+    let b_eh_in = upload_slice(&rt, &eh_rot);
+    let b_uid = upload_slice(&rt, &unique_expert_ids);
+    let b_csr = upload_slice(&rt, &csr_offsets);
+    let b_sts = upload_slice(&rt, &sorted_tok_slot);
+    let b_nu = upload_slice(&rt, &num_unique);
+    let b_tw = upload_slice(&rt, &topk_weights);
+    let b_wgq = upload_slice(&rt, &w_gate_q);
+    let b_wuq = upload_slice(&rt, &w_up_q);
+    let b_w2q = upload_slice(&rt, &w2_q);
+    let b_wgs_f16 = upload_slice(&rt, &w_gate_s_f16);
+    let b_wus_f16 = upload_slice(&rt, &w_up_s_f16);
+    let b_w2s_f16 = upload_slice(&rt, &w2_s_f16);
+    let b_wgs_u8 = upload_slice(&rt, &w_gate_s_u8);
+    let b_wus_u8 = upload_slice(&rt, &w_up_s_u8);
+    let b_w2s_u8 = upload_slice(&rt, &w2_s_u8);
+    let b_qlut = upload_slice(&rt, &qlut);
+    let b_plut = upload_slice(&rt, &plut);
+
+    // 2. Verify GU + W2 Verify Quad-LUT kernels: F16 vs UE4M4 bit-exact.
+    let gu_p_f16 = LaminarT16VerifyGuParams {
+        num_tokens: num_tokens as u32,
+        topk: topk as u32,
+        hidden_dim: hidden_dim as u32,
+        inter_dim: inter_dim as u32,
+        group_shift,
+        swiglu_limit,
+    };
+    let gu_p_u8 = LaminarT16VerifyGuParams {
+        group_shift: group_shift | T16_SCALE_UE4M4_FLAG,
+        ..gu_p_f16
+    };
+    let pipe_vgu = rt
+        .library_pipeline(&lib_m4, "laminar_t16_k3_gu_verify_quad_r2")
+        .expect("vgu");
+    let out_f16 = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+    let out_u8 = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+    rt.dispatch_device_buffers(
+        &pipe_vgu,
+        &[
+            &b_x, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs_f16, &b_wuq, &b_wus_f16, &b_qlut,
+            &out_f16,
+        ],
+        as_bytes(&gu_p_f16),
+        [(inter_dim as u32).div_ceil(8), num_experts as u32, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("vgu f16");
+    rt.dispatch_device_buffers(
+        &pipe_vgu,
+        &[
+            &b_x, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs_u8, &b_wuq, &b_wus_u8, &b_qlut,
+            &out_u8,
+        ],
+        as_bytes(&gu_p_u8),
+        [(inter_dim as u32).div_ceil(8), num_experts as u32, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("vgu ue4m4");
+    assert_eq!(
+        out_f16.as_bytes(),
+        out_u8.as_bytes(),
+        "verify GU F16 vs UE4M4 must be bit-exact"
+    );
+
+    let w2_p_f16 = LaminarT16VerifyW2Params {
+        num_tokens: num_tokens as u32,
+        topk: topk as u32,
+        latent_dim: latent_dim as u32,
+        hidden_dim: inter_dim as u32,
+        group_shift,
+    };
+    let w2_p_u8 = LaminarT16VerifyW2Params {
+        group_shift: group_shift | T16_SCALE_UE4M4_FLAG,
+        ..w2_p_f16
+    };
+    let pipe_vw2 = rt
+        .library_pipeline(&lib_m4, "laminar_t16_k3_w2_ep_verify_quad_r4")
+        .expect("vw2");
+    let so_f16 = upload_slice(&rt, &vec![0u16; total_slots * latent_dim]);
+    let so_u8 = upload_slice(&rt, &vec![0u16; total_slots * latent_dim]);
+    rt.dispatch_device_buffers(
+        &pipe_vw2,
+        &[
+            &b_eh_in, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s_f16, &b_qlut, &so_f16,
+        ],
+        as_bytes(&w2_p_f16),
+        [(latent_dim as u32).div_ceil(16), num_experts as u32, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("vw2 f16");
+    rt.dispatch_device_buffers(
+        &pipe_vw2,
+        &[
+            &b_eh_in, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s_u8, &b_qlut, &so_u8,
+        ],
+        as_bytes(&w2_p_u8),
+        [(latent_dim as u32).div_ceil(16), num_experts as u32, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("vw2 ue4m4");
+    assert_eq!(
+        so_f16.as_bytes(),
+        so_u8.as_bytes(),
+        "verify W2 F16 vs UE4M4 must be bit-exact"
+    );
+
+    // 3. Verify Prefill GU + W2 (scalar & M4_16): F16 vs UE4M4 bit-exact.
+    let x_sorted: Vec<u16> = sorted_tok_slot
+        .iter()
+        .flat_map(|&ts| {
+            let tok = (ts as usize) / topk;
+            x_rot[tok * hidden_dim..(tok + 1) * hidden_dim]
+                .iter()
+                .copied()
+        })
+        .collect();
+    let b_xs = upload_slice(&rt, &x_sorted);
+    for (name, grid) in [
+        (
+            "laminar_t16_k3_gu_prefill_sc_r2",
+            [(inter_dim as u32).div_ceil(8), 2, 1],
+        ),
+        (
+            "laminar_t16_k3_gu_prefill_m4_16",
+            [(inter_dim as u32).div_ceil(32), 2, 1],
+        ),
+    ] {
+        let Ok(pipe) = rt.library_pipeline(&lib_m4, name) else {
+            continue;
+        };
+        let pf_f16 = LaminarT16PrefillGuParams {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            hidden_dim: hidden_dim as u32,
+            inter_dim: inter_dim as u32,
+            group_shift,
+            swiglu_limit,
+            min_bc: 1,
+            max_bc_excl: 100,
+            grid_z: 1,
+        };
+        let pf_u8 = LaminarT16PrefillGuParams {
+            group_shift: group_shift | T16_SCALE_UE4M4_FLAG,
+            ..pf_f16
+        };
+        let o1 = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+        let o2 = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[
+                &b_xs, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs_f16, &b_wuq, &b_wus_f16,
+                &b_plut, &o1,
+            ],
+            as_bytes(&pf_f16),
+            grid,
+            [128, 1, 1],
+            1,
+        )
+        .expect(name);
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[
+                &b_xs, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs_u8, &b_wuq, &b_wus_u8,
+                &b_plut, &o2,
+            ],
+            as_bytes(&pf_u8),
+            grid,
+            [128, 1, 1],
+            1,
+        )
+        .expect(name);
+        assert_eq!(
+            o1.as_bytes(),
+            o2.as_bytes(),
+            "{name} F16 vs UE4M4 must be bit-exact"
+        );
+    }
+
+    for (name, grid) in [
+        (
+            "laminar_t16_k3_w2_prefill_ep_r4",
+            [(latent_dim as u32).div_ceil(16), 2, 1],
+        ),
+        (
+            "laminar_t16_k3_w2_prefill_m4_16",
+            [(latent_dim as u32).div_ceil(32), 2, 1],
+        ),
+    ] {
+        let Ok(pipe) = rt.library_pipeline(&lib_m4, name) else {
+            continue;
+        };
+        let pf_f16 = LaminarT16PrefillW2Params {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: inter_dim as u32,
+            group_shift,
+            min_bc: 1,
+            max_bc_excl: 100,
+            grid_z: 1,
+        };
+        let pf_u8 = LaminarT16PrefillW2Params {
+            group_shift: group_shift | T16_SCALE_UE4M4_FLAG,
+            ..pf_f16
+        };
+        let o1 = upload_slice(&rt, &vec![0u16; total_slots * latent_dim]);
+        let o2 = upload_slice(&rt, &vec![0u16; total_slots * latent_dim]);
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[
+                &b_eh_in, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s_f16, &b_plut, &o1,
+            ],
+            as_bytes(&pf_f16),
+            grid,
+            [128, 1, 1],
+            1,
+        )
+        .expect(name);
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[
+                &b_eh_in, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s_u8, &b_plut, &o2,
+            ],
+            as_bytes(&pf_u8),
+            grid,
+            [128, 1, 1],
+            1,
+        )
+        .expect(name);
+        assert_eq!(
+            o1.as_bytes(),
+            o2.as_bytes(),
+            "{name} F16 vs UE4M4 must be bit-exact"
+        );
+    }
+
+    // 4. Verify canonical CSR decode GU + W2 (`laminar_moe_t16_k3_*_csr`): bit-exact.
+    let pipe_cgu = rt
+        .library_pipeline(&lib_core, "laminar_moe_t16_k3_gate_up_swiglu_csr")
+        .expect("cgu");
+    for pre_rot in [0u32, 1u32] {
+        let p1 = CsrGuParams {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            hidden_dim: hidden_dim as u32,
+            inter_dim: inter_dim as u32,
+            group_shift,
+            swiglu_limit,
+            pre_rotated: pre_rot,
+        };
+        let p2 = CsrGuParams {
+            group_shift: group_shift | T16_SCALE_UE4M4_FLAG,
+            ..p1
+        };
+        let o1 = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+        let o2 = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+        rt.dispatch_device_buffers(
+            &pipe_cgu,
+            &[
+                &b_x, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs_f16, &b_wuq, &b_wus_f16,
+                &b_qlut, &o1,
+            ],
+            as_bytes(&p1),
+            [(inter_dim as u32).div_ceil(4), 2, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("cgu f16");
+        rt.dispatch_device_buffers(
+            &pipe_cgu,
+            &[
+                &b_x, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs_u8, &b_wuq, &b_wus_u8, &b_qlut,
+                &o2,
+            ],
+            as_bytes(&p2),
+            [(inter_dim as u32).div_ceil(4), 2, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("cgu ue4m4");
+        assert_eq!(
+            o1.as_bytes(),
+            o2.as_bytes(),
+            "CSR GU (pre_rot={pre_rot}) F16 vs UE4M4 must be bit-exact"
+        );
+    }
+
+    let pipe_cw2 = rt
+        .library_pipeline(&lib_core, "laminar_moe_t16_k3_w2_combine_csr")
+        .expect("cw2");
+    for (nt, pre_rot) in [
+        (1u32, 1u32),
+        (1u32, 0u32),
+        (num_tokens as u32, 1u32),
+        (num_tokens as u32, 0u32),
+    ] {
+        let p1 = CsrW2Params {
+            num_tokens: nt,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: inter_dim as u32,
+            group_shift,
+            pre_rotated: pre_rot,
+        };
+        let p2 = CsrW2Params {
+            group_shift: group_shift | T16_SCALE_UE4M4_FLAG,
+            ..p1
+        };
+        let o1 = upload_slice(&rt, &vec![0u16; (nt as usize) * latent_dim]);
+        let o2 = upload_slice(&rt, &vec![0u16; (nt as usize) * latent_dim]);
+        rt.dispatch_device_buffers(
+            &pipe_cw2,
+            &[
+                &b_eh_in, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s_f16, &b_qlut, &o1,
+            ],
+            as_bytes(&p1),
+            [(latent_dim as u32).div_ceil(4), nt.div_ceil(8), 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("cw2 f16");
+        rt.dispatch_device_buffers(
+            &pipe_cw2,
+            &[
+                &b_eh_in, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s_u8, &b_qlut, &o2,
+            ],
+            as_bytes(&p2),
+            [(latent_dim as u32).div_ceil(4), nt.div_ceil(8), 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("cw2 ue4m4");
+        assert_eq!(
+            o1.as_bytes(),
+            o2.as_bytes(),
+            "CSR W2 (nt={nt}, pre_rot={pre_rot}) F16 vs UE4M4 must be bit-exact"
         );
     }
 }

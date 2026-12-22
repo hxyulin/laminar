@@ -210,7 +210,8 @@ pub use lower_level_zero::{
 };
 pub use lower_qtip_cuda::QTIP_GAUSS_LUT_256_F16_BITS;
 pub use lower_t16_cuda::{
-    T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS, t16_decode_i8,
+    T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_SCALE_UE4M4_FLAG, T16_STATE_BITS, t16_decode_i8,
+    t16_f32_to_ue4m4, t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32,
 };
 pub use lower_t16_metal::{
     T16_METAL_PAIR_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, build_t16_metal_lut_bytes,

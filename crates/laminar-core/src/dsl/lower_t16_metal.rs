@@ -170,6 +170,14 @@ constant float kT16InvRms = 0.0192275058f;
 constant uint kT16QuadLutMagic = 0x54313651u;
 constant uint kT16PairLutMagic = 0x54313650u;
 
+inline float t16_load_scale_f32(device const uchar* base, ulong elem_idx, bool is_ue4m4) {
+    if (is_ue4m4) {
+        uchar b = base[elem_idx];
+        return (b == 0u) ? 0.0f : float(as_type<half>(ushort((uint(b) << 6u) + 0x1000u)));
+    }
+    return float(((device const half*)base)[elem_idx]);
+}
+
 template <uint K_TOTAL>
 inline uint t16_detect_lut_mode(device const uchar* cb_u8) {
     if (cb_u8 == nullptr) return 0u;
@@ -275,9 +283,9 @@ template <uint K_TOTAL, uint LUT_MODE>
 inline void t16_gate_up_single_acc(
     device const bfloat* x_tok,
     device const uchar* gq_ptr,
-    device const half* gs_ptr,
+    device const uchar* gs_ptr,
     device const uchar* uq_ptr,
-    device const half* us_ptr,
+    device const uchar* us_ptr,
     device const uchar* cb_u8,
     uint n_chunks,
     uint group_shift,
@@ -287,12 +295,14 @@ inline void t16_gate_up_single_acc(
     thread float& au_out
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     float ag = 0.0f;
     float au = 0.0f;
     if (pre_rotated != 0u) {
         for (uint ch = 0u; ch < n_chunks; ++ch) {
             uint c0 = ch << 8u;
-            uint s_idx = (c0 + lane * 8u) >> group_shift;
+            uint s_idx = (c0 + lane * 8u) >> gshift;
             device const bfloat* xt = x_tok + c0;
             half4 x0 = half4(*(device const bfloat4*)(xt));
             half4 x1 = half4(*(device const bfloat4*)(xt + 4u));
@@ -300,29 +310,29 @@ inline void t16_gate_up_single_acc(
             t16_s10_extract_pair<K_TOTAL>((device const uint*)(gq_ptr + ulong(ch) * kChBytes), lane, gw0, gw1);
             half4 wg0, wg1;
             t16_decode8_half4<K_TOTAL, LUT_MODE>(gw0, gw1, cb_u8, wg0, wg1);
-            ag = fma(float(dot(wg0, x0) + dot(wg1, x1)), float(gs_ptr[s_idx]), ag);
+            ag = fma(float(dot(wg0, x0) + dot(wg1, x1)), t16_load_scale_f32(gs_ptr, ulong(s_idx), is_ue4m4), ag);
             uint uw0, uw1;
             t16_s10_extract_pair<K_TOTAL>((device const uint*)(uq_ptr + ulong(ch) * kChBytes), lane, uw0, uw1);
             half4 wu0, wu1;
             t16_decode8_half4<K_TOTAL, LUT_MODE>(uw0, uw1, cb_u8, wu0, wu1);
-            au = fma(float(dot(wu0, x0) + dot(wu1, x1)), float(us_ptr[s_idx]), au);
+            au = fma(float(dot(wu0, x0) + dot(wu1, x1)), t16_load_scale_f32(us_ptr, ulong(s_idx), is_ue4m4), au);
         }
     } else {
         for (uint ch = 0u; ch < n_chunks; ++ch) {
             uint c0 = ch << 8u;
-            uint s_idx = (c0 + lane * 8u) >> group_shift;
+            uint s_idx = (c0 + lane * 8u) >> gshift;
             float4 x0, x1;
             t16_load_x_rot_f4(x_tok + c0, lane, x0, x1);
             uint gw0, gw1;
             t16_s10_extract_pair<K_TOTAL>((device const uint*)(gq_ptr + ulong(ch) * kChBytes), lane, gw0, gw1);
             half4 wg0, wg1;
             t16_decode8_half4<K_TOTAL, LUT_MODE>(gw0, gw1, cb_u8, wg0, wg1);
-            ag = fma(dot(float4(wg0), x0) + dot(float4(wg1), x1), float(gs_ptr[s_idx]), ag);
+            ag = fma(dot(float4(wg0), x0) + dot(float4(wg1), x1), t16_load_scale_f32(gs_ptr, ulong(s_idx), is_ue4m4), ag);
             uint uw0, uw1;
             t16_s10_extract_pair<K_TOTAL>((device const uint*)(uq_ptr + ulong(ch) * kChBytes), lane, uw0, uw1);
             half4 wu0, wu1;
             t16_decode8_half4<K_TOTAL, LUT_MODE>(uw0, uw1, cb_u8, wu0, wu1);
-            au = fma(dot(float4(wu0), x0) + dot(float4(wu1), x1), float(us_ptr[s_idx]), au);
+            au = fma(dot(float4(wu0), x0) + dot(float4(wu1), x1), t16_load_scale_f32(us_ptr, ulong(s_idx), is_ue4m4), au);
         }
     }
     ag_out = ag;
@@ -360,9 +370,9 @@ inline void t16_gate_up_multi_prerot(
     device const bfloat* x,
     device const uint* sorted_tok_slot,
     device const uchar* gq_ptr,
-    device const half* gs_ptr,
+    device const uchar* gs_ptr,
     device const uchar* uq_ptr,
-    device const half* us_ptr,
+    device const uchar* us_ptr,
     device const uchar* cb_u8,
     device bfloat* expert_hidden,
     uint start,
@@ -377,6 +387,8 @@ inline void t16_gate_up_multi_prerot(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     float inv_topk = 1.0f / float(topk);
     uint idx = start;
     while (idx < end) {
@@ -388,17 +400,17 @@ inline void t16_gate_up_multi_prerot(
             float ag = 0.0f, au = 0.0f;
             for (uint ch = 0u; ch < n_chunks; ++ch) {
                 uint c0 = ch << 8u;
-                uint s_idx = (c0 + lane * 8u) >> group_shift;
+                uint s_idx = (c0 + lane * 8u) >> gshift;
                 half4 a0 = half4(*(device const bfloat4*)(x0p + c0));
                 half4 a1 = half4(*(device const bfloat4*)(x0p + c0 + 4u));
                 uint gw0, gw1, uw0, uw1;
                 half4 wg0, wg1, wu0, wu1;
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(gq_ptr + ulong(ch) * kChBytes), lane, gw0, gw1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(gw0, gw1, cb_u8, wg0, wg1);
-                ag = fma(float(dot(wg0, a0) + dot(wg1, a1)), float(gs_ptr[s_idx]), ag);
+                ag = fma(float(dot(wg0, a0) + dot(wg1, a1)), t16_load_scale_f32(gs_ptr, ulong(s_idx), is_ue4m4), ag);
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(uq_ptr + ulong(ch) * kChBytes), lane, uw0, uw1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(uw0, uw1, cb_u8, wu0, wu1);
-                au = fma(float(dot(wu0, a0) + dot(wu1, a1)), float(us_ptr[s_idx]), au);
+                au = fma(float(dot(wu0, a0) + dot(wu1, a1)), t16_load_scale_f32(us_ptr, ulong(s_idx), is_ue4m4), au);
             }
             t16_emit_swiglu_row(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag, au, lane);
         } else if (bc == 2u) {
@@ -409,9 +421,9 @@ inline void t16_gate_up_multi_prerot(
             float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
             for (uint ch = 0u; ch < n_chunks; ++ch) {
                 uint c0 = ch << 8u;
-                uint s_idx = (c0 + lane * 8u) >> group_shift;
-                float gsc = float(gs_ptr[s_idx]);
-                float usc = float(us_ptr[s_idx]);
+                uint s_idx = (c0 + lane * 8u) >> gshift;
+                float gsc = t16_load_scale_f32(gs_ptr, ulong(s_idx), is_ue4m4);
+                float usc = t16_load_scale_f32(us_ptr, ulong(s_idx), is_ue4m4);
                 half4 a0 = half4(*(device const bfloat4*)(x0p + c0));
                 half4 a1 = half4(*(device const bfloat4*)(x0p + c0 + 4u));
                 half4 b0 = half4(*(device const bfloat4*)(x1p + c0));
@@ -442,9 +454,9 @@ inline void t16_gate_up_multi_prerot(
             float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
             for (uint ch = 0u; ch < n_chunks; ++ch) {
                 uint c0 = ch << 8u;
-                uint s_idx = (c0 + lane * 8u) >> group_shift;
-                float gsc = float(gs_ptr[s_idx]);
-                float usc = float(us_ptr[s_idx]);
+                uint s_idx = (c0 + lane * 8u) >> gshift;
+                float gsc = t16_load_scale_f32(gs_ptr, ulong(s_idx), is_ue4m4);
+                float usc = t16_load_scale_f32(us_ptr, ulong(s_idx), is_ue4m4);
                 uint gw0, gw1, uw0, uw1;
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(gq_ptr + ulong(ch) * kChBytes), lane, gw0, gw1);
                 half4 wg0, wg1;
@@ -491,9 +503,9 @@ template <uint K_TOTAL, uint LUT_MODE>
     device const bfloat* x,
     device const uint* sorted_tok_slot,
     device const uchar* gq_ptr,
-    device const half* gs_ptr,
+    device const uchar* gs_ptr,
     device const uchar* uq_ptr,
-    device const half* us_ptr,
+    device const uchar* us_ptr,
     device const uchar* cb_u8,
     device bfloat* expert_hidden,
     uint start,
@@ -508,6 +520,8 @@ template <uint K_TOTAL, uint LUT_MODE>
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     uint idx = start;
     while (idx < end) {
         uint bc = min(4u, end - idx);
@@ -523,9 +537,9 @@ template <uint K_TOTAL, uint LUT_MODE>
         float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
         for (uint ch = 0u; ch < n_chunks; ++ch) {
             uint c0 = ch << 8u;
-            uint s_idx = (c0 + lane * 8u) >> group_shift;
-            float gsc = float(gs_ptr[s_idx]);
-            float usc = float(us_ptr[s_idx]);
+            uint s_idx = (c0 + lane * 8u) >> gshift;
+            float gsc = t16_load_scale_f32(gs_ptr, ulong(s_idx), is_ue4m4);
+            float usc = t16_load_scale_f32(us_ptr, ulong(s_idx), is_ue4m4);
             uint gw0, gw1, uw0, uw1;
             t16_s10_extract_pair<K_TOTAL>((device const uint*)(gq_ptr + ulong(ch) * kChBytes), lane, gw0, gw1);
             half4 wg0, wg1;
@@ -573,9 +587,9 @@ inline void t16_gate_up_multi_loop(
     device const bfloat* x,
     device const uint* sorted_tok_slot,
     device const uchar* gq_ptr,
-    device const half* gs_ptr,
+    device const uchar* gs_ptr,
     device const uchar* uq_ptr,
-    device const half* us_ptr,
+    device const uchar* us_ptr,
     device const uchar* cb_u8,
     device bfloat* expert_hidden,
     uint start,
@@ -622,8 +636,11 @@ template <uint K_TOTAL, uint LUT_MODE>
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     ulong rb = ulong(row_bytes);
     ulong rs = ulong(row_scales);
+    ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
     float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
     for (uint u = sg; u < n_uniq; u += 4u) {
         uint start = csr_offsets[u];
@@ -632,14 +649,14 @@ template <uint K_TOTAL, uint LUT_MODE>
         uint expert_id = unique_expert_ids[u];
         ulong base_row = ulong(expert_id) * ulong(latent_dim) + ulong(out_d0);
         device const uchar* q0 = w2_q + base_row * rb;
-        device const half* s0 = w2_s + base_row * rs;
+        device const uchar* s0 = (device const uchar*)w2_s + base_row * rs_bytes;
         for (uint idx = start; idx < end; ++idx) {
             uint ts0 = sorted_tok_slot[idx];
             device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(hidden_dim) + lane * 8u;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (uint ch = 0u; ch < n_chunks; ++ch) {
                 uint c0 = ch << 8u;
-                uint s_idx = (c0 + lane * 8u) >> group_shift;
+                uint s_idx = (c0 + lane * 8u) >> gshift;
                 half4 x0 = half4(*(device const bfloat4*)(h0 + c0));
                 half4 x1 = half4(*(device const bfloat4*)(h0 + c0 + 4u));
                 ulong ch_off = ulong(ch) * kChBytes;
@@ -647,16 +664,16 @@ template <uint K_TOTAL, uint LUT_MODE>
                 half4 wv0, wv1;
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a0 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[s_idx]), a0);
+                a0 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4), a0);
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a1 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[ulong(r1) * rs + s_idx]), a1);
+                a1 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4), a1);
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a2 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[ulong(r2) * rs + s_idx]), a2);
+                a2 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4), a2);
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a3 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[ulong(r3) * rs + s_idx]), a3);
+                a3 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4), a3);
             }
             float tw = topk_weights[ts0];
             tot0 = fma(a0, tw, tot0);
@@ -698,8 +715,11 @@ template <uint K_TOTAL, uint LUT_MODE>
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     ulong rb = ulong(row_bytes);
     ulong rs = ulong(row_scales);
+    ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
     float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
     for (uint u = sg; u < n_uniq; u += 4u) {
         uint start = csr_offsets[u];
@@ -708,14 +728,14 @@ template <uint K_TOTAL, uint LUT_MODE>
         uint expert_id = unique_expert_ids[u];
         ulong base_row = ulong(expert_id) * ulong(latent_dim) + ulong(out_d0);
         device const uchar* q0 = w2_q + base_row * rb;
-        device const half* s0 = w2_s + base_row * rs;
+        device const uchar* s0 = (device const uchar*)w2_s + base_row * rs_bytes;
         for (uint idx = start; idx < end; ++idx) {
             uint ts0 = sorted_tok_slot[idx];
             device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(hidden_dim) + lane * 8u;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (uint ch = 0u; ch < n_chunks; ++ch) {
                 uint c0 = ch << 8u;
-                uint s_idx = (c0 + lane * 8u) >> group_shift;
+                uint s_idx = (c0 + lane * 8u) >> gshift;
                 float4 x0, x1;
                 t16_load_x_rot_f4(h0 + c0, lane, x0, x1);
                 ulong ch_off = ulong(ch) * kChBytes;
@@ -723,16 +743,16 @@ template <uint K_TOTAL, uint LUT_MODE>
                 half4 wv0, wv1;
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a0 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[s_idx]), a0);
+                a0 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4), a0);
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a1 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[ulong(r1) * rs + s_idx]), a1);
+                a1 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4), a1);
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a2 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[ulong(r2) * rs + s_idx]), a2);
+                a2 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4), a2);
                 t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                a3 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[ulong(r3) * rs + s_idx]), a3);
+                a3 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4), a3);
             }
             float tw = topk_weights[ts0];
             tot0 = fma(a0, tw, tot0);
@@ -753,7 +773,7 @@ template <uint K_TOTAL, uint LUT_MODE>
 inline void t16_w2_4rows_1tok_prerot(
     device const bfloat* h0,
     device const uchar* q0,
-    device const half* s0,
+    device const uchar* s0,
     device const uchar* cb_u8,
     threadgroup float* s_sg,
     uint lt0,
@@ -768,10 +788,12 @@ inline void t16_w2_4rows_1tok_prerot(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint c0 = ch << 8u;
-        uint s_idx = (c0 + lane * 8u) >> group_shift;
+        uint s_idx = (c0 + lane * 8u) >> gshift;
         half4 x0 = half4(*(device const bfloat4*)(h0 + c0));
         half4 x1 = half4(*(device const bfloat4*)(h0 + c0 + 4u));
         ulong ch_off = ulong(ch) * kChBytes;
@@ -779,16 +801,16 @@ inline void t16_w2_4rows_1tok_prerot(
         half4 wv0, wv1;
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-        a0 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[s_idx]), a0);
+        a0 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4), a0);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-        a1 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[ulong(r1) * rs + s_idx]), a1);
+        a1 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4), a1);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-        a2 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[ulong(r2) * rs + s_idx]), a2);
+        a2 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4), a2);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-        a3 = fma(float(dot(wv0, x0) + dot(wv1, x1)), float(s0[ulong(r3) * rs + s_idx]), a3);
+        a3 = fma(float(dot(wv0, x0) + dot(wv1, x1)), t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4), a3);
     }
     float v0 = simd_sum(a0), v1 = simd_sum(a1), v2 = simd_sum(a2), v3 = simd_sum(a3);
     if (lane == 0u) {
@@ -804,7 +826,7 @@ inline void t16_w2_4rows_2tok_prerot(
     device const bfloat* h0,
     device const bfloat* h1,
     device const uchar* q0,
-    device const half* s0,
+    device const uchar* s0,
     device const uchar* cb_u8,
     threadgroup float* s_sg,
     uint lt0,
@@ -821,11 +843,13 @@ inline void t16_w2_4rows_2tok_prerot(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint c0 = ch << 8u;
-        uint s_idx = (c0 + lane * 8u) >> group_shift;
+        uint s_idx = (c0 + lane * 8u) >> gshift;
         half4 x0a = half4(*(device const bfloat4*)(h0 + c0));
         half4 x1a = half4(*(device const bfloat4*)(h0 + c0 + 4u));
         half4 x0b = half4(*(device const bfloat4*)(h1 + c0));
@@ -835,25 +859,25 @@ inline void t16_w2_4rows_2tok_prerot(
         half4 wv0, wv1;
         float sc;
 
-        sc = float(s0[s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a0 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a0);
         b0 = fma(float(dot(wv0, x0b) + dot(wv1, x1b)), sc, b0);
 
-        sc = float(s0[ulong(r1) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a1 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a1);
         b1 = fma(float(dot(wv0, x0b) + dot(wv1, x1b)), sc, b1);
 
-        sc = float(s0[ulong(r2) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a2 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a2);
         b2 = fma(float(dot(wv0, x0b) + dot(wv1, x1b)), sc, b2);
 
-        sc = float(s0[ulong(r3) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a3 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a3);
@@ -879,7 +903,7 @@ inline void t16_w2_4rows_3tok_prerot(
     device const bfloat* h1,
     device const bfloat* h2,
     device const uchar* q0,
-    device const half* s0,
+    device const uchar* s0,
     device const uchar* cb_u8,
     threadgroup float* s_sg,
     uint lt0,
@@ -898,12 +922,14 @@ inline void t16_w2_4rows_3tok_prerot(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     float c0v = 0.0f, c1v = 0.0f, c2v = 0.0f, c3v = 0.0f;
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint c0 = ch << 8u;
-        uint s_idx = (c0 + lane * 8u) >> group_shift;
+        uint s_idx = (c0 + lane * 8u) >> gshift;
         half4 x0a = half4(*(device const bfloat4*)(h0 + c0));
         half4 x1a = half4(*(device const bfloat4*)(h0 + c0 + 4u));
         half4 x0b = half4(*(device const bfloat4*)(h1 + c0));
@@ -915,28 +941,28 @@ inline void t16_w2_4rows_3tok_prerot(
         half4 wv0, wv1;
         float sc;
 
-        sc = float(s0[s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a0 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a0);
         b0 = fma(float(dot(wv0, x0b) + dot(wv1, x1b)), sc, b0);
         c0v = fma(float(dot(wv0, x0c) + dot(wv1, x1c)), sc, c0v);
 
-        sc = float(s0[ulong(r1) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a1 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a1);
         b1 = fma(float(dot(wv0, x0b) + dot(wv1, x1b)), sc, b1);
         c1v = fma(float(dot(wv0, x0c) + dot(wv1, x1c)), sc, c1v);
 
-        sc = float(s0[ulong(r2) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a2 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a2);
         b2 = fma(float(dot(wv0, x0b) + dot(wv1, x1b)), sc, b2);
         c2v = fma(float(dot(wv0, x0c) + dot(wv1, x1c)), sc, c2v);
 
-        sc = float(s0[ulong(r3) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a3 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a3);
@@ -963,7 +989,7 @@ inline void t16_w2_4rows_4tok_prerot(
     device const bfloat* h2,
     device const bfloat* h3,
     device const uchar* q0,
-    device const half* s0,
+    device const uchar* s0,
     device const uchar* cb_u8,
     threadgroup float* s_sg,
     uint lt0,
@@ -984,13 +1010,15 @@ inline void t16_w2_4rows_4tok_prerot(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     float c0v = 0.0f, c1v = 0.0f, c2v = 0.0f, c3v = 0.0f;
     float d0v = 0.0f, d1v = 0.0f, d2v = 0.0f, d3v = 0.0f;
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint c0 = ch << 8u;
-        uint s_idx = (c0 + lane * 8u) >> group_shift;
+        uint s_idx = (c0 + lane * 8u) >> gshift;
         half4 x0a = half4(*(device const bfloat4*)(h0 + c0)), x1a = half4(*(device const bfloat4*)(h0 + c0 + 4u));
         half4 x0b = half4(*(device const bfloat4*)(h1 + c0)), x1b = half4(*(device const bfloat4*)(h1 + c0 + 4u));
         half4 x0c = half4(*(device const bfloat4*)(h2 + c0)), x1c = half4(*(device const bfloat4*)(h2 + c0 + 4u));
@@ -1000,7 +1028,7 @@ inline void t16_w2_4rows_4tok_prerot(
         half4 wv0, wv1;
         float sc;
 
-        sc = float(s0[s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a0 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a0);
@@ -1008,7 +1036,7 @@ inline void t16_w2_4rows_4tok_prerot(
         c0v = fma(float(dot(wv0, x0c) + dot(wv1, x1c)), sc, c0v);
         d0v = fma(float(dot(wv0, x0d) + dot(wv1, x1d)), sc, d0v);
 
-        sc = float(s0[ulong(r1) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a1 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a1);
@@ -1016,7 +1044,7 @@ inline void t16_w2_4rows_4tok_prerot(
         c1v = fma(float(dot(wv0, x0c) + dot(wv1, x1c)), sc, c1v);
         d1v = fma(float(dot(wv0, x0d) + dot(wv1, x1d)), sc, d1v);
 
-        sc = float(s0[ulong(r2) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a2 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a2);
@@ -1024,7 +1052,7 @@ inline void t16_w2_4rows_4tok_prerot(
         c2v = fma(float(dot(wv0, x0c) + dot(wv1, x1c)), sc, c2v);
         d2v = fma(float(dot(wv0, x0d) + dot(wv1, x1d)), sc, d2v);
 
-        sc = float(s0[ulong(r3) * rs + s_idx]);
+        sc = t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4);
         t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
         t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
         a3 = fma(float(dot(wv0, x0a) + dot(wv1, x1a)), sc, a3);
@@ -1077,8 +1105,10 @@ template <uint K_TOTAL, uint LUT_MODE>
     uint lane
 ) {
     float inv_topk = 1.0f / float(topk);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
     ulong rb = ulong(row_bytes);
     ulong rs = ulong(row_scales);
+    ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
     for (uint u = sg; u < n_uniq; u += 4u) {
         uint start = csr_offsets[u];
         uint end = csr_offsets[u + 1u];
@@ -1086,7 +1116,7 @@ template <uint K_TOTAL, uint LUT_MODE>
         uint expert_id = unique_expert_ids[u];
         ulong base_row = ulong(expert_id) * ulong(latent_dim) + ulong(out_d0);
         device const uchar* q0 = w2_q + base_row * rb;
-        device const half* s0 = w2_s + base_row * rs;
+        device const uchar* s0 = (device const uchar*)w2_s + base_row * rs_bytes;
         uint idx = start;
         while (idx < end) {
             uint ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
@@ -1161,9 +1191,12 @@ template <uint K_TOTAL, uint LUT_MODE>
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     float inv_topk = 1.0f / float(topk);
     ulong rb = ulong(row_bytes);
     ulong rs = ulong(row_scales);
+    ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
     for (uint u = sg; u < n_uniq; u += 4u) {
         uint start = csr_offsets[u];
         uint end = csr_offsets[u + 1u];
@@ -1171,7 +1204,7 @@ template <uint K_TOTAL, uint LUT_MODE>
         uint expert_id = unique_expert_ids[u];
         ulong base_row = ulong(expert_id) * ulong(latent_dim) + ulong(out_d0);
         device const uchar* q0 = w2_q + base_row * rb;
-        device const half* s0 = w2_s + base_row * rs;
+        device const uchar* s0 = (device const uchar*)w2_s + base_row * rs_bytes;
         uint idx = start;
         while (idx < end) {
             uint ts0 = 0u, ts1 = 0u, lt0 = 0u, lt1 = 0u, bc = 0u;
@@ -1191,7 +1224,7 @@ template <uint K_TOTAL, uint LUT_MODE>
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 for (uint ch = 0u; ch < n_chunks; ++ch) {
                     uint c0 = ch << 8u;
-                    uint s_idx = (c0 + lane * 8u) >> group_shift;
+                    uint s_idx = (c0 + lane * 8u) >> gshift;
                     float4 x0, x1;
                     t16_load_x_rot_f4(h0 + c0, lane, x0, x1);
                     ulong ch_off = ulong(ch) * kChBytes;
@@ -1199,16 +1232,16 @@ template <uint K_TOTAL, uint LUT_MODE>
                     half4 wv0, wv1;
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                    a0 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[s_idx]), a0);
+                    a0 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4), a0);
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                    a1 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[ulong(r1) * rs + s_idx]), a1);
+                    a1 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4), a1);
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                    a2 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[ulong(r2) * rs + s_idx]), a2);
+                    a2 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4), a2);
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
-                    a3 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), float(s0[ulong(r3) * rs + s_idx]), a3);
+                    a3 = fma(dot(float4(wv0), x0) + dot(float4(wv1), x1), t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4), a3);
                 }
                 float v0 = simd_sum(a0), v1 = simd_sum(a1), v2 = simd_sum(a2), v3 = simd_sum(a3);
                 if (lane == 0u) {
@@ -1224,7 +1257,7 @@ template <uint K_TOTAL, uint LUT_MODE>
                 float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
                 for (uint ch = 0u; ch < n_chunks; ++ch) {
                     uint c0 = ch << 8u;
-                    uint s_idx = (c0 + lane * 8u) >> group_shift;
+                    uint s_idx = (c0 + lane * 8u) >> gshift;
                     float4 x0a, x1a, x0b, x1b;
                     t16_load_x_rot_f4(h0 + c0, lane, x0a, x1a);
                     t16_load_x_rot_f4(h1 + c0, lane, x0b, x1b);
@@ -1233,25 +1266,25 @@ template <uint K_TOTAL, uint LUT_MODE>
                     half4 wv0, wv1;
                     float sc;
 
-                    sc = float(s0[s_idx]);
+                    sc = t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4);
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
                     a0 = fma(dot(float4(wv0), x0a) + dot(float4(wv1), x1a), sc, a0);
                     b0 = fma(dot(float4(wv0), x0b) + dot(float4(wv1), x1b), sc, b0);
 
-                    sc = float(s0[ulong(r1) * rs + s_idx]);
+                    sc = t16_load_scale_f32(s0, ulong(r1) * rs + ulong(s_idx), is_ue4m4);
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r1) * rb + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
                     a1 = fma(dot(float4(wv0), x0a) + dot(float4(wv1), x1a), sc, a1);
                     b1 = fma(dot(float4(wv0), x0b) + dot(float4(wv1), x1b), sc, b1);
 
-                    sc = float(s0[ulong(r2) * rs + s_idx]);
+                    sc = t16_load_scale_f32(s0, ulong(r2) * rs + ulong(s_idx), is_ue4m4);
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r2) * rb + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
                     a2 = fma(dot(float4(wv0), x0a) + dot(float4(wv1), x1a), sc, a2);
                     b2 = fma(dot(float4(wv0), x0b) + dot(float4(wv1), x1b), sc, b2);
 
-                    sc = float(s0[ulong(r3) * rs + s_idx]);
+                    sc = t16_load_scale_f32(s0, ulong(r3) * rs + ulong(s_idx), is_ue4m4);
                     t16_s10_extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(r3) * rb + ch_off), lane, w0, w1);
                     t16_decode8_half4<K_TOTAL, LUT_MODE>(w0, w1, cb_u8, wv0, wv1);
                     a3 = fma(dot(float4(wv0), x0a) + dot(float4(wv1), x1a), sc, a3);
@@ -1353,12 +1386,15 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
              uint expert_id = unique_expert_ids[u];\n\
              uint n_chunks = p.hidden_dim >> 8u;\n\
              uint row_bytes = n_chunks * {ch_bytes}u;\n\
-             uint row_scales = p.hidden_dim >> p.group_shift;\n\
+             bool is_ue4m4 = (p.group_shift & 0x80000000u) != 0u;\n\
+             uint gshift = p.group_shift & 0x7fffffffu;\n\
+             uint row_scales = p.hidden_dim >> gshift;\n\
+             ulong rs_bytes = is_ue4m4 ? ulong(row_scales) : (ulong(row_scales) << 1ul);\n\
              ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);\n\
              device const uchar* gq_ptr = w_gate_q + expert_row * ulong(row_bytes);\n\
-             device const half* gs_ptr = w_gate_s + expert_row * ulong(row_scales);\n\
+             device const uchar* gs_ptr = (device const uchar*)w_gate_s + expert_row * rs_bytes;\n\
              device const uchar* uq_ptr = w_up_q + expert_row * ulong(row_bytes);\n\
-             device const half* us_ptr = w_up_s + expert_row * ulong(row_scales);\n\
+             device const uchar* us_ptr = (device const uchar*)w_up_s + expert_row * rs_bytes;\n\
              uint lut_mode = laminar_t16_metal::t16_detect_lut_mode<{k_bits}u>(cb_u8);\n\
              if (start + 1u == end) {{\n\
                  uint ts0 = sorted_tok_slot[start];\n\
@@ -1500,7 +1536,7 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
              uint n_uniq = num_unique_out[0];\n\
              uint n_chunks = p.hidden_dim >> 8u;\n\
              uint row_bytes = n_chunks * {ch_bytes}u;\n\
-             uint row_scales = p.hidden_dim >> p.group_shift;\n\
+             uint row_scales = p.hidden_dim >> (p.group_shift & 0x7fffffffu);\n\
              uint lut_mode = laminar_t16_metal::t16_detect_lut_mode<{k_bits}u>(cb_u8);\n\
              threadgroup float s_out[128];\n\
              if (p.num_tokens == 1u) {{\n\

@@ -61,6 +61,18 @@ static inline float silu_f32(float x) {
     return x / (1.0f + exp(-x));
 }
 
+static inline half t16_load_scale_half(device const uchar* base, ulong elem_idx, bool is_ue4m4) {
+    if (is_ue4m4) {
+        uchar b = base[elem_idx];
+        return (b == 0u) ? half(0.0h) : as_type<half>(ushort((uint(b) << 6u) + 0x1000u));
+    }
+    return ((device const half*)base)[elem_idx];
+}
+
+static inline float t16_load_scale_f32(device const uchar* base, ulong elem_idx, bool is_ue4m4) {
+    return float(t16_load_scale_half(base, elem_idx, is_ue4m4));
+}
+
 static inline bfloat swiglu_bf16(float gv, float uv, float limit) {
     if (limit > 0.0f) {
         gv = min(gv, limit);
@@ -109,9 +121,9 @@ template <uint K_TOTAL, uint R, uint BC>
 static inline void gu_run_bc(
     device const bfloat* x_sorted,
     device const uchar* gq0,
-    device const half* gs0,
+    device const uchar* gs0,
     device const uchar* uq0,
-    device const half* us0,
+    device const uchar* us0,
     device const half2* plut,
     device bfloat* eh_sorted,
     uint pos,
@@ -126,6 +138,8 @@ static inline void gu_run_bc(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     device const bfloat* xp[BC];
     float ag[R][BC];
     float au[R][BC];
@@ -140,7 +154,7 @@ static inline void gu_run_bc(
     }
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint c0 = ch << 8u;
-        uint s_idx = (c0 + lane * 8u) >> group_shift;
+        uint s_idx = (c0 + lane * 8u) >> gshift;
         ulong ch_off = ulong(ch) * kChBytes;
         half4 x0[BC], x1[BC];
         #pragma unroll
@@ -155,10 +169,10 @@ static inline void gu_run_bc(
             half4 wg0, wg1, wu0, wu1;
             extract_pair<K_TOTAL>((device const uint*)(gq0 + ulong(row_ok) * rb + ch_off), lane, w0, w1);
             decode8_plut<K_TOTAL>(w0, w1, plut, wg0, wg1);
-            float sgv = float(gs0[ulong(row_ok) * rs + s_idx]);
+            float sgv = t16_load_scale_f32(gs0, ulong(row_ok) * rs + ulong(s_idx), is_ue4m4);
             extract_pair<K_TOTAL>((device const uint*)(uq0 + ulong(row_ok) * rb + ch_off), lane, w0, w1);
             decode8_plut<K_TOTAL>(w0, w1, plut, wu0, wu1);
-            float suv = float(us0[ulong(row_ok) * rs + s_idx]);
+            float suv = t16_load_scale_f32(us0, ulong(row_ok) * rs + ulong(s_idx), is_ue4m4);
             #pragma unroll
             for (uint t = 0u; t < BC; ++t) {
                 ag[r][t] = fma(float(dot(wg0, x0[t]) + dot(wg1, x1[t])), sgv, ag[r][t]);
@@ -186,7 +200,7 @@ static inline void w2_run_bc(
     device const float* tw_buf,
     device const uint* sorted_tok_slot,
     device const uchar* q0,
-    device const half* s0,
+    device const uchar* s0,
     device const half2* plut,
     device bfloat* slot_out,
     uint pos,
@@ -200,6 +214,8 @@ static inline void w2_run_bc(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
+    const uint gshift = group_shift & 0x7fffffffu;
     uint tsv[BC];
     device const bfloat* hp[BC];
     float acc[R][BC];
@@ -212,7 +228,7 @@ static inline void w2_run_bc(
     }
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint c0 = ch << 8u;
-        uint s_idx = (c0 + lane * 8u) >> group_shift;
+        uint s_idx = (c0 + lane * 8u) >> gshift;
         ulong ch_off = ulong(ch) * kChBytes;
         half4 x0[BC], x1[BC];
         #pragma unroll
@@ -227,7 +243,7 @@ static inline void w2_run_bc(
             half4 wv0, wv1;
             extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(row_ok) * rb + ch_off), lane, w0, w1);
             decode8_plut<K_TOTAL>(w0, w1, plut, wv0, wv1);
-            float sc = float(s0[ulong(row_ok) * rs + s_idx]);
+            float sc = t16_load_scale_f32(s0, ulong(row_ok) * rs + ulong(s_idx), is_ue4m4);
             #pragma unroll
             for (uint t = 0u; t < BC; ++t) {
                 acc[r][t] = fma(float(dot(wv0, x0[t]) + dot(wv1, x1[t])), sc, acc[r][t]);
@@ -276,15 +292,18 @@ static inline void gu_prefill_sc_r2_run(
     if (out_n0 >= p.inter_dim) return;
 
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (p.group_shift & 0x80000000u) != 0u;
+    const uint gshift = p.group_shift & 0x7fffffffu;
     uint expert_id = unique_expert_ids[u];
     uint n_chunks = p.hidden_dim >> 8u;
     ulong rb = ulong(n_chunks) * kChBytes;
-    ulong rs = ulong(p.hidden_dim >> p.group_shift);
+    ulong rs = ulong(p.hidden_dim >> gshift);
+    ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
     ulong erow = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n0);
     device const uchar* gq0 = w_gate_q + erow * rb;
-    device const half* gs0 = w_gate_s + erow * rs;
+    device const uchar* gs0 = (device const uchar*)w_gate_s + erow * rs_bytes;
     device const uchar* uq0 = w_up_q + erow * rb;
-    device const half* us0 = w_up_s + erow * rs;
+    device const uchar* us0 = (device const uchar*)w_up_s + erow * rs_bytes;
     device const half2* plut = resolve_plut(cb_u8);
 
     uint pos = start;
@@ -341,13 +360,16 @@ static inline void w2_prefill_ep_r4_run(
     if (out_d0 >= p.latent_dim) return;
 
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (p.group_shift & 0x80000000u) != 0u;
+    const uint gshift = p.group_shift & 0x7fffffffu;
     uint expert_id = unique_expert_ids[u];
     uint n_chunks = p.hidden_dim >> 8u;
     ulong rb = ulong(n_chunks) * kChBytes;
-    ulong rs = ulong(p.hidden_dim >> p.group_shift);
+    ulong rs = ulong(p.hidden_dim >> gshift);
+    ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
     ulong base_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d0);
     device const uchar* q0 = w2_q + base_row * rb;
-    device const half* s0 = w2_s + base_row * rs;
+    device const uchar* s0 = (device const uchar*)w2_s + base_row * rs_bytes;
     device const half2* plut = resolve_plut(cb_u8);
 
     uint pos = start;
@@ -410,11 +432,15 @@ static inline void gu_prefill_m4_run(
     if (n0 >= p.inter_dim) return;
 
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (p.group_shift & 0x80000000u) != 0u;
+    const uint gshift = p.group_shift & 0x7fffffffu;
     uint expert_id = unique_expert_ids[u];
     uint n_chunks = p.hidden_dim >> 8u;
     ulong rb = ulong(n_chunks) * kChBytes;
-    ulong rs = ulong(p.hidden_dim >> p.group_shift);
+    ulong rs = ulong(p.hidden_dim >> gshift);
     ulong erow_base = ulong(expert_id) * ulong(p.inter_dim);
+    device const uchar* w_gate_s_b = (device const uchar*)w_gate_s;
+    device const uchar* w_up_s_b = (device const uchar*)w_up_s;
     device const half2* plut = resolve_plut(cb_u8);
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -449,7 +475,7 @@ static inline void gu_prefill_m4_run(
         for (uint k0 = 0u; k0 < p.hidden_dim; k0 += 64u) {
             uint ch = k0 >> 8u;
             uint t16_lane = ((k0 & 255u) >> 3u) + col_lane;
-            uint s_idx = (k0 + col_lane * 8u) >> p.group_shift;
+            uint s_idx = (k0 + col_lane * 8u) >> gshift;
             ulong ch_off = ulong(ch) * kChBytes;
             auto tA = tA0.slice(int(k0), 0);
 
@@ -464,7 +490,7 @@ static inline void gu_prefill_m4_run(
                     half4 v0, v1;
                     extract_pair<K_TOTAL>((device const uint*)(w_gate_q + erow * rb + ch_off), t16_lane, w0, w1);
                     decode8_plut<K_TOTAL>(w0, w1, plut, v0, v1);
-                    half sgv = w_gate_s[erow * rs + s_idx];
+                    half sgv = t16_load_scale_half(w_gate_s_b, erow * rs + ulong(s_idx), is_ue4m4);
                     dw[0] = v0 * sgv;
                     dw[1] = v1 * sgv;
                 } else {
@@ -485,7 +511,7 @@ static inline void gu_prefill_m4_run(
                     half4 v0, v1;
                     extract_pair<K_TOTAL>((device const uint*)(w_up_q + erow * rb + ch_off), t16_lane, w0, w1);
                     decode8_plut<K_TOTAL>(w0, w1, plut, v0, v1);
-                    half suv = w_up_s[erow * rs + s_idx];
+                    half suv = t16_load_scale_half(w_up_s_b, erow * rs + ulong(s_idx), is_ue4m4);
                     dw[0] = v0 * suv;
                     dw[1] = v1 * suv;
                 } else {
@@ -542,11 +568,14 @@ static inline void w2_prefill_m4_run(
     if (d0 >= p.latent_dim) return;
 
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
+    const bool is_ue4m4 = (p.group_shift & 0x80000000u) != 0u;
+    const uint gshift = p.group_shift & 0x7fffffffu;
     uint expert_id = unique_expert_ids[u];
     uint n_chunks = p.hidden_dim >> 8u;
     ulong rb = ulong(n_chunks) * kChBytes;
-    ulong rs = ulong(p.hidden_dim >> p.group_shift);
+    ulong rs = ulong(p.hidden_dim >> gshift);
     ulong base_row = ulong(expert_id) * ulong(p.latent_dim);
+    device const uchar* w2_s_b = (device const uchar*)w2_s;
     device const half2* plut = resolve_plut(cb_u8);
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -580,7 +609,7 @@ static inline void w2_prefill_m4_run(
             threadgroup half* sw = s_w_all + buf * (32u * 64u);
             uint ch = k0 >> 8u;
             uint t16_lane = ((k0 & 255u) >> 3u) + col_lane;
-            uint s_idx = (k0 + col_lane * 8u) >> p.group_shift;
+            uint s_idx = (k0 + col_lane * 8u) >> gshift;
             ulong ch_off = ulong(ch) * kChBytes;
 
             #pragma unroll
@@ -594,7 +623,7 @@ static inline void w2_prefill_m4_run(
                     half4 v0, v1;
                     extract_pair<K_TOTAL>((device const uint*)(w2_q + row * rb + ch_off), t16_lane, w0, w1);
                     decode8_plut<K_TOTAL>(w0, w1, plut, v0, v1);
-                    half sc = w2_s[row * rs + s_idx];
+                    half sc = t16_load_scale_half(w2_s_b, row * rs + ulong(s_idx), is_ue4m4);
                     dw[0] = v0 * sc;
                     dw[1] = v1 * sc;
                 } else {
