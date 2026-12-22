@@ -1036,3 +1036,201 @@ fn test_live_metal4_block_ir_direct_dst_vs_shared_roundtrip() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::similar_names,
+    reason = "Live Apple Silicon Metal parity test for zero-SMEM lm_head_m1 and fused add_inplace NVFP4 kernels."
+)]
+fn metal_nvfp4_lm_head_m1_and_add_inplace_parity() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LmHeadParams {
+        gs2: f32,
+        out_mul: f32,
+        softcap: f32,
+        m: u32,
+        vocab: u32,
+        k: u32,
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = KernelCache::new(dir.path().to_path_buf()).expect("KernelCache::new");
+    if !MetalRuntime::is_available(&cache) {
+        return;
+    }
+    let rt = MetalRuntime::new(&cache).expect("MetalRuntime::new");
+    let is_m4 = rt.supports_metal4_mpp();
+
+    let mut spec = CanonicalBundleSpec::default();
+    spec.weight_precisions
+        .push(laminar_core::dsl::CanonicalWeightPrecision::Nvfp4W4A16);
+    let msl = emit_canonical_decoder_metal_source(&spec).expect("emit canonical metal");
+    let lib = rt
+        .compile_library_with_version(&msl, MetalLanguageVersion::Auto)
+        .expect("compile canonical metal");
+
+    let opts128 = MetalPipelineOptions {
+        tg_size_multiple_of_simd: true,
+        max_total_threads_per_tg: 128,
+        immutable_buffer_mask: LINEAR_IMM,
+        function_constants: &[],
+    };
+    let opts_small = MetalPipelineOptions {
+        tg_size_multiple_of_simd: true,
+        max_total_threads_per_tg: if is_m4 { 256 } else { 64 },
+        immutable_buffer_mask: LINEAR_IMM,
+        function_constants: &[],
+    };
+
+    let p_lm_m1 = rt
+        .library_pipeline_with_options(&lib, "laminar_lm_head_nvfp4_f32_m1", &opts128)
+        .expect("lm_head_m1");
+    let p_lm_all = rt
+        .library_pipeline(&lib, "laminar_lm_head_nvfp4_f32")
+        .expect("lm_head");
+    let p_gemv_add = rt
+        .library_pipeline_with_options(&lib, "laminar_gemv_nvfp4_bf16_add", &opts128)
+        .expect("gemv_add");
+    let p_gemm_add = rt
+        .library_pipeline_with_options(&lib, "laminar_gemm_nvfp4_bf16_add", &opts_small)
+        .expect("gemm_add");
+
+    // 1. Verify `laminar_lm_head_nvfp4_f32_m1` with out_mul + softcap=20.0
+    let (vocab, k, gs2, out_mul, softcap) = (131usize, 512usize, 0.25f32, 0.75f32, 20.0f32);
+    let (x, w, sc) = make_nvfp4_data(1, vocab, k);
+    let bx = upload_slice(&rt, &x);
+    let bw = upload_slice(&rt, &w);
+    let bs = upload_slice(&rt, &sc);
+    let blog_m1 = rt.alloc_buffer(vocab * 4).expect("blog_m1");
+    let blog_all = rt.alloc_buffer(vocab * 4).expect("blog_all");
+    let lp = LmHeadParams {
+        gs2,
+        out_mul,
+        softcap,
+        m: 1,
+        vocab: vocab as u32,
+        k: k as u32,
+    };
+    let gx_lm = (vocab as u32).div_ceil(8);
+    rt.dispatch_device_buffers(
+        &p_lm_m1,
+        &[&bx, &bw, &bs, &blog_m1],
+        as_bytes(&lp),
+        [gx_lm, 1, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("lm_head_m1 dispatch");
+    rt.dispatch_device_buffers(
+        &p_lm_all,
+        &[&bx, &bw, &bs, &blog_all],
+        as_bytes(&lp),
+        [gx_lm, 1, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("lm_head_all dispatch");
+    let bm1 = blog_m1.as_bytes();
+    let ball = blog_all.as_bytes();
+    for col in 0..vocab {
+        let g1 = f32::from_le_bytes(bm1[col * 4..col * 4 + 4].try_into().unwrap());
+        let g2 = f32::from_le_bytes(ball[col * 4..col * 4 + 4].try_into().unwrap());
+        assert_eq!(
+            g1.to_bits(),
+            g2.to_bits(),
+            "lm_head_m1 must match unified lm_head bit-for-bit at col={col}"
+        );
+        let raw = ref_nvfp4_row(
+            &x,
+            &w[col * (k / 2)..(col + 1) * (k / 2)],
+            &sc[col * (k / 16)..(col + 1) * (k / 16)],
+            f64::from(gs2) * f64::from(out_mul),
+        );
+        let exp = f64::from(softcap) * (raw / f64::from(softcap)).tanh();
+        assert!(
+            (f64::from(g1) - exp).abs() < 0.05 + 0.02 * exp.abs(),
+            "lm_head_m1 fp64 mismatch col={col}: got={g1} exp={exp}"
+        );
+    }
+
+    // 2. Verify `laminar_gemv_nvfp4_bf16_add` (M=1) and `laminar_gemm_nvfp4_bf16_add` (M=16)
+    let (m_big, n, k2) = (16usize, 99usize, 512usize);
+    let (x2, w2, sc2) = make_nvfp4_data(m_big, n, k2);
+    let y_init: Vec<u16> = (0..m_big * n)
+        .map(|i| (((i % 19) as f32 - 9.0) * 0.125).to_bits() >> 16)
+        .map(|b| b as u16)
+        .collect();
+    let bx2 = upload_slice(&rt, &x2);
+    let bw2 = upload_slice(&rt, &w2);
+    let bs2 = upload_slice(&rt, &sc2);
+    let by1 = upload_slice(&rt, &y_init[..n]);
+    let gp = GemvLegacyParams {
+        gs2,
+        n: n as u32,
+        k: k2 as u32,
+    };
+    rt.dispatch_device_buffers(
+        &p_gemv_add,
+        &[&bx2, &bw2, &bs2, &by1],
+        as_bytes(&gp),
+        [(n as u32).div_ceil(8), 1, 1],
+        [128, 1, 1],
+        1,
+    )
+    .expect("gemv_add dispatch");
+    let got_m1 = read_bf16_as_f64(&by1, n);
+    for col in 0..n {
+        let dot = ref_nvfp4_row(
+            &x2[..k2],
+            &w2[col * (k2 / 2)..(col + 1) * (k2 / 2)],
+            &sc2[col * (k2 / 16)..(col + 1) * (k2 / 16)],
+            f64::from(gs2),
+        );
+        let init_f = f64::from(f32::from_bits(u32::from(y_init[col]) << 16));
+        let exp = init_f + dot;
+        assert!(
+            (got_m1[col] - exp).abs() < 0.08 + 0.02 * exp.abs(),
+            "gemv_add mismatch col={col}: got={} exp={exp}",
+            got_m1[col]
+        );
+    }
+
+    let by16 = upload_slice(&rt, &y_init);
+    let mp = GemmLegacyParams {
+        gs2,
+        m: m_big as u32,
+        n: n as u32,
+        k: k2 as u32,
+    };
+    let tg_x = if is_m4 { 256 } else { 64 };
+    rt.dispatch_device_buffers(
+        &p_gemm_add,
+        &[&bx2, &bw2, &bs2, &by16],
+        as_bytes(&mp),
+        [(n as u32).div_ceil(16), (m_big as u32).div_ceil(16), 1],
+        [tg_x, 1, 1],
+        1,
+    )
+    .expect("gemm_add dispatch");
+    let got_m16 = read_bf16_as_f64(&by16, m_big * n);
+    for row in [0usize, 5, 15] {
+        for col in [0usize, 17, 98] {
+            let dot = ref_nvfp4_row(
+                &x2[row * k2..(row + 1) * k2],
+                &w2[col * (k2 / 2)..(col + 1) * (k2 / 2)],
+                &sc2[col * (k2 / 16)..(col + 1) * (k2 / 16)],
+                f64::from(gs2),
+            );
+            let init_f = f64::from(f32::from_bits(u32::from(y_init[row * n + col]) << 16));
+            let exp = init_f + dot;
+            assert!(
+                (got_m16[row * n + col] - exp).abs() < 0.08 + 0.02 * exp.abs(),
+                "gemm_add mismatch ({row},{col}): got={} exp={exp}",
+                got_m16[row * n + col]
+            );
+        }
+    }
+}

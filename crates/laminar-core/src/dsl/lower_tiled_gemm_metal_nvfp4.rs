@@ -52,23 +52,70 @@ pub(crate) fn emit_modelopt_nvfp4_metal(
     sig_parts.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
     sig_parts.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
     sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
+    let sig_joined = sig_parts.join(",\n    ");
 
-    let _ = writeln!(
-        out,
-        "kernel void {sym}(\n    {}\n) {{\n    (void)tgid; (void)ntg; (void)tid; (void)sg; (void)lane;",
-        sig_parts.join(",\n    ")
-    );
+    let emit_kernel_header = |out: &mut String, fn_name: &str, m4_tg: u32, m3_tg: u32| {
+        if m4_tg == m3_tg && m4_tg > 0 {
+            let _ = writeln!(out, "[[max_total_threads_per_threadgroup({m4_tg})]]");
+        } else if m4_tg > 0 && m3_tg > 0 {
+            let _ = writeln!(
+                out,
+                "#if SIPHON_HAS_METAL4_MPP\n[[max_total_threads_per_threadgroup({m4_tg})]]\n#else\n[[max_total_threads_per_threadgroup({m3_tg})]]\n#endif"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "kernel void {fn_name}(\n    {sig_joined}\n) {{\n    (void)tgid; (void)ntg; (void)tid; (void)sg; (void)lane;"
+        );
+    };
+
+    let (m4_tg, m3_tg) = match (spec.act_enc, spec.bm, fusion) {
+        (QuantEncoding::Nvfp4 | QuantEncoding::Fp8E4m3, _, _) => (0, 0),
+        (QuantEncoding::Bf16, 1, _) => (128, 128),
+        (QuantEncoding::Bf16, bm, OutputFusion::DualSwiGlu) if bm >= 64 => (256, 256),
+        (QuantEncoding::Bf16, bm, _) if bm >= 64 => (128, 128),
+        (QuantEncoding::Bf16, _, OutputFusion::Single) => (256, 64),
+        _ => (256, 128),
+    };
+
+    emit_kernel_header(out, sym, m4_tg, m3_tg);
 
     match (spec.act_enc, spec.bm) {
         (QuantEncoding::Nvfp4 | QuantEncoding::Fp8E4m3, _) => {
             emit_metal_stub(out, buffers);
         }
-        (QuantEncoding::Bf16, 1) => emit_w4a16_gemv_metal(out, fusion),
+        (QuantEncoding::Bf16, 1) => emit_w4a16_gemv_metal(out, fusion, false),
         (QuantEncoding::Bf16, bm) if bm >= 64 => emit_w4a16_prefill_metal(out, fusion, buffers),
-        _ => emit_w4a16_small_m_metal(out, fusion),
+        _ => emit_w4a16_small_m_metal(out, fusion, false),
     }
 
     let _ = writeln!(out, "}}");
+
+    // Emit dedicated zero-SMEM M=1 sibling for LmHead (avoids reserving 16 KiB dead SMEM
+    // when M=1 takes the early-return GEMV branch inside the unified LmHead kernel).
+    if spec.act_enc == QuantEncoding::Bf16
+        && spec.bm > 1
+        && spec.bm < 64
+        && fusion == OutputFusion::LmHead
+    {
+        let _ = writeln!(out);
+        emit_kernel_header(out, &format!("{sym}_m1"), 128, 128);
+        emit_w4a16_lm_head_m1_metal(out);
+        let _ = writeln!(out, "}}");
+    }
+
+    // Emit in-place residual-add sibling (`y += x @ W^T`) for Single GEMV / small-M GEMM
+    // so o_proj / down_proj can fuse `residual += sub_out` with zero extra launch/round-trip.
+    if spec.act_enc == QuantEncoding::Bf16 && fusion == OutputFusion::Single && spec.bm < 64 {
+        let _ = writeln!(out);
+        emit_kernel_header(out, &format!("{sym}_add"), m4_tg, m3_tg);
+        if spec.bm == 1 {
+            emit_w4a16_gemv_metal(out, fusion, true);
+        } else {
+            emit_w4a16_small_m_metal(out, fusion, true);
+        }
+        let _ = writeln!(out, "}}");
+    }
 
     let gx = (spec.n as u32).div_ceil(spec.bn.max(1)).max(1);
     let gy = if spec.bm <= 1 {
@@ -119,7 +166,7 @@ fn emit_qkvg_mux_metal(out: &mut String, block_n: u32, shift: u32, bx_expr: &str
     clippy::too_many_lines,
     reason = "Emits ModelOpt NVFP4 M=1 GEMV for Single, MultiConcat, and DualSwiGlu with even and odd block counts."
 )]
-fn emit_w4a16_gemv_metal(out: &mut String, fusion: OutputFusion) {
+fn emit_w4a16_gemv_metal(out: &mut String, fusion: OutputFusion, add_inplace: bool) {
     if fusion == OutputFusion::DualSwiGlu {
         let _ = writeln!(
             out,
@@ -175,6 +222,11 @@ fn emit_w4a16_gemv_metal(out: &mut String, fusion: OutputFusion) {
     } else {
         ("tgid.x", "p.n", "p.gs2")
     };
+    let store_stmt = if add_inplace {
+        "y[row0] = bfloat(float(y[row0]) + acc0); if (has1) y[row1] = bfloat(float(y[row1]) + acc1);"
+    } else {
+        "y[row0] = bfloat(acc0); if (has1) y[row1] = bfloat(acc1);"
+    };
     let _ = writeln!(
         out,
         "    uint row0 = {bx_var} * 8u + sg * 2u;\n\
@@ -220,7 +272,60 @@ fn emit_w4a16_gemv_metal(out: &mut String, fusion: OutputFusion) {
              }}\n\
              acc0 = simd_sum(acc0) * {gs2_expr};\n\
              acc1 = simd_sum(acc1) * {gs2_expr};\n\
-             if (lane == 0u) {{ y[row0] = bfloat(acc0); if (has1) y[row1] = bfloat(acc1); }}"
+             if (lane == 0u) {{ {store_stmt} }}"
+    );
+}
+
+fn emit_w4a16_lm_head_m1_metal(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "    uint half_k = p.k >> 1u, n_blk = p.k >> 4u;\n\
+             uint row0 = tgid.x * 8u + sg * 2u;\n\
+             if (row0 >= p.vocab) return;\n\
+             uint row1 = row0 + 1u;\n\
+             bool has1 = (row1 < p.vocab);\n\
+             device const uchar* w0_b = w_u8 + ulong(row0) * ulong(half_k);\n\
+             device const uchar* s0_b = sc_u8 + ulong(row0) * ulong(n_blk);\n\
+             device const uchar* w1_b = has1 ? (w_u8 + ulong(row1) * ulong(half_k)) : w0_b;\n\
+             device const uchar* s1_b = has1 ? (sc_u8 + ulong(row1) * ulong(n_blk)) : s0_b;\n\
+             float acc0 = 0.0f, acc1 = 0.0f;\n\
+             if ((n_blk & 1u) == 0u) {{\n\
+                 uint n_pairs = n_blk >> 1u;\n\
+                 device const uint4* w0 = (device const uint4*)w0_b;\n\
+                 device const ushort* s0 = (device const ushort*)s0_b;\n\
+                 device const uint4* w1 = (device const uint4*)w1_b;\n\
+                 device const ushort* s1 = (device const ushort*)s1_b;\n\
+                 for (uint pr = lane; pr < n_pairs; pr += 32u) {{\n\
+                     device const bfloat4* xb = (device const bfloat4*)(x + ulong(pr) * 32ul);\n\
+                     half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
+                     half4 x4 = half4(xb[4]), x5 = half4(xb[5]), x6 = half4(xb[6]), x7 = half4(xb[7]);\n\
+                     acc0 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w0[pr], s0[pr]);\n\
+                     acc1 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w1[pr], s1[pr]);\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint b = lane; b < n_blk; b += 32u) {{\n\
+                     device const bfloat4* xb = (device const bfloat4*)(x + ulong(b) * 16ul);\n\
+                     half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
+                     uint2 a = *(device const uint2*)(w0_b + ulong(b) * 8ul);\n\
+                     half d0 = dot(half4(laminar_metal::E2M1_PAIR_H2[a.x & 255u], laminar_metal::E2M1_PAIR_H2[(a.x >> 8u) & 255u]), x0)\n\
+                             + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.x >> 24u]), x1)\n\
+                             + dot(half4(laminar_metal::E2M1_PAIR_H2[a.y & 255u], laminar_metal::E2M1_PAIR_H2[(a.y >> 8u) & 255u]), x2)\n\
+                             + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.y >> 24u]), x3);\n\
+                     acc0 = fma(float(d0), laminar_metal::E4M3_POS_F[s0_b[b] & 0x7Fu], acc0);\n\
+                     if (has1) {{\n\
+                         uint2 c = *(device const uint2*)(w1_b + ulong(b) * 8ul);\n\
+                         half d1 = dot(half4(laminar_metal::E2M1_PAIR_H2[c.x & 255u], laminar_metal::E2M1_PAIR_H2[(c.x >> 8u) & 255u]), x0)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.x >> 24u]), x1)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[c.y & 255u], laminar_metal::E2M1_PAIR_H2[(c.y >> 8u) & 255u]), x2)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.y >> 24u]), x3);\n\
+                         acc1 = fma(float(d1), laminar_metal::E4M3_POS_F[s1_b[b] & 0x7Fu], acc1);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             float scale = p.gs2 * p.out_mul;\n\
+             acc0 = simd_sum(acc0) * scale; acc1 = simd_sum(acc1) * scale;\n\
+             if (p.softcap > 0.0f) {{ acc0 = p.softcap * tanh(acc0 / p.softcap); acc1 = p.softcap * tanh(acc1 / p.softcap); }}\n\
+             if (lane == 0u) {{ logits[row0] = acc0; if (has1) logits[row1] = acc1; }}"
     );
 }
 
@@ -228,60 +333,13 @@ fn emit_w4a16_gemv_metal(out: &mut String, fusion: OutputFusion) {
     clippy::too_many_lines,
     reason = "Emits Apple Metal 4 NA 8-SG Split-K and MSL 3.1 simdgroup_half8x8 fallbacks for all 4 OutputFusion modes."
 )]
-fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion) {
+fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion, add_inplace: bool) {
     if fusion == OutputFusion::LmHead {
+        let _ = writeln!(out, "    if (p.m == 1u) {{");
+        emit_w4a16_lm_head_m1_metal(out);
         let _ = writeln!(
             out,
-            "    uint half_k = p.k >> 1u, n_blk = p.k >> 4u;\n\
-                 if (p.m == 1u) {{\n\
-                     uint row0 = tgid.x * 8u + sg * 2u;\n\
-                     if (row0 >= p.vocab) return;\n\
-                     uint row1 = row0 + 1u;\n\
-                     bool has1 = (row1 < p.vocab);\n\
-                     device const uchar* w0_b = w_u8 + ulong(row0) * ulong(half_k);\n\
-                     device const uchar* s0_b = sc_u8 + ulong(row0) * ulong(n_blk);\n\
-                     device const uchar* w1_b = has1 ? (w_u8 + ulong(row1) * ulong(half_k)) : w0_b;\n\
-                     device const uchar* s1_b = has1 ? (sc_u8 + ulong(row1) * ulong(n_blk)) : s0_b;\n\
-                     float acc0 = 0.0f, acc1 = 0.0f;\n\
-                     if ((n_blk & 1u) == 0u) {{\n\
-                         uint n_pairs = n_blk >> 1u;\n\
-                         device const uint4* w0 = (device const uint4*)w0_b;\n\
-                         device const ushort* s0 = (device const ushort*)s0_b;\n\
-                         device const uint4* w1 = (device const uint4*)w1_b;\n\
-                         device const ushort* s1 = (device const ushort*)s1_b;\n\
-                         for (uint pr = lane; pr < n_pairs; pr += 32u) {{\n\
-                             device const bfloat4* xb = (device const bfloat4*)(x + ulong(pr) * 32ul);\n\
-                             half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
-                             half4 x4 = half4(xb[4]), x5 = half4(xb[5]), x6 = half4(xb[6]), x7 = half4(xb[7]);\n\
-                             acc0 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w0[pr], s0[pr]);\n\
-                             acc1 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w1[pr], s1[pr]);\n\
-                         }}\n\
-                     }} else {{\n\
-                         for (uint b = lane; b < n_blk; b += 32u) {{\n\
-                             device const bfloat4* xb = (device const bfloat4*)(x + ulong(b) * 16ul);\n\
-                             half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
-                             uint2 a = *(device const uint2*)(w0_b + ulong(b) * 8ul);\n\
-                             half d0 = dot(half4(laminar_metal::E2M1_PAIR_H2[a.x & 255u], laminar_metal::E2M1_PAIR_H2[(a.x >> 8u) & 255u]), x0)\n\
-                                     + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.x >> 24u]), x1)\n\
-                                     + dot(half4(laminar_metal::E2M1_PAIR_H2[a.y & 255u], laminar_metal::E2M1_PAIR_H2[(a.y >> 8u) & 255u]), x2)\n\
-                                     + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.y >> 24u]), x3);\n\
-                             acc0 = fma(float(d0), laminar_metal::E4M3_POS_F[s0_b[b] & 0x7Fu], acc0);\n\
-                             if (has1) {{\n\
-                                 uint2 c = *(device const uint2*)(w1_b + ulong(b) * 8ul);\n\
-                                 half d1 = dot(half4(laminar_metal::E2M1_PAIR_H2[c.x & 255u], laminar_metal::E2M1_PAIR_H2[(c.x >> 8u) & 255u]), x0)\n\
-                                         + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.x >> 24u]), x1)\n\
-                                         + dot(half4(laminar_metal::E2M1_PAIR_H2[c.y & 255u], laminar_metal::E2M1_PAIR_H2[(c.y >> 8u) & 255u]), x2)\n\
-                                         + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.y >> 24u]), x3);\n\
-                                 acc1 = fma(float(d1), laminar_metal::E4M3_POS_F[s1_b[b] & 0x7Fu], acc1);\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                     float scale = p.gs2 * p.out_mul;\n\
-                     acc0 = simd_sum(acc0) * scale; acc1 = simd_sum(acc1) * scale;\n\
-                     if (p.softcap > 0.0f) {{ acc0 = p.softcap * tanh(acc0 / p.softcap); acc1 = p.softcap * tanh(acc1 / p.softcap); }}\n\
-                     if (lane == 0u) {{ logits[row0] = acc0; if (has1) logits[row1] = acc1; }}\n\
-                     return;\n\
-                 }}"
+            "    return; }}\n    uint half_k = p.k >> 1u, n_blk = p.k >> 4u;"
         );
     }
 
@@ -464,6 +522,15 @@ fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion) {
                  }}\n\
              #else"
         );
+    } else if add_inplace {
+        let _ = writeln!(
+            out,
+            "            ulong di = ulong(gm) * ulong({n_expr}) + ulong(gn);\n\
+                         y[di] = bfloat(float(y[di]) + sum * {gs2_expr});\n\
+                     }}\n\
+                 }}\n\
+             #else"
+        );
     } else {
         let _ = writeln!(
             out,
@@ -475,6 +542,11 @@ fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion) {
     }
 
     // MSL 3.1 simdgroup_half8x8 fallbacks matching exact host grid/threadgroup launch sizes.
+    let msl3_single_store = if add_inplace {
+        "bfloat(float(y[di]) + s_out[idx] * p.gs2)"
+    } else {
+        "bfloat(s_out[idx] * p.gs2)"
+    };
     match fusion {
         OutputFusion::Single => {
             let _ = writeln!(
@@ -525,7 +597,7 @@ fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion) {
                      threadgroup_barrier(mem_flags::mem_threadgroup);\n\
                      for (uint idx = tid; idx < 16u * 16u; idx += 64u) {{\n\
                          uint gm = m0 + (idx >> 4u), gn = n0 + (idx & 15u);\n\
-                         if (gm < p.m && gn < p.n) y[ulong(gm) * ulong(p.n) + ulong(gn)] = bfloat(s_out[idx] * p.gs2);\n\
+                         if (gm < p.m && gn < p.n) {{ ulong di = ulong(gm) * ulong(p.n) + ulong(gn); y[di] = {msl3_single_store}; }}\n\
                      }}"
             );
         }
