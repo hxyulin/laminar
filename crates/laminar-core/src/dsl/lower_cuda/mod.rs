@@ -204,6 +204,9 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
                 | super::utility_ir::UtilityOp::LdlqChunkT16K6
                 | super::utility_ir::UtilityOp::LdlqChunkT16K7
                 | super::utility_ir::UtilityOp::LdlqChunkT16K8
+                | super::utility_ir::UtilityOp::LdlqChunkT16S12K2
+                | super::utility_ir::UtilityOp::LdlqChunkT16S12K3
+                | super::utility_ir::UtilityOp::LdlqChunkT16S12K4
                 | super::utility_ir::UtilityOp::LdlqT16GainStats
         ),
         KernelBody::MoeDesc(m) => m.weight_enc.is_t16(),

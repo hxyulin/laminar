@@ -2454,6 +2454,9 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::LdlqChunkT16K6
         | UtilityOp::LdlqChunkT16K7
         | UtilityOp::LdlqChunkT16K8
+        | UtilityOp::LdlqChunkT16S12K2
+        | UtilityOp::LdlqChunkT16S12K3
+        | UtilityOp::LdlqChunkT16S12K4
         | UtilityOp::LdlqBatchedChol256F32
         | UtilityOp::LdlqT16GainStats
         | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
@@ -2524,7 +2527,10 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::LdlqChunkT16K5
         | UtilityOp::LdlqChunkT16K6
         | UtilityOp::LdlqChunkT16K7
-        | UtilityOp::LdlqChunkT16K8 => QuantEncoding::Nvfp4,
+        | UtilityOp::LdlqChunkT16K8
+        | UtilityOp::LdlqChunkT16S12K2
+        | UtilityOp::LdlqChunkT16S12K3
+        | UtilityOp::LdlqChunkT16S12K4 => QuantEncoding::Nvfp4,
         UtilityOp::LdlqT16GainStats => QuantEncoding::F64,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,

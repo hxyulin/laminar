@@ -21,7 +21,11 @@
 #[cfg(feature = "backend-metal")]
 use std::fmt::Write as _;
 
-use super::lower_t16_cuda::{T16_MUL, T16_STATE_BITS};
+use super::lower_t16_cuda::{
+    T16_GAUSS_INV_RMS_F64, T16_INV_RMS_F64, T16_MUL, T16_S12_STATE_BITS, T16_STATE_BITS,
+    t16_gauss_decode_i8,
+};
+use super::scalar_codec::f64_to_f16;
 
 /// Magic header word (`"T16Q"`, `0x5431_3651`) for Apple Silicon Metal Quad `half4` LUT at
 /// `cb_u8 + 16` (`2^(10 + K + floor(K/2))` entries of `[f16; 4]`, for `K in {2, 3}`).
@@ -30,6 +34,20 @@ pub const T16_METAL_QUAD_LUT_MAGIC: u32 = 0x5431_3651;
 /// Magic header word (`"T16P"`, `0x5431_3650`) for Apple Silicon Metal Pair `half2` LUT at
 /// `cb_u8 + 16` (`2^(10 + floor(K/2))` entries of `[f16; 2]`, for all `K in 2..=8`).
 pub const T16_METAL_PAIR_LUT_MAGIC: u32 = 0x5431_3650;
+
+/// Magic header word (`"T12P"`, `0x5431_3250`) for Apple Silicon Metal `S=12` (4,096-state)
+/// Pair `half2` LUT at `cb_u8 + 16` (`2^(12 + floor(K/2))` entries of `[f16; 2]`, `32 KiB` for
+/// `K in {2, 3}`, `64 KiB` for `K in {4, 5}`, `128 KiB` for `K in {6, 7}`, `256 KiB` for `K = 8`).
+pub const T16_METAL_PAIR12_LUT_MAGIC: u32 = 0x5431_3250;
+
+/// Scales an `INT8` Gaussian codebook value so multiplying by Metal's shared `kT16InvRms`
+/// (`T16_INV_RMS_F32`) reproduces `t16_gauss_decode_i8(state, s_bits) * T16_GAUSS_INV_RMS_F64`.
+#[inline]
+#[must_use]
+fn t16_gauss_metal_f16_bits(state: u32, s_bits: u32) -> u16 {
+    let ratio = T16_GAUSS_INV_RMS_F64 / T16_INV_RMS_F64;
+    f64_to_f16(f64::from(t16_gauss_decode_i8(state, s_bits)) * ratio)
+}
 
 /// Exact hardware-native signed `int8` decode for a 10-bit `T16` trellis state (`0..1024`).
 #[inline]
@@ -152,6 +170,138 @@ pub fn build_t16_metal_lut_bytes(k_bits: u32) -> Vec<u8> {
     }
 }
 
+/// Builds the Apple Silicon Metal Pair `half2` LUT buffer ([`T16_METAL_PAIR_LUT_MAGIC`]) for
+/// `S=10` Gaussian `T16` (`k_bits in 2..=8`). Values are pre-scaled by
+/// `T16_GAUSS_INV_RMS_F64 / T16_INV_RMS_F64` so all Metal kernels reuse `kT16InvRms` unchanged.
+///
+/// # Panics
+///
+/// Panics if `k_bits` is not in `2..=8`.
+#[must_use]
+pub fn build_t16_metal_pair_lut_bytes_gauss(k_bits: u32) -> Vec<u8> {
+    assert!(
+        matches!(k_bits, 2..=8),
+        "T16 only supports k_bits in 2..=8, got {k_bits}"
+    );
+    let k_lo = k_bits / 2;
+    let n_entries = 1usize << (T16_STATE_BITS + k_lo);
+    let mut out = Vec::with_capacity(16 + n_entries * 4);
+    out.extend_from_slice(&T16_METAL_PAIR_LUT_MAGIC.to_le_bytes());
+    out.extend_from_slice(&k_bits.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for idx in 0..n_entries {
+        let u = idx as u32;
+        let h0 = t16_gauss_metal_f16_bits(u, T16_STATE_BITS);
+        let h1 = t16_gauss_metal_f16_bits(u >> k_lo, T16_STATE_BITS);
+        out.extend_from_slice(&h0.to_le_bytes());
+        out.extend_from_slice(&h1.to_le_bytes());
+    }
+    out
+}
+
+/// Builds the L1-resident raw headerless `8 KiB` Pair `half2` LUT (`2048 * [f16; 2]`) for
+/// `S=10` Gaussian `T16` (`K=2, 3`) prefill kernels.
+#[must_use]
+pub fn build_t16_metal_pair_lut_8k_raw_bytes_gauss() -> Vec<u8> {
+    let n_entries = 1usize << (T16_STATE_BITS + 1);
+    let mut out = Vec::with_capacity(n_entries * 4);
+    for idx in 0..n_entries {
+        let u = idx as u32;
+        let h0 = t16_gauss_metal_f16_bits(u, T16_STATE_BITS);
+        let h1 = t16_gauss_metal_f16_bits(u >> 1, T16_STATE_BITS);
+        out.extend_from_slice(&h0.to_le_bytes());
+        out.extend_from_slice(&h1.to_le_bytes());
+    }
+    out
+}
+
+/// Builds the optimal Apple Silicon Metal `cb_u8` LUT buffer for `S=10` Gaussian `T16`
+/// (`k_bits in 2..=8`): Quad `half4` LUT for `K in {2, 3}` and Pair `half2` LUT for `K in 4..=8`.
+///
+/// # Panics
+///
+/// Panics if `k_bits` is not in `2..=8`.
+#[must_use]
+pub fn build_t16_metal_lut_bytes_gauss(k_bits: u32) -> Vec<u8> {
+    assert!(
+        matches!(k_bits, 2..=8),
+        "T16 only supports k_bits in 2..=8, got {k_bits}"
+    );
+    if k_bits <= 3 {
+        let k_lo = k_bits / 2;
+        let n_entries = 1usize << (T16_STATE_BITS + k_bits + k_lo);
+        let mut out = Vec::with_capacity(16 + n_entries * 8);
+        out.extend_from_slice(&T16_METAL_QUAD_LUT_MAGIC.to_le_bytes());
+        out.extend_from_slice(&k_bits.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for idx in 0..n_entries {
+            let u = idx as u32;
+            let h0 = t16_gauss_metal_f16_bits(u, T16_STATE_BITS);
+            let h1 = t16_gauss_metal_f16_bits(u >> k_lo, T16_STATE_BITS);
+            let h2 = t16_gauss_metal_f16_bits(u >> k_bits, T16_STATE_BITS);
+            let h3 = t16_gauss_metal_f16_bits(u >> (k_bits + k_lo), T16_STATE_BITS);
+            out.extend_from_slice(&h0.to_le_bytes());
+            out.extend_from_slice(&h1.to_le_bytes());
+            out.extend_from_slice(&h2.to_le_bytes());
+            out.extend_from_slice(&h3.to_le_bytes());
+        }
+        out
+    } else {
+        build_t16_metal_pair_lut_bytes_gauss(k_bits)
+    }
+}
+
+/// Builds the Apple Silicon Metal `S=12` (4,096-state) Gaussian Pair `half2` LUT buffer
+/// ([`T16_METAL_PAIR12_LUT_MAGIC`], `"T12P"`) for any `k_bits in 2..=8`.
+///
+/// Layout: 16-byte header `[T16_METAL_PAIR12_LUT_MAGIC, k_bits, 0, 0]` followed by
+/// `2^(12 + floor(k_bits / 2))` entries of `[f16; 2]` (`32 KiB` for `K=2, 3`, `64 KiB` for
+/// `K=4, 5`, `128 KiB` for `K=6, 7`, `256 KiB` for `K=8`).
+///
+/// # Panics
+///
+/// Panics if `k_bits` is not in `2..=8`.
+#[must_use]
+pub fn build_t12_metal_pair_lut_bytes(k_bits: u32) -> Vec<u8> {
+    assert!(
+        matches!(k_bits, 2..=8),
+        "T16 only supports k_bits in 2..=8, got {k_bits}"
+    );
+    let k_lo = k_bits / 2;
+    let n_entries = 1usize << (T16_S12_STATE_BITS + k_lo);
+    let mut out = Vec::with_capacity(16 + n_entries * 4);
+    out.extend_from_slice(&T16_METAL_PAIR12_LUT_MAGIC.to_le_bytes());
+    out.extend_from_slice(&k_bits.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for idx in 0..n_entries {
+        let u = idx as u32;
+        let h0 = t16_gauss_metal_f16_bits(u, T16_S12_STATE_BITS);
+        let h1 = t16_gauss_metal_f16_bits(u >> k_lo, T16_S12_STATE_BITS);
+        out.extend_from_slice(&h0.to_le_bytes());
+        out.extend_from_slice(&h1.to_le_bytes());
+    }
+    out
+}
+
+/// Builds the L1-resident raw headerless `32 KiB` `S=12` Gaussian Pair `half2` LUT
+/// (`8192 * [f16; 2]`) for `K=2, 3` Metal prefill/verify kernels.
+#[must_use]
+pub fn build_t12_metal_pair_lut_32k_raw_bytes() -> Vec<u8> {
+    let n_entries = 1usize << (T16_S12_STATE_BITS + 1);
+    let mut out = Vec::with_capacity(n_entries * 4);
+    for idx in 0..n_entries {
+        let u = idx as u32;
+        let h0 = t16_gauss_metal_f16_bits(u, T16_S12_STATE_BITS);
+        let h1 = t16_gauss_metal_f16_bits(u >> 1, T16_S12_STATE_BITS);
+        out.extend_from_slice(&h0.to_le_bytes());
+        out.extend_from_slice(&h1.to_le_bytes());
+    }
+    out
+}
+
 /// Emits self-contained `laminar_t16_metal` helpers for `T16` (`S=10`, `MUL=0x9597`,
 /// `K in 2..=8`) O(1)-parallel decode on Apple Silicon (Quad `half4` LUT, Pair `half2` LUT,
 /// and vectorized `ushort4` 0 B LUT ALU fallback).
@@ -169,6 +319,7 @@ constant uint kT16Mul = 0x9597u;
 constant float kT16InvRms = 0.0192275058f;
 constant uint kT16QuadLutMagic = 0x54313651u;
 constant uint kT16PairLutMagic = 0x54313650u;
+constant uint kT16Pair12LutMagic = 0x54313250u;
 
 inline float t16_load_scale_f32(device const uchar* base, ulong elem_idx, bool is_ue4m4) {
     if (is_ue4m4) {
@@ -182,7 +333,10 @@ template <uint K_TOTAL>
 inline uint t16_detect_lut_mode(device const uchar* cb_u8) {
     if (cb_u8 == nullptr) return 0u;
     uint magic = *(device const uint*)cb_u8;
-    if (K_TOTAL <= 3u && magic == kT16QuadLutMagic) {
+    if (magic == kT16Pair12LutMagic) {
+        uint lut_k = ((device const uint*)cb_u8)[1];
+        if (lut_k == 0u || (lut_k >> 1u) == (K_TOTAL >> 1u)) return 3u;
+    } else if (K_TOTAL <= 3u && magic == kT16QuadLutMagic) {
         uint lut_k = ((device const uint*)cb_u8)[1];
         if (lut_k == 0u || lut_k == K_TOTAL) return 2u;
     } else if (magic == kT16PairLutMagic) {
@@ -199,7 +353,7 @@ inline void t16_s10_extract_pair(
     thread uint& win0,
     thread uint& win1
 ) {
-    if (K_TOTAL <= 6u) {
+    if (K_TOTAL <= 5u) {
         constexpr uint kWords = 4u * K_TOTAL;
         uint bit_off = lane * (4u * K_TOTAL);
         uint w0 = bit_off >> 5u;
@@ -209,15 +363,15 @@ inline void t16_s10_extract_pair(
         uint w = uint(pair >> sh);
         win0 = w;
         win1 = w >> (2u * K_TOTAL);
-    } else if (K_TOTAL == 7u) {
-        constexpr uint kWords = 28u;
-        uint bit_off = lane * 28u;
+    } else if (K_TOTAL <= 7u) {
+        constexpr uint kWords = 4u * K_TOTAL;
+        uint bit_off = lane * (4u * K_TOTAL);
         uint w0 = bit_off >> 5u;
         uint w1 = (w0 + 1u == kWords) ? 0u : (w0 + 1u);
         uint sh = bit_off & 31u;
         ulong raw64 = ((ulong(w32[w1]) << 32ul) | ulong(w32[w0])) >> sh;
         win0 = uint(raw64);
-        win1 = uint(raw64 >> 14u);
+        win1 = uint(raw64 >> (2u * K_TOTAL));
     } else {
         uint word0 = w32[lane];
         uint word1 = w32[(lane + 1u) & 31u];
@@ -249,7 +403,12 @@ inline void t16_decode8_half4(
     thread half4& w1
 ) {
     constexpr uint kLo = K_TOTAL / 2u;
-    if (LUT_MODE == 2u && K_TOTAL <= 3u) {
+    if (LUT_MODE == 3u) {
+        constexpr uint kPair12Mask = (1u << (12u + kLo)) - 1u;
+        device const half2* plut = (device const half2*)(cb_u8 + 16u);
+        w0 = half4(plut[win0 & kPair12Mask], plut[(win0 >> K_TOTAL) & kPair12Mask]);
+        w1 = half4(plut[win1 & kPair12Mask], plut[(win1 >> K_TOTAL) & kPair12Mask]);
+    } else if (LUT_MODE == 2u && K_TOTAL <= 3u) {
         constexpr uint kQuadMask = (1u << (10u + K_TOTAL + kLo)) - 1u;
         device const half4* qlut = (device const half4*)(cb_u8 + 16u);
         w0 = qlut[win0 & kQuadMask];
@@ -296,7 +455,7 @@ inline void t16_gate_up_single_acc(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     float ag = 0.0f;
     float au = 0.0f;
     if (pre_rotated != 0u) {
@@ -388,7 +547,7 @@ inline void t16_gate_up_multi_prerot(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     float inv_topk = 1.0f / float(topk);
     uint idx = start;
     while (idx < end) {
@@ -521,7 +680,7 @@ template <uint K_TOTAL, uint LUT_MODE>
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     uint idx = start;
     while (idx < end) {
         uint bc = min(4u, end - idx);
@@ -637,7 +796,7 @@ template <uint K_TOTAL, uint LUT_MODE>
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     ulong rb = ulong(row_bytes);
     ulong rs = ulong(row_scales);
     ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
@@ -716,7 +875,7 @@ template <uint K_TOTAL, uint LUT_MODE>
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     ulong rb = ulong(row_bytes);
     ulong rs = ulong(row_scales);
     ulong rs_bytes = is_ue4m4 ? rs : (rs << 1ul);
@@ -789,7 +948,7 @@ inline void t16_w2_4rows_1tok_prerot(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint c0 = ch << 8u;
@@ -844,7 +1003,7 @@ inline void t16_w2_4rows_2tok_prerot(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     for (uint ch = 0u; ch < n_chunks; ++ch) {
@@ -923,7 +1082,7 @@ inline void t16_w2_4rows_3tok_prerot(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     float c0v = 0.0f, c1v = 0.0f, c2v = 0.0f, c3v = 0.0f;
@@ -1011,7 +1170,7 @@ inline void t16_w2_4rows_4tok_prerot(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     float c0v = 0.0f, c1v = 0.0f, c2v = 0.0f, c3v = 0.0f;
@@ -1192,7 +1351,7 @@ template <uint K_TOTAL, uint LUT_MODE>
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;
-    const uint gshift = group_shift & 0x7fffffffu;
+    const uint gshift = group_shift & 0x1fffffffu;
     float inv_topk = 1.0f / float(topk);
     ulong rb = ulong(row_bytes);
     ulong rs = ulong(row_scales);
@@ -1333,7 +1492,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
     let ch_bytes = 16u32 * k_bits;
     let single_dispatch = if k_bits <= 3 {
         format!(
-            "        if (lut_mode == 2u) {{\n\
+            "        if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 3u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
+                 }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 2u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 1u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
@@ -1343,7 +1504,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
         )
     } else {
         format!(
-            "        if (lut_mode == 1u) {{\n\
+            "        if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 3u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
+                 }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 1u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
                  }} else {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 0u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
@@ -1352,7 +1515,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
     };
     let multi_dispatch = if k_bits <= 3 {
         format!(
-            "    if (lut_mode == 2u) {{\n\
+            "    if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 3u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
+                 }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 2u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 1u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
@@ -1362,7 +1527,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
         )
     } else {
         format!(
-            "    if (lut_mode == 1u) {{\n\
+            "    if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 3u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
+                 }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 1u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
                  }} else {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 0u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
@@ -1387,7 +1554,7 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
              uint n_chunks = p.hidden_dim >> 8u;\n\
              uint row_bytes = n_chunks * {ch_bytes}u;\n\
              bool is_ue4m4 = (p.group_shift & 0x80000000u) != 0u;\n\
-             uint gshift = p.group_shift & 0x7fffffffu;\n\
+             uint gshift = p.group_shift & 0x1fffffffu;\n\
              uint row_scales = p.hidden_dim >> gshift;\n\
              ulong rs_bytes = is_ue4m4 ? ulong(row_scales) : (ulong(row_scales) << 1ul);\n\
              ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);\n\
@@ -1444,7 +1611,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     let ch_bytes = 16u32 * k_bits;
     let t1_prerot_dispatch = if k_bits <= 3 {
         format!(
-            "            if (lut_mode == 2u) {{\n\
+            "            if (lut_mode == 3u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 2u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else if (lut_mode == 1u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1454,7 +1623,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "            if (lut_mode == 1u) {{\n\
+            "            if (lut_mode == 3u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 1u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 0u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1463,7 +1634,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     };
     let t1_rot_dispatch = if k_bits <= 3 {
         format!(
-            "            if (lut_mode == 2u) {{\n\
+            "            if (lut_mode == 3u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 2u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else if (lut_mode == 1u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1473,7 +1646,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "            if (lut_mode == 1u) {{\n\
+            "            if (lut_mode == 3u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 1u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 0u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1482,7 +1657,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     };
     let multi_prerot_dispatch = if k_bits <= 3 {
         format!(
-            "        if (lut_mode == 2u) {{\n\
+            "        if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1492,7 +1669,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "        if (lut_mode == 1u) {{\n\
+            "        if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 0u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1501,7 +1680,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     };
     let multi_rot_dispatch = if k_bits <= 3 {
         format!(
-            "        if (lut_mode == 2u) {{\n\
+            "        if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1511,7 +1692,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "        if (lut_mode == 1u) {{\n\
+            "        if (lut_mode == 3u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 0u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1536,7 +1719,7 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
              uint n_uniq = num_unique_out[0];\n\
              uint n_chunks = p.hidden_dim >> 8u;\n\
              uint row_bytes = n_chunks * {ch_bytes}u;\n\
-             uint row_scales = p.hidden_dim >> (p.group_shift & 0x7fffffffu);\n\
+             uint row_scales = p.hidden_dim >> (p.group_shift & 0x1fffffffu);\n\
              uint lut_mode = laminar_t16_metal::t16_detect_lut_mode<{k_bits}u>(cb_u8);\n\
              threadgroup float s_out[128];\n\
              if (p.num_tokens == 1u) {{\n\
@@ -1661,6 +1844,24 @@ mod tests {
                 u32::from_le_bytes(plut[0..4].try_into().unwrap()),
                 T16_METAL_PAIR_LUT_MAGIC
             );
+
+            // Verify S=10 Gaussian and S=12 Gaussian LUT headers and sizes.
+            let glut = build_t16_metal_lut_bytes_gauss(k);
+            assert_eq!(glut.len(), exp_len);
+            assert_eq!(
+                u32::from_le_bytes(glut[0..4].try_into().unwrap()),
+                exp_magic
+            );
+
+            let p12 = build_t12_metal_pair_lut_bytes(k);
+            assert_eq!(p12.len(), 16 + (1 << (12 + k_lo)) * 4);
+            assert_eq!(
+                u32::from_le_bytes(p12[0..4].try_into().unwrap()),
+                T16_METAL_PAIR12_LUT_MAGIC
+            );
+            assert_eq!(u32::from_le_bytes(p12[4..8].try_into().unwrap()), k);
         }
+        assert_eq!(build_t16_metal_pair_lut_8k_raw_bytes_gauss().len(), 8192);
+        assert_eq!(build_t12_metal_pair_lut_32k_raw_bytes().len(), 32768);
     }
 }

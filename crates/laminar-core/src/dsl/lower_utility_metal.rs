@@ -826,6 +826,9 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
         | UtilityOp::LdlqChunkT16K6
         | UtilityOp::LdlqChunkT16K7
         | UtilityOp::LdlqChunkT16K8
+        | UtilityOp::LdlqChunkT16S12K2
+        | UtilityOp::LdlqChunkT16S12K3
+        | UtilityOp::LdlqChunkT16S12K4
         | UtilityOp::LdlqBatchedChol256F32
         | UtilityOp::LdlqT16GainStats
         | UtilityOp::LdlqCrossChunkGemmF32 => {

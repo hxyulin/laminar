@@ -86,11 +86,19 @@ kernel ldlq_chunk_qtip_v2<comptime K: u32, comptime MinBlocks: u32> {
     );
 }
 
-#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K={K}, {K * 16} B / 256w + f16 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
+#[doc("Canonical GPU 1,024-state T16 Lookup-Free INT8 Trellis (K={K}, {K * 16} B / 256w + f16/UE4M4 scales, 0 B LUT) radix-factored Viterbi-LDLQ chunk encoder.")]
 #[occupancy(min_blocks = 3, max_spills = 0)]
 kernel ldlq_chunk_t16<comptime K: u32> {
     utility_desc(
         op = ident("ldlq_chunk_t16_k{K}"),
+    );
+}
+
+#[doc("Canonical GPU 4,096-state T16 S=12 Gaussian INT8 Trellis (K={K}, {K * 16} B / 256w + f16/UE4M4 scales) persistent Viterbi-LDLQ chunk encoder.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ldlq_chunk_t16_s12<comptime K: u32> {
+    utility_desc(
+        op = ident("ldlq_chunk_t16_s12_k{K}"),
     );
 }
 
@@ -110,4 +118,8 @@ for comptime K in 3..=7 {
 
 for comptime K in 2..=8 {
     export ldlq_chunk_t16<K> as "laminar_ldlq_chunk_t16_k{K}";
+}
+
+for comptime K in 2..=4 {
+    export ldlq_chunk_t16_s12<K> as "laminar_ldlq_chunk_t16_s12_k{K}";
 }

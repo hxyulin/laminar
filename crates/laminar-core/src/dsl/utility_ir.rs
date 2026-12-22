@@ -115,6 +115,12 @@ pub enum UtilityOp {
     LdlqChunkT16K7,
     /// GPU Hybrid LDLQ 1,024-state T16 Lookup-Free INT8 Trellis (`K=8`, `128 B / 256w`, `4.0625 bpw` + `f16` scales) chunk encoder.
     LdlqChunkT16K8,
+    /// GPU Hybrid LDLQ 4,096-state T16 `S=12` Gaussian INT8 Trellis (`K=2`, `32 B / 256w`) persistent chunk encoder.
+    LdlqChunkT16S12K2,
+    /// GPU Hybrid LDLQ 4,096-state T16 `S=12` Gaussian INT8 Trellis (`K=3`, `48 B / 256w`) persistent chunk encoder.
+    LdlqChunkT16S12K3,
+    /// GPU Hybrid LDLQ 4,096-state T16 `S=12` Gaussian INT8 Trellis (`K=4`, `64 B / 256w`) persistent chunk encoder.
+    LdlqChunkT16S12K4,
     /// Batched in-place 256x256 lower-triangular Cholesky (`L_256`, 1 CTA/block, zero strict upper triangle).
     LdlqBatchedChol256F32,
     /// Per-expert T16 (`K in 2..=8`) Data-Free output-gain statistics accumulator (`[sum_w2, sum_qw]` in `f64`).
@@ -176,6 +182,9 @@ impl UtilityOp {
             Self::LdlqChunkT16K6 => "ldlq_chunk_t16_k6",
             Self::LdlqChunkT16K7 => "ldlq_chunk_t16_k7",
             Self::LdlqChunkT16K8 => "ldlq_chunk_t16_k8",
+            Self::LdlqChunkT16S12K2 => "ldlq_chunk_t16_s12_k2",
+            Self::LdlqChunkT16S12K3 => "ldlq_chunk_t16_s12_k3",
+            Self::LdlqChunkT16S12K4 => "ldlq_chunk_t16_s12_k4",
             Self::LdlqBatchedChol256F32 => "ldlq_batched_chol256_f32",
             Self::LdlqT16GainStats => "ldlq_t16_gain_stats",
             Self::LdlqCrossChunkGemmF32 => "ldlq_cross_chunk_gemm_f32",
@@ -258,6 +267,9 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkT16K6
             | UtilityOp::LdlqChunkT16K7
             | UtilityOp::LdlqChunkT16K8
+            | UtilityOp::LdlqChunkT16S12K2
+            | UtilityOp::LdlqChunkT16S12K3
+            | UtilityOp::LdlqChunkT16S12K4
             | UtilityOp::LdlqBatchedChol256F32
             | UtilityOp::LdlqT16GainStats
             | UtilityOp::LdlqCrossChunkGemmF32
@@ -317,7 +329,10 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkT16K5
             | UtilityOp::LdlqChunkT16K6
             | UtilityOp::LdlqChunkT16K7
-            | UtilityOp::LdlqChunkT16K8 => QuantEncoding::U8,
+            | UtilityOp::LdlqChunkT16K8
+            | UtilityOp::LdlqChunkT16S12K2
+            | UtilityOp::LdlqChunkT16S12K3
+            | UtilityOp::LdlqChunkT16S12K4 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         }
     }
@@ -715,6 +730,37 @@ impl UtilitySpec {
                 scl("in_dim", QuantEncoding::U32),
                 scl("chunk_idx", QuantEncoding::U32),
             ],
+            UtilityOp::LdlqChunkT16S12K2
+            | UtilityOp::LdlqChunkT16S12K3
+            | UtilityOp::LdlqChunkT16S12K4 => vec![
+                buf("w_orig", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("r_cross", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf(
+                    "l_256_all",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf(
+                    "l_inv_all",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf(
+                    "factor_idx",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::U32,
+                    true,
+                ),
+                buf("bp_scratch", ArgRole::Output, QuantEncoding::U8, false),
+                buf("codes_out", ArgRole::Output, QuantEncoding::U8, false),
+                buf("scales_out", ArgRole::Output, QuantEncoding::F16, false),
+                buf("e_orig_out", ArgRole::Output, QuantEncoding::F32, false),
+                scl("rows", QuantEncoding::U32),
+                scl("in_dim", QuantEncoding::U32),
+                scl("chunk_idx", QuantEncoding::U32),
+            ],
             UtilityOp::LdlqCrossChunkGemmF32 => vec![
                 buf("e_orig", ArgRole::ActivationIn, QuantEncoding::F32, true),
                 buf("l_off", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
@@ -792,6 +838,9 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkT16K6
             | UtilityOp::LdlqChunkT16K7
             | UtilityOp::LdlqChunkT16K8 => 27_208,
+            UtilityOp::LdlqChunkT16S12K2
+            | UtilityOp::LdlqChunkT16S12K3
+            | UtilityOp::LdlqChunkT16S12K4 => 35_528,
             UtilityOp::LdlqBatchedChol256F32 => 257 * 4,
             UtilityOp::LdlqCrossChunkGemmF32 => 8_448,
             UtilityOp::LdlqDequantFwht256Nvfp4
@@ -851,6 +900,9 @@ impl UtilitySpec {
                 | UtilityOp::LdlqChunkT16K6
                 | UtilityOp::LdlqChunkT16K7
                 | UtilityOp::LdlqChunkT16K8
+                | UtilityOp::LdlqChunkT16S12K2
+                | UtilityOp::LdlqChunkT16S12K3
+                | UtilityOp::LdlqChunkT16S12K4
                 | UtilityOp::LdlqBatchedChol256F32
                 | UtilityOp::LdlqT16GainStats
                 | UtilityOp::LdlqCrossChunkGemmF32
@@ -1038,6 +1090,9 @@ impl UtilitySpec {
             | UtilityOp::LdlqChunkT16K6
             | UtilityOp::LdlqChunkT16K7
             | UtilityOp::LdlqChunkT16K8
+            | UtilityOp::LdlqChunkT16S12K2
+            | UtilityOp::LdlqChunkT16S12K3
+            | UtilityOp::LdlqChunkT16S12K4
             | UtilityOp::LdlqBatchedChol256F32
             | UtilityOp::LdlqT16GainStats
             | UtilityOp::LdlqCrossChunkGemmF32 => {}

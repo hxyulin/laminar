@@ -7383,6 +7383,9 @@ impl Parser {
                         "ldlq_chunk_t16_k6" => UtilityOp::LdlqChunkT16K6,
                         "ldlq_chunk_t16_k7" => UtilityOp::LdlqChunkT16K7,
                         "ldlq_chunk_t16_k8" => UtilityOp::LdlqChunkT16K8,
+                        "ldlq_chunk_t16_s12_k2" => UtilityOp::LdlqChunkT16S12K2,
+                        "ldlq_chunk_t16_s12_k3" => UtilityOp::LdlqChunkT16S12K3,
+                        "ldlq_chunk_t16_s12_k4" => UtilityOp::LdlqChunkT16S12K4,
                         "ldlq_batched_chol256_f32" => UtilityOp::LdlqBatchedChol256F32,
                         "ldlq_t16_gain_stats" => UtilityOp::LdlqT16GainStats,
                         "ldlq_cross_chunk_gemm_f32" => UtilityOp::LdlqCrossChunkGemmF32,
@@ -7436,6 +7439,9 @@ impl Parser {
             | UtilityOp::LdlqChunkT16K6
             | UtilityOp::LdlqChunkT16K7
             | UtilityOp::LdlqChunkT16K8
+            | UtilityOp::LdlqChunkT16S12K2
+            | UtilityOp::LdlqChunkT16S12K3
+            | UtilityOp::LdlqChunkT16S12K4
             | UtilityOp::LdlqBatchedChol256F32
             | UtilityOp::LdlqT16GainStats
             | UtilityOp::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
@@ -7506,7 +7512,10 @@ impl Parser {
             | UtilityOp::LdlqChunkT16K5
             | UtilityOp::LdlqChunkT16K6
             | UtilityOp::LdlqChunkT16K7
-            | UtilityOp::LdlqChunkT16K8 => QuantEncoding::Nvfp4,
+            | UtilityOp::LdlqChunkT16K8
+            | UtilityOp::LdlqChunkT16S12K2
+            | UtilityOp::LdlqChunkT16S12K3
+            | UtilityOp::LdlqChunkT16S12K4 => QuantEncoding::Nvfp4,
             UtilityOp::LdlqT16GainStats => QuantEncoding::F64,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,

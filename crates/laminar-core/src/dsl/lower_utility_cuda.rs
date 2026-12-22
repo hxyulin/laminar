@@ -1687,6 +1687,15 @@ pub fn emit_utility_desc_cuda(
         UtilityOp::LdlqChunkT16K8 => {
             super::lower_t16_cuda::emit_t16_ldlq_chunk_cuda(out, sym, 8, &attrs, &sig)
         }
+        UtilityOp::LdlqChunkT16S12K2 => {
+            super::lower_t16_cuda::emit_t16_s12_ldlq_chunk_cuda(out, sym, 2, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkT16S12K3 => {
+            super::lower_t16_cuda::emit_t16_s12_ldlq_chunk_cuda(out, sym, 3, &attrs, &sig)
+        }
+        UtilityOp::LdlqChunkT16S12K4 => {
+            super::lower_t16_cuda::emit_t16_s12_ldlq_chunk_cuda(out, sym, 4, &attrs, &sig)
+        }
         UtilityOp::LdlqBatchedChol256F32 => {
             super::lower_t16_cuda::emit_ldlq_batched_chol256_cuda(out, sym, &attrs, &sig)
         }

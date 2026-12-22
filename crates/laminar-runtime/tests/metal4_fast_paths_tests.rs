@@ -11,10 +11,12 @@ use laminar_core::dsl::{
     LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarSparseKvAttnNvfp4M4Params,
     LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
     LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
-    LaminarWkvNormRopeSwaNvfp4Params, T16_INV_RMS_F64, T16_SCALE_UE4M4_FLAG,
-    build_t16_metal_lut_bytes, build_t16_metal_pair_lut_8k_raw_bytes,
+    LaminarWkvNormRopeSwaNvfp4Params, T16_GAUSS_INV_RMS_F64, T16_GAUSS_S12_FLAG, T16_INV_RMS_F64,
+    T16_SCALE_UE4M4_FLAG, build_t12_metal_pair_lut_32k_raw_bytes, build_t12_metal_pair_lut_bytes,
+    build_t16_metal_lut_bytes, build_t16_metal_lut_bytes_gauss,
+    build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_8k_raw_bytes_gauss,
     build_t16_metal_pair_lut_bytes, e4m3_to_f32_alu, emit_canonical_decoder_metal_source,
-    emit_canonical_metal4_fast_paths_source, t16_decode_i8, t16_f32_to_ue4m4,
+    emit_canonical_metal4_fast_paths_source, t16_decode_i8, t16_f32_to_ue4m4, t16_gauss_decode_i8,
     t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32,
 };
 use laminar_runtime::{KernelCache, MetalBuffer, MetalLanguageVersion, MetalRuntime};
@@ -2951,5 +2953,420 @@ fn metal4_t16_ue4m4_scale_bit_exact_parity() {
             o2.as_bytes(),
             "CSR W2 (nt={nt}, pre_rot={pre_rot}) F16 vs UE4M4 must be bit-exact"
         );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Live Apple Silicon Metal 4 FP64 oracle parity test for S=10 Gaussian and S=12 Gaussian T16 across CSR, Verify, and Prefill."
+)]
+fn metal4_t16_gauss_s10_and_s12_fp64_parity() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CsrGuParams {
+        num_tokens: u32,
+        topk: u32,
+        hidden_dim: u32,
+        inter_dim: u32,
+        group_shift: u32,
+        swiglu_limit: f32,
+        pre_rotated: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CsrW2Params {
+        num_tokens: u32,
+        topk: u32,
+        latent_dim: u32,
+        hidden_dim: u32,
+        group_shift: u32,
+        pre_rotated: u32,
+    }
+
+    let Some((_dir, rt)) = init_metal4_runtime() else {
+        return;
+    };
+    let spec = CanonicalBundleSpec::full();
+    let m4_src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit standalone Metal 4");
+    let lib_m4 = rt
+        .compile_library_with_version(&m4_src, MetalLanguageVersion::Auto)
+        .expect("compile Metal 4 library");
+    let core_src = emit_canonical_decoder_metal_source(&spec).expect("emit canonical metal core");
+    let lib_core = rt
+        .compile_library(&core_src)
+        .expect("compile canonical metal core");
+
+    let decode_chunk_gauss = |codes: &[u8], k_bits: u32, s_bits: u32, sc_u8: u8| -> [f64; 256] {
+        let sc = f64::from(t16_ue4m4_to_f32(sc_u8)) * T16_GAUSS_INV_RMS_F64;
+        let k_lo = k_bits / 2;
+        let k_hi = k_bits - k_lo;
+        let total_bits = 128 * k_bits;
+        let mut out = [0.0f64; 256];
+        let mut bit_pos = 0u32;
+        for (idx, slot) in out.iter_mut().enumerate() {
+            let mut st = 0u32;
+            for b in 0..s_bits {
+                let bp = (bit_pos + b) % total_bits;
+                let bit = u32::from((codes[(bp >> 3) as usize] >> (bp & 7)) & 1);
+                st |= bit << b;
+            }
+            *slot = f64::from(t16_gauss_decode_i8(st, s_bits)) * sc;
+            bit_pos += if (idx & 1) == 0 { k_lo } else { k_hi };
+        }
+        out
+    };
+
+    let mut rng = Rng::new(0x5120_6a05_cafe_babe);
+    let num_tokens = 6usize;
+    let topk = 2usize;
+    let total_slots = num_tokens * topk;
+    let num_experts = 2usize;
+    let hidden_dim = 256usize;
+    let inter_dim = 256usize;
+    let latent_dim = 64usize;
+    let group_shift = 8u32;
+    let swiglu_limit = 7.0f32;
+
+    let x_f32: Vec<f32> = (0..num_tokens * hidden_dim)
+        .map(|_| rng.next_f32(-0.6, 0.6))
+        .collect();
+    let x_bf16: Vec<u16> = x_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+    let eh_f32: Vec<f32> = (0..total_slots * inter_dim)
+        .map(|_| rng.next_f32(-0.6, 0.6))
+        .collect();
+    let eh_bf16: Vec<u16> = eh_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+    let topk_weights: Vec<f32> = (0..total_slots).map(|_| rng.next_f32(0.15, 0.85)).collect();
+
+    let unique_expert_ids = vec![0u32, 1u32];
+    let csr_offsets = vec![0u32, 6u32, 12u32];
+    let sorted_tok_slot: Vec<u32> = (0..num_tokens as u32)
+        .map(|t| t * 2)
+        .chain((0..num_tokens as u32).map(|t| t * 2 + 1))
+        .collect();
+    let num_unique = vec![2u32];
+
+    let b_x = upload_slice(&rt, &x_bf16);
+    let b_eh = upload_slice(&rt, &eh_bf16);
+    let b_uid = upload_slice(&rt, &unique_expert_ids);
+    let b_csr = upload_slice(&rt, &csr_offsets);
+    let b_sts = upload_slice(&rt, &sorted_tok_slot);
+    let b_nu = upload_slice(&rt, &num_unique);
+    let b_tw = upload_slice(&rt, &topk_weights);
+
+    for (k_bits, s_bits) in [(3u32, 10u32), (3u32, 12u32), (2u32, 12u32)] {
+        let ch_bytes = (16 * k_bits) as usize;
+        let w_gate_q: Vec<u8> = (0..num_experts * inter_dim * ch_bytes)
+            .map(|_| (rng.next_u64() & 0xFF) as u8)
+            .collect();
+        let w_up_q: Vec<u8> = (0..num_experts * inter_dim * ch_bytes)
+            .map(|_| (rng.next_u64() & 0xFF) as u8)
+            .collect();
+        let w2_q: Vec<u8> = (0..num_experts * latent_dim * ch_bytes)
+            .map(|_| (rng.next_u64() & 0xFF) as u8)
+            .collect();
+        let w_gate_s: Vec<u8> = (0..num_experts * inter_dim)
+            .map(|_| t16_f32_to_ue4m4(rng.next_f32(0.01, 0.08)))
+            .collect();
+        let w_up_s: Vec<u8> = (0..num_experts * inter_dim)
+            .map(|_| t16_f32_to_ue4m4(rng.next_f32(0.01, 0.08)))
+            .collect();
+        let w2_s: Vec<u8> = (0..num_experts * latent_dim)
+            .map(|_| t16_f32_to_ue4m4(rng.next_f32(0.01, 0.08)))
+            .collect();
+
+        // Independent FP64 reference for Gate+Up+SwiGLU and W2+Combine.
+        let mut ref_eh = vec![0.0f64; total_slots * inter_dim];
+        let mut ref_slot_out = vec![0.0f64; total_slots * latent_dim];
+        let mut ref_w2_comb = vec![0.0f64; num_tokens * latent_dim];
+        for (u, &eid) in unique_expert_ids.iter().enumerate() {
+            let e = eid as usize;
+            for &ts_u32 in &sorted_tok_slot[csr_offsets[u] as usize..csr_offsets[u + 1] as usize] {
+                let ts = ts_u32 as usize;
+                let tok = ts / topk;
+                for n in 0..inter_dim {
+                    let row = e * inter_dim + n;
+                    let wg = decode_chunk_gauss(
+                        &w_gate_q[row * ch_bytes..(row + 1) * ch_bytes],
+                        k_bits,
+                        s_bits,
+                        w_gate_s[row],
+                    );
+                    let wu = decode_chunk_gauss(
+                        &w_up_q[row * ch_bytes..(row + 1) * ch_bytes],
+                        k_bits,
+                        s_bits,
+                        w_up_s[row],
+                    );
+                    let (mut ag, mut au) = (0.0f64, 0.0f64);
+                    for i in 0..hidden_dim {
+                        let xv = bf16_bits_to_f64(x_bf16[tok * hidden_dim + i]);
+                        ag += wg[i] * xv;
+                        au += wu[i] * xv;
+                    }
+                    let gv = ag.min(f64::from(swiglu_limit));
+                    let uv = au.clamp(-f64::from(swiglu_limit), f64::from(swiglu_limit));
+                    ref_eh[ts * inter_dim + n] = (gv / (1.0 + (-gv).exp())) * uv;
+                }
+                for d in 0..latent_dim {
+                    let row = e * latent_dim + d;
+                    let w2 = decode_chunk_gauss(
+                        &w2_q[row * ch_bytes..(row + 1) * ch_bytes],
+                        k_bits,
+                        s_bits,
+                        w2_s[row],
+                    );
+                    let mut acc = 0.0f64;
+                    for i in 0..inter_dim {
+                        let hv = bf16_bits_to_f64(eh_bf16[ts * inter_dim + i]);
+                        acc += w2[i] * hv;
+                    }
+                    let contrib = acc * f64::from(topk_weights[ts]);
+                    ref_slot_out[ts * latent_dim + d] = contrib;
+                    ref_w2_comb[tok * latent_dim + d] += contrib;
+                }
+            }
+        }
+
+        let (lut_main, lut_prefill_raw, gs_flags) = if s_bits == 12 {
+            (
+                build_t12_metal_pair_lut_bytes(k_bits),
+                build_t12_metal_pair_lut_32k_raw_bytes(),
+                group_shift | T16_SCALE_UE4M4_FLAG | T16_GAUSS_S12_FLAG,
+            )
+        } else {
+            (
+                build_t16_metal_lut_bytes_gauss(k_bits),
+                build_t16_metal_pair_lut_8k_raw_bytes_gauss(),
+                group_shift | T16_SCALE_UE4M4_FLAG,
+            )
+        };
+
+        let b_wgq = upload_slice(&rt, &w_gate_q);
+        let b_wuq = upload_slice(&rt, &w_up_q);
+        let b_w2q = upload_slice(&rt, &w2_q);
+        let b_wgs = upload_slice(&rt, &w_gate_s);
+        let b_wus = upload_slice(&rt, &w_up_s);
+        let b_w2s = upload_slice(&rt, &w2_s);
+        let b_lut = upload_slice(&rt, &lut_main);
+        let b_plut_raw = upload_slice(&rt, &lut_prefill_raw);
+
+        let check_bf16 = |label: &str, buf: &MetalBuffer, expected: &[f64]| {
+            let got = read_bf16_as_f64(buf, expected.len());
+            let mut max_err = 0.0f64;
+            for (&g, &e) in got.iter().zip(expected.iter()) {
+                max_err = max_err.max((g - e).abs());
+            }
+            assert!(
+                max_err < 0.03,
+                "{label} (K={k_bits}, S={s_bits}) max_err={max_err:.5} exceeded 0.03"
+            );
+        };
+
+        // 1. CSR Gate+Up & W2+Combine
+        let pipe_cgu = rt
+            .library_pipeline(
+                &lib_core,
+                &format!("laminar_moe_t16_k{k_bits}_gate_up_swiglu_csr"),
+            )
+            .expect("cgu");
+        let out_cgu = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+        let cgu_p = CsrGuParams {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            hidden_dim: hidden_dim as u32,
+            inter_dim: inter_dim as u32,
+            group_shift: gs_flags,
+            swiglu_limit,
+            pre_rotated: 1,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_cgu,
+            &[
+                &b_x, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs, &b_wuq, &b_wus, &b_lut,
+                &out_cgu,
+            ],
+            as_bytes(&cgu_p),
+            [(inter_dim as u32).div_ceil(4), 2, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("cgu");
+        check_bf16("CSR GU", &out_cgu, &ref_eh);
+
+        let pipe_cw2 = rt
+            .library_pipeline(
+                &lib_core,
+                &format!("laminar_moe_t16_k{k_bits}_w2_combine_csr"),
+            )
+            .expect("cw2");
+        let out_cw2 = upload_slice(&rt, &vec![0u16; num_tokens * latent_dim]);
+        let cw2_p = CsrW2Params {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: inter_dim as u32,
+            group_shift: gs_flags,
+            pre_rotated: 1,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_cw2,
+            &[
+                &b_eh, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s, &b_lut, &out_cw2,
+            ],
+            as_bytes(&cw2_p),
+            [(latent_dim as u32).div_ceil(4), 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("cw2");
+        check_bf16("CSR W2", &out_cw2, &ref_w2_comb);
+
+        // 2. Verify GU & W2
+        let pipe_vgu = rt
+            .library_pipeline(&lib_m4, &format!("laminar_t16_k{k_bits}_gu_verify_quad_r2"))
+            .expect("vgu");
+        let out_vgu = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+        let vgu_p = LaminarT16VerifyGuParams {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            hidden_dim: hidden_dim as u32,
+            inter_dim: inter_dim as u32,
+            group_shift: gs_flags,
+            swiglu_limit,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_vgu,
+            &[
+                &b_x, &b_uid, &b_csr, &b_sts, &b_nu, &b_wgq, &b_wgs, &b_wuq, &b_wus, &b_lut,
+                &out_vgu,
+            ],
+            as_bytes(&vgu_p),
+            [(inter_dim as u32).div_ceil(8), 2, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("vgu");
+        check_bf16("Verify GU", &out_vgu, &ref_eh);
+
+        let pipe_vw2 = rt
+            .library_pipeline(
+                &lib_m4,
+                &format!("laminar_t16_k{k_bits}_w2_ep_verify_quad_r4"),
+            )
+            .expect("vw2");
+        let out_vw2 = upload_slice(&rt, &vec![0u16; total_slots * latent_dim]);
+        let vw2_p = LaminarT16VerifyW2Params {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: inter_dim as u32,
+            group_shift: gs_flags,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_vw2,
+            &[
+                &b_eh, &b_tw, &b_uid, &b_csr, &b_sts, &b_nu, &b_w2q, &b_w2s, &b_lut, &out_vw2,
+            ],
+            as_bytes(&vw2_p),
+            [(latent_dim as u32).div_ceil(16), 2, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("vw2");
+        check_bf16("Verify W2", &out_vw2, &ref_slot_out);
+
+        // 3. Prefill (M4 BM=16 with raw 8K/32K LUT + headered LUT parity)
+        let mut x_sorted_bf16 = vec![0u16; total_slots * hidden_dim];
+        let mut eh_sorted_bf16 = vec![0u16; total_slots * inter_dim];
+        let mut ref_eh_sorted = vec![0.0f64; total_slots * inter_dim];
+        for (pos, &ts) in sorted_tok_slot.iter().enumerate() {
+            let tok = (ts as usize) / topk;
+            x_sorted_bf16[pos * hidden_dim..(pos + 1) * hidden_dim]
+                .copy_from_slice(&x_bf16[tok * hidden_dim..(tok + 1) * hidden_dim]);
+            eh_sorted_bf16[pos * inter_dim..(pos + 1) * inter_dim].copy_from_slice(
+                &eh_bf16[(ts as usize) * inter_dim..(ts as usize + 1) * inter_dim],
+            );
+            ref_eh_sorted[pos * inter_dim..(pos + 1) * inter_dim]
+                .copy_from_slice(&ref_eh[(ts as usize) * inter_dim..(ts as usize + 1) * inter_dim]);
+        }
+        let b_xs = upload_slice(&rt, &x_sorted_bf16);
+        let b_ehs = upload_slice(&rt, &eh_sorted_bf16);
+
+        let pipe_pgu = rt
+            .library_pipeline(&lib_m4, &format!("laminar_t16_k{k_bits}_gu_prefill_m4_16"))
+            .expect("pgu m4_16");
+        let out_pgu = upload_slice(&rt, &vec![0u16; total_slots * inter_dim]);
+        let pgu_p = LaminarT16PrefillGuParams {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            hidden_dim: hidden_dim as u32,
+            inter_dim: inter_dim as u32,
+            group_shift: gs_flags,
+            swiglu_limit,
+            min_bc: 1,
+            max_bc_excl: 100,
+            grid_z: 1,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_pgu,
+            &[
+                &b_xs,
+                &b_uid,
+                &b_csr,
+                &b_sts,
+                &b_nu,
+                &b_wgq,
+                &b_wgs,
+                &b_wuq,
+                &b_wus,
+                &b_plut_raw,
+                &out_pgu,
+            ],
+            as_bytes(&pgu_p),
+            [(inter_dim as u32).div_ceil(32), 2, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("pgu m4_16");
+        check_bf16("Prefill M4_16 GU (raw LUT)", &out_pgu, &ref_eh_sorted);
+
+        let pipe_pw2 = rt
+            .library_pipeline(&lib_m4, &format!("laminar_t16_k{k_bits}_w2_prefill_m4_16"))
+            .expect("pw2 m4_16");
+        let out_pw2 = upload_slice(&rt, &vec![0u16; total_slots * latent_dim]);
+        let pw2_p = LaminarT16PrefillW2Params {
+            num_tokens: num_tokens as u32,
+            topk: topk as u32,
+            latent_dim: latent_dim as u32,
+            hidden_dim: inter_dim as u32,
+            group_shift: gs_flags,
+            min_bc: 1,
+            max_bc_excl: 100,
+            grid_z: 1,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_pw2,
+            &[
+                &b_ehs,
+                &b_tw,
+                &b_uid,
+                &b_csr,
+                &b_sts,
+                &b_nu,
+                &b_w2q,
+                &b_w2s,
+                &b_plut_raw,
+                &out_pw2,
+            ],
+            as_bytes(&pw2_p),
+            [(latent_dim as u32).div_ceil(32), 2, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("pw2 m4_16");
+        check_bf16("Prefill M4_16 W2 (raw LUT)", &out_pw2, &ref_slot_out);
     }
 }
