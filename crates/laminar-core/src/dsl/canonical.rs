@@ -265,7 +265,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_sparse_kv_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
-    // MoE (36)
+    // MoE (37)
+    "laminar_moe_router_gemm_bf16_f32",
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
@@ -654,6 +655,9 @@ impl CanonicalBundleSpec {
             }
         }
 
+        if self.moe != CanonicalMoeKind::None {
+            selected.insert("laminar_moe_router_gemm_bf16_f32");
+        }
         match self.moe {
             CanonicalMoeKind::None => {}
             CanonicalMoeKind::SigmoidBiasMxfp4 => {

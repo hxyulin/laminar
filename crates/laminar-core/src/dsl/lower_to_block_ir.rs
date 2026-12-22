@@ -136,6 +136,7 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_dflash_selector_score",
     "laminar_dflash_topk_vocab",
     "laminar_dflash_qk_norm_rope_kv_append",
+    "laminar_moe_router_gemm_bf16_f32",
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",

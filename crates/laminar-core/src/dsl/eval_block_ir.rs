@@ -3428,6 +3428,8 @@ pub fn canonical_block_launch(
         | "laminar_moe_router_group_topk"
         | "laminar_softmax2d_spatial_f32"
         | "laminar_mhc_pre_rmsnorm_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
+        // 32-thread warp-per-(row, expert) router GEMM: scalars = [m, n, k], grid = [n, m, 1]
+        "laminar_moe_router_gemm_bf16_f32" => Some(([u(1)?, u(0)?, 1], [32, 1, 1])),
         // 32-thread 2D FWHT256: scalars = [rows, k], grid = [k / 256, rows, 1]
         "laminar_fwht256_bf16_to_f32" | "laminar_fwht256_bf16" => {
             Some(([u(1)? / 256, u(0)?, 1], [32, 1, 1]))

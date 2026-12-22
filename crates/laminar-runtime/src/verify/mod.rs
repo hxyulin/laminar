@@ -825,7 +825,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_sparse_kv_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
-    // MoE Routers & Routed Experts (28)
+    // MoE Routers & Routed Experts (29)
+    "laminar_moe_router_gemm_bf16_f32",
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
@@ -945,7 +946,8 @@ fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {
         | "laminar_gqa_attn_nvfp4_splitk_batched"
         | "laminar_gqa_attn_splitk_reduce" => VerifySuiteFilter::Attn,
 
-        "laminar_moe_router_sigmoid_bias_topk"
+        "laminar_moe_router_gemm_bf16_f32"
+        | "laminar_moe_router_sigmoid_bias_topk"
         | "laminar_moe_router_softmax_topk"
         | "laminar_moe_mxfp4_w1_act"
         | "laminar_moe_mxfp4_w2_combine"

@@ -1,3 +1,25 @@
+#[doc("Canonical BF16 activation x BF16 router weight -> FP32 MoE router logits GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_router_gemm_bf16_f32(
+    act x: bf16,
+    weight w: bf16,
+    out y: f32,
+    param m: u32,
+    param n: u32,
+    param k: u32,
+) {
+    reduce_rows g in 0..m, r in 0..n, c in 0..k {
+        let dot = sum(x[g * k + c] * w[r * k + c]);
+        once {
+            y[g * n + r] = dot;
+        }
+    }
+
+    schedule {
+        threads: 32,
+    }
+}
+
 #[doc("Canonical MoE sigmoid + load-balancing bias top-K router (<=512 experts).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_moe_router_sigmoid_bias_topk {

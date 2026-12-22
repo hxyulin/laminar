@@ -27,6 +27,60 @@ pub(super) fn verify_moe_suite(
     let guard = cfg.guard_canary_bytes;
     let backend = exec.label().to_owned();
 
+    // 14b. laminar_moe_router_gemm_bf16_f32 (BF16 act x BF16 router weight -> FP32 logits)
+    if cfg.matches_kernel("laminar_moe_router_gemm_bf16_f32") {
+        let (m, n, k) = (4usize, 64usize, 256usize);
+        let x_bf16 = synth_bf16(m * k, TestInputSuite::NormalRandom, 141);
+        let w_bf16 = synth_bf16(n * k, TestInputSuite::NormalRandom, 142);
+        let x_f64 = bf16_vec_to_f64(&x_bf16);
+        let w_f64 = bf16_vec_to_f64(&w_bf16);
+        let mut expected = vec![0.0_f64; m * n];
+        for r in 0..m {
+            for e in 0..n {
+                let mut acc = 0.0_f64;
+                for c in 0..k {
+                    acc += x_f64[r * k + c] * w_f64[e * k + c];
+                }
+                expected[r * n + e] = acc;
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x_bf16),
+            GuardedBufArg::input_bf16(&w_bf16),
+            GuardedBufArg::output_f32(m * n),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_moe_router_gemm_bf16_f32",
+            buf_indices: vec![0, 1, 2],
+            scalars: vec![
+                ScalarArg::U32(m as u32),
+                ScalarArg::U32(n as u32),
+                ScalarArg::U32(k as u32),
+            ],
+            grid: [n as u32, m as u32, 1],
+            block: [32, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let contract = VerifyContract {
+            max_abs_err: 2e-2,
+            max_rel_l2_err: 2e-3,
+            guard_canary_bytes: guard,
+            ..VerifyContract::default()
+        };
+        results.push(evaluate_output_contract(
+            "laminar_moe_router_gemm_bf16_f32",
+            "m4_e64_k256",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::F32,
+            &expected,
+            &out.run1[2],
+            &out.run2[2],
+            out.guard_corrupted,
+            &contract,
+        ));
+    }
+
     // 15. laminar_moe_router_sigmoid_bias_topk (both bias_on_logits=0 and bias_on_logits=1)
     if cfg.matches_kernel("laminar_moe_router_sigmoid_bias_topk") {
         for (case_name, bias_on_logits) in [
