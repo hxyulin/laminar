@@ -2,7 +2,7 @@
 //! CSR grouped MoE pure-Rust CPU kernels for `RustCpuRuntime`.
 
 use anyhow::ensure;
-use laminar_core::dsl::{T16_INV_RMS_F32, T16_STATE_BITS, reference_eval::t16_decode_i8};
+use laminar_core::dsl::{T16_INV_RMS_F32, T16_STATE_BITS, t16_decode_i8};
 
 use super::{RustCpuRuntime, RustCpuScalar, read_bf16, read_f32, read_u32, write_bf16};
 

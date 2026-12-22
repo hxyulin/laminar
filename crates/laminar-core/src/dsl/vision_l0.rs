@@ -329,6 +329,7 @@ fn emit_l0_bilinear_upsample_add_fsv16_via_scalar_kernel(
              }}\n\
              schedule {{\n\
                  threads: 16,\n\
+                 reduce: block,\n\
              }}\n\
          }}",
         out_h - 1,
@@ -397,6 +398,7 @@ fn emit_l0_dsnt2d_fsv16_via_scalar_kernel(
              }}\n\
              schedule {{\n\
                  threads: 16,\n\
+                 reduce: block,\n\
              }}\n\
          }}"
     );
@@ -1024,6 +1026,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies all six VisionKernelSpec variants plus Bayer NV12/warp lowering and workgroup invariants."
+    )]
     fn level_zero_lowering_emits_valid_opencl_c_with_intel_subgroups() {
         let nuc = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe");
         let specs = [
@@ -1077,6 +1083,39 @@ mod tests {
             assert!(emitted.source.contains("cl_intel_subgroups"));
             assert!(emitted.source.contains(&emitted.entry_symbol));
             assert_eq!(emitted.file_ext, "cl");
+            let (_, expected_wg) = level_zero_dispatch_dims(spec, 1);
+            assert_eq!(
+                emitted.launch_block, expected_wg,
+                "launch_block mismatch for {}",
+                emitted.entry_symbol
+            );
+            let reqd = format!(
+                "reqd_work_group_size({}, {}, {})",
+                expected_wg[0], expected_wg[1], expected_wg[2]
+            );
+            assert!(
+                emitted.source.contains(&reqd),
+                "emitted OpenCL-C for {} missing `{reqd}`",
+                emitted.entry_symbol
+            );
+            if matches!(
+                spec,
+                VisionKernelSpec::BilinearUpsampleAdd { .. }
+                    | VisionKernelSpec::Dsnt2dSoftArgmax { .. }
+            ) {
+                assert!(
+                    !emitted.source.contains("barrier(") && !emitted.source.contains("local float"),
+                    "SIMD16 {} should use zero-SLM subgroup ops without barriers",
+                    emitted.entry_symbol
+                );
+            }
+            if matches!(spec, VisionKernelSpec::Dsnt2dSoftArgmax { .. }) {
+                assert!(
+                    emitted.source.contains("sub_group_reduce_max")
+                        && emitted.source.contains("sub_group_reduce_add"),
+                    "Dsnt2dSoftArgmax should lower to hardware sub_group_reduce_*"
+                );
+            }
         }
 
         let bayer_nv12 = emit_l0_bayer_rg8_to_nv12(1440, 1080, &nuc).expect("BayerRg8ToNv12");

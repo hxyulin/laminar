@@ -119,7 +119,12 @@ pub fn scalar_kernel_cpu_grid_exprs(
     block_threads: u32,
     reduce_scope: ReduceScope,
 ) -> [String; 3] {
-    let threads = block_threads.max(32);
+    let min_threads = if reduce_scope == ReduceScope::Warp {
+        32
+    } else {
+        16
+    };
+    let threads = block_threads.max(min_threads);
     match &spec.domain {
         ScalarDomain::Map { bound, .. } => {
             let b = format_bound_cpp(bound);

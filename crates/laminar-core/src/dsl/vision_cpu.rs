@@ -2947,6 +2947,32 @@ mod tests {
         assert!(em.source.contains("laminar_vision_pool_gap_gmp"));
         assert!(em.source.contains("laminar_vision_mlp_linear_relu"));
         assert!(em.source.contains("struct KernelHybridPool"));
+        // Regression guards: inline vision ScalarKernels must lower to native AVX2/NEON SIMD
+        // (zero 256-thread CTA simulation) and multi-threaded `KernelHybridPool::parallel_for`.
+        assert!(
+            em.source.matches("_mm256_cvtepu8_epi32").count() >= 20,
+            "expected AVX2 16-wide u8 linear-combination fast path on all 4 stores of laminar_vision_upsample_add_u8"
+        );
+        assert!(
+            !em.source.contains("_stk_l00") && !em.source.contains("_stk_va"),
+            "upsample_add_u8 inner loop must not materialize intermediate stack arrays"
+        );
+        assert!(
+            em.source.contains("simd_dot4_u8_f32(\n"),
+            "expected 4-pixel-unrolled simd_dot4_u8_f32 fast path for laminar_vision_head_1x1_u8"
+        );
+        assert!(
+            em.source.contains("simd_dot4_f32(\n"),
+            "expected 4-pixel-unrolled simd_dot4_f32 fast path for laminar_vision_head_1x1_fp32"
+        );
+        assert!(
+            em.source.contains("simd_dot_f32("),
+            "expected simd_dot_f32 fast path for laminar_vision_mlp_linear*"
+        );
+        assert!(
+            !em.source.contains("_kThreads"),
+            "inline vision ScalarKernels must not fall back to 256-thread CTA simulation"
+        );
         assert!(!em.source.contains("struct HybridPool"));
         assert!(!em.source.contains("run_conv2d_fp32_avx2_row"));
         assert!(!em.source.contains("run_conv2d_vnni_u8_spec"));

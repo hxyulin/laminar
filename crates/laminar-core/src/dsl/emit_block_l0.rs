@@ -46,6 +46,7 @@ pub fn emit_block_kernel_l0(out: &mut String, kernel: &BlockKernel) -> ([u32; 3]
 
     let needs_warp32 = block_stmts_use_warp_ops(&kernel.body);
     let threads = kernel.launch.block_dim[0].max(if needs_warp32 { 32 } else { 16 });
+    let use_subgroup16_reduce = !needs_warp32 && threads == 16;
     let sub_group_attr = if needs_warp32 {
         "__attribute__((intel_reqd_sub_group_size(32)))\n"
     } else if threads.is_multiple_of(16) {
@@ -63,16 +64,21 @@ pub fn emit_block_kernel_l0(out: &mut String, kernel: &BlockKernel) -> ([u32; 3]
     );
 
     for sh in &kernel.shared_allocs {
-        let _ = writeln!(
-            out,
-            "    local {} {}[{}];",
-            ocl_block_scalar_ty(sh.elem_ty),
-            l0_safe_ident(&sh.name),
-            sh.count
-        );
+        if block_stmts_reference_shared(&kernel.body, &sh.name, use_subgroup16_reduce) {
+            let _ = writeln!(
+                out,
+                "    local {} {}[{}];",
+                ocl_block_scalar_ty(sh.elem_ty),
+                l0_safe_ident(&sh.name),
+                sh.count
+            );
+        }
     }
 
-    let ctx = L0Printer { needs_warp32 };
+    let ctx = L0Printer {
+        needs_warp32,
+        use_subgroup16_reduce,
+    };
     for stmt in &kernel.body {
         ctx.emit_block_stmt(out, stmt, "    ");
     }
@@ -166,8 +172,111 @@ fn expr_uses_warp_op(expr: &BlockExpr) -> bool {
     }
 }
 
+fn block_stmts_reference_shared(
+    stmts: &[BlockStmt],
+    name: &str,
+    use_subgroup16_reduce: bool,
+) -> bool {
+    stmts.iter().any(|s| match s {
+        BlockStmt::Let { expr, .. } | BlockStmt::Assign { expr, .. } => {
+            expr_references_buf(expr, name)
+        }
+        BlockStmt::Store {
+            buf, index, value, ..
+        } => buf == name || expr_references_buf(index, name) || expr_references_buf(value, name),
+        BlockStmt::BlockReduce {
+            scratch,
+            width,
+            value,
+            ..
+        } => {
+            expr_references_buf(value, name)
+                || (scratch == name && !(use_subgroup16_reduce && *width <= 16))
+        }
+        BlockStmt::UniformIf {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_references_buf(cond, name)
+                || block_stmts_reference_shared(then_body, name, use_subgroup16_reduce)
+                || block_stmts_reference_shared(else_body, name, use_subgroup16_reduce)
+        }
+        BlockStmt::UniformFor { body, .. } => {
+            block_stmts_reference_shared(body, name, use_subgroup16_reduce)
+        }
+        BlockStmt::LanePredicated { cond, body } => {
+            expr_references_buf(cond, name) || lane_stmts_reference_buf(body, name)
+        }
+        BlockStmt::LaneIf {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_references_buf(cond, name)
+                || lane_stmts_reference_buf(then_body, name)
+                || lane_stmts_reference_buf(else_body, name)
+        }
+        BlockStmt::LaneFor { body, .. } => lane_stmts_reference_buf(body, name),
+        _ => false,
+    })
+}
+
+fn lane_stmts_reference_buf(stmts: &[LaneStmt], name: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => {
+            expr_references_buf(expr, name)
+        }
+        LaneStmt::Store {
+            buf, index, value, ..
+        } => buf == name || expr_references_buf(index, name) || expr_references_buf(value, name),
+        LaneStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_references_buf(cond, name)
+                || lane_stmts_reference_buf(then_body, name)
+                || lane_stmts_reference_buf(else_body, name)
+        }
+        LaneStmt::For { body, .. } => lane_stmts_reference_buf(body, name),
+        _ => false,
+    })
+}
+
+fn expr_references_buf(expr: &BlockExpr, name: &str) -> bool {
+    match expr {
+        BlockExpr::Load { buf, index, .. } => buf == name || expr_references_buf(index, name),
+        BlockExpr::Cast { expr, .. }
+        | BlockExpr::CodecConvert { expr, .. }
+        | BlockExpr::Unary { expr, .. }
+        | BlockExpr::WarpReduce { value: expr, .. } => expr_references_buf(expr, name),
+        BlockExpr::Binary { lhs, rhs, .. }
+        | BlockExpr::WarpShuffleXor {
+            value: lhs,
+            mask: rhs,
+        } => expr_references_buf(lhs, name) || expr_references_buf(rhs, name),
+        BlockExpr::Fma { a, b, c } => {
+            expr_references_buf(a, name)
+                || expr_references_buf(b, name)
+                || expr_references_buf(c, name)
+        }
+        BlockExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            expr_references_buf(cond, name)
+                || expr_references_buf(then_val, name)
+                || expr_references_buf(else_val, name)
+        }
+        _ => false,
+    }
+}
+
 struct L0Printer {
     needs_warp32: bool,
+    use_subgroup16_reduce: bool,
 }
 
 impl L0Printer {
@@ -565,36 +674,51 @@ impl L0Printer {
                 width,
                 trailing_barrier,
             } => {
-                let sscratch = l0_safe_ident(scratch);
                 let sdst = l0_safe_ident(dst);
-                let _ = writeln!(
-                    out,
-                    "{ind}{sscratch}[get_local_id(0)] = {};",
-                    self.emit_expr(value)
-                );
-                let _ = writeln!(out, "{ind}barrier(CLK_LOCAL_MEM_FENCE);");
-                let combine = match op {
-                    BlockReduceOp::Sum => {
-                        format!("{sscratch}[get_local_id(0)] += {sscratch}[get_local_id(0) + __s];")
-                    }
-                    BlockReduceOp::Max => format!(
-                        "{sscratch}[get_local_id(0)] = fmax({sscratch}[get_local_id(0)], {sscratch}[get_local_id(0) + __s]);"
-                    ),
-                    BlockReduceOp::Min => format!(
-                        "{sscratch}[get_local_id(0)] = fmin({sscratch}[get_local_id(0)], {sscratch}[get_local_id(0) + __s]);"
-                    ),
-                };
-                let half = width / 2;
-                let _ = writeln!(
-                    out,
-                    "{ind}for (uint __s = {half}u; __s > 0u; __s >>= 1u) {{\n\
-                     {ind}    if ((uint)get_local_id(0) < __s) {{ {combine} }}\n\
-                     {ind}    barrier(CLK_LOCAL_MEM_FENCE);\n\
-                     {ind}}}"
-                );
-                let _ = writeln!(out, "{ind}float {sdst} = {sscratch}[0];");
-                if *trailing_barrier {
+                if self.use_subgroup16_reduce && *width <= 16 {
+                    let fn_name = match op {
+                        BlockReduceOp::Sum => "sub_group_reduce_add",
+                        BlockReduceOp::Max => "sub_group_reduce_max",
+                        BlockReduceOp::Min => "sub_group_reduce_min",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{ind}float {sdst} = {fn_name}((float)({}));",
+                        self.emit_expr(value)
+                    );
+                } else {
+                    let sscratch = l0_safe_ident(scratch);
+                    let _ = writeln!(
+                        out,
+                        "{ind}{sscratch}[get_local_id(0)] = {};",
+                        self.emit_expr(value)
+                    );
                     let _ = writeln!(out, "{ind}barrier(CLK_LOCAL_MEM_FENCE);");
+                    let combine = match op {
+                        BlockReduceOp::Sum => {
+                            format!(
+                                "{sscratch}[get_local_id(0)] += {sscratch}[get_local_id(0) + __s];"
+                            )
+                        }
+                        BlockReduceOp::Max => format!(
+                            "{sscratch}[get_local_id(0)] = fmax({sscratch}[get_local_id(0)], {sscratch}[get_local_id(0) + __s]);"
+                        ),
+                        BlockReduceOp::Min => format!(
+                            "{sscratch}[get_local_id(0)] = fmin({sscratch}[get_local_id(0)], {sscratch}[get_local_id(0) + __s]);"
+                        ),
+                    };
+                    let half = width / 2;
+                    let _ = writeln!(
+                        out,
+                        "{ind}for (uint __s = {half}u; __s > 0u; __s >>= 1u) {{\n\
+                         {ind}    if ((uint)get_local_id(0) < __s) {{ {combine} }}\n\
+                         {ind}    barrier(CLK_LOCAL_MEM_FENCE);\n\
+                         {ind}}}"
+                    );
+                    let _ = writeln!(out, "{ind}float {sdst} = {sscratch}[0];");
+                    if *trailing_barrier {
+                        let _ = writeln!(out, "{ind}barrier(CLK_LOCAL_MEM_FENCE);");
+                    }
                 }
             }
             BlockStmt::AsyncCopy(_)

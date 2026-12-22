@@ -1,19 +1,10 @@
 //! Canonical `T16` Lookup-Free INT8 Trellis (`0 B` LUT, `S=10`, `MUL=0x9597`, `K in {3, 4, 5, 6, 7}`)
 //! independent `f64` reference oracles and CPU reference encoder for parity verification.
 
-use crate::dsl::lower_t16_cuda::{T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS};
+pub use crate::dsl::lower_t16_cuda::t16_decode_i8;
+use crate::dsl::lower_t16_cuda::{T16_INV_RMS_F64, T16_STATE_BITS};
 
 use super::{bf16_to_f64, f16_to_f64, f64_to_bf16, f64_to_f16, fwht256_in_place_f64};
-
-/// Exact hardware-native signed `int8` decode for a 10-bit `T16` trellis state (`0..1024`).
-/// Matches CUDA `__vavgu4 ^ 0x80808080u`, x86 `vpavgb`, ARM `vrhaddq_u8`, and Metal `char(u8 ^ 0x80u)`.
-#[inline]
-#[must_use]
-pub const fn t16_decode_i8(state: u32) -> i8 {
-    let p = (state & ((1u32 << T16_STATE_BITS) - 1)).wrapping_mul(T16_MUL) & 0xFFFF;
-    let u8v = ((p & 0xFF) + (p >> 8) + 1) >> 1;
-    (u8v as u8 ^ 0x80).cast_signed()
-}
 
 /// Exact unit-RMS `f64` weight for a 10-bit `T16` trellis state.
 #[inline]

@@ -35,6 +35,8 @@ pub mod emit_block_metal;
 pub mod emit_block_vulkan;
 #[cfg(feature = "backend-wgsl")]
 pub mod emit_block_wgsl;
+#[cfg(feature = "backend-cpu-cpp")]
+pub mod emit_scalar_cpu;
 pub mod epilogue;
 pub mod epilogue_expr;
 pub mod eval_block_ir;
@@ -204,7 +206,9 @@ pub use lower_level_zero::{
     level_zero_conv2d_fsv16_dispatch, level_zero_conv2d_fsv16_tile,
 };
 pub use lower_qtip_cuda::QTIP_GAUSS_LUT_256_F16_BITS;
-pub use lower_t16_cuda::{T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS};
+pub use lower_t16_cuda::{
+    T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS, t16_decode_i8,
+};
 pub use lower_t16_metal::{
     T16_METAL_PAIR_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, build_t16_metal_lut_bytes,
     build_t16_metal_pair_lut_bytes,

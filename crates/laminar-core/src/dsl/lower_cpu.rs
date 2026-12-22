@@ -721,21 +721,11 @@ pub(crate) fn emit_cpu_program_body(
             [1, 1, 1]
         }
         KernelBody::ScalarKernel(spec) => {
-            let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
+            let (_kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
                 .ok_or_else(|| {
-                anyhow::anyhow!("ScalarKernel `{entry_symbol}` failed to lower to BlockIr")
-            })??;
-            entry_symbol.clone_into(&mut kernel.name);
-            let grid_exprs = super::emit_block_cpu::scalar_kernel_cpu_grid_exprs(
-                spec,
-                kernel.launch.block_dim[0],
-                program.schedule.reduce_scope,
-            );
-            super::emit_block_cpu::emit_block_kernel_cpu(
-                src,
-                &kernel,
-                [&grid_exprs[0], &grid_exprs[1], &grid_exprs[2]],
-            )
+                    anyhow::anyhow!("ScalarKernel `{entry_symbol}` failed to lower to BlockIr")
+                })??;
+            super::emit_scalar_cpu::emit_scalar_kernel_cpu(src, entry_symbol, spec, program)
         }
         KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {

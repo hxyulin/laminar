@@ -742,7 +742,8 @@ static KernelHybridPool& get_kernel_hybrid_pool() {
 
 /// Portable horizontal sum + FMA dot product (`hsum256_ps` + `simd_dot_f32`) shared across
 /// [`crate::dsl::lower_cpu`] and [`crate::dsl::vision_cpu`].
-pub const CPU_SIMD_DOT_CPP: &str = r"#if defined(__AVX2__)
+pub const CPU_SIMD_DOT_CPP: &str = r"#define LAMINAR_HAS_SIMD_DOT 1
+#if defined(__AVX2__)
 [[maybe_unused]] static inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);

@@ -660,7 +660,12 @@ impl ScalarKernelSpec {
         block_threads: u32,
         reduce_scope: ReduceScope,
     ) -> anyhow::Result<([u32; 3], [u32; 3])> {
-        let threads = block_threads.max(32);
+        let min_threads = if reduce_scope == ReduceScope::Warp {
+            32
+        } else {
+            16
+        };
+        let threads = block_threads.max(min_threads);
         let scalar_map: HashMap<&str, u32> = self
             .params
             .iter()

@@ -1141,12 +1141,21 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
             [u32::try_from(g.n.div_ceil(4)).unwrap_or(1).max(1), 1, 1]
         }
         KernelBody::ScalarKernel(spec) => {
-            spec.default_grid_with_reduce(sched.block_threads.max(32), sched.reduce_scope)
+            let min_threads = if sched.reduce_scope == ReduceScope::Warp {
+                32
+            } else {
+                16
+            };
+            spec.default_grid_with_reduce(sched.block_threads.max(min_threads), sched.reduce_scope)
         }
         _ => [1, 1, 1],
     };
+    let min_block_threads = match &program.body {
+        KernelBody::ScalarKernel(_) if sched.reduce_scope != ReduceScope::Warp => 16,
+        _ => 32,
+    };
     LaunchGeometry {
-        block_dim: [sched.block_threads.max(32), 1, 1],
+        block_dim: [sched.block_threads.max(min_block_threads), 1, 1],
         default_grid,
         min_blocks_per_sm: sched.occupancy.min_blocks_per_sm,
         cluster_size: u32::from(cluster_size),
