@@ -10,7 +10,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
         BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MmaTailGuard, PdlOp, ScalarType, SyncOp, SyncScope, VecLoadStore,
+        MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncOp, SyncScope, TileMmaCompute,
+        VecLoadStore,
     },
     spec::ArgRole,
 };
@@ -18,6 +19,10 @@ use crate::dsl::{
 /// Emits a verified [`BlockKernel`] as an `extern "C" __global__` CUDA C++ kernel into `out`.
 ///
 /// Returns `kernel.launch.default_grid`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits CUDA signature, shared declarations with static LUT init, and kernel body."
+)]
 pub fn emit_block_kernel_cuda(
     out: &mut String,
     kernel: &BlockKernel,
@@ -77,10 +82,47 @@ pub fn emit_block_kernel_cuda(
         sig_params.join(",\n    ")
     );
 
+    let mut has_shared_inits = false;
     for alloc in &kernel.shared_allocs {
         let ty = cuda_scalar_type(alloc.elem_ty);
         let sname = cuda_safe_ident(&alloc.name);
         let _ = writeln!(out, "    __shared__ {ty} {sname}[{}];", alloc.count);
+        if alloc.init_values.is_some() {
+            has_shared_inits = true;
+        }
+    }
+    if has_shared_inits {
+        let _ = writeln!(
+            out,
+            "    {{\n        const uint32_t _lam_tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             \x20       const uint32_t _lam_nt = blockDim.x * blockDim.y * blockDim.z;"
+        );
+        for alloc in &kernel.shared_allocs {
+            if let Some(vals) = &alloc.init_values {
+                let sname = cuda_safe_ident(&alloc.name);
+                let lits: Vec<String> = vals.iter().map(|&v| format!("{v:.9}f")).collect();
+                let assign = match alloc.elem_ty {
+                    ScalarType::F16 => format!("__float2half_rn(_lam_init_{sname}[_lam_i])"),
+                    ScalarType::Bf16 => format!("__float2bfloat16(_lam_init_{sname}[_lam_i])"),
+                    ScalarType::F32 => format!("_lam_init_{sname}[_lam_i]"),
+                    other => format!(
+                        "static_cast<{}>(_lam_init_{sname}[_lam_i])",
+                        cuda_scalar_type(other)
+                    ),
+                };
+                let _ = writeln!(
+                    out,
+                    "        static constexpr float _lam_init_{sname}[{}] = {{ {} }};\n\
+                     \x20       for (uint32_t _lam_i = _lam_tid; _lam_i < {}u; _lam_i += _lam_nt) {{\n\
+                     \x20           {sname}[_lam_i] = {assign};\n\
+                     \x20       }}",
+                    vals.len(),
+                    lits.join(", "),
+                    vals.len()
+                );
+            }
+        }
+        let _ = writeln!(out, "        __syncthreads();\n    }}");
     }
     if block_stmts_has_block_reduce(&kernel.body) {
         let _ = writeln!(out, "    __shared__ float _laminar_br_out;");
@@ -370,6 +412,9 @@ impl CudaPrinter {
                             "{pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
                             mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
                         );
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent);
+                        }
                         if !mma.fast_body.is_empty() {
                             self.emit_block_stmts(out, &mma.fast_body, indent);
                         }
@@ -386,6 +431,9 @@ impl CudaPrinter {
                             "{inner_pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
                             mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
                         );
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent + 1);
+                        }
                         if !mma.fast_body.is_empty() {
                             self.emit_block_stmts(out, &mma.fast_body, indent + 1);
                         }
@@ -394,6 +442,9 @@ impl CudaPrinter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 },
+                BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
                 BlockStmt::Pdl(PdlOp::Wait) => {
                     if self.pdl_enabled {
                         let _ = writeln!(out, "{pad}siphon_dsl::pdl_wait();");
@@ -498,11 +549,91 @@ impl CudaPrinter {
                     self.emit_lane_stmts(out, body, indent + 1);
                     let _ = writeln!(out, "{pad}}}");
                 }
+                LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
                 LaneStmt::Comment(c) => {
                     let _ = writeln!(out, "{pad}// {c}");
                 }
             }
         }
+    }
+
+    fn emit_tile_mma_compute(
+        &self,
+        out: &mut String,
+        mma: &MmaTileOp,
+        comp: &TileMmaCompute,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let a_buf = cuda_safe_ident(&mma.a_buf);
+        let b_buf = cuda_safe_ident(&mma.b_buf);
+        let c_buf = cuda_safe_ident(&comp.c_shared);
+        let lda = self.emit_expr(&comp.lda);
+        let ldb = self.emit_expr(&comp.ldb);
+        let a_off = self.emit_expr(&comp.a_offset);
+        let b_off = self.emit_expr(&comp.b_offset);
+        let mv = self.emit_expr(&comp.m_valid);
+        let nv = self.emit_expr(&comp.n_valid);
+        let m = mma.m;
+        let n = mma.n;
+        let k = mma.k;
+        let a_read = |expr: &str| match comp.a_ty {
+            ScalarType::F16 => format!("__half2float({expr})"),
+            ScalarType::Bf16 => format!("__bfloat162float({expr})"),
+            _ => format!("static_cast<float>({expr})"),
+        };
+        let b_read = |expr: &str| match comp.b_ty {
+            ScalarType::F16 => format!("__half2float({expr})"),
+            ScalarType::Bf16 => format!("__bfloat162float({expr})"),
+            _ => format!("static_cast<float>({expr})"),
+        };
+        let a_elem = a_read(&format!(
+            "{a_buf}[_a_off + static_cast<size_t>(_r) * static_cast<size_t>(_lda) + static_cast<size_t>(_kk)]"
+        ));
+        let b_idx = if comp.transpose_b {
+            "_b_off + static_cast<size_t>(_c) * static_cast<size_t>(_ldb) + static_cast<size_t>(_kk)"
+        } else {
+            "_b_off + static_cast<size_t>(_kk) * static_cast<size_t>(_ldb) + static_cast<size_t>(_c)"
+        };
+        let b_elem = b_read(&format!("{b_buf}[{b_idx}]"));
+        let init_acc = if comp.zero_init_c {
+            "0.0f".to_owned()
+        } else {
+            format!("{c_buf}[_mn]")
+        };
+        let oob_else = if comp.zero_init_c {
+            format!(" else {{ {c_buf}[_mn] = 0.0f; }}")
+        } else {
+            String::new()
+        };
+        let mn_total = m * n;
+        let _ = writeln!(
+            out,
+            "{pad}{{\n\
+             {pad1}const uint32_t _lda = static_cast<uint32_t>({lda});\n\
+             {pad1}const uint32_t _ldb = static_cast<uint32_t>({ldb});\n\
+             {pad1}const size_t _a_off = static_cast<size_t>({a_off});\n\
+             {pad1}const size_t _b_off = static_cast<size_t>({b_off});\n\
+             {pad1}const uint32_t _mv = min(static_cast<uint32_t>({mv}), {m}u);\n\
+             {pad1}const uint32_t _nv = min(static_cast<uint32_t>({nv}), {n}u);\n\
+             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}for (uint32_t _mn = _tid; _mn < {mn_total}u; _mn += _nt) {{\n\
+             {pad1}    uint32_t _r = _mn / {n}u;\n\
+             {pad1}    uint32_t _c = _mn % {n}u;\n\
+             {pad1}    if (_r < _mv && _c < _nv) {{\n\
+             {pad1}        float _acc = {init_acc};\n\
+             {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}            _acc = fmaf({a_elem}, {b_elem}, _acc);\n\
+             {pad1}        }}\n\
+             {pad1}        {c_buf}[_mn] = _acc;\n\
+             {pad1}    }}{oob_else}\n\
+             {pad1}}}\n\
+             {pad}}}"
+        );
     }
 
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {

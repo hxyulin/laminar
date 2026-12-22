@@ -22,7 +22,7 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
         BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MemSpace, MmaTailGuard, ScalarType, VecLoadStore,
+        MemSpace, MmaSourceKind, MmaTailGuard, ScalarType, VecLoadStore,
     },
     canonical::canonical_core_programs,
     lower_to_block_ir::try_lower_to_block_ir,
@@ -521,9 +521,32 @@ enum CBlockStmt {
     },
     MmaTile {
         guard_cond: Option<CExpr>,
+        compute: Option<Box<CTileMmaCompute>>,
         fast_body: Vec<CBlockStmt>,
         tail_fallback: Vec<CBlockStmt>,
     },
+}
+
+#[derive(Clone, Debug)]
+struct CTileMmaCompute {
+    m: usize,
+    n: usize,
+    k: usize,
+    a_src: MmaSourceKind,
+    b_src: MmaSourceKind,
+    a_slot: usize,
+    b_slot: usize,
+    c_base: usize,
+    a_ty: ScalarType,
+    b_ty: ScalarType,
+    transpose_b: bool,
+    lda: CExpr,
+    ldb: CExpr,
+    a_offset: CExpr,
+    b_offset: CExpr,
+    m_valid: CExpr,
+    n_valid: CExpr,
+    zero_init_c: bool,
 }
 
 /// Slot-compiled [`BlockKernel`] ready for high-speed repeated CPU evaluation.
@@ -547,6 +570,8 @@ pub struct CompiledBlockKernel {
     local_mem_len: usize,
     /// Total shared-memory element slots per CTA.
     shared_mem_len: usize,
+    /// Statically initialized shared-memory slices `(base_slot, elem_ty, values)`.
+    shared_inits: Vec<(usize, ScalarType, Vec<f64>)>,
     /// `true` when threads have zero cross-lane dependencies (no sync/shared/reduce/warp ops).
     lane_independent: bool,
     /// Compiled top-level statements.
@@ -941,6 +966,12 @@ impl Compiler {
                     });
                 }
                 LaneStmt::Comment(_) => {}
+                LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                    bail!(
+                        "eval_block_ir(`{}`): unspecialized LaneStmt ComptimeIf/ComptimeFor (run Pass 0 first)",
+                        self.kernel_name
+                    );
+                }
             }
         }
         self.pop_scope();
@@ -1177,6 +1208,80 @@ impl Compiler {
                 }
                 BlockStmt::MmaTile(mma) => {
                     self.has_cta_collective = true;
+                    let compute = if let Some(c) = &mma.compute {
+                        let a_slot = match mma.a_src {
+                            MmaSourceKind::SharedTile => self
+                                .shared_map
+                                .get(&mma.a_buf)
+                                .with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): MmaTile `{}` unknown shared A `{}`",
+                                        self.kernel_name, mma.label, mma.a_buf
+                                    )
+                                })?
+                                .0,
+                            MmaSourceKind::DeviceTensor => {
+                                *self.buf_map.get(&mma.a_buf).with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): MmaTile `{}` unknown device A `{}`",
+                                        self.kernel_name, mma.label, mma.a_buf
+                                    )
+                                })?
+                            }
+                        };
+                        let b_slot = match mma.b_src {
+                            MmaSourceKind::SharedTile => self
+                                .shared_map
+                                .get(&mma.b_buf)
+                                .with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): MmaTile `{}` unknown shared B `{}`",
+                                        self.kernel_name, mma.label, mma.b_buf
+                                    )
+                                })?
+                                .0,
+                            MmaSourceKind::DeviceTensor => {
+                                *self.buf_map.get(&mma.b_buf).with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): MmaTile `{}` unknown device B `{}`",
+                                        self.kernel_name, mma.label, mma.b_buf
+                                    )
+                                })?
+                            }
+                        };
+                        let c_base = self
+                            .shared_map
+                            .get(&c.c_shared)
+                            .with_context(|| {
+                                format!(
+                                    "eval_block_ir(`{}`): MmaTile `{}` unknown c_shared `{}`",
+                                    self.kernel_name, mma.label, c.c_shared
+                                )
+                            })?
+                            .0;
+                        Some(Box::new(CTileMmaCompute {
+                            m: mma.m as usize,
+                            n: mma.n as usize,
+                            k: mma.k as usize,
+                            a_src: mma.a_src,
+                            b_src: mma.b_src,
+                            a_slot,
+                            b_slot,
+                            c_base,
+                            a_ty: c.a_ty,
+                            b_ty: c.b_ty,
+                            transpose_b: c.transpose_b,
+                            lda: self.compile_expr(&c.lda)?,
+                            ldb: self.compile_expr(&c.ldb)?,
+                            a_offset: self.compile_expr(&c.a_offset)?,
+                            b_offset: self.compile_expr(&c.b_offset)?,
+                            m_valid: self.compile_expr(&c.m_valid)?,
+                            n_valid: self.compile_expr(&c.n_valid)?,
+                            zero_init_c: c.zero_init_c,
+                        }))
+                    } else {
+                        None
+                    };
                     let fast_body = self.compile_block_stmts(&mma.fast_body)?;
                     let (guard_cond, tail_fallback) = match &mma.tail_guard {
                         MmaTailGuard::StaticallyFull => (None, Vec::new()),
@@ -1190,9 +1295,16 @@ impl Compiler {
                     };
                     out.push(CBlockStmt::MmaTile {
                         guard_cond,
+                        compute,
                         fast_body,
                         tail_fallback,
                     });
+                }
+                BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                    bail!(
+                        "eval_block_ir(`{}`): unspecialized ComptimeIf/ComptimeFor (run Pass 0 first)",
+                        self.kernel_name
+                    );
                 }
                 BlockStmt::Pdl(_) | BlockStmt::Comment(_) => {}
             }
@@ -1228,6 +1340,17 @@ impl CompiledBlockKernel {
     /// # Errors
     /// Returns an error if the kernel references undefined variables, buffers, or shared allocs.
     pub fn compile(kernel: &BlockKernel) -> anyhow::Result<Self> {
+        let specialized_owned;
+        let kernel = if crate::dsl::block_comptime::has_unspecialized_comptime(kernel) {
+            specialized_owned = crate::dsl::block_comptime::specialize_block_kernel(
+                kernel,
+                &std::collections::BTreeMap::new(),
+            )
+            .map_err(|e| anyhow::anyhow!("eval_block_ir(`{}`): {e}", kernel.name))?;
+            &specialized_owned
+        } else {
+            kernel
+        };
         let mut buf_map = HashMap::new();
         let mut buffer_names = Vec::new();
         let mut scalar_types = Vec::new();
@@ -1251,9 +1374,13 @@ impl CompiledBlockKernel {
         }
 
         let mut shared_map = HashMap::new();
+        let mut shared_inits = Vec::new();
         let mut shared_mem_len = 0usize;
         for a in &kernel.shared_allocs {
             shared_map.insert(a.name.clone(), (shared_mem_len, a.count, a.elem_ty));
+            if let Some(vals) = &a.init_values {
+                shared_inits.push((shared_mem_len, a.elem_ty, vals.clone()));
+            }
             shared_mem_len += a.count;
         }
 
@@ -1281,6 +1408,7 @@ impl CompiledBlockKernel {
             num_vec_vars: compiler.num_vec_vars,
             local_mem_len: compiler.local_mem_len,
             shared_mem_len,
+            shared_inits,
             lane_independent: !compiler.has_cta_collective,
             body,
         })
@@ -2414,6 +2542,7 @@ fn exec_cta_stmts(
             }
             CBlockStmt::MmaTile {
                 guard_cond,
+                compute,
                 fast_body,
                 tail_fallback,
             } => {
@@ -2429,8 +2558,22 @@ fn exec_cta_stmts(
                         )?
                         .as_bool(),
                 };
-                let branch = if take_fast { fast_body } else { tail_fallback };
-                if exec_cta_stmts(ctx, branch, regs_all, vec_all, local_all, coords)? {
+                if take_fast {
+                    if let Some(comp) = compute {
+                        exec_tile_mma_compute(
+                            ctx,
+                            comp,
+                            &regs_all[0..nv],
+                            &vec_all[0..nvv],
+                            &local_all[0..nl],
+                            coords[0],
+                        )?;
+                    }
+                    if exec_cta_stmts(ctx, fast_body, regs_all, vec_all, local_all, coords)? {
+                        return Ok(true);
+                    }
+                } else if exec_cta_stmts(ctx, tail_fallback, regs_all, vec_all, local_all, coords)?
+                {
                     return Ok(true);
                 }
             }
@@ -2544,6 +2687,208 @@ fn exec_warp_expr_assign(
             ctx.kernel.name
         ),
     }
+}
+
+#[inline]
+fn init_shared_val(v: f64, elem_ty: ScalarType, prec: EvalPrecision) -> Val {
+    match elem_ty {
+        ScalarType::Bool => Val::Bool(v != 0.0),
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 =>
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Static LUT initializer cast"
+            )]
+            Val::I32(v as i32)
+        }
+        ScalarType::I64 =>
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Static LUT initializer cast"
+            )]
+            Val::I64(v as i64)
+        }
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 =>
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Static LUT initializer cast"
+            )]
+            Val::U32(v as u32)
+        }
+        ScalarType::U64 =>
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Static LUT initializer cast"
+            )]
+            Val::U64(v as u64)
+        }
+        ScalarType::F16 => Val::U32(u32::from(f64_to_f16(v))),
+        ScalarType::Bf16 => Val::U32(u32::from(f64_to_bf16(v))),
+        ScalarType::F32 | ScalarType::F64 => Val::float_val(v, prec),
+    }
+}
+
+#[inline]
+fn val_to_f64_with_ty(v: Val, ty: ScalarType) -> f64 {
+    match ty {
+        ScalarType::F16 => f16_to_f64(u16::try_from(v.as_u32() & 0xFFFF).unwrap_or(0)),
+        ScalarType::Bf16 => bf16_to_f64(u16::try_from(v.as_u32() & 0xFFFF).unwrap_or(0)),
+        _ => v.as_f64(),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Evaluates TileMmaCompute across F32 and F64 reference precision modes for SharedTile and DeviceTensor operands."
+)]
+fn exec_tile_mma_compute(
+    ctx: &mut LaneCtx<'_, '_>,
+    comp: &CTileMmaCompute,
+    regs0: &[Val],
+    vec0: &[[Val; 8]],
+    local0: &[Val],
+    coord0: ThreadCoords,
+) -> anyhow::Result<()> {
+    let lda = ctx
+        .eval_expr(&comp.lda, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let ldb = ctx
+        .eval_expr(&comp.ldb, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let a_off = ctx
+        .eval_expr(&comp.a_offset, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let b_off = ctx
+        .eval_expr(&comp.b_offset, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let m_valid = ctx
+        .eval_expr(&comp.m_valid, regs0, vec0, local0, coord0)?
+        .as_usize()
+        .min(comp.m);
+    let n_valid = ctx
+        .eval_expr(&comp.n_valid, regs0, vec0, local0, coord0)?
+        .as_usize()
+        .min(comp.n);
+
+    for r in 0..comp.m {
+        for c in 0..comp.n {
+            let c_idx = comp.c_base + r * comp.n + c;
+            if r >= m_valid || c >= n_valid {
+                if comp.zero_init_c {
+                    ctx.shared[c_idx] = Val::zero_for(ScalarType::F32, ctx.prec);
+                }
+                continue;
+            }
+            match ctx.prec {
+                EvalPrecision::F32 => {
+                    let mut acc = if comp.zero_init_c {
+                        0.0_f32
+                    } else {
+                        ctx.shared[c_idx].as_f32()
+                    };
+                    for kk in 0..comp.k {
+                        let a_idx = a_off + r * lda + kk;
+                        let b_idx = if comp.transpose_b {
+                            b_off + c * ldb + kk
+                        } else {
+                            b_off + kk * ldb + c
+                        };
+                        let av = match comp.a_src {
+                            MmaSourceKind::SharedTile => {
+                                val_to_f64_with_ty(ctx.shared[comp.a_slot + a_idx], comp.a_ty)
+                                    as f32
+                            }
+                            MmaSourceKind::DeviceTensor => val_to_f64_with_ty(
+                                read_global_elem(
+                                    &ctx.kernel.name,
+                                    &ctx.kernel.buffer_names[comp.a_slot],
+                                    ctx.bufs[comp.a_slot],
+                                    comp.a_ty,
+                                    a_idx,
+                                    ctx.prec,
+                                )?,
+                                comp.a_ty,
+                            ) as f32,
+                        };
+                        let bv = match comp.b_src {
+                            MmaSourceKind::SharedTile => {
+                                val_to_f64_with_ty(ctx.shared[comp.b_slot + b_idx], comp.b_ty)
+                                    as f32
+                            }
+                            MmaSourceKind::DeviceTensor => val_to_f64_with_ty(
+                                read_global_elem(
+                                    &ctx.kernel.name,
+                                    &ctx.kernel.buffer_names[comp.b_slot],
+                                    ctx.bufs[comp.b_slot],
+                                    comp.b_ty,
+                                    b_idx,
+                                    ctx.prec,
+                                )?,
+                                comp.b_ty,
+                            ) as f32,
+                        };
+                        acc = av.mul_add(bv, acc);
+                    }
+                    ctx.shared[c_idx] = Val::F32(acc);
+                }
+                EvalPrecision::F64 => {
+                    let mut acc = if comp.zero_init_c {
+                        0.0_f64
+                    } else {
+                        ctx.shared[c_idx].as_f64()
+                    };
+                    for kk in 0..comp.k {
+                        let a_idx = a_off + r * lda + kk;
+                        let b_idx = if comp.transpose_b {
+                            b_off + c * ldb + kk
+                        } else {
+                            b_off + kk * ldb + c
+                        };
+                        let av = match comp.a_src {
+                            MmaSourceKind::SharedTile => {
+                                val_to_f64_with_ty(ctx.shared[comp.a_slot + a_idx], comp.a_ty)
+                            }
+                            MmaSourceKind::DeviceTensor => val_to_f64_with_ty(
+                                read_global_elem(
+                                    &ctx.kernel.name,
+                                    &ctx.kernel.buffer_names[comp.a_slot],
+                                    ctx.bufs[comp.a_slot],
+                                    comp.a_ty,
+                                    a_idx,
+                                    ctx.prec,
+                                )?,
+                                comp.a_ty,
+                            ),
+                        };
+                        let bv = match comp.b_src {
+                            MmaSourceKind::SharedTile => {
+                                val_to_f64_with_ty(ctx.shared[comp.b_slot + b_idx], comp.b_ty)
+                            }
+                            MmaSourceKind::DeviceTensor => val_to_f64_with_ty(
+                                read_global_elem(
+                                    &ctx.kernel.name,
+                                    &ctx.kernel.buffer_names[comp.b_slot],
+                                    ctx.bufs[comp.b_slot],
+                                    comp.b_ty,
+                                    b_idx,
+                                    ctx.prec,
+                                )?,
+                                comp.b_ty,
+                            ),
+                        };
+                        acc = av.mul_add(bv, acc);
+                    }
+                    ctx.shared[c_idx] = Val::F64(acc);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fast-path single-lane execution for kernels with zero CTA collectives or shared memory.
@@ -2871,6 +3216,11 @@ pub fn eval_compiled_block_ir(
         for by in 0..grid[1] {
             for bx in 0..grid[0] {
                 ctx.shared.fill(Val::zero_for(ScalarType::F32, prec));
+                for (base, elem_ty, vals) in &compiled.shared_inits {
+                    for (i, &v) in vals.iter().enumerate() {
+                        ctx.shared[base + i] = init_shared_val(v, *elem_ty, prec);
+                    }
+                }
                 local_all.fill(Val::default());
                 coords.clear();
                 let mut linear_tid = 0u32;

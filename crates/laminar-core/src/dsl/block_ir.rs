@@ -182,7 +182,7 @@ pub enum MemSpace {
 }
 
 /// Static CTA shared-memory / threadgroup allocation declared on a [`BlockKernel`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SharedAlloc {
     /// Symbol name in emitted shaders and `CtaMemoryModel` diagnostics.
     pub name: String,
@@ -194,6 +194,11 @@ pub struct SharedAlloc {
     pub offset_bytes: usize,
     /// Required alignment in bytes (default: natural element alignment).
     pub align_bytes: usize,
+    /// Optional compile-time constant initializer table (e.g. 16-entry `f16` `E2M1` LUT
+    /// `kE2M1Q`) cooperatively loaded into CTA shared/threadgroup memory on kernel entry
+    /// followed by a CTA barrier before any body statement runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_values: Option<Vec<f64>>,
 }
 
 impl SharedAlloc {
@@ -212,6 +217,28 @@ impl SharedAlloc {
             count,
             offset_bytes,
             align_bytes,
+            init_values: None,
+        }
+    }
+
+    /// Creates a statically initialized CTA shared/threadgroup LUT or small tile
+    /// (cooperatively loaded by CTA threads on entry + CTA barrier).
+    #[must_use]
+    pub fn with_init_values(
+        name: impl Into<String>,
+        elem_ty: ScalarType,
+        values: Vec<f64>,
+        offset_bytes: usize,
+    ) -> Self {
+        let count = values.len();
+        let align_bytes = elem_ty.byte_size().max(4);
+        Self {
+            name: name.into(),
+            elem_ty,
+            count,
+            offset_bytes,
+            align_bytes,
+            init_values: Some(values),
         }
     }
 
@@ -488,6 +515,41 @@ pub enum MmaTailGuard {
     },
 }
 
+/// First-class tile matrix multiply-accumulate compute payload lowered natively per backend:
+/// `c_shared[0..m_valid, 0..n_valid] (+)= A[0..m_valid, 0..K] @ B^T` (or `@ B` when
+/// `!transpose_b`).
+///
+/// - **Apple Metal 4 (`__METAL_VERSION__ >= 400 && __HAVE_TENSOR__`)**:
+///   lowers directly to `mpp::tensor_ops::matmul2d` + `c_coop.store(...)` into `c_shared`!
+/// - **Apple Metal 3 / CUDA / Vulkan / Level Zero / CPU / Keel / WGSL**:
+///   lowers to deterministic CTA cooperative tiled FMA across all lanes.
+/// - **`eval_block_ir`**: executes exact `F32` / `F64` reference matrix multiply-accumulate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TileMmaCompute {
+    /// Destination CTA [`SharedAlloc`] accumulator (`ScalarType::F32`, length `>= m * n`).
+    pub c_shared: String,
+    /// Element scalar type of operand A (`Bf16`, `F16`, or `F32`).
+    pub a_ty: ScalarType,
+    /// Element scalar type of operand B (`Bf16`, `F16`, or `F32`).
+    pub b_ty: ScalarType,
+    /// `true` when B is `[N, K]` row-major (`A @ B^T`); `false` when B is `[K, N]` (`A @ B`).
+    pub transpose_b: bool,
+    /// Leading dimension (row stride in elements) of A.
+    pub lda: BlockExpr,
+    /// Leading dimension (row stride in elements) of B.
+    pub ldb: BlockExpr,
+    /// Base element offset into `a_buf`.
+    pub a_offset: BlockExpr,
+    /// Base element offset into `b_buf`.
+    pub b_offset: BlockExpr,
+    /// Effective valid rows (`<= m`) for safe tail clamping.
+    pub m_valid: BlockExpr,
+    /// Effective valid columns (`<= n`) for safe tail clamping.
+    pub n_valid: BlockExpr,
+    /// When `true`, overwrites `c_shared` (`=`); when `false`, accumulates (`+=`).
+    pub zero_init_c: bool,
+}
+
 /// Tensor-core / cooperative-matrix / Metal 4 `matmul2d` tile operation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MmaTileOp {
@@ -509,6 +571,10 @@ pub struct MmaTileOp {
     pub b_buf: String,
     /// `true` when executed inside a dynamic-length or ring-wrapping loop.
     pub in_dynamic_loop: bool,
+    /// Optional first-class tile MMA compute lowering (`matmul2d` on Metal 4, cooperative
+    /// tiled FMA on Metal 3 / CUDA / Vulkan / L0 / CPU / Keel, exact FP64 in `eval_block_ir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Box<TileMmaCompute>>,
     /// Optional fast-path tile statements emitted when the tile extent is full (or under `guard_cond`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fast_body: Vec<BlockStmt>,
@@ -890,6 +956,26 @@ pub enum LaneStmt {
         /// Loop body statements.
         body: Vec<LaneStmt>,
     },
+    /// Compile-time branch inside a lane region eliminated by Pass 0 (`specialize_block_kernel`).
+    ComptimeIf {
+        /// Compile-time boolean condition expression.
+        cond: BlockExpr,
+        /// Statements kept when `cond` evaluates to `true`.
+        then_body: Vec<LaneStmt>,
+        /// Statements kept when `cond` evaluates to `false`.
+        else_body: Vec<LaneStmt>,
+    },
+    /// Compile-time statically unrolled loop inside a lane region eliminated by Pass 0.
+    ComptimeFor {
+        /// Induction variable substituted with `UIntLit(i, U32)` in each unrolled iteration.
+        var: String,
+        /// Inclusive start bound.
+        start: BlockExpr,
+        /// Exclusive end bound.
+        end: BlockExpr,
+        /// Statements unrolled `end - start` times.
+        body: Vec<LaneStmt>,
+    },
     /// Diagnostic comment emitted into backend output.
     Comment(String),
 }
@@ -1035,6 +1121,26 @@ pub enum BlockStmt {
     MmaTile(MmaTileOp),
     /// Blackwell Programmatic Dependent Launch (`Wait` / `Trigger`).
     Pdl(PdlOp),
+    /// Compile-time branch eliminated by Pass 0 (`specialize_block_kernel`) before Pass 1–4.
+    ComptimeIf {
+        /// Compile-time boolean condition expression.
+        cond: BlockExpr,
+        /// Statements kept when `cond` evaluates to `true`.
+        then_body: Vec<BlockStmt>,
+        /// Statements kept when `cond` evaluates to `false`.
+        else_body: Vec<BlockStmt>,
+    },
+    /// Compile-time statically unrolled loop eliminated by Pass 0 before Pass 1–4.
+    ComptimeFor {
+        /// Induction variable substituted with `UIntLit(i, U32)` in each unrolled iteration.
+        var: String,
+        /// Inclusive start bound.
+        start: BlockExpr,
+        /// Exclusive end bound.
+        end: BlockExpr,
+        /// Statements unrolled `end - start` times.
+        body: Vec<BlockStmt>,
+    },
     /// Diagnostic comment emitted into backend output.
     Comment(String),
 }

@@ -75,6 +75,19 @@ pub struct BlockPassReport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BlockPassError {
+    /// Pass 0/1: Kernel still contains unspecialized `ComptimeIf`/`ComptimeFor` nodes or an
+    /// invalid comptime expression.
+    UnspecializedComptime {
+        /// Explanation.
+        detail: String,
+    },
+    /// Pass 4: `SharedAlloc::init_values` length exceeds the allocation's element count.
+    InvalidSharedInit {
+        /// Shared allocation name.
+        name: String,
+        /// Explanation.
+        detail: String,
+    },
     /// Pass 1: `UniformIf` or `UniformFor` depended on a non-`CtaUniform` expression.
     NonUniformControlFlow {
         /// Construct name (`UniformIf`, `UniformFor`).
@@ -190,6 +203,15 @@ impl fmt::Display for BlockPassError {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnspecializedComptime { detail } => {
+                write!(f, "[BlockIr Pass 0] unspecialized comptime node: {detail}")
+            }
+            Self::InvalidSharedInit { name, detail } => {
+                write!(
+                    f,
+                    "[BlockIr Pass 4] invalid shared-memory init_values for `{name}`: {detail}"
+                )
+            }
             Self::NonUniformControlFlow { construct, detail } => {
                 write!(
                     f,
@@ -302,6 +324,15 @@ impl std::error::Error for BlockPassError {}
 /// # Errors
 /// Returns the first [`BlockPassError`] detected across Passes 1–4.
 pub fn run_block_passes(kernel: &mut BlockKernel) -> Result<BlockPassReport, BlockPassError> {
+    if crate::dsl::block_comptime::has_unspecialized_comptime(kernel) {
+        let specialized =
+            crate::dsl::block_comptime::specialize_block_kernel(kernel, &BTreeMap::new()).map_err(
+                |detail| BlockPassError::UnspecializedComptime {
+                    detail: detail.to_string(),
+                },
+            )?;
+        *kernel = specialized;
+    }
     let uniformity_vars = verify_uniformity(kernel)?;
     let (barriers_synthesized, trailing_barriers_inserted) = synthesize_memory_barriers(kernel)?;
     let (checked_vec_accesses, checked_quant_accesses, checked_mma_ops) =
@@ -332,6 +363,14 @@ pub fn run_block_passes(kernel: &mut BlockKernel) -> Result<BlockPassReport, Blo
 pub fn verify_uniformity(
     kernel: &BlockKernel,
 ) -> Result<BTreeMap<String, Uniformity>, BlockPassError> {
+    if crate::dsl::block_comptime::has_unspecialized_comptime(kernel) {
+        return Err(BlockPassError::UnspecializedComptime {
+            detail: format!(
+                "kernel `{}` contains unspecialized ComptimeIf/ComptimeFor nodes; run Pass 0 (`specialize_block_kernel`) before Pass 1",
+                kernel.name
+            ),
+        });
+    }
     let mut env = BTreeMap::new();
     for param in &kernel.abi.params {
         if let KernelAbiParam::Scalar(s) = param {
@@ -525,6 +564,27 @@ fn check_block_stmts_uniformity(
                 }
             }
             BlockStmt::MmaTile(mma) => {
+                if let Some(comp) = &mma.compute {
+                    for (field, expr) in [
+                        ("lda", &comp.lda),
+                        ("ldb", &comp.ldb),
+                        ("a_offset", &comp.a_offset),
+                        ("b_offset", &comp.b_offset),
+                        ("m_valid", &comp.m_valid),
+                        ("n_valid", &comp.n_valid),
+                    ] {
+                        let u = expr_uniformity(expr, env).join(ctrl);
+                        if u != Uniformity::CtaUniform {
+                            return Err(BlockPassError::NonUniformControlFlow {
+                                construct: format!("MmaTile::compute::{field}"),
+                                detail: format!(
+                                    "MMA compute `{}` field `{field}` has uniformity {u:?} (expected CtaUniform)",
+                                    mma.label
+                                ),
+                            });
+                        }
+                    }
+                }
                 check_block_stmts_uniformity(&mma.fast_body, ctrl, env)?;
                 if let MmaTailGuard::UniformGuarded {
                     guard_cond,
@@ -543,6 +603,12 @@ fn check_block_stmts_uniformity(
                     }
                     check_block_stmts_uniformity(tail_fallback, ctrl, env)?;
                 }
+            }
+            BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                return Err(BlockPassError::UnspecializedComptime {
+                    detail: "ComptimeIf/ComptimeFor must be specialized by Pass 0 before Pass 1"
+                        .to_owned(),
+                });
             }
         }
     }
@@ -568,7 +634,11 @@ fn check_lane_stmts_uniformity(
                 let u = prev.join(expr_uniformity(expr, env)).join(ctrl);
                 env.insert(name.clone(), u);
             }
-            LaneStmt::Store { .. } | LaneStmt::VecStore(_) | LaneStmt::Comment(_) => {}
+            LaneStmt::Store { .. }
+            | LaneStmt::VecStore(_)
+            | LaneStmt::Comment(_)
+            | LaneStmt::ComptimeIf { .. }
+            | LaneStmt::ComptimeFor { .. } => {}
             LaneStmt::If {
                 cond,
                 then_body,
@@ -971,6 +1041,15 @@ fn synth_block_stmts(
                             .to_owned(),
                     });
                 }
+                if let Some(comp) = &mma.compute {
+                    check_expr_mem_reads(&comp.lda, state, pdl_enabled, pdl_ro)?;
+                    check_expr_mem_reads(&comp.ldb, state, pdl_enabled, pdl_ro)?;
+                    check_expr_mem_reads(&comp.a_offset, state, pdl_enabled, pdl_ro)?;
+                    check_expr_mem_reads(&comp.b_offset, state, pdl_enabled, pdl_ro)?;
+                    check_expr_mem_reads(&comp.m_valid, state, pdl_enabled, pdl_ro)?;
+                    check_expr_mem_reads(&comp.n_valid, state, pdl_enabled, pdl_ro)?;
+                    state.dirty_shared = true;
+                }
                 if !mma.fast_body.is_empty() {
                     let mut fast_state = state.clone();
                     synth_block_stmts(
@@ -1007,6 +1086,12 @@ fn synth_block_stmts(
                     state.join_from(&fb_state);
                 }
             }
+            BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                return Err(BlockPassError::UnspecializedComptime {
+                    detail: "ComptimeIf/ComptimeFor must be specialized by Pass 0 before Pass 2"
+                        .to_owned(),
+                });
+            }
         }
     }
     Ok(())
@@ -1024,6 +1109,13 @@ fn synth_lane_stmts(
                 check_expr_mem_reads(expr, state, pdl_enabled, pdl_ro)?;
             }
             LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
+            LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                return Err(BlockPassError::UnspecializedComptime {
+                    detail:
+                        "LaneStmt ComptimeIf/ComptimeFor must be specialized by Pass 0 before Passes 2-4"
+                            .to_owned(),
+                });
+            }
             LaneStmt::Store {
                 space,
                 index,
@@ -1485,9 +1577,23 @@ fn verify_block_stmts_pass3(
                 verify_lane_stmts_pass3(body, &mut le, vec_count, quant_count)?;
             }
             BlockStmt::MmaTile(mma) => {
+                if let Some(comp) = &mma.compute {
+                    verify_expr_pass3(&comp.lda, env, vec_count, quant_count)?;
+                    verify_expr_pass3(&comp.ldb, env, vec_count, quant_count)?;
+                    verify_expr_pass3(&comp.a_offset, env, vec_count, quant_count)?;
+                    verify_expr_pass3(&comp.b_offset, env, vec_count, quant_count)?;
+                    verify_expr_pass3(&comp.m_valid, env, vec_count, quant_count)?;
+                    verify_expr_pass3(&comp.n_valid, env, vec_count, quant_count)?;
+                }
                 verify_block_stmts_pass3(&mma.fast_body, env, vec_count, quant_count, mma_count)?;
                 verify_mma_tail_guard(mma, env, vec_count, quant_count, mma_count)?;
                 *mma_count += 1;
+            }
+            BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                return Err(BlockPassError::UnspecializedComptime {
+                    detail: "ComptimeIf/ComptimeFor must be specialized by Pass 0 before Pass 3"
+                        .to_owned(),
+                });
             }
         }
     }
@@ -1515,6 +1621,13 @@ fn verify_lane_stmts_pass3(
                     .insert(name.clone(), gcd_usize(prev, factor));
             }
             LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
+            LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                return Err(BlockPassError::UnspecializedComptime {
+                    detail:
+                        "LaneStmt ComptimeIf/ComptimeFor must be specialized by Pass 0 before Passes 2-4"
+                            .to_owned(),
+                });
+            }
             LaneStmt::Store {
                 elem_ty,
                 index,
@@ -2093,10 +2206,26 @@ pub fn verify_shared_memory_epochs(
     let mut model = CtaMemoryModel::new();
     let mut region_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut alloc_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut init_regions = Vec::new();
     for alloc in &kernel.shared_allocs {
+        if let Some(vals) = &alloc.init_values
+            && vals.len() > alloc.count
+        {
+            return Err(BlockPassError::InvalidSharedInit {
+                name: alloc.name.clone(),
+                detail: format!(
+                    "init_values has {} elements, exceeding declared count {}",
+                    vals.len(),
+                    alloc.count
+                ),
+            });
+        }
         let id = model.add_region(&alloc.name, alloc.offset_bytes, alloc.size_bytes());
         region_map.insert(alloc.name.clone(), id);
         alloc_counts.insert(alloc.name.clone(), alloc.count);
+        if alloc.init_values.is_some() {
+            init_regions.push((alloc.name.clone(), id));
+        }
     }
 
     let total_smem = kernel.total_shared_bytes();
@@ -2117,6 +2246,32 @@ pub fn verify_shared_memory_epochs(
             });
         }
         let mut ops = Vec::new();
+        if !init_regions.is_empty() {
+            for (name, region) in &init_regions {
+                ops.push(BackendSyncOp::GenericAccess(SharedAccess {
+                    label: format!("shared_init_{name}"),
+                    region: *region,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::CrossWarp,
+                }));
+            }
+            match backend {
+                BackendMemoryModel::Metal => {
+                    ops.push(BackendSyncOp::MetalThreadgroupBarrier(
+                        MetalMemFlags::Threadgroup,
+                    ));
+                }
+                BackendMemoryModel::Vulkan => {
+                    ops.push(BackendSyncOp::VulkanMemoryBarrier(
+                        VulkanMemoryBarrier::Shared,
+                    ));
+                    ops.push(BackendSyncOp::VulkanExecBarrier);
+                }
+                BackendMemoryModel::Cuda | BackendMemoryModel::Cpu => {
+                    ops.push(BackendSyncOp::CudaCtaBarrier);
+                }
+            }
+        }
         collect_backend_ops_block(
             backend,
             &kernel.body,
@@ -2455,14 +2610,81 @@ fn collect_backend_ops_block(
                         mma.tail_guard,
                         MmaTailGuard::UniformGuarded { ref tail_fallback, .. }
                         if !tail_fallback.is_empty()
-                    ) || (!mma.in_dynamic_loop
-                        && mma.a_src == MmaSourceKind::SharedTile
+                    ) || (mma.a_src == MmaSourceKind::SharedTile
                         && mma.b_src == MmaSourceKind::SharedTile);
                     out.push(BackendSyncOp::MetalMatmul2d {
                         label: mma.label.clone(),
                         has_tail_guard: has_guard,
                         uses_16384h_scale: false,
                     });
+                }
+                if let Some(comp) = &mma.compute {
+                    for expr in [
+                        &comp.lda,
+                        &comp.ldb,
+                        &comp.a_offset,
+                        &comp.b_offset,
+                        &comp.m_valid,
+                        &comp.n_valid,
+                    ] {
+                        collect_backend_ops_expr(
+                            backend,
+                            expr,
+                            &mma.label,
+                            regions,
+                            pdl_enabled,
+                            pdl_ro,
+                            out,
+                        )?;
+                    }
+                    if mma.a_src == MmaSourceKind::SharedTile {
+                        let a_reg = *regions.get(&mma.a_buf).ok_or_else(|| {
+                            BlockPassError::UndeclaredSharedAlloc {
+                                name: mma.a_buf.clone(),
+                            }
+                        })?;
+                        out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                            label: format!("mma_read_a_{}", mma.label),
+                            region: a_reg,
+                            kind: AccessKind::Read,
+                            scope: AccessScope::CrossWarp,
+                        }));
+                    }
+                    if mma.b_src == MmaSourceKind::SharedTile {
+                        let b_reg = *regions.get(&mma.b_buf).ok_or_else(|| {
+                            BlockPassError::UndeclaredSharedAlloc {
+                                name: mma.b_buf.clone(),
+                            }
+                        })?;
+                        out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                            label: format!("mma_read_b_{}", mma.label),
+                            region: b_reg,
+                            kind: AccessKind::Read,
+                            scope: AccessScope::CrossWarp,
+                        }));
+                    }
+                    let c_reg = *regions.get(&comp.c_shared).ok_or_else(|| {
+                        BlockPassError::UndeclaredSharedAlloc {
+                            name: comp.c_shared.clone(),
+                        }
+                    })?;
+                    let c_count = alloc_counts.get(&comp.c_shared).copied().unwrap_or(0);
+                    let required_c = (mma.m as usize) * (mma.n as usize);
+                    if c_count < required_c {
+                        return Err(BlockPassError::InvalidSharedInit {
+                            name: comp.c_shared.clone(),
+                            detail: format!(
+                                "MmaTile `{}` requires at least {} ({}x{}) f32 slots in `{}`, found {}",
+                                mma.label, required_c, mma.m, mma.n, comp.c_shared, c_count
+                            ),
+                        });
+                    }
+                    out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                        label: format!("mma_write_c_{}", mma.label),
+                        region: c_reg,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }));
                 }
                 if !mma.fast_body.is_empty() {
                     collect_backend_ops_block(
@@ -2486,6 +2708,12 @@ fn collect_backend_ops_block(
                         out,
                     )?;
                 }
+            }
+            BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                return Err(BlockPassError::UnspecializedComptime {
+                    detail: "ComptimeIf/ComptimeFor must be specialized by Pass 0 before Pass 4"
+                        .to_owned(),
+                });
             }
             BlockStmt::Pdl(PdlOp::Wait) => {
                 if backend == BackendMemoryModel::Cuda {
@@ -2515,6 +2743,13 @@ fn collect_backend_ops_lane(
                 collect_backend_ops_expr(backend, expr, name, regions, pdl_enabled, pdl_ro, out)?;
             }
             LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
+            LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                return Err(BlockPassError::UnspecializedComptime {
+                    detail:
+                        "LaneStmt ComptimeIf/ComptimeFor must be specialized by Pass 0 before Passes 2-4"
+                            .to_owned(),
+                });
+            }
             LaneStmt::Store {
                 space,
                 buf,
@@ -3257,6 +3492,7 @@ mod tests {
             a_buf: "s_buf".to_owned(),
             b_buf: "w".to_owned(),
             in_dynamic_loop: true,
+            compute: None,
             fast_body: Vec::new(),
             tail_guard: MmaTailGuard::StaticallyFull,
         }));
@@ -3274,6 +3510,7 @@ mod tests {
             a_buf: "s_buf".to_owned(),
             b_buf: "w".to_owned(),
             in_dynamic_loop: true,
+            compute: None,
             fast_body: Vec::new(),
             tail_guard: MmaTailGuard::UniformGuarded {
                 guard_cond: BlockExpr::var("n_blk").bin(BlockBinaryOp::Ge, BlockExpr::u32_lit(64)),

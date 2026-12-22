@@ -14,7 +14,8 @@ use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
-        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, ScalarType,
+        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, MmaTailGuard, MmaTileOp,
+        ScalarType, TileMmaCompute,
     },
     scalar_ir::{
         ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarKernelSpec, ScalarUnaryOp,
@@ -87,11 +88,24 @@ pub fn emit_block_kernel_cpu(
     for alloc in &kernel.shared_allocs {
         let ty = cpu_scalar_type(alloc.elem_ty);
         let sname = cpp_safe_ident(&alloc.name);
-        let _ = writeln!(
-            out,
-            "                [[maybe_unused]] {ty} {sname}[{}] = {{}};",
-            alloc.count
-        );
+        if let Some(vals) = &alloc.init_values {
+            let lits: Vec<String> = vals
+                .iter()
+                .map(|&v| format_cpu_init_lit(v, alloc.elem_ty))
+                .collect();
+            let _ = writeln!(
+                out,
+                "                [[maybe_unused]] {ty} {sname}[{}] = {{ {} }};",
+                alloc.count,
+                lits.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "                [[maybe_unused]] {ty} {sname}[{}] = {{}};",
+                alloc.count
+            );
+        }
     }
 
     let mut ctx = CpuPrinter {
@@ -446,11 +460,38 @@ impl CpuPrinter {
                          {pad}}}"
                     );
                 }
+                BlockStmt::MmaTile(mma) => match &mma.tail_guard {
+                    MmaTailGuard::StaticallyFull => {
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent);
+                        }
+                        if !mma.fast_body.is_empty() {
+                            self.emit_block_stmts(out, &mma.fast_body, indent);
+                        }
+                    }
+                    MmaTailGuard::UniformGuarded {
+                        guard_cond,
+                        tail_fallback,
+                    } => {
+                        let g = self.emit_expr(guard_cond, false);
+                        let _ = writeln!(out, "{pad}if ({g}) {{");
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent + 1);
+                        }
+                        if !mma.fast_body.is_empty() {
+                            self.emit_block_stmts(out, &mma.fast_body, indent + 1);
+                        }
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_block_stmts(out, tail_fallback, indent + 1);
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                },
                 BlockStmt::Sync(_)
                 | BlockStmt::AsyncCopy(_)
                 | BlockStmt::Pdl(_)
                 | BlockStmt::VecStore(_)
-                | BlockStmt::MmaTile(_)
+                | BlockStmt::ComptimeIf { .. }
+                | BlockStmt::ComptimeFor { .. }
                 | BlockStmt::Comment(_) => {}
             }
         }
@@ -621,7 +662,10 @@ impl CpuPrinter {
                         self.scalar_vars.remove(var);
                     }
                 }
-                LaneStmt::VecStore(_) | LaneStmt::Comment(_) => {}
+                LaneStmt::VecStore(_)
+                | LaneStmt::ComptimeIf { .. }
+                | LaneStmt::ComptimeFor { .. }
+                | LaneStmt::Comment(_) => {}
             }
         }
         for (name, existed) in scoped_scalars {
@@ -629,6 +673,76 @@ impl CpuPrinter {
                 self.scalar_vars.remove(&name);
             }
         }
+    }
+
+    fn emit_tile_mma_compute(
+        &self,
+        out: &mut String,
+        mma: &MmaTileOp,
+        comp: &TileMmaCompute,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let a_buf = cpp_safe_ident(&mma.a_buf);
+        let b_buf = cpp_safe_ident(&mma.b_buf);
+        let c_buf = cpp_safe_ident(&comp.c_shared);
+        let lda = self.emit_expr(&comp.lda, false);
+        let ldb = self.emit_expr(&comp.ldb, false);
+        let a_off = self.emit_expr(&comp.a_offset, false);
+        let b_off = self.emit_expr(&comp.b_offset, false);
+        let mv = self.emit_expr(&comp.m_valid, false);
+        let nv = self.emit_expr(&comp.n_valid, false);
+        let m = mma.m;
+        let n = mma.n;
+        let k = mma.k;
+        let to_f32 = |expr: &str, ty: ScalarType| match ty {
+            ScalarType::F16 => format!("f16_to_f32(static_cast<uint16_t>({expr}))"),
+            ScalarType::Bf16 => format!("bf16_to_f32(static_cast<uint16_t>({expr}))"),
+            _ => format!("static_cast<float>({expr})"),
+        };
+        let a_elem = to_f32(
+            &format!("{a_buf}[_a_off + static_cast<size_t>(_r) * _lda + _kk]"),
+            comp.a_ty,
+        );
+        let b_idx = if comp.transpose_b {
+            "_b_off + static_cast<size_t>(_c) * _ldb + _kk"
+        } else {
+            "_b_off + static_cast<size_t>(_kk) * _ldb + _c"
+        };
+        let b_elem = to_f32(&format!("{b_buf}[{b_idx}]"), comp.b_ty);
+        let init_acc = if comp.zero_init_c {
+            "0.0f".to_owned()
+        } else {
+            format!("{c_buf}[_r * {n}u + _c]")
+        };
+        let oob_else = if comp.zero_init_c {
+            format!(" else {{ {c_buf}[_r * {n}u + _c] = 0.0f; }}")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{pad}{{\n\
+             {pad1}const size_t _lda = static_cast<size_t>({lda});\n\
+             {pad1}const size_t _ldb = static_cast<size_t>({ldb});\n\
+             {pad1}const size_t _a_off = static_cast<size_t>({a_off});\n\
+             {pad1}const size_t _b_off = static_cast<size_t>({b_off});\n\
+             {pad1}const uint32_t _mv = std::min<uint32_t>(static_cast<uint32_t>({mv}), {m}u);\n\
+             {pad1}const uint32_t _nv = std::min<uint32_t>(static_cast<uint32_t>({nv}), {n}u);\n\
+             {pad1}for (uint32_t _r = 0u; _r < {m}u; ++_r) {{\n\
+             {pad1}    for (uint32_t _c = 0u; _c < {n}u; ++_c) {{\n\
+             {pad1}        if (_r < _mv && _c < _nv) {{\n\
+             {pad1}            float _acc = {init_acc};\n\
+             {pad1}            for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}                _acc = std::fma({a_elem}, {b_elem}, _acc);\n\
+             {pad1}            }}\n\
+             {pad1}            {c_buf}[_r * {n}u + _c] = _acc;\n\
+             {pad1}        }}{oob_else}\n\
+             {pad1}    }}\n\
+             {pad1}}}\n\
+             {pad}}}"
+        );
     }
 
     #[expect(
@@ -821,6 +935,39 @@ const fn cpu_scalar_param_type(enc: QuantEncoding) -> &'static str {
         QuantEncoding::I64 => "int64_t",
         QuantEncoding::U64 => "uint64_t",
         other => other.cpp_storage_type(),
+    }
+}
+
+fn format_cpu_init_lit(v: f64, ty: ScalarType) -> String {
+    match ty {
+        ScalarType::Bool => if v == 0.0 { "false" } else { "true" }.to_owned(),
+        ScalarType::F16 => format!(
+            "static_cast<uint16_t>({}u)",
+            crate::dsl::scalar_codec::f64_to_f16(v)
+        ),
+        ScalarType::Bf16 => format!(
+            "static_cast<uint16_t>({}u)",
+            crate::dsl::scalar_codec::f64_to_bf16(v)
+        ),
+        ScalarType::F32 => format!("{v:.9}f"),
+        ScalarType::F64 => format!("{v:.17}"),
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Static LUT integer literal"
+            )]
+            let iv = v as i64;
+            format!("{iv}")
+        }
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Static LUT unsigned literal"
+            )]
+            let uv = v as u64;
+            format!("{uv}u")
+        }
     }
 }
 

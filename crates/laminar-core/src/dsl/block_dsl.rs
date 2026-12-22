@@ -17,7 +17,8 @@ use crate::dsl::{
     block_ir::{
         AlignProof, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
         BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, LaunchGeometry, MemSpace,
-        ScalarType, SharedAlloc, SyncKind, SyncOp, SyncScope, SynthesizedBarrier,
+        MmaSourceKind, MmaTailGuard, MmaTileOp, ScalarType, SharedAlloc, SyncKind, SyncOp,
+        SyncScope, SynthesizedBarrier, TileMmaCompute,
     },
     memory_model::AccessScope,
     schedule::PdlPolicy,
@@ -1463,6 +1464,134 @@ pub fn mk_kernel(
         shared_allocs,
         body,
     }
+}
+
+/// Statically initialized `f16` LUT in CTA shared / threadgroup memory (e.g. NVFP4 E2M1 table).
+#[must_use]
+pub fn shared_lut_f16(
+    name: impl Into<String>,
+    offset_bytes: usize,
+    values: impl Into<Vec<f64>>,
+) -> SharedAlloc {
+    SharedAlloc::with_init_values(name, ScalarType::F16, values.into(), offset_bytes)
+}
+
+/// Statically initialized `f32` LUT in CTA shared / threadgroup memory.
+#[must_use]
+pub fn shared_lut_f32(
+    name: impl Into<String>,
+    offset_bytes: usize,
+    values: impl Into<Vec<f64>>,
+) -> SharedAlloc {
+    SharedAlloc::with_init_values(name, ScalarType::F32, values.into(), offset_bytes)
+}
+
+/// Compile-time `if / else` at CTA scope (eliminated by Pass 0 before Pass 1–4 & emission).
+#[must_use]
+pub const fn comptime_if(
+    cond: BlockExpr,
+    then_body: Vec<BlockStmt>,
+    else_body: Vec<BlockStmt>,
+) -> BlockStmt {
+    BlockStmt::ComptimeIf {
+        cond,
+        then_body,
+        else_body,
+    }
+}
+
+/// Compile-time unrolled `for` loop at CTA scope (unrolled by Pass 0 before Pass 1–4 & emission).
+#[must_use]
+pub fn comptime_for(
+    var_name: impl Into<String>,
+    start: BlockExpr,
+    end: BlockExpr,
+    body: Vec<BlockStmt>,
+) -> BlockStmt {
+    BlockStmt::ComptimeFor {
+        var: var_name.into(),
+        start,
+        end,
+        body,
+    }
+}
+
+/// Compile-time `if / else` inside a lane-divergent region (eliminated by Pass 0).
+#[must_use]
+pub const fn l_comptime_if(
+    cond: BlockExpr,
+    then_body: Vec<LaneStmt>,
+    else_body: Vec<LaneStmt>,
+) -> LaneStmt {
+    LaneStmt::ComptimeIf {
+        cond,
+        then_body,
+        else_body,
+    }
+}
+
+/// Compile-time unrolled `for` loop inside a lane-divergent region (unrolled by Pass 0).
+#[must_use]
+pub fn l_comptime_for(
+    var_name: impl Into<String>,
+    start: BlockExpr,
+    end: BlockExpr,
+    body: Vec<LaneStmt>,
+) -> LaneStmt {
+    LaneStmt::ComptimeFor {
+        var: var_name.into(),
+        start,
+        end,
+        body,
+    }
+}
+
+/// Constructs a first-class backend-lowered CTA matrix tile MMA (`C (+)= A @ B^T` or `A @ B`)
+/// over shared tiles (`SharedTile` x `SharedTile` -> `c_shared` `f32` accumulator tile).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit tile dimensions, operand buffers, types, and accumulation mode."
+)]
+#[must_use]
+pub fn tile_mma_shared(
+    label: impl Into<String>,
+    m: u32,
+    n: u32,
+    k: u32,
+    a_buf: impl Into<String>,
+    a_ty: ScalarType,
+    b_buf: impl Into<String>,
+    b_ty: ScalarType,
+    c_shared: impl Into<String>,
+    transpose_b: bool,
+    zero_init_c: bool,
+) -> BlockStmt {
+    BlockStmt::MmaTile(MmaTileOp {
+        label: label.into(),
+        m,
+        n,
+        k,
+        a_src: MmaSourceKind::SharedTile,
+        b_src: MmaSourceKind::SharedTile,
+        a_buf: a_buf.into(),
+        b_buf: b_buf.into(),
+        in_dynamic_loop: false,
+        compute: Some(Box::new(TileMmaCompute {
+            c_shared: c_shared.into(),
+            a_ty,
+            b_ty,
+            transpose_b,
+            lda: u32_lit(k),
+            ldb: u32_lit(if transpose_b { k } else { n }),
+            a_offset: u32_lit(0),
+            b_offset: u32_lit(0),
+            m_valid: u32_lit(m),
+            n_valid: u32_lit(n),
+            zero_init_c,
+        })),
+        fast_body: Vec::new(),
+        tail_guard: MmaTailGuard::StaticallyFull,
+    })
 }
 
 /// High-level 1D elementwise kernel combinator:

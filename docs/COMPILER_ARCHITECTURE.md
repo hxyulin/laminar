@@ -13,17 +13,20 @@ Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents
             │
             ├──[Path A: BlockIr — 49 canonical kernels + ALL ScalarKernel ops]
             │     scalar_ir.rs / lower_to_block_ir*.rs (uses block_dsl.rs, scalar_helpers.rs)
-            │       └─ BlockKernel -> block_passes.rs (4 deterministic safety passes)
-            │            ├─ emit_block_cuda.rs    (CUDA C++, ~905L)
-            │            ├─ emit_block_metal.rs   (Metal MSL 3.1, ~740L)
-            │            ├─ emit_block_vulkan.rs  (Vulkan GLSL 4.60, ~1,210L)
-            │            ├─ emit_block_l0.rs      (Intel Level Zero OpenCL-C, ~650L)
-            │            ├─ emit_block_cpu.rs     (CPU C++20 SIMD, ~850L)
-            │            ├─ emit_block_keel.rs    (Keel SSA IR, ~2,850L)
+            │       └─ BlockKernel -> block_comptime.rs (Pass 0: ComptimeIf/ComptimeFor/fold)
+            │           -> block_passes.rs (Passes 1-4 deterministic safety passes)
+            │            ├─ emit_block_cuda.rs    (CUDA C++, ~1,030L)
+            │            ├─ emit_block_metal.rs   (Metal MSL 3.1 + Metal 4 matmul2d, ~990L)
+            │            ├─ emit_block_vulkan.rs  (Vulkan GLSL 4.60, ~1,380L)
+            │            ├─ emit_block_l0.rs      (Intel Level Zero OpenCL-C, ~940L)
+            │            ├─ emit_block_wgsl.rs    (WebGPU WGSL 1.0, ~840L)
+            │            ├─ emit_block_cpu.rs     (CPU C++20 SIMD, ~1,000L)
+            │            ├─ emit_block_keel.rs    (Keel SSA IR, ~2,900L)
             │            └─ eval_block_ir.rs      (Slot-indexed CPU f32 + FP64 oracle)
             │
             └──[Path B: Specialized Hardware Emitters — GEMM / MoE / Attention / Scan / Contract]
                   ├─ epilogue_expr.rs (shared composable epilogue AST across Contract & Scan)
+                  ├─ lower_metal/parametric_gemm.rs (unified MetalWeightCodec -> MSL 3.1 + Metal 4 GEMM)
                   ├─ lower_moe_{cuda,metal}.rs + moe_ir.rs (MoeQuantDecodeSpec)
                   ├─ lower_tiled_gemm_{cuda,metal}{,_nvfp4}.rs
                   ├─ lower_attention_{cuda,metal}.rs
@@ -32,11 +35,12 @@ Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents
                   └─ cpu_rust/ (f32) + reference_eval/ (FP64)
 ```
 
-### `BlockIr` 4-Pass Verifier (`block_passes.rs`)
-1. Type-level barrier legality (`BlockStmt` vs `LaneStmt` — divergent CTA barriers are syntactically unrepresentable).
+### `BlockIr` Pass 0 + 4-Pass Verifier (`block_comptime.rs`, `block_passes.rs`)
+0. **Pass 0 (`block_comptime.rs`)**: `specialize_block_kernel` evaluates `ComptimeIf` / `ComptimeFor` (with hygienic iteration alpha-renaming) and folds compile-time constants before verification & backend emission.
+1. Type-level barrier legality (`BlockStmt` vs `LaneStmt` — divergent CTA barriers are syntactically unrepresentable; unspecialized comptime rejected).
 2. Deterministic memory-barrier synthesis (`memoryBarrierShared()` / `mem_threadgroup` / `cp.async` waits).
-3. Proof-carrying alignment, quantized access, and Tensor-Core tail guards.
-4. PDL dataflow safety (no mutable global reads before `ACQBULK` / `.CONSTANT` safety).
+3. Proof-carrying alignment, quantized access, and Tensor-Core / `TileMmaCompute` tail guards.
+4. Shared-memory epoch & PDL dataflow safety (`SharedAlloc::init_values` cooperative init + barrier, `TileMmaCompute` shared read/write hazard checks, no mutable global reads before `ACQBULK`).
 
 ---
 
@@ -70,6 +74,7 @@ Import from `crate::dsl::block_dsl::*` when writing `BlockIr` builders in Rust:
 - **Math & casts**: `.abs()`, `.sqrt()`, `.rsqrt()`, `.exp()`, `.log()`, `.tanh()`, `.sigmoid()`, `.silu()`, `.floor()`, `.ceil()`, `.round_even()`, `.sin()`, `.cos()`, `.max(b)`, `.min(b)`, `.clamp(lo, hi)`, `.pow(e)`, `.bf16_to_f32()`, `.f32_to_bf16()`, `.f16_to_f32()`, `.f32_to_f16()`, `.e4m3_to_f32()`, `.f32_to_e4m3()`, `.e2m1_to_f32()`, `.f32_to_e2m1()`, `.ue8m0_to_f32()`, `.to_u64()`, `.to_u32()`, `.to_i32()`, `.to_f32()`, `.to_u8()`, `.to_u16()`.
 - **Comparisons / select**: `.eq_val(b)`, `.ne_val(b)`, `.lt(b)`, `.le(b)`, `.gt(b)`, `.ge(b)`, `.and(b)`, `.or(b)`, `fma(a, b, c)`, `select(cond, t, e)`.
 - **Memory & statements**: `load_bf16(buf, idx)` (promotes to `f32`), `load_bf16_raw`, `load_f16`, `load_f32`, `load_u32`, `load_i32`, `load_u8`, `load_shared_f32`, `let_f32`, `let_u32`, `let_i32`, `let_u64`, `let_bool`, `l_for_u32`, `l_store_shared_f32`, `warp_reduce_sum`, `warp_reduce_max`, `warp_shfl_xor`.
+- **Phase 3 `comptime`, LUTs, and Tile MMA**: `shared_lut_f16`, `shared_lut_f32`, `comptime_if`, `comptime_for`, `l_comptime_if`, `l_comptime_for`, `tile_mma_shared` (lowers natively to Apple10 Metal 4 `mpp::tensor_ops::matmul2d` + MSL 3.1/CUDA/Vulkan/L0/WGSL/CPU cooperative tiled FMA).
 - **Kernel combinators**: `elementwise_1d(name, abi, launch, count_param, |idx| ...)`, `row_reduce_1d(...)`, `grid_stride_for(...)`, `mk_kernel(name, abi, launch, shared_allocs, body)`.
 - **`LaunchGeometry` fields**: `block_dim: [u32; 3]`, `grid_expr: GridExpr` *(there is NO `.grid_dim` field!)*.
 - **Formatting helper**: `crate::lang::format_lam` *(there is NO `format_program`)*.

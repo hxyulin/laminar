@@ -15,7 +15,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
         BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MmaTailGuard, PdlOp, ScalarType, SyncOp, SyncScope, VecLoadStore,
+        MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncOp, SyncScope,
+        TileMmaCompute, VecLoadStore,
     },
     memory_model::MetalMemFlags,
     spec::QuantEncoding,
@@ -24,6 +25,10 @@ use crate::dsl::{
 /// Emits a verified [`BlockKernel`] as a Metal `kernel void` compute function into `out`.
 ///
 /// Returns `kernel.launch.default_grid`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits Metal parameter struct, buffer bindings, threadgroup LUT init, and kernel body."
+)]
 pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 3] {
     let mut scalar_names = BTreeSet::new();
     let mut var_types = BTreeMap::new();
@@ -82,16 +87,53 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
         "    (void)tgid; (void)grid_size; (void)tid; (void)tpg_v; (void)sg; (void)lane;"
     );
 
+    let mut has_shared_inits = false;
     for alloc in &kernel.shared_allocs {
         let mty = metal_scalar_type(alloc.elem_ty);
         let sname = metal_safe_ident(&alloc.name);
         let _ = writeln!(out, "    threadgroup {mty} {sname}[{}];", alloc.count);
+        if alloc.init_values.is_some() {
+            has_shared_inits = true;
+        }
+    }
+    if has_shared_inits {
+        let _ = writeln!(
+            out,
+            "    {{\n        const uint _lam_n_threads = tpg_v.x * tpg_v.y * tpg_v.z;"
+        );
+        for alloc in &kernel.shared_allocs {
+            if let Some(vals) = &alloc.init_values {
+                let mty = metal_scalar_type(alloc.elem_ty);
+                let sname = metal_safe_ident(&alloc.name);
+                let lits: Vec<String> = vals
+                    .iter()
+                    .map(|&v| format_metal_init_lit(v, alloc.elem_ty))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "        constexpr {mty} _lam_init_{sname}[{}] = {{ {} }};\n\
+                     \x20       for (uint _lam_i = tid; _lam_i < {}u; _lam_i += _lam_n_threads) {{\n\
+                     \x20           {sname}[_lam_i] = _lam_init_{sname}[_lam_i];\n\
+                     \x20       }}",
+                    vals.len(),
+                    lits.join(", "),
+                    vals.len()
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }}"
+        );
     }
 
     let mut ctx = MetalPrinter {
         scalar_names,
         var_types,
         reduce_id: 0,
+        launch_threads: kernel.launch.block_dim[0]
+            * kernel.launch.block_dim[1]
+            * kernel.launch.block_dim[2],
     };
     ctx.emit_block_stmts(out, &kernel.body, 1);
 
@@ -103,6 +145,7 @@ struct MetalPrinter {
     scalar_names: BTreeSet<String>,
     var_types: BTreeMap<String, ScalarType>,
     reduce_id: usize,
+    launch_threads: u32,
 }
 
 impl MetalPrinter {
@@ -325,6 +368,9 @@ impl MetalPrinter {
                             "{pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
                             mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
                         );
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent);
+                        }
                         if !mma.fast_body.is_empty() {
                             self.emit_block_stmts(out, &mma.fast_body, indent);
                         }
@@ -341,6 +387,9 @@ impl MetalPrinter {
                             "{inner_pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
                             mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
                         );
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent + 1);
+                        }
                         if !mma.fast_body.is_empty() {
                             self.emit_block_stmts(out, &mma.fast_body, indent + 1);
                         }
@@ -349,6 +398,9 @@ impl MetalPrinter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 },
+                BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
                 BlockStmt::Comment(c) => {
                     let _ = writeln!(out, "{pad}// {c}");
                 }
@@ -436,11 +488,197 @@ impl MetalPrinter {
                     self.emit_lane_stmts(out, body, indent + 1);
                     let _ = writeln!(out, "{pad}}}");
                 }
+                LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
                 LaneStmt::Comment(c) => {
                     let _ = writeln!(out, "{pad}// {c}");
                 }
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits both Apple10 Metal 4 mpp::tensor_ops::matmul2d and MSL 3.1 cooperative tiled FMA fallback."
+    )]
+    fn emit_tile_mma_compute(
+        &self,
+        out: &mut String,
+        mma: &MmaTileOp,
+        comp: &TileMmaCompute,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let a_buf = metal_safe_ident(&mma.a_buf);
+        let b_buf = metal_safe_ident(&mma.b_buf);
+        let c_buf = metal_safe_ident(&comp.c_shared);
+        let lda = self.emit_expr(&comp.lda);
+        let ldb = self.emit_expr(&comp.ldb);
+        let a_off = self.emit_expr(&comp.a_offset);
+        let b_off = self.emit_expr(&comp.b_offset);
+        let mv = self.emit_expr(&comp.m_valid);
+        let nv = self.emit_expr(&comp.n_valid);
+        let m = mma.m;
+        let n = mma.n;
+        let k = mma.k;
+        let a_mty = metal_scalar_type(comp.a_ty);
+        let b_mty = metal_scalar_type(comp.b_ty);
+        let can_metal4 = self.launch_threads >= 32
+            && self.launch_threads.is_multiple_of(32)
+            && matches!(
+                comp.a_ty,
+                ScalarType::F16 | ScalarType::Bf16 | ScalarType::F32
+            )
+            && matches!(
+                comp.b_ty,
+                ScalarType::F16 | ScalarType::Bf16 | ScalarType::F32
+            )
+            && m > 0
+            && n > 0
+            && k > 0;
+
+        let _ = writeln!(out, "{pad}{{");
+        let _ = writeln!(out, "{pad1}const uint _lda = uint({lda});");
+        let _ = writeln!(out, "{pad1}const uint _ldb = uint({ldb});");
+        let _ = writeln!(out, "{pad1}const ulong _a_off = ulong({a_off});");
+        let _ = writeln!(out, "{pad1}const ulong _b_off = ulong({b_off});");
+        let _ = writeln!(out, "{pad1}const uint _mv = min(uint({mv}), {m}u);");
+        let _ = writeln!(out, "{pad1}const uint _nv = min(uint({nv}), {n}u);");
+
+        if can_metal4 {
+            let sgs = self.launch_threads / 32;
+            let a_space = match mma.a_src {
+                MmaSourceKind::SharedTile => "threadgroup",
+                MmaSourceKind::DeviceTensor => "device",
+            };
+            let b_space = match mma.b_src {
+                MmaSourceKind::SharedTile => "threadgroup",
+                MmaSourceKind::DeviceTensor => "device",
+            };
+            let a_ptr = match mma.a_src {
+                MmaSourceKind::SharedTile => format!("{a_buf} + _a_off"),
+                MmaSourceKind::DeviceTensor => {
+                    format!("const_cast<device {a_mty}*>({a_buf}) + _a_off")
+                }
+            };
+            let b_ptr = match mma.b_src {
+                MmaSourceKind::SharedTile => format!("{b_buf} + _b_off"),
+                MmaSourceKind::DeviceTensor => {
+                    format!("const_cast<device {b_mty}*>({b_buf}) + _b_off")
+                }
+            };
+            let b_ext1 = if comp.transpose_b {
+                "int(_nv)".to_owned()
+            } else {
+                format!("{k}")
+            };
+            let tb_bool = if comp.transpose_b { "true" } else { "false" };
+            let _ = writeln!(
+                out,
+                "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)"
+            );
+            let _ = writeln!(
+                out,
+                "{pad1}constexpr auto _desc = mpp::tensor_ops::matmul2d_descriptor(\n\
+                 {pad1}    {m}, {n}, {k}, false, {tb_bool}, false,\n\
+                 {pad1}    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate\n\
+                 {pad1});\n\
+                 {pad1}mpp::tensor_ops::matmul2d<_desc, execution_simdgroups<{sgs}>> _op;\n\
+                 {pad1}auto _tA0 = tensor<{a_space} {a_mty}, dextents<int, 2>, tensor_inline>(\n\
+                 {pad1}    {a_ptr}, dextents<int, 2>(int(_lda), int(_mv))\n\
+                 {pad1});\n\
+                 {pad1}auto _tB0 = tensor<{b_space} {b_mty}, dextents<int, 2>, tensor_inline>(\n\
+                 {pad1}    {b_ptr}, dextents<int, 2>(int(_ldb), {b_ext1})\n\
+                 {pad1});\n\
+                 {pad1}auto _tA = _tA0.slice(0, 0);\n\
+                 {pad1}auto _tB = _tB0.slice(0, 0);\n\
+                 {pad1}auto _c_coop = _op.get_destination_cooperative_tensor<decltype(_tA), decltype(_tB), float>();"
+            );
+            if comp.zero_init_c {
+                let _ = writeln!(
+                    out,
+                    "{pad1}#pragma clang loop unroll(full)\n\
+                     {pad1}for (int _ci = 0; _ci < _c_coop.get_capacity(); ++_ci) {{\n\
+                     {pad1}    if (_c_coop.is_valid_element(_ci)) _c_coop[_ci] = 0.0f;\n\
+                     {pad1}}}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad1}#pragma clang loop unroll(full)\n\
+                     {pad1}for (int _ci = 0; _ci < _c_coop.get_capacity(); ++_ci) {{\n\
+                     {pad1}    if (_c_coop.is_valid_element(_ci)) {{\n\
+                     {pad1}        auto _idx = _c_coop.get_multidimensional_index(_ci);\n\
+                     {pad1}        uint _r = uint(_idx[1]);\n\
+                     {pad1}        uint _c = uint(_idx[0]);\n\
+                     {pad1}        _c_coop[_ci] = (_r < _mv && _c < _nv) ? {c_buf}[_r * {n}u + _c] : 0.0f;\n\
+                     {pad1}    }}\n\
+                     {pad1}}}"
+                );
+            }
+            let _ = writeln!(out, "{pad1}_op.run(_tA, _tB, _c_coop);");
+            let else_zero = if comp.zero_init_c {
+                format!(" else if (_r < {m}u && _c < {n}u) {{ {c_buf}[_r * {n}u + _c] = 0.0f; }}")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "{pad1}#pragma clang loop unroll(full)\n\
+                 {pad1}for (int _ci = 0; _ci < _c_coop.get_capacity(); ++_ci) {{\n\
+                 {pad1}    if (_c_coop.is_valid_element(_ci)) {{\n\
+                 {pad1}        auto _idx = _c_coop.get_multidimensional_index(_ci);\n\
+                 {pad1}        uint _r = uint(_idx[1]);\n\
+                 {pad1}        uint _c = uint(_idx[0]);\n\
+                 {pad1}        if (_r < _mv && _c < _nv) {{\n\
+                 {pad1}            {c_buf}[_r * {n}u + _c] = _c_coop[_ci];\n\
+                 {pad1}        }}{else_zero}\n\
+                 {pad1}    }}\n\
+                 {pad1}}}"
+            );
+            let _ = writeln!(out, "#else");
+        }
+
+        // Cooperative CTA tiled FMA (MSL 3.1 fallback / non-M4 types)
+        let b_index = if comp.transpose_b {
+            "_b_off + ulong(_c) * ulong(_ldb) + ulong(_kk)"
+        } else {
+            "_b_off + ulong(_kk) * ulong(_ldb) + ulong(_c)"
+        };
+        let init_acc = if comp.zero_init_c {
+            "0.0f".to_owned()
+        } else {
+            format!("{c_buf}[_mn]")
+        };
+        let oob_else = if comp.zero_init_c {
+            format!(" else {{ {c_buf}[_mn] = 0.0f; }}")
+        } else {
+            String::new()
+        };
+        let mn_total = m * n;
+        let _ = writeln!(
+            out,
+            "{pad1}const uint _n_threads = tpg_v.x * tpg_v.y * tpg_v.z;\n\
+             {pad1}for (uint _mn = tid; _mn < {mn_total}u; _mn += _n_threads) {{\n\
+             {pad1}    uint _r = _mn / {n}u;\n\
+             {pad1}    uint _c = _mn % {n}u;\n\
+             {pad1}    if (_r < _mv && _c < _nv) {{\n\
+             {pad1}        float _acc = {init_acc};\n\
+             {pad1}        for (uint _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}            float _av = float({a_buf}[_a_off + ulong(_r) * ulong(_lda) + ulong(_kk)]);\n\
+             {pad1}            float _bv = float({b_buf}[{b_index}]);\n\
+             {pad1}            _acc = fma(_av, _bv, _acc);\n\
+             {pad1}        }}\n\
+             {pad1}        {c_buf}[_mn] = _acc;\n\
+             {pad1}    }}{oob_else}\n\
+             {pad1}}}"
+        );
+        if can_metal4 {
+            let _ = writeln!(out, "#endif");
+        }
+        let _ = writeln!(out, "{pad}}}");
     }
 
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
@@ -715,6 +953,32 @@ const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
         BlockBinaryOp::And => "&&",
         BlockBinaryOp::Or => "||",
         BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => "",
+    }
+}
+
+fn format_metal_init_lit(v: f64, ty: ScalarType) -> String {
+    match ty {
+        ScalarType::Bool => if v == 0.0 { "false" } else { "true" }.to_owned(),
+        ScalarType::F16 => format!("half({})", format_f32_lit(v)),
+        ScalarType::Bf16 => format!("bfloat({})", format_f32_lit(v)),
+        ScalarType::F32 | ScalarType::F64 => format_f32_lit(v),
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Static LUT integer literal"
+            )]
+            let iv = v as i64;
+            format!("{iv}")
+        }
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Static LUT unsigned literal"
+            )]
+            let uv = v as u64;
+            format!("{uv}u")
+        }
     }
 }
 

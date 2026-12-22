@@ -423,6 +423,7 @@ pub fn apply_schedule_transforms(
                         count,
                         offset_bytes,
                         align_bytes,
+                        init_values: None,
                     });
                     if matches!(copy, StageCopyKind::CpAsync | StageCopyKind::TmaBulk) {
                         let idx_expr = BlockExpr::Binary {
@@ -1057,12 +1058,20 @@ fn bind_axis_in_lane_stmts(stmts: &mut [LaneStmt], axis: &str, builtin: BlockBui
                 cond,
                 then_body,
                 else_body,
+            }
+            | LaneStmt::ComptimeIf {
+                cond,
+                then_body,
+                else_body,
             } => {
                 bind_axis_in_expr(cond, axis, builtin);
                 bind_axis_in_lane_stmts(then_body, axis, builtin);
                 bind_axis_in_lane_stmts(else_body, axis, builtin);
             }
             LaneStmt::For {
+                start, end, body, ..
+            }
+            | LaneStmt::ComptimeFor {
                 start, end, body, ..
             } => {
                 bind_axis_in_expr(start, axis, builtin);
@@ -2980,6 +2989,7 @@ mod tests {
                 a_buf: "a".to_owned(),
                 b_buf: "b".to_owned(),
                 in_dynamic_loop: true,
+                compute: None,
                 fast_body: vec![BlockStmt::Comment("tensor_core_fast_path".to_owned())],
                 tail_guard: MmaTailGuard::UniformGuarded {
                     guard_cond: BlockExpr::var("rem_k")
@@ -3155,6 +3165,7 @@ mod tests {
                             a_buf: "stage_x".to_owned(),
                             b_buf: "x".to_owned(),
                             in_dynamic_loop: true,
+                            compute: None,
                             fast_body: Vec::new(),
                             tail_guard: MmaTailGuard::StaticallyFull,
                         }),
@@ -3254,6 +3265,7 @@ mod tests {
                     a_buf: "x".to_owned(),
                     b_buf: "x".to_owned(),
                     in_dynamic_loop: true,
+                    compute: None,
                     fast_body: Vec::new(),
                     tail_guard: MmaTailGuard::StaticallyFull,
                 }),

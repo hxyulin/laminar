@@ -9,6 +9,7 @@
 
 pub mod abi;
 pub mod attention_ir;
+pub mod block_comptime;
 pub mod block_dsl;
 pub mod block_ir;
 pub mod block_passes;
@@ -144,12 +145,13 @@ pub use attention_ir::{
     AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, OutputGateKind, PosEncKind,
     QkNormKind,
 };
+pub use block_comptime::{BlockComptimeValue, has_unspecialized_comptime, specialize_block_kernel};
 pub use block_ir::{
     AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
     BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
     LaunchGeometry, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, QuantDecodeMode,
     ScalarType, SharedAlloc, SyncKind, SyncOp as BlockSyncOp, SyncScope, SynthesizedBarrier,
-    Uniformity, VecLoadStore,
+    TileMmaCompute, Uniformity, VecLoadStore,
 };
 pub use block_passes::{
     BlockPassError, BlockPassReport, run_block_passes, synthesize_memory_barriers,

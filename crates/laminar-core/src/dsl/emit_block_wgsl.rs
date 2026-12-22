@@ -11,7 +11,8 @@ use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
-        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, ScalarType, SyncScope,
+        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MmaTailGuard, MmaTileOp, ScalarType,
+        SyncScope, TileMmaCompute,
     },
     spec::QuantEncoding,
 };
@@ -181,6 +182,7 @@ pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 
         );
     }
 
+    let mut has_shared_inits = false;
     for sh in &kernel.shared_allocs {
         let _ = writeln!(
             out,
@@ -189,6 +191,9 @@ pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 
             wgsl_block_scalar_ty(sh.elem_ty),
             sh.count
         );
+        if sh.init_values.is_some() {
+            has_shared_inits = true;
+        }
     }
 
     let _ = writeln!(
@@ -201,6 +206,30 @@ pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 
          ) {{",
         wgsl_safe_ident(&kernel.name)
     );
+
+    if has_shared_inits {
+        for sh in &kernel.shared_allocs {
+            if let Some(vals) = &sh.init_values {
+                let sname = wgsl_safe_ident(&sh.name);
+                let wty = wgsl_block_scalar_ty(sh.elem_ty);
+                let lits: Vec<String> = vals
+                    .iter()
+                    .map(|&v| format_wgsl_init_lit(v, sh.elem_ty))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "    {{\n        let _lam_init_{sname} = array<{wty}, {}>({});\n\
+                     \x20       for (var _lam_i: u32 = _lid.x; _lam_i < {}u; _lam_i += {threads}u) {{\n\
+                     \x20           {sname}[_lam_i] = _lam_init_{sname}[_lam_i];\n\
+                     \x20       }}\n    }}",
+                    vals.len(),
+                    lits.join(", "),
+                    vals.len()
+                );
+            }
+        }
+        let _ = writeln!(out, "    workgroupBarrier();");
+    }
 
     let ctx = WgslPrinter {
         threads,
@@ -436,7 +465,10 @@ impl WgslPrinter {
                 }
                 let _ = writeln!(out, "{ind}}}");
             }
-            LaneStmt::VecStore(_) | LaneStmt::Comment(_) => {}
+            LaneStmt::VecStore(_)
+            | LaneStmt::ComptimeIf { .. }
+            | LaneStmt::ComptimeFor { .. }
+            | LaneStmt::Comment(_) => {}
         }
     }
 
@@ -634,11 +666,134 @@ impl WgslPrinter {
                     let _ = writeln!(out, "{ind}workgroupBarrier();");
                 }
             }
+            BlockStmt::MmaTile(mma) => match &mma.tail_guard {
+                MmaTailGuard::StaticallyFull => {
+                    if let Some(comp) = &mma.compute {
+                        self.emit_tile_mma_compute(out, mma, comp, ind);
+                    }
+                    for s in &mma.fast_body {
+                        self.emit_block_stmt(out, s, ind);
+                    }
+                }
+                MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                } => {
+                    let g = self.emit_expr(guard_cond);
+                    let _ = writeln!(out, "{ind}if ({g}) {{");
+                    let inner = format!("{ind}    ");
+                    if let Some(comp) = &mma.compute {
+                        self.emit_tile_mma_compute(out, mma, comp, &inner);
+                    }
+                    for s in &mma.fast_body {
+                        self.emit_block_stmt(out, s, &inner);
+                    }
+                    let _ = writeln!(out, "{ind}}} else {{");
+                    for s in tail_fallback {
+                        self.emit_block_stmt(out, s, &inner);
+                    }
+                    let _ = writeln!(out, "{ind}}}");
+                }
+            },
             BlockStmt::AsyncCopy(_)
             | BlockStmt::Pdl(_)
             | BlockStmt::VecStore(_)
-            | BlockStmt::MmaTile(_)
+            | BlockStmt::ComptimeIf { .. }
+            | BlockStmt::ComptimeFor { .. }
             | BlockStmt::Comment(_) => {}
+        }
+    }
+
+    fn emit_tile_mma_compute(
+        &self,
+        out: &mut String,
+        mma: &MmaTileOp,
+        comp: &TileMmaCompute,
+        ind: &str,
+    ) {
+        let a_buf = wgsl_safe_ident(&mma.a_buf);
+        let b_buf = wgsl_safe_ident(&mma.b_buf);
+        let c_buf = wgsl_safe_ident(&comp.c_shared);
+        let lda = self.emit_expr(&comp.lda);
+        let ldb = self.emit_expr(&comp.ldb);
+        let a_off = self.emit_expr(&comp.a_offset);
+        let b_off = self.emit_expr(&comp.b_offset);
+        let mv = self.emit_expr(&comp.m_valid);
+        let nv = self.emit_expr(&comp.n_valid);
+        let m = mma.m;
+        let n = mma.n;
+        let k = mma.k;
+        let threads = self.threads;
+        let to_f32 = |expr: &str, ty: ScalarType| match ty {
+            ScalarType::F16 => format!("wgsl_f16_bits_to_f32(u32({expr}))"),
+            ScalarType::Bf16 => format!("wgsl_bf16_to_f32(u32({expr}))"),
+            _ => format!("f32({expr})"),
+        };
+        let a_elem = to_f32(&format!("{a_buf}[_a_off + _r * _lda + _kk]"), comp.a_ty);
+        let b_idx = if comp.transpose_b {
+            "_b_off + _c * _ldb + _kk"
+        } else {
+            "_b_off + _kk * _ldb + _c"
+        };
+        let b_elem = to_f32(&format!("{b_buf}[{b_idx}]"), comp.b_ty);
+        let init_acc = if comp.zero_init_c {
+            "0.0f".to_owned()
+        } else {
+            format!("{c_buf}[_mn]")
+        };
+        let oob_else = if comp.zero_init_c {
+            format!(" else {{ {c_buf}[_mn] = 0.0f; }}")
+        } else {
+            String::new()
+        };
+        let mn_total = m * n;
+        let _ = writeln!(
+            out,
+            "{ind}{{\n\
+             {ind}    let _lda: u32 = u32({lda});\n\
+             {ind}    let _ldb: u32 = u32({ldb});\n\
+             {ind}    let _a_off: u32 = u32({a_off});\n\
+             {ind}    let _b_off: u32 = u32({b_off});\n\
+             {ind}    let _mv: u32 = min(u32({mv}), {m}u);\n\
+             {ind}    let _nv: u32 = min(u32({nv}), {n}u);\n\
+             {ind}    for (var _mn: u32 = _lid.x; _mn < {mn_total}u; _mn += {threads}u) {{\n\
+             {ind}        let _r: u32 = _mn / {n}u;\n\
+             {ind}        let _c: u32 = _mn % {n}u;\n\
+             {ind}        if (_r < _mv && _c < _nv) {{\n\
+             {ind}            var _acc: f32 = {init_acc};\n\
+             {ind}            for (var _kk: u32 = 0u; _kk < {k}u; _kk += 1u) {{\n\
+             {ind}                _acc = fma({a_elem}, {b_elem}, _acc);\n\
+             {ind}            }}\n\
+             {ind}            {c_buf}[_mn] = _acc;\n\
+             {ind}        }}{oob_else}\n\
+             {ind}    }}\n\
+             {ind}}}"
+        );
+    }
+}
+
+fn format_wgsl_init_lit(v: f64, ty: ScalarType) -> String {
+    match ty {
+        ScalarType::Bool => if v == 0.0 { "false" } else { "true" }.to_owned(),
+        ScalarType::F16 => format!("{}u", crate::dsl::scalar_codec::f64_to_f16(v)),
+        ScalarType::Bf16 => format!("{}u", crate::dsl::scalar_codec::f64_to_bf16(v)),
+        ScalarType::F32 | ScalarType::F64 => format!("{v:.9}f"),
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Static LUT integer literal"
+            )]
+            let iv = v as i64;
+            format!("{iv}i")
+        }
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Static LUT unsigned literal"
+            )]
+            let uv = v as u64;
+            format!("{uv}u")
         }
     }
 }

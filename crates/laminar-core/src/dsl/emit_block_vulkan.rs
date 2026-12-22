@@ -15,7 +15,7 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
         BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MmaTailGuard, PdlOp, ScalarType, SyncKind, SyncOp, VecLoadStore,
+        MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncKind, SyncOp, TileMmaCompute, VecLoadStore,
     },
     memory_model::VulkanMemoryBarrier,
     spec::QuantEncoding,
@@ -116,6 +116,10 @@ struct VulkanSubgroupNeeds {
     arithmetic: bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scans every BlockStmt variant for Vulkan subgroup capability requirements."
+)]
 fn scan_vk_block_stmts(stmts: &[BlockStmt], needs: &mut VulkanSubgroupNeeds) {
     for stmt in stmts {
         match stmt {
@@ -138,6 +142,11 @@ fn scan_vk_block_stmts(stmts: &[BlockStmt], needs: &mut VulkanSubgroupNeeds) {
                 }
             }
             BlockStmt::UniformIf {
+                cond,
+                then_body,
+                else_body,
+            }
+            | BlockStmt::ComptimeIf {
                 cond,
                 then_body,
                 else_body,
@@ -196,6 +205,14 @@ fn scan_vk_block_stmts(stmts: &[BlockStmt], needs: &mut VulkanSubgroupNeeds) {
                 scan_vk_expr(src_index, needs);
             }
             BlockStmt::MmaTile(mma) => {
+                if let Some(comp) = &mma.compute {
+                    scan_vk_expr(&comp.lda, needs);
+                    scan_vk_expr(&comp.ldb, needs);
+                    scan_vk_expr(&comp.a_offset, needs);
+                    scan_vk_expr(&comp.b_offset, needs);
+                    scan_vk_expr(&comp.m_valid, needs);
+                    scan_vk_expr(&comp.n_valid, needs);
+                }
                 scan_vk_block_stmts(&mma.fast_body, needs);
                 if let MmaTailGuard::UniformGuarded {
                     guard_cond,
@@ -205,6 +222,9 @@ fn scan_vk_block_stmts(stmts: &[BlockStmt], needs: &mut VulkanSubgroupNeeds) {
                     scan_vk_expr(guard_cond, needs);
                     scan_vk_block_stmts(tail_fallback, needs);
                 }
+            }
+            BlockStmt::ComptimeFor { body, .. } => {
+                scan_vk_block_stmts(body, needs);
             }
             BlockStmt::LocalArray { .. }
             | BlockStmt::Sync(_)
@@ -235,6 +255,11 @@ fn scan_vk_lane_stmts(stmts: &[LaneStmt], needs: &mut VulkanSubgroupNeeds) {
                 cond,
                 then_body,
                 else_body,
+            }
+            | LaneStmt::ComptimeIf {
+                cond,
+                then_body,
+                else_body,
             } => {
                 scan_vk_expr(cond, needs);
                 scan_vk_lane_stmts(then_body, needs);
@@ -252,6 +277,9 @@ fn scan_vk_lane_stmts(stmts: &[LaneStmt], needs: &mut VulkanSubgroupNeeds) {
                 if let ForStep::Add(s) = step {
                     scan_vk_expr(s, needs);
                 }
+                scan_vk_lane_stmts(body, needs);
+            }
+            LaneStmt::ComptimeFor { body, .. } => {
                 scan_vk_lane_stmts(body, needs);
             }
             LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
@@ -322,6 +350,10 @@ fn scan_vk_expr(expr: &BlockExpr, needs: &mut VulkanSubgroupNeeds) {
 /// shader into `out`.
 ///
 /// Returns `kernel.launch.default_grid`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits GLSL 4.60 extensions, storage/push bindings, shared LUT init, and main body."
+)]
 pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32; 3] {
     let mut sg_needs = VulkanSubgroupNeeds::default();
     scan_vk_block_stmts(&kernel.body, &mut sg_needs);
@@ -402,14 +434,48 @@ pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32;
 
     out.push_str(GLSL_BLOCK_HELPERS);
 
+    let mut has_shared_inits = false;
     for alloc in &kernel.shared_allocs {
         let gty = glsl_scalar_type(alloc.elem_ty);
         let sname = glsl_safe_ident(&alloc.name);
         let _ = writeln!(out, "shared {gty} {sname}[{}];", alloc.count);
         buf_elem_tys.insert(alloc.name.clone(), alloc.elem_ty);
+        if alloc.init_values.is_some() {
+            has_shared_inits = true;
+        }
     }
 
     let _ = writeln!(out, "void main() {{");
+    if has_shared_inits {
+        let _ = writeln!(
+            out,
+            "    {{\n        uint _lam_nt = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;"
+        );
+        for alloc in &kernel.shared_allocs {
+            if let Some(vals) = &alloc.init_values {
+                let gty = glsl_scalar_type(alloc.elem_ty);
+                let sname = glsl_safe_ident(&alloc.name);
+                let lits: Vec<String> = vals
+                    .iter()
+                    .map(|&v| format_glsl_init_lit(v, alloc.elem_ty))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "        const {gty} _lam_init_{sname}[{}] = {gty}[]({});\n\
+                     \x20       for (uint _lam_i = gl_LocalInvocationIndex; _lam_i < {}u; _lam_i += _lam_nt) {{\n\
+                     \x20           {sname}[_lam_i] = _lam_init_{sname}[_lam_i];\n\
+                     \x20       }}",
+                    vals.len(),
+                    lits.join(", "),
+                    vals.len()
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "        memoryBarrierShared();\n        barrier();\n    }}"
+        );
+    }
     let mut ctx = VulkanPrinter {
         scalar_names,
         buf_elem_tys,
@@ -650,6 +716,9 @@ impl VulkanPrinter {
                             "{pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
                             mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
                         );
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent);
+                        }
                         if !mma.fast_body.is_empty() {
                             self.emit_block_stmts(out, &mma.fast_body, indent);
                         }
@@ -666,6 +735,9 @@ impl VulkanPrinter {
                             "{inner_pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
                             mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
                         );
+                        if let Some(comp) = &mma.compute {
+                            self.emit_tile_mma_compute(out, mma, comp, indent + 1);
+                        }
                         if !mma.fast_body.is_empty() {
                             self.emit_block_stmts(out, &mma.fast_body, indent + 1);
                         }
@@ -674,6 +746,9 @@ impl VulkanPrinter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 },
+                BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
                 BlockStmt::Comment(c) => {
                     let _ = writeln!(out, "{pad}// {c}");
                 }
@@ -767,11 +842,83 @@ impl VulkanPrinter {
                     self.emit_lane_stmts(out, body, indent + 1);
                     let _ = writeln!(out, "{pad}}}");
                 }
+                LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
                 LaneStmt::Comment(c) => {
                     let _ = writeln!(out, "{pad}// {c}");
                 }
             }
         }
+    }
+
+    fn emit_tile_mma_compute(
+        &self,
+        out: &mut String,
+        mma: &MmaTileOp,
+        comp: &TileMmaCompute,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let a_buf = glsl_safe_ident(&mma.a_buf);
+        let b_buf = glsl_safe_ident(&mma.b_buf);
+        let c_buf = glsl_safe_ident(&comp.c_shared);
+        let lda = self.emit_expr(&comp.lda);
+        let ldb = self.emit_expr(&comp.ldb);
+        let a_off = self.emit_expr(&comp.a_offset);
+        let b_off = self.emit_expr(&comp.b_offset);
+        let mv = self.emit_expr(&comp.m_valid);
+        let nv = self.emit_expr(&comp.n_valid);
+        let m = mma.m;
+        let n = mma.n;
+        let k = mma.k;
+        let glsl_to_f32 = |expr: &str, ty: ScalarType| match ty {
+            ScalarType::F16 => format!("unpackHalf2x16(uint({expr})).x"),
+            ScalarType::Bf16 => format!("bf16_to_f32({expr})"),
+            _ => format!("float({expr})"),
+        };
+        let a_elem = glsl_to_f32(&format!("{a_buf}[_a_off + _r * _lda + _kk]"), comp.a_ty);
+        let b_idx = if comp.transpose_b {
+            "_b_off + _c * _ldb + _kk"
+        } else {
+            "_b_off + _kk * _ldb + _c"
+        };
+        let b_elem = glsl_to_f32(&format!("{b_buf}[{b_idx}]"), comp.b_ty);
+        let init_acc = if comp.zero_init_c {
+            "0.0".to_owned()
+        } else {
+            format!("{c_buf}[_mn]")
+        };
+        let oob_else = if comp.zero_init_c {
+            format!(" else {{ {c_buf}[_mn] = 0.0; }}")
+        } else {
+            String::new()
+        };
+        let mn_total = m * n;
+        let _ = writeln!(
+            out,
+            "{pad}{{\n\
+             {pad1}uint _lda = uint({lda});\n\
+             {pad1}uint _ldb = uint({ldb});\n\
+             {pad1}uint _a_off = uint({a_off});\n\
+             {pad1}uint _b_off = uint({b_off});\n\
+             {pad1}uint _mv = min(uint({mv}), {m}u);\n\
+             {pad1}uint _nv = min(uint({nv}), {n}u);\n\
+             {pad1}uint _nt = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;\n\
+             {pad1}for (uint _mn = gl_LocalInvocationIndex; _mn < {mn_total}u; _mn += _nt) {{\n\
+             {pad1}    uint _r = _mn / {n}u;\n\
+             {pad1}    uint _c = _mn % {n}u;\n\
+             {pad1}    if (_r < _mv && _c < _nv) {{\n\
+             {pad1}        float _acc = {init_acc};\n\
+             {pad1}        for (uint _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}            _acc = fma({a_elem}, {b_elem}, _acc);\n\
+             {pad1}        }}\n\
+             {pad1}        {c_buf}[_mn] = _acc;\n\
+             {pad1}    }}{oob_else}\n\
+             {pad1}}}\n\
+             {pad}}}"
+        );
     }
 
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
@@ -1111,6 +1258,32 @@ const fn glsl_abi_scalar_type(enc: QuantEncoding) -> &'static str {
         QuantEncoding::F32 | QuantEncoding::F64 => "float",
         QuantEncoding::I32 => "int",
         _ => "uint",
+    }
+}
+
+fn format_glsl_init_lit(v: f64, ty: ScalarType) -> String {
+    match ty {
+        ScalarType::Bool => if v == 0.0 { "false" } else { "true" }.to_owned(),
+        ScalarType::F16 => format!("uint16_t({}u)", crate::dsl::scalar_codec::f64_to_f16(v)),
+        ScalarType::Bf16 => format!("uint16_t({}u)", crate::dsl::scalar_codec::f64_to_bf16(v)),
+        ScalarType::F32 | ScalarType::F64 => format!("{v:.9}"),
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Static LUT integer literal"
+            )]
+            let iv = v as i64;
+            format!("{iv}")
+        }
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Static LUT unsigned literal"
+            )]
+            let uv = v as u64;
+            format!("{uv}u")
+        }
     }
 }
 

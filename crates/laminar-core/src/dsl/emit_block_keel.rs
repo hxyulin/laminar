@@ -332,6 +332,10 @@ impl<'a> KeelFuncEmitter<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits Keel function parameters, shared slots with static init, and lowered body."
+    )]
     fn emit_function(&mut self, out: &mut String) {
         // 1. Build function signature: ABI params + (bx: i32, by: i32, grid_x: i32).
         let mut sig_tys = Vec::new();
@@ -393,6 +397,48 @@ impl<'a> KeelFuncEmitter<'a> {
         // 3. Emit entry block and lower statements.
         let b0 = self.new_block(&entry_params);
         self.switch_to(b0);
+        for alloc in self.kernel.shared_allocs.clone() {
+            if let Some(vals) = alloc.init_values {
+                for (i, v) in vals.into_iter().enumerate() {
+                    let lit = match alloc.elem_ty {
+                        ScalarType::Bool => BlockExpr::BoolLit(v != 0.0),
+                        ScalarType::F16 => BlockExpr::UIntLit(
+                            u64::from(crate::dsl::scalar_codec::f64_to_f16(v)),
+                            ScalarType::U16,
+                        ),
+                        ScalarType::Bf16 => BlockExpr::UIntLit(
+                            u64::from(crate::dsl::scalar_codec::f64_to_bf16(v)),
+                            ScalarType::U16,
+                        ),
+                        ScalarType::F32 | ScalarType::F64 => BlockExpr::FloatLit(v, alloc.elem_ty),
+                        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 =>
+                        {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "Static LUT integer literal"
+                            )]
+                            BlockExpr::IntLit(v as i64, alloc.elem_ty)
+                        }
+                        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 =>
+                        {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_sign_loss,
+                                reason = "Static LUT unsigned literal"
+                            )]
+                            BlockExpr::UIntLit(v as u64, alloc.elem_ty)
+                        }
+                    };
+                    self.emit_mem_store(
+                        MemSpace::Shared,
+                        &alloc.name,
+                        alloc.elem_ty,
+                        &BlockExpr::UIntLit(i as u64, ScalarType::U32),
+                        &lit,
+                    );
+                }
+            }
+        }
         self.lower_block_stmts(&self.kernel.body);
         if !self.terminated {
             self.terminate("return".to_owned());
@@ -1159,7 +1205,10 @@ impl<'a> KeelFuncEmitter<'a> {
                         self.store_var(name, v, t);
                     }
                 }
-                LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
+                LaneStmt::LocalArray { .. }
+                | LaneStmt::ComptimeIf { .. }
+                | LaneStmt::ComptimeFor { .. }
+                | LaneStmt::Comment(_) => {}
                 LaneStmt::Store {
                     space,
                     buf,
@@ -2130,6 +2179,8 @@ fn is_cta_level_stmt(stmt: &BlockStmt, report: &BlockPassReport) -> bool {
         | BlockStmt::BlockReduce { .. }
         | BlockStmt::MmaTile(_)
         | BlockStmt::Pdl(_)
+        | BlockStmt::ComptimeIf { .. }
+        | BlockStmt::ComptimeFor { .. }
         | BlockStmt::Comment(_) => true,
         BlockStmt::Let { name, .. } | BlockStmt::Assign { name, .. } => {
             report.uniformity_vars.get(name).copied() == Some(Uniformity::CtaUniform)
