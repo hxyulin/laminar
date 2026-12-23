@@ -108,10 +108,12 @@ Used for kernels requiring explicit SMEM tiling, `mma.sync`, CSR routing, FWHT, 
 - Optional `schedule { threads: 256, tile: (1, 1, 256), unroll: 4, reduce: block, ... }`.
 - Legacy `op ...;` form is still parsed for older `stdlib/qwen4_*.lam` files.
 
-### Generics & `comptime` Metaprogramming (Frontend Monomorphization)
-Both Style 1 (`ScalarKernel`) and Style 2 (hardware descriptors) support generic dtype and `comptime` value parameters monomorphized before `BlockIr` lowering (zero runtime overhead; full `BlockIr` verifier + FP64 oracle coverage on every instantiation; lossless `laminar fmt` round-tripping):
+### Generics, `comptime`, & CTA `block { ... }` Kernels
+Style 1 (`ScalarKernel`), Style 2 (hardware descriptors), and **Style 3 (`block { ... }` CTA-level `BlockKernel`)** all support generic dtype and `comptime` value parameters monomorphized before `BlockIr` lowering (zero runtime overhead; full 4-pass `BlockIr` verifier + FP64 oracle coverage on every instantiation; lossless `laminar fmt` round-tripping):
 
 - **Generic kernel templates**: `kernel name<In: dtype, Out: dtype = In, comptime K: u32 = 4, comptime IsCsr: bool = false, comptime W: ident, comptime S: str>(...) { ... }` (distinguished from concrete `<N: dim = 1>` kernels by the presence of `: dtype` or `comptime` params).
+- **CTA `block { ... }` syntax (`KernelBody::BlockKernel`)**: write shared-memory / tensor-core kernels directly in `.lam` with zero Rust code — supports `shared`, `local`, `if_uniform`, `for_uniform`, `lane_if`, `lane_for`, `sync`, `block_reduce_{sum,max,min}`, `warp_reduce_*`, `atomic_add`, `dot4_i8`, `quant_read`, `mma_tile`, register-resident `frag<elem, M, N>` (`frag_zero`, `mma_accum`, `frag_store`), and XOR-swizzled `copy_tile(..., swizzle = xor(bits, base, shift))`.
+- **Target-arch `comptime if` inside `block { ... }`**: `comptime if arch == "cuda_sm120a" { ... } else comptime if backend == "rocm" { ... } else { ... }` is preserved through frontend monomorphization and evaluated in Pass 0 (`block_comptime.rs`) per target architecture.
 - **Explicit exports**: `export name<bf16, f32> as my_kernel;` or interpolated string names `export name<T> as "laminar_swiglu_{T}";` (with optional `#[doc("...")]` override).
 - **Top-level `for comptime` & `comptime if`**: supports ranges (`2..=8`, `0..4`), lists (`[bf16, f16, f32]`), and tuple lists (`for comptime (W, Slug) in [(absvq_4d256, "absvq4d256"), ...] { ... }`).
 - **Template body metaprogramming**: `comptime if <cond> { ... } else { ... }` (dead-branch elimination in parameter lists, descriptor fields, and statements), `comptime for i in 0..N { ... }` (static unrolling), `comptime(expr)`, `ident("prefix_{K}")` (identifier synthesis), and `{expr}` interpolation in template strings/docs (`{{`/`}}` escape literal braces).
@@ -160,9 +162,10 @@ Builtin graph ops: `rms_norm`, `linear`, `add` (`+`), `mul` (`*`), `silu_mul`, `
 | `laminar lsp` | Built-in stdio Language Server (live diagnostics, hover expansion previews, go-to-def, workspace symbols, semantic tokens, formatting) |
 | `laminar emit <file\|kernel> --target <arch>` | Emit CUDA / Metal / Vulkan / CPU / Level Zero / Keel source |
 | `laminar build <files...>` | Compile `.lam` modules into a drop-in bundle + `manifest.json` + optional Rust bindings |
-| `laminar jit <file\|kernel> --out-dir <dir>` | Compile single `.lam` kernel to `.cubin` / `.metal` for `SIPHON_JIT_DIR` hot-swap |
-| `laminar audit <file.lam\|.cu\|.cubin> --target rtx5090 [--kernel <pat>] [--jobs <N>] [--no-cache] [--verify-lowered]` | Static PTX + SASS spill, `LDL`/`STL`, register cap, and PDL dataflow audit (parallelized with `--jobs`, content-addressed persistent cache under `~/.cache/laminar/audit_cache/`, wildcard/substring `--kernel` filtering) |
-| `laminar verify --target <cpu-rust\|metal\|cuda\|vulkan> [--suite <all\|norm\|gemm\|attn\|moe\|dflash\|mamba\|frontier\|spatial>] [--kernel <pat>]` | Live hardware verification against FP64 oracles, qNaN guard canaries, determinism; `--kernel` accepts comma-separated substrings or `*` wildcards and compiles/runs only matching kernels |
+| `laminar jit <file\|kernel> --target <arch> --out-dir <dir>` | Compile single `.lam` kernel to `.cubin` / `.hsaco` / `.metal` for `SIPHON_JIT_DIR` / `SIPHON_ROCM_JIT_DIR` hot-swap |
+| `laminar audit <file.lam\|.cu\|.cubin\|.hip\|.hsaco> --target <rtx5090\|rx9070xt> [--kernel <pat>] [--jobs <N>] [--no-cache] [--verify-lowered]` | Static CUDA PTX+SASS spill/`LDL`/`STL`/PDL audit or AMDGPU ELF64 `.note` MsgPack scratch/VGPR audit (with persistent audit cache and wildcard `--kernel` filtering) |
+| `laminar verify --backend <cpu-rust\|metal\|cuda\|rocm\|vulkan> [--suite <all\|norm\|gemm\|attn\|moe\|dflash\|mamba\|frontier\|spatial>] [--kernel <pat>]` | Live hardware verification against FP64 oracles, 4 KiB qNaN guard canaries, and same-path determinism |
+| `laminar prove [--backend auto\|metal\|cuda\|rocm\|cpu] [--kernel <pat>] [--record-ledger <json>] [--compare-ledger <json>] [--max-regression-pct 5.0]` | Tier-1 proof & perf-ledger gate: combines guard-canary FP64 verify, binary spill/register audit, and GPU microbenchmark regression checks |
 | `laminar inspect / auto-schedule / autotune` | Schedule space inspection, analytical scoring, and empirical GPU autotuning |
 | `laminar graph / co-opt / solve / compile-model` | HF `config.json` -> `ModelGraph` fusion, VRAM/offload solver, Rust dispatch codegen |
 | `laminar doctor / targets / recipes` | Probe host GPUs/toolchains, hardware presets, and schedule recipes |

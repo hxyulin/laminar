@@ -11,7 +11,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        ForStep, LaneStmt, MmaTileOp, ScalarType, SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
+        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp,
+        ScalarType, SwizzleMode, SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
     },
     spec::{ArgRole, QuantEncoding},
 };
@@ -138,6 +139,7 @@ pub fn emit_block_kernel_rocm(out: &mut String, kernel: &BlockKernel) -> [u32; 3
         .saturating_mul(kernel.launch.block_dim[2]);
     let mut ctx = RocmPrinter {
         var_types,
+        frag_info: BTreeMap::new(),
         reduce_id: 0,
         block_threads,
     };
@@ -149,6 +151,7 @@ pub fn emit_block_kernel_rocm(out: &mut String, kernel: &BlockKernel) -> [u32; 3
 
 struct RocmPrinter {
     var_types: BTreeMap<String, ScalarType>,
+    frag_info: BTreeMap<String, (u8, u8, ScalarType, bool)>,
     reduce_id: usize,
     block_threads: u32,
 }
@@ -439,6 +442,23 @@ impl RocmPrinter {
                     if !mma.fast_body.is_empty() {
                         self.emit_block_stmts(out, &mma.fast_body, indent);
                     }
+                }
+                BlockStmt::CopyTile(ct) => {
+                    self.emit_copy_tile(out, ct, indent);
+                }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    self.emit_frag_zero(out, name, *rows, *cols, *elem_ty, indent);
+                }
+                BlockStmt::MmaAccum(ma) => {
+                    self.emit_mma_accum(out, ma, indent);
+                }
+                BlockStmt::FragStore(fs) => {
+                    self.emit_frag_store(out, fs, indent);
                 }
                 BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
@@ -826,6 +846,384 @@ impl RocmPrinter {
         );
     }
 
+    fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src_buf = rocm_safe_ident(&ct.src_buf);
+        let dst_buf = rocm_safe_ident(&ct.dst_buf);
+        let src_off = self.emit_expr(&ct.src_offset);
+        let src_stride = self.emit_expr(&ct.src_stride);
+        let dst_off = self.emit_expr(&ct.dst_offset);
+        let dst_stride = self.emit_expr(&ct.dst_stride);
+        let rlim = ct
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.rows), |e| self.emit_expr(e));
+        let clim = ct
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.cols), |e| self.emit_expr(e));
+        let total = ct.rows * ct.cols;
+        let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+        let swizzle_dst = ct.dst_space == MemSpace::Shared;
+        let src_rel = if swizzle_src {
+            rocm_swizzle_offset(ct.swizzle, "_r", "_c", "_src_st")
+        } else {
+            "static_cast<size_t>(_r) * static_cast<size_t>(_src_st) + static_cast<size_t>(_c)"
+                .to_owned()
+        };
+        let dst_rel = if swizzle_dst {
+            rocm_swizzle_offset(ct.swizzle, "_r", "_c", "_dst_st")
+        } else {
+            "static_cast<size_t>(_r) * static_cast<size_t>(_dst_st) + static_cast<size_t>(_c)"
+                .to_owned()
+        };
+        let zero = rocm_zero_lit(ct.elem_ty);
+        let assign_stmt = if ct.dst_space == MemSpace::Shared {
+            format!(
+                "{dst_buf}[_dst_off + {dst_rel}] = (_r < _rlim && _c < _clim) ? {src_buf}[_src_off + {src_rel}] : {zero};"
+            )
+        } else {
+            format!(
+                "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
+            )
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// CopyTile `{}` ({}x{}, {:?} -> {:?}, swizzle={:?})\n\
+             {pad}{{\n\
+             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}const size_t _src_off = static_cast<size_t>({src_off});\n\
+             {pad1}const uint32_t _src_st = static_cast<uint32_t>({src_stride});\n\
+             {pad1}const size_t _dst_off = static_cast<size_t>({dst_off});\n\
+             {pad1}const uint32_t _dst_st = static_cast<uint32_t>({dst_stride});\n\
+             {pad1}const uint32_t _rlim = min(static_cast<uint32_t>({rlim}), {}u);\n\
+             {pad1}const uint32_t _clim = min(static_cast<uint32_t>({clim}), {}u);\n\
+             {pad1}for (uint32_t _i = _tid; _i < {total}u; _i += _nt) {{\n\
+             {pad1}    const uint32_t _r = _i / {}u;\n\
+             {pad1}    const uint32_t _c = _i % {}u;\n\
+             {pad1}    {assign_stmt}\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ct.label,
+            ct.rows,
+            ct.cols,
+            ct.src_space,
+            ct.dst_space,
+            ct.swizzle,
+            ct.rows,
+            ct.cols,
+            ct.cols,
+            ct.cols
+        );
+    }
+
+    fn emit_frag_zero(
+        &mut self,
+        out: &mut String,
+        name: &str,
+        rows: u8,
+        cols: u8,
+        elem_ty: ScalarType,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let sname = rocm_safe_ident(name);
+        let use_wmma_layout = rows.is_multiple_of(16)
+            && cols.is_multiple_of(16)
+            && self.block_threads >= 32
+            && self.block_threads.is_multiple_of(32);
+        self.frag_info
+            .insert(name.to_owned(), (rows, cols, elem_ty, use_wmma_layout));
+        if use_wmma_layout {
+            let total_tiles = (u32::from(rows) / 16) * (u32::from(cols) / 16);
+            let num_warps = (self.block_threads / 32).max(1);
+            let tiles_per_warp = total_tiles.div_ceil(num_warps).max(1);
+            let _ = writeln!(
+                out,
+                "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, RDNA4 VGPR float8_t)\n\
+                 {pad}laminar_rocm::float8_t {sname}[{tiles_per_warp}];\n\
+                 {pad}#pragma unroll\n\
+                 {pad}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                 {pad}    {sname}[_ti] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
+                 {pad}}}"
+            );
+        } else {
+            let total_elems = u32::from(rows) * u32::from(cols);
+            let elems_per_thread = total_elems.div_ceil(self.block_threads.max(1)).max(1);
+            let _ = writeln!(
+                out,
+                "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, register-resident)\n\
+                 {pad}float {sname}[{elems_per_thread}] = {{0.0f}};"
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits RDNA 4 gfx12 persistent-VGPR WMMA accumulate plus scalar FMA fallback."
+    )]
+    fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let acc = rocm_safe_ident(&ma.acc);
+        let a_buf = rocm_safe_ident(&ma.a_buf);
+        let b_buf = rocm_safe_ident(&ma.b_buf);
+        let a_off = self.emit_expr(&ma.a_offset);
+        let a_st = self.emit_expr(&ma.a_stride);
+        let b_off = self.emit_expr(&ma.b_offset);
+        let b_st = self.emit_expr(&ma.b_stride);
+        let m = u32::from(ma.m);
+        let n = u32::from(ma.n);
+        let k = u32::from(ma.k);
+        let use_wmma_layout = self.frag_info.get(&ma.acc).is_some_and(|info| info.3);
+
+        let a_f32 = |r: &str, kk: &str| {
+            let rel = rocm_swizzle_offset(ma.a_swizzle, r, kk, "_a_st");
+            let elem = format!("{a_buf}[_a_off + {rel}]");
+            match ma.a_ty {
+                ScalarType::F16 => format!("laminar_rocm::f16_to_f32({elem})"),
+                ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({elem})"),
+                _ => format!("static_cast<float>({elem})"),
+            }
+        };
+        let b_f32 = |c: &str, kk: &str| {
+            let rel = if ma.b_transposed {
+                rocm_swizzle_offset(ma.b_swizzle, c, kk, "_b_st")
+            } else {
+                rocm_swizzle_offset(ma.b_swizzle, kk, c, "_b_st")
+            };
+            let elem = format!("{b_buf}[_b_off + {rel}]");
+            match ma.b_ty {
+                ScalarType::F16 => format!("laminar_rocm::f16_to_f32({elem})"),
+                ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({elem})"),
+                _ => format!("static_cast<float>({elem})"),
+            }
+        };
+
+        let _ = writeln!(
+            out,
+            "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
+             {pad}{{\n\
+             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}const size_t _a_off = static_cast<size_t>({a_off});\n\
+             {pad1}const uint32_t _a_st = static_cast<uint32_t>({a_st});\n\
+             {pad1}const size_t _b_off = static_cast<size_t>({b_off});\n\
+             {pad1}const uint32_t _b_st = static_cast<uint32_t>({b_st});",
+            ma.label, ma.acc, ma.a_buf, ma.b_buf
+        );
+
+        if use_wmma_layout {
+            let tiles_m = m / 16;
+            let tiles_n = n / 16;
+            let total_tiles = tiles_m * tiles_n;
+            let num_warps = (self.block_threads / 32).max(1);
+            let tiles_per_warp = total_tiles.div_ceil(num_warps).max(1);
+            let can_wmma = ((ma.a_ty == ScalarType::Bf16 && ma.b_ty == ScalarType::Bf16)
+                || (ma.a_ty == ScalarType::F16 && ma.b_ty == ScalarType::F16))
+                && k.is_multiple_of(16);
+
+            let _ = writeln!(
+                out,
+                "{pad1}const uint32_t _warp = _tid >> 5u;\n\
+                 {pad1}const uint32_t _lane = _tid & 31u;\n\
+                 {pad1}const uint32_t _nw = _nt >> 5u;\n\
+                 {pad1}const uint32_t _l_idx = _lane & 15u;\n\
+                 {pad1}const uint32_t _l_half = _lane >> 4u;"
+            );
+            if can_wmma {
+                let is_f16 = ma.a_ty == ScalarType::F16;
+                let (wmma_vec_ty, wmma_conv_fn, wmma_call) = if is_f16 {
+                    (
+                        "laminar_rocm::float16x8_t",
+                        "laminar_rocm::u16_to_f16_bits",
+                        "laminar_rocm::wmma_f16_16x16x16",
+                    )
+                } else {
+                    (
+                        "laminar_rocm::int16x8_t",
+                        "static_cast<short>",
+                        "laminar_rocm::wmma_bf16_16x16x16",
+                    )
+                };
+                let a_rel = rocm_swizzle_offset(ma.a_swizzle, "_ar", "_kk", "_a_st");
+                let b_rel = if ma.b_transposed {
+                    rocm_swizzle_offset(ma.b_swizzle, "_bc", "_kk", "_b_st")
+                } else {
+                    rocm_swizzle_offset(ma.b_swizzle, "_kk", "_bc", "_b_st")
+                };
+                let _ = writeln!(
+                    out,
+                    "#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx12__)\n\
+                     {pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                     {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
+                     {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                     {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                     {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                     {pad1}    const uint32_t _ar = _tm + _l_idx;\n\
+                     {pad1}    const uint32_t _bc = _tn + _l_idx;\n\
+                     {pad1}    #pragma unroll\n\
+                     {pad1}    for (uint32_t _ks = 0u; _ks < {k}u; _ks += 16u) {{\n\
+                     {pad1}        {wmma_vec_ty} _ra, _rb;\n\
+                     {pad1}        #pragma unroll\n\
+                     {pad1}        for (uint32_t _j = 0u; _j < 8u; ++_j) {{\n\
+                     {pad1}            const uint32_t _kk = _ks + _l_half * 8u + _j;\n\
+                     {pad1}            _ra[_j] = {wmma_conv_fn}({a_buf}[_a_off + {a_rel}]);\n\
+                     {pad1}            _rb[_j] = {wmma_conv_fn}({b_buf}[_b_off + {b_rel}]);\n\
+                     {pad1}        }}\n\
+                     {pad1}        {acc}[_ti] = {wmma_call}(_ra, _rb, {acc}[_ti]);\n\
+                     {pad1}    }}\n\
+                     {pad1}}}\n\
+                     #else"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                 {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
+                 {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                 {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _c = _tn + _l_idx;\n\
+                 {pad1}    #pragma unroll\n\
+                 {pad1}    for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                 {pad1}        const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                 {pad1}        float _sum = {acc}[_ti][_i];\n\
+                 {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                 {pad1}            _sum = fmaf({ae}, {be}, _sum);\n\
+                 {pad1}        }}\n\
+                 {pad1}        {acc}[_ti][_i] = _sum;\n\
+                 {pad1}    }}\n\
+                 {pad1}}}",
+                ae = a_f32("_r", "_kk"),
+                be = b_f32("_c", "_kk"),
+            );
+            if can_wmma {
+                let _ = writeln!(out, "#endif");
+            }
+        } else {
+            let mn_total = m * n;
+            let elems_per_thread = mn_total.div_ceil(self.block_threads.max(1)).max(1);
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint32_t _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+                 {pad1}    const uint32_t _mn = _tid + _ei * _nt;\n\
+                 {pad1}    if (_mn >= {mn_total}u) break;\n\
+                 {pad1}    const uint32_t _r = _mn / {n}u;\n\
+                 {pad1}    const uint32_t _c = _mn % {n}u;\n\
+                 {pad1}    for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                 {pad1}        {acc}[_ei] = fmaf({ae}, {be}, {acc}[_ei]);\n\
+                 {pad1}    }}\n\
+                 {pad1}}}",
+                ae = a_f32("_r", "_kk"),
+                be = b_f32("_c", "_kk"),
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+
+    fn emit_frag_store(&mut self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let g = self.emit_expr(guard_cond);
+            let _ = writeln!(out, "{pad}if ({g}) {{");
+            self.emit_frag_store_body(out, fs, indent + 1);
+            let _ = writeln!(out, "{pad}}} else {{");
+            self.emit_block_stmts(out, tail_fallback, indent + 1);
+            let _ = writeln!(out, "{pad}}}");
+        } else {
+            self.emit_frag_store_body(out, fs, indent);
+        }
+    }
+
+    fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src = rocm_safe_ident(&fs.src);
+        let dst = rocm_safe_ident(&fs.dst_buf);
+        let dst_off = self.emit_expr(&fs.dst_offset);
+        let dst_st = self.emit_expr(&fs.dst_stride);
+        let m = u32::from(fs.m);
+        let n = u32::from(fs.n);
+        let rlim = fs
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{m}u"), |e| self.emit_expr(e));
+        let clim = fs
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e));
+        let use_wmma_layout = self.frag_info.get(&fs.src).is_some_and(|info| info.3);
+        let store_val = |v: &str| match fs.dst_ty {
+            ScalarType::F16 => format!("laminar_rocm::f32_to_f16({v})"),
+            ScalarType::Bf16 => format!("laminar_rocm::f32_to_bf16({v})"),
+            ScalarType::F32 => v.to_owned(),
+            other => format!("static_cast<{}>({v})", rocm_scalar_type(other)),
+        };
+
+        let _ = writeln!(
+            out,
+            "{pad}// FragStore `{}` ({m}x{n}, src={} -> dst={})\n\
+             {pad}{{\n\
+             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}const size_t _dst_off = static_cast<size_t>({dst_off});\n\
+             {pad1}const uint32_t _dst_st = static_cast<uint32_t>({dst_st});\n\
+             {pad1}const uint32_t _rlim = min(static_cast<uint32_t>({rlim}), {m}u);\n\
+             {pad1}const uint32_t _clim = min(static_cast<uint32_t>({clim}), {n}u);",
+            fs.label, fs.src, fs.dst_buf
+        );
+        if use_wmma_layout {
+            let tiles_m = m / 16;
+            let tiles_n = n / 16;
+            let total_tiles = tiles_m * tiles_n;
+            let num_warps = (self.block_threads / 32).max(1);
+            let tiles_per_warp = total_tiles.div_ceil(num_warps).max(1);
+            let sv = store_val(&format!("{src}[_ti][_i]"));
+            let _ = writeln!(
+                out,
+                "{pad1}const uint32_t _warp = _tid >> 5u;\n\
+                 {pad1}const uint32_t _lane = _tid & 31u;\n\
+                 {pad1}const uint32_t _nw = _nt >> 5u;\n\
+                 {pad1}const uint32_t _l_idx = _lane & 15u;\n\
+                 {pad1}const uint32_t _l_half = _lane >> 4u;\n\
+                 {pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                 {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
+                 {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                 {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _c = _tn + _l_idx;\n\
+                 {pad1}    #pragma unroll\n\
+                 {pad1}    for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                 {pad1}        const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                 {pad1}        if (_r < _rlim && _c < _clim) {dst}[_dst_off + static_cast<size_t>(_r) * static_cast<size_t>(_dst_st) + static_cast<size_t>(_c)] = {sv};\n\
+                 {pad1}    }}\n\
+                 {pad1}}}"
+            );
+        } else {
+            let mn_total = m * n;
+            let elems_per_thread = mn_total.div_ceil(self.block_threads.max(1)).max(1);
+            let sv = store_val(&format!("{src}[_ei]"));
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint32_t _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+                 {pad1}    const uint32_t _mn = _tid + _ei * _nt;\n\
+                 {pad1}    if (_mn >= {mn_total}u) break;\n\
+                 {pad1}    const uint32_t _r = _mn / {n}u;\n\
+                 {pad1}    const uint32_t _c = _mn % {n}u;\n\
+                 {pad1}    if (_r < _rlim && _c < _clim) {dst}[_dst_off + static_cast<size_t>(_r) * static_cast<size_t>(_dst_st) + static_cast<size_t>(_c)] = {sv};\n\
+                 {pad1}}}"
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
         let vty = rocm_vec_type(vs.elem_ty, vs.lanes);
         let sbuf = rocm_safe_ident(&vs.buf);
@@ -1192,7 +1590,32 @@ fn rocm_block_type(ty: BlockType) -> String {
     match ty {
         BlockType::Scalar(s) => rocm_scalar_type(s).to_owned(),
         BlockType::Vector { elem, lanes } => rocm_vec_type(elem, lanes).to_owned(),
-        BlockType::Array { elem, .. } => rocm_scalar_type(elem).to_owned(),
+        BlockType::Array { elem, .. } | BlockType::TileFragment { elem, .. } => {
+            rocm_scalar_type(elem).to_owned()
+        }
+    }
+}
+
+fn rocm_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
+    match swizzle {
+        SwizzleMode::None => format!(
+            "(static_cast<size_t>({row}) * static_cast<size_t>({stride}) + static_cast<size_t>({col}))"
+        ),
+        SwizzleMode::Xor { bits, base, shift } => {
+            let mask = (1u32 << bits) - 1;
+            format!(
+                "((static_cast<size_t>({row}) * static_cast<size_t>({stride}) + static_cast<size_t>({col})) ^ (((static_cast<size_t>({row}) >> {base}u) & {mask}u) << {shift}u))"
+            )
+        }
+    }
+}
+
+const fn rocm_zero_lit(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::F32 => "0.0f",
+        ScalarType::F64 => "0.0",
+        ScalarType::Bool => "false",
+        _ => "0u",
     }
 }
 

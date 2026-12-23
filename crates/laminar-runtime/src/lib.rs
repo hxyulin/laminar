@@ -24,6 +24,8 @@ pub mod metal;
 #[cfg(feature = "autotune")]
 pub mod metal_tools;
 pub mod parity;
+#[cfg(feature = "verify")]
+pub mod perf_ledger;
 pub mod rocm;
 #[cfg(feature = "verify")]
 pub mod verify;
@@ -103,6 +105,12 @@ pub use parity::{
     NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
     TestInputSuite, compare_buffers, synthesize_buffer, synthesize_buffer_for_role,
 };
+#[cfg(feature = "verify")]
+pub use perf_ledger::{
+    DEFAULT_MAX_REGRESSION_PCT, KernelComparisonRow, KernelLedgerEntry, LedgerComparisonReport,
+    LedgerEntryStatus, PERF_LEDGER_SCHEMA_VERSION, PerfLedger, ProveConfig, ProveReport,
+    compare_ledgers, prove_canonical_kernels,
+};
 pub use rocm::{
     CapturedHipGraph, CompiledRocmArtifacts, HipCompilerKind, HipDevicePtr, HipEvent, HipFunction,
     HipGraph, HipGraphExec, HipModule, HipStream, RocmDeviceInfo, RocmRuntime, ScopedHipEvent,
@@ -113,10 +121,10 @@ pub use rocm::{
 #[cfg(feature = "verify")]
 pub use verify::{
     BF16_QNAN_BITS, DEFAULT_GUARD_CANARY_BYTES, F32_QNAN_BITS, GuardCanaryPattern,
-    KernelContractCheck, OutputElemFormat, VERIFIED_CANONICAL_KERNELS, VerifyCaseResult,
-    VerifyConfig, VerifyContract, VerifyInputSuite, VerifyReport, VerifySuiteFilter, VerifyTarget,
-    evaluate_output_contract, fill_qnan_canary, pack_with_qnan_canary, verify_canonical_contracts,
-    verify_qnan_canary_intact,
+    KernelContractCheck, OutputElemFormat, RocmGuardBuffer, VERIFIED_CANONICAL_KERNELS,
+    VerifyBackend, VerifyCaseResult, VerifyConfig, VerifyContract, VerifyInputSuite, VerifyReport,
+    VerifySuiteFilter, VerifyTarget, evaluate_output_contract, fill_qnan_canary,
+    pack_with_qnan_canary, verify_canonical_contracts, verify_qnan_canary_intact,
 };
 #[cfg(feature = "level-zero")]
 pub use vision_onnx_l0::{

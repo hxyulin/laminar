@@ -22,7 +22,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        ForStep, LaneStmt, MemSpace, MmaSourceKind, MmaTailGuard, ScalarType, VecLoadStore,
+        ForStep, LaneStmt, MemSpace, MmaSourceKind, MmaTailGuard, ScalarType, SwizzleMode,
+        VecLoadStore,
     },
     canonical::canonical_core_programs,
     lower_to_block_ir::try_lower_to_block_ir,
@@ -564,6 +565,75 @@ enum CBlockStmt {
         fast_body: Vec<CBlockStmt>,
         tail_fallback: Vec<CBlockStmt>,
     },
+    CopyTile(Box<CCopyTile>),
+    FragZero {
+        base: usize,
+        len: usize,
+        elem_ty: ScalarType,
+    },
+    MmaAccum(Box<CMmaAccum>),
+    FragStore(Box<CFragStore>),
+}
+
+#[derive(Clone, Debug)]
+struct CCopyTile {
+    label: String,
+    src_space: MemSpace,
+    src_slot: usize,
+    src_count: usize,
+    src_offset: CExpr,
+    src_stride: CExpr,
+    dst_space: MemSpace,
+    dst_slot: usize,
+    dst_count: usize,
+    dst_offset: CExpr,
+    dst_stride: CExpr,
+    elem_ty: ScalarType,
+    rows: usize,
+    cols: usize,
+    swizzle: SwizzleMode,
+    row_limit: Option<CExpr>,
+    col_limit: Option<CExpr>,
+}
+
+#[derive(Clone, Debug)]
+struct CMmaAccum {
+    label: String,
+    frag_base: usize,
+    a_base: usize,
+    a_count: usize,
+    a_offset: CExpr,
+    a_stride: CExpr,
+    a_swizzle: SwizzleMode,
+    a_ty: ScalarType,
+    b_base: usize,
+    b_count: usize,
+    b_offset: CExpr,
+    b_stride: CExpr,
+    b_swizzle: SwizzleMode,
+    b_ty: ScalarType,
+    b_transposed: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CFragStore {
+    label: String,
+    frag_base: usize,
+    dst_space: MemSpace,
+    dst_slot: usize,
+    dst_count: usize,
+    dst_offset: CExpr,
+    dst_stride: CExpr,
+    m: usize,
+    n: usize,
+    dst_ty: ScalarType,
+    row_limit: Option<CExpr>,
+    col_limit: Option<CExpr>,
+    guard_cond: Option<CExpr>,
+    tail_fallback: Vec<CBlockStmt>,
 }
 
 #[derive(Clone, Debug)]
@@ -619,6 +689,8 @@ pub struct CompiledBlockKernel {
     local_mem_len: usize,
     /// Total shared-memory element slots per CTA.
     shared_mem_len: usize,
+    /// Total register-resident [`BlockType::TileFragment`] element slots per CTA.
+    frag_mem_len: usize,
     /// Statically initialized shared-memory slices `(base_slot, elem_ty, values)`.
     shared_inits: Vec<(usize, ScalarType, Vec<f64>)>,
     /// `true` when threads have zero cross-lane dependencies (no sync/shared/reduce/warp ops).
@@ -631,12 +703,14 @@ struct Compiler {
     kernel_name: String,
     buf_map: HashMap<String, usize>,
     shared_map: HashMap<String, (usize, usize, ScalarType)>,
+    frag_map: HashMap<String, (usize, usize, usize, ScalarType)>,
     scopes: Vec<HashMap<String, (usize, ScalarType)>>,
     vec_scopes: Vec<HashMap<String, usize>>,
     local_scopes: Vec<HashMap<String, (usize, usize, ScalarType)>>,
     num_vars: usize,
     num_vec_vars: usize,
     local_mem_len: usize,
+    frag_mem_len: usize,
     has_cta_collective: bool,
 }
 
@@ -927,6 +1001,13 @@ impl Compiler {
                     BlockType::Array { elem, len } => {
                         self.alloc_local_array(name, *elem, *len);
                     }
+                    BlockType::TileFragment { elem, rows, cols } => {
+                        let base = self.frag_mem_len;
+                        let r = usize::from(*rows);
+                        let c = usize::from(*cols);
+                        self.frag_mem_len += r * c;
+                        self.frag_map.insert(name.clone(), (base, r, c, *elem));
+                    }
                 },
                 LaneStmt::LocalArray { name, elem_ty, len } => {
                     self.alloc_local_array(name, *elem_ty, *len);
@@ -1106,6 +1187,13 @@ impl Compiler {
                     }
                     BlockType::Array { elem, len } => {
                         self.alloc_local_array(name, *elem, *len);
+                    }
+                    BlockType::TileFragment { elem, rows, cols } => {
+                        let base = self.frag_mem_len;
+                        let r = usize::from(*rows);
+                        let c = usize::from(*cols);
+                        self.frag_mem_len += r * c;
+                        self.frag_map.insert(name.clone(), (base, r, c, *elem));
                     }
                 },
                 BlockStmt::LocalArray { name, elem_ty, len } => {
@@ -1450,6 +1538,233 @@ impl Compiler {
                         tail_fallback,
                     });
                 }
+                BlockStmt::CopyTile(ct) => {
+                    self.has_cta_collective = true;
+                    let (src_slot, src_count) = match ct.src_space {
+                        MemSpace::Shared => {
+                            let &(base, count, _) =
+                                self.shared_map.get(&ct.src_buf).with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): CopyTile `{}` unknown shared src `{}`",
+                                        self.kernel_name, ct.label, ct.src_buf
+                                    )
+                                })?;
+                            (base, count)
+                        }
+                        MemSpace::Global => (self.lookup_buf(&ct.src_buf)?, 0),
+                        other => bail!(
+                            "eval_block_ir(`{}`): CopyTile `{}` unsupported src_space {:?}",
+                            self.kernel_name,
+                            ct.label,
+                            other
+                        ),
+                    };
+                    let (dst_slot, dst_count) = match ct.dst_space {
+                        MemSpace::Shared => {
+                            let &(base, count, _) =
+                                self.shared_map.get(&ct.dst_buf).with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): CopyTile `{}` unknown shared dst `{}`",
+                                        self.kernel_name, ct.label, ct.dst_buf
+                                    )
+                                })?;
+                            (base, count)
+                        }
+                        MemSpace::Global => (self.lookup_buf(&ct.dst_buf)?, 0),
+                        other => bail!(
+                            "eval_block_ir(`{}`): CopyTile `{}` unsupported dst_space {:?}",
+                            self.kernel_name,
+                            ct.label,
+                            other
+                        ),
+                    };
+                    let row_limit = ct
+                        .row_limit
+                        .as_ref()
+                        .map(|e| self.compile_expr(e))
+                        .transpose()?;
+                    let col_limit = ct
+                        .col_limit
+                        .as_ref()
+                        .map(|e| self.compile_expr(e))
+                        .transpose()?;
+                    out.push(CBlockStmt::CopyTile(Box::new(CCopyTile {
+                        label: ct.label.clone(),
+                        src_space: ct.src_space,
+                        src_slot,
+                        src_count,
+                        src_offset: self.compile_expr(&ct.src_offset)?,
+                        src_stride: self.compile_expr(&ct.src_stride)?,
+                        dst_space: ct.dst_space,
+                        dst_slot,
+                        dst_count,
+                        dst_offset: self.compile_expr(&ct.dst_offset)?,
+                        dst_stride: self.compile_expr(&ct.dst_stride)?,
+                        elem_ty: ct.elem_ty,
+                        rows: ct.rows as usize,
+                        cols: ct.cols as usize,
+                        swizzle: ct.swizzle,
+                        row_limit,
+                        col_limit,
+                    })));
+                }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    self.has_cta_collective = true;
+                    let r = usize::from(*rows);
+                    let c = usize::from(*cols);
+                    let len = r * c;
+                    let base = if let Some(&(b, fr, fc, _)) = self.frag_map.get(name) {
+                        ensure!(
+                            fr == r && fc == c,
+                            "eval_block_ir(`{}`): FragZero `{name}` redeclared with mismatched dims ({r}x{c} vs {fr}x{fc})",
+                            self.kernel_name
+                        );
+                        b
+                    } else {
+                        let b = self.frag_mem_len;
+                        self.frag_mem_len += len;
+                        self.frag_map.insert(name.clone(), (b, r, c, *elem_ty));
+                        b
+                    };
+                    out.push(CBlockStmt::FragZero {
+                        base,
+                        len,
+                        elem_ty: *elem_ty,
+                    });
+                }
+                BlockStmt::MmaAccum(ma) => {
+                    self.has_cta_collective = true;
+                    let &(frag_base, fr, fc, _) =
+                        self.frag_map.get(&ma.acc).with_context(|| {
+                            format!(
+                                "eval_block_ir(`{}`): MmaAccum `{}` unknown TileFragment `{}`",
+                                self.kernel_name, ma.label, ma.acc
+                            )
+                        })?;
+                    let m = usize::from(ma.m);
+                    let n = usize::from(ma.n);
+                    let k = usize::from(ma.k);
+                    ensure!(
+                        fr == m && fc == n,
+                        "eval_block_ir(`{}`): MmaAccum `{}` dims ({m}x{n}) != fragment `{}` ({fr}x{fc})",
+                        self.kernel_name,
+                        ma.label,
+                        ma.acc
+                    );
+                    let &(a_base, a_count, _) =
+                        self.shared_map.get(&ma.a_buf).with_context(|| {
+                            format!(
+                                "eval_block_ir(`{}`): MmaAccum `{}` unknown shared A `{}`",
+                                self.kernel_name, ma.label, ma.a_buf
+                            )
+                        })?;
+                    let &(b_base, b_count, _) =
+                        self.shared_map.get(&ma.b_buf).with_context(|| {
+                            format!(
+                                "eval_block_ir(`{}`): MmaAccum `{}` unknown shared B `{}`",
+                                self.kernel_name, ma.label, ma.b_buf
+                            )
+                        })?;
+                    out.push(CBlockStmt::MmaAccum(Box::new(CMmaAccum {
+                        label: ma.label.clone(),
+                        frag_base,
+                        a_base,
+                        a_count,
+                        a_offset: self.compile_expr(&ma.a_offset)?,
+                        a_stride: self.compile_expr(&ma.a_stride)?,
+                        a_swizzle: ma.a_swizzle,
+                        a_ty: ma.a_ty,
+                        b_base,
+                        b_count,
+                        b_offset: self.compile_expr(&ma.b_offset)?,
+                        b_stride: self.compile_expr(&ma.b_stride)?,
+                        b_swizzle: ma.b_swizzle,
+                        b_ty: ma.b_ty,
+                        b_transposed: ma.b_transposed,
+                        m,
+                        n,
+                        k,
+                    })));
+                }
+                BlockStmt::FragStore(fs) => {
+                    self.has_cta_collective = true;
+                    let &(frag_base, fr, fc, _) =
+                        self.frag_map.get(&fs.src).with_context(|| {
+                            format!(
+                                "eval_block_ir(`{}`): FragStore `{}` unknown TileFragment `{}`",
+                                self.kernel_name, fs.label, fs.src
+                            )
+                        })?;
+                    let m = usize::from(fs.m);
+                    let n = usize::from(fs.n);
+                    ensure!(
+                        fr == m && fc == n,
+                        "eval_block_ir(`{}`): FragStore `{}` dims ({m}x{n}) != fragment `{}` ({fr}x{fc})",
+                        self.kernel_name,
+                        fs.label,
+                        fs.src
+                    );
+                    let (dst_slot, dst_count) = match fs.dst_space {
+                        MemSpace::Shared => {
+                            let &(base, count, _) =
+                                self.shared_map.get(&fs.dst_buf).with_context(|| {
+                                    format!(
+                                        "eval_block_ir(`{}`): FragStore `{}` unknown shared dst `{}`",
+                                        self.kernel_name, fs.label, fs.dst_buf
+                                    )
+                                })?;
+                            (base, count)
+                        }
+                        MemSpace::Global => (self.lookup_buf(&fs.dst_buf)?, 0),
+                        other => bail!(
+                            "eval_block_ir(`{}`): FragStore `{}` unsupported dst_space {:?}",
+                            self.kernel_name,
+                            fs.label,
+                            other
+                        ),
+                    };
+                    let row_limit = fs
+                        .row_limit
+                        .as_ref()
+                        .map(|e| self.compile_expr(e))
+                        .transpose()?;
+                    let col_limit = fs
+                        .col_limit
+                        .as_ref()
+                        .map(|e| self.compile_expr(e))
+                        .transpose()?;
+                    let (guard_cond, tail_fallback) = match &fs.guard {
+                        None | Some(MmaTailGuard::StaticallyFull) => (None, Vec::new()),
+                        Some(MmaTailGuard::UniformGuarded {
+                            guard_cond,
+                            tail_fallback,
+                        }) => (
+                            Some(self.compile_expr(guard_cond)?),
+                            self.compile_block_stmts(tail_fallback)?,
+                        ),
+                    };
+                    out.push(CBlockStmt::FragStore(Box::new(CFragStore {
+                        label: fs.label.clone(),
+                        frag_base,
+                        dst_space: fs.dst_space,
+                        dst_slot,
+                        dst_count,
+                        dst_offset: self.compile_expr(&fs.dst_offset)?,
+                        dst_stride: self.compile_expr(&fs.dst_stride)?,
+                        m,
+                        n,
+                        dst_ty: fs.dst_ty,
+                        row_limit,
+                        col_limit,
+                        guard_cond,
+                        tail_fallback,
+                    })));
+                }
                 BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                     bail!(
                         "eval_block_ir(`{}`): unspecialized ComptimeIf/ComptimeFor (run Pass 0 first)",
@@ -1539,12 +1854,14 @@ impl CompiledBlockKernel {
             kernel_name: kernel.name.clone(),
             buf_map,
             shared_map,
+            frag_map: HashMap::new(),
             scopes: vec![top_scope],
             vec_scopes: vec![HashMap::new()],
             local_scopes: vec![HashMap::new()],
             num_vars,
             num_vec_vars: 0,
             local_mem_len: 0,
+            frag_mem_len: 0,
             has_cta_collective: !kernel.shared_allocs.is_empty(),
         };
 
@@ -1559,6 +1876,7 @@ impl CompiledBlockKernel {
             num_vec_vars: compiler.num_vec_vars,
             local_mem_len: compiler.local_mem_len,
             shared_mem_len,
+            frag_mem_len: compiler.frag_mem_len,
             shared_inits,
             lane_independent: !compiler.has_cta_collective,
             body,
@@ -1998,6 +2316,7 @@ struct LaneCtx<'a, 'b> {
     kernel: &'a CompiledBlockKernel,
     bufs: &'a mut [&'b mut [u8]],
     shared: &'a mut [Val],
+    frags: &'a mut [Val],
     prec: EvalPrecision,
 }
 
@@ -2889,6 +3208,63 @@ fn exec_cta_stmts(
                     return Ok(true);
                 }
             }
+            CBlockStmt::CopyTile(ct) => {
+                exec_copy_tile(
+                    ctx,
+                    ct,
+                    &regs_all[0..nv],
+                    &vec_all[0..nvv],
+                    &local_all[0..nl],
+                    coords[0],
+                )?;
+            }
+            CBlockStmt::FragZero { base, len, elem_ty } => {
+                let z = Val::zero_for(*elem_ty, ctx.prec);
+                ctx.frags[*base..*base + *len].fill(z);
+            }
+            CBlockStmt::MmaAccum(ma) => {
+                exec_mma_accum(
+                    ctx,
+                    ma,
+                    &regs_all[0..nv],
+                    &vec_all[0..nvv],
+                    &local_all[0..nl],
+                    coords[0],
+                )?;
+            }
+            CBlockStmt::FragStore(fs) => {
+                let take_fast = match &fs.guard_cond {
+                    None => true,
+                    Some(c) => ctx
+                        .eval_expr(
+                            c,
+                            &regs_all[0..nv],
+                            &vec_all[0..nvv],
+                            &local_all[0..nl],
+                            coords[0],
+                        )?
+                        .as_bool(),
+                };
+                if take_fast {
+                    exec_frag_store(
+                        ctx,
+                        fs,
+                        &regs_all[0..nv],
+                        &vec_all[0..nvv],
+                        &local_all[0..nl],
+                        coords[0],
+                    )?;
+                } else if exec_cta_stmts(
+                    ctx,
+                    &fs.tail_fallback,
+                    regs_all,
+                    vec_all,
+                    local_all,
+                    coords,
+                )? {
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)
@@ -3265,6 +3641,271 @@ fn exec_tile_mma_compute(
     Ok(())
 }
 
+fn exec_copy_tile(
+    ctx: &mut LaneCtx<'_, '_>,
+    ct: &CCopyTile,
+    regs0: &[Val],
+    vec0: &[[Val; 8]],
+    local0: &[Val],
+    coord0: ThreadCoords,
+) -> anyhow::Result<()> {
+    let src_off = ctx
+        .eval_expr(&ct.src_offset, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let src_stride = ctx
+        .eval_expr(&ct.src_stride, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let dst_off = ctx
+        .eval_expr(&ct.dst_offset, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let dst_stride = ctx
+        .eval_expr(&ct.dst_stride, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let rlim = match &ct.row_limit {
+        Some(e) => ctx
+            .eval_expr(e, regs0, vec0, local0, coord0)?
+            .as_usize()
+            .min(ct.rows),
+        None => ct.rows,
+    };
+    let clim = match &ct.col_limit {
+        Some(e) => ctx
+            .eval_expr(e, regs0, vec0, local0, coord0)?
+            .as_usize()
+            .min(ct.cols),
+        None => ct.cols,
+    };
+    let zero = Val::zero_for(ct.elem_ty, ctx.prec);
+    let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+    let swizzle_dst = ct.dst_space == MemSpace::Shared;
+
+    for r in 0..ct.rows {
+        for c in 0..ct.cols {
+            let in_bounds = r < rlim && c < clim;
+            let src_idx = if swizzle_src {
+                src_off + ct.swizzle.apply_offset(r, c, src_stride)
+            } else {
+                src_off + r * src_stride + c
+            };
+            let dst_idx = if swizzle_dst {
+                dst_off + ct.swizzle.apply_offset(r, c, dst_stride)
+            } else {
+                dst_off + r * dst_stride + c
+            };
+
+            let val = if in_bounds {
+                match ct.src_space {
+                    MemSpace::Global => read_global_elem(
+                        &ctx.kernel.name,
+                        &ctx.kernel.buffer_names[ct.src_slot],
+                        ctx.bufs[ct.src_slot],
+                        ct.elem_ty,
+                        src_idx,
+                        ctx.prec,
+                    )?,
+                    MemSpace::Shared => {
+                        ensure!(
+                            src_idx < ct.src_count,
+                            "eval_block_ir(`{}`): CopyTile `{}` shared src index {src_idx} >= {}",
+                            ctx.kernel.name,
+                            ct.label,
+                            ct.src_count
+                        );
+                        ctx.shared[ct.src_slot + src_idx]
+                    }
+                    _ => unreachable!("validated at compile time"),
+                }
+            } else {
+                zero
+            };
+
+            match ct.dst_space {
+                MemSpace::Shared => {
+                    ensure!(
+                        dst_idx < ct.dst_count,
+                        "eval_block_ir(`{}`): CopyTile `{}` shared dst index {dst_idx} >= {}",
+                        ctx.kernel.name,
+                        ct.label,
+                        ct.dst_count
+                    );
+                    ctx.shared[ct.dst_slot + dst_idx] = val;
+                }
+                MemSpace::Global => {
+                    if in_bounds {
+                        write_global_elem(
+                            &ctx.kernel.name,
+                            &ctx.kernel.buffer_names[ct.dst_slot],
+                            ctx.bufs[ct.dst_slot],
+                            ct.elem_ty,
+                            dst_idx,
+                            val,
+                        )?;
+                    }
+                }
+                _ => unreachable!("validated at compile time"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_mma_accum(
+    ctx: &mut LaneCtx<'_, '_>,
+    ma: &CMmaAccum,
+    regs0: &[Val],
+    vec0: &[[Val; 8]],
+    local0: &[Val],
+    coord0: ThreadCoords,
+) -> anyhow::Result<()> {
+    let a_off = ctx
+        .eval_expr(&ma.a_offset, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let a_stride = ctx
+        .eval_expr(&ma.a_stride, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let b_off = ctx
+        .eval_expr(&ma.b_offset, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let b_stride = ctx
+        .eval_expr(&ma.b_stride, regs0, vec0, local0, coord0)?
+        .as_usize();
+
+    for r in 0..ma.m {
+        for c in 0..ma.n {
+            let f_idx = ma.frag_base + r * ma.n + c;
+            let updated = match ctx.prec {
+                EvalPrecision::F32 => {
+                    let mut acc = ctx.frags[f_idx].as_f32();
+                    for kk in 0..ma.k {
+                        let a_idx = a_off + ma.a_swizzle.apply_offset(r, kk, a_stride);
+                        ensure!(
+                            a_idx < ma.a_count,
+                            "eval_block_ir(`{}`): MmaAccum `{}` shared A index {a_idx} >= {}",
+                            ctx.kernel.name,
+                            ma.label,
+                            ma.a_count
+                        );
+                        let b_idx = if ma.b_transposed {
+                            b_off + ma.b_swizzle.apply_offset(c, kk, b_stride)
+                        } else {
+                            b_off + ma.b_swizzle.apply_offset(kk, c, b_stride)
+                        };
+                        ensure!(
+                            b_idx < ma.b_count,
+                            "eval_block_ir(`{}`): MmaAccum `{}` shared B index {b_idx} >= {}",
+                            ctx.kernel.name,
+                            ma.label,
+                            ma.b_count
+                        );
+                        let av = val_to_f64_with_ty(ctx.shared[ma.a_base + a_idx], ma.a_ty) as f32;
+                        let bv = val_to_f64_with_ty(ctx.shared[ma.b_base + b_idx], ma.b_ty) as f32;
+                        acc = av.mul_add(bv, acc);
+                    }
+                    Val::F32(acc)
+                }
+                EvalPrecision::F64 => {
+                    let mut acc = ctx.frags[f_idx].as_f64();
+                    for kk in 0..ma.k {
+                        let a_idx = a_off + ma.a_swizzle.apply_offset(r, kk, a_stride);
+                        ensure!(
+                            a_idx < ma.a_count,
+                            "eval_block_ir(`{}`): MmaAccum `{}` shared A index {a_idx} >= {}",
+                            ctx.kernel.name,
+                            ma.label,
+                            ma.a_count
+                        );
+                        let b_idx = if ma.b_transposed {
+                            b_off + ma.b_swizzle.apply_offset(c, kk, b_stride)
+                        } else {
+                            b_off + ma.b_swizzle.apply_offset(kk, c, b_stride)
+                        };
+                        ensure!(
+                            b_idx < ma.b_count,
+                            "eval_block_ir(`{}`): MmaAccum `{}` shared B index {b_idx} >= {}",
+                            ctx.kernel.name,
+                            ma.label,
+                            ma.b_count
+                        );
+                        let av = val_to_f64_with_ty(ctx.shared[ma.a_base + a_idx], ma.a_ty);
+                        let bv = val_to_f64_with_ty(ctx.shared[ma.b_base + b_idx], ma.b_ty);
+                        acc = av.mul_add(bv, acc);
+                    }
+                    Val::F64(acc)
+                }
+            };
+            ctx.frags[f_idx] = updated;
+        }
+    }
+    Ok(())
+}
+
+fn exec_frag_store(
+    ctx: &mut LaneCtx<'_, '_>,
+    fs: &CFragStore,
+    regs0: &[Val],
+    vec0: &[[Val; 8]],
+    local0: &[Val],
+    coord0: ThreadCoords,
+) -> anyhow::Result<()> {
+    let dst_off = ctx
+        .eval_expr(&fs.dst_offset, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let dst_stride = ctx
+        .eval_expr(&fs.dst_stride, regs0, vec0, local0, coord0)?
+        .as_usize();
+    let rlim = match &fs.row_limit {
+        Some(e) => ctx
+            .eval_expr(e, regs0, vec0, local0, coord0)?
+            .as_usize()
+            .min(fs.m),
+        None => fs.m,
+    };
+    let clim = match &fs.col_limit {
+        Some(e) => ctx
+            .eval_expr(e, regs0, vec0, local0, coord0)?
+            .as_usize()
+            .min(fs.n),
+        None => fs.n,
+    };
+
+    for r in 0..rlim {
+        for c in 0..clim {
+            let val = ctx.frags[fs.frag_base + r * fs.n + c];
+            let stored = match fs.dst_ty {
+                ScalarType::F16 => Val::U32(u32::from(f64_to_f16(val.as_f64()))),
+                ScalarType::Bf16 => Val::U32(u32::from(f64_to_bf16(val.as_f64()))),
+                ScalarType::F32 => val.coerce_to(ScalarType::F32, ctx.prec),
+                other => val.coerce_to(other, ctx.prec),
+            };
+            let idx = dst_off + r * dst_stride + c;
+            match fs.dst_space {
+                MemSpace::Global => {
+                    write_global_elem(
+                        &ctx.kernel.name,
+                        &ctx.kernel.buffer_names[fs.dst_slot],
+                        ctx.bufs[fs.dst_slot],
+                        fs.dst_ty,
+                        idx,
+                        stored,
+                    )?;
+                }
+                MemSpace::Shared => {
+                    ensure!(
+                        idx < fs.dst_count,
+                        "eval_block_ir(`{}`): FragStore `{}` shared dst index {idx} >= {}",
+                        ctx.kernel.name,
+                        fs.label,
+                        fs.dst_count
+                    );
+                    ctx.shared[fs.dst_slot + idx] = stored;
+                }
+                _ => unreachable!("validated at compile time"),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fast-path single-lane execution for kernels with zero CTA collectives or shared memory.
 #[expect(
     clippy::too_many_lines,
@@ -3473,7 +4114,11 @@ fn exec_lane_independent_stmts(
             | CBlockStmt::Sync
             | CBlockStmt::BlockReduce { .. }
             | CBlockStmt::AsyncCopy { .. }
-            | CBlockStmt::MmaTile { .. } => {
+            | CBlockStmt::MmaTile { .. }
+            | CBlockStmt::CopyTile(_)
+            | CBlockStmt::FragZero { .. }
+            | CBlockStmt::MmaAccum(_)
+            | CBlockStmt::FragStore(_) => {
                 unreachable!("lane_independent kernel cannot contain CTA collective statements")
             }
         }
@@ -3562,6 +4207,7 @@ pub fn eval_compiled_block_ir(
         .collect();
 
     let mut shared = vec![Val::default(); compiled.shared_mem_len];
+    let mut frags = vec![Val::default(); compiled.frag_mem_len];
 
     if compiled.lane_independent {
         let mut regs = vec![Val::default(); compiled.num_vars];
@@ -3571,6 +4217,7 @@ pub fn eval_compiled_block_ir(
             kernel: compiled,
             bufs,
             shared: &mut shared,
+            frags: &mut frags,
             prec,
         };
         for bz in 0..grid[2] {
@@ -3615,6 +4262,7 @@ pub fn eval_compiled_block_ir(
         kernel: compiled,
         bufs,
         shared: &mut shared,
+        frags: &mut frags,
         prec,
     };
 
@@ -3622,6 +4270,7 @@ pub fn eval_compiled_block_ir(
         for by in 0..grid[1] {
             for bx in 0..grid[0] {
                 ctx.shared.fill(Val::zero_for(ScalarType::F32, prec));
+                ctx.frags.fill(Val::zero_for(ScalarType::F32, prec));
                 for (base, elem_ty, vals) in &compiled.shared_inits {
                     for (i, &v) in vals.iter().enumerate() {
                         ctx.shared[base + i] = init_shared_val(v, *elem_ty, prec);
@@ -3750,14 +4399,21 @@ pub fn canonical_block_launch(
         | "laminar_mhc_pre_rmsnorm_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
         // Single-CTA 256-thread deterministic unique-expert CSR grouping
         "laminar_moe_csr_group_u32" => Some(([1, 1, 1], [256, 1, 1])),
-        // Routed expert dense Gate+Up+SwiGLU: scalars = [num_tokens, topk, hidden_dim, inter_dim, ...]
+        // Routed expert dense Gate+Up+SwiGLU & W1+Act:
+        // scalars = [num_tokens, topk, hidden/latent_dim, inter/hidden_dim, ...]
         "laminar_moe_bf16_gate_up_swiglu"
         | "laminar_moe_nvfp4_gate_up_swiglu"
-        | "laminar_moe_nvfp4_pe_gate_up_swiglu" => {
-            Some(([u(3)?.div_ceil(4), u(1)?, u(0)?], [128, 1, 1]))
-        }
+        | "laminar_moe_nvfp4_pe_gate_up_swiglu"
+        | "laminar_moe_mxfp4_gate_up_swiglu"
+        | "laminar_moe_bf16_w1_relu2"
+        | "laminar_moe_nvfp4_w1_relu2"
+        | "laminar_moe_nvfp4_w1_act"
+        | "laminar_moe_mxfp4_w1_act" => Some(([u(3)?.div_ceil(4), u(1)?, u(0)?], [128, 1, 1])),
         // Routed expert dense Down+Combine: scalars = [num_tokens, topk, latent_dim, hidden_dim, ...]
-        "laminar_moe_nvfp4_pe_w2_combine" => Some(([u(2)?.div_ceil(4), u(0)?, 1], [128, 1, 1])),
+        "laminar_moe_bf16_down_combine"
+        | "laminar_moe_nvfp4_w2_combine"
+        | "laminar_moe_mxfp4_w2_combine"
+        | "laminar_moe_nvfp4_pe_w2_combine" => Some(([u(2)?.div_ceil(4), u(0)?, 1], [128, 1, 1])),
         // 32-thread warp-per-(row, expert) router GEMM: scalars = [m, n, k], grid = [n, m, 1]
         "laminar_moe_router_gemm_bf16_f32" => Some(([u(1)?, u(0)?, 1], [32, 1, 1])),
         // 32-thread 2D FWHT256: scalars = [rows, k], grid = [k / 256, rows, 1]
@@ -3783,6 +4439,7 @@ pub fn canonical_block_launch(
         "laminar_mamba2_ssd_scan" => Some(([u(2)?.div_ceil(4), u(1)?, 1], [128, 1, 1])),
         "laminar_mamba_rmsnorm_gated_bf16" => Some(([u(1)?, u(0)?, 1], [256, 1, 1])),
         // GEMMs
+        "laminar_gemm_bf16" => Some(([u(1)?.div_ceil(16), u(0)?.div_ceil(16), 1], [128, 1, 1])),
         "laminar_gemm_bf16_small_n" => {
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(2), 1], [256, 1, 1]))
         }
@@ -3790,6 +4447,7 @@ pub fn canonical_block_launch(
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(8), 1], [128, 1, 1]))
         }
         // DFlash-2
+        "laminar_dflash_attn_bf16" => Some(([u(3)?, u(1)?, 1], [128, 1, 1])),
         "laminar_dflash_conv_apply" | "laminar_dflash_pack_taps" => {
             Some(([u(1)?.div_ceil(256), u(0)?, 1], [256, 1, 1]))
         }
@@ -3804,15 +4462,21 @@ pub fn canonical_block_launch(
             Some(([gx, n_toks, 1], [(head_dim / 2).max(1), 1, 1]))
         }
         // Attention & RoPE
+        "laminar_gqa_attn_bf16" | "laminar_gqa_attn_sink_bf16" => {
+            Some(([u(2)?, u(1)?, 1], [128, 1, 1]))
+        }
+        "laminar_gqa_attn_bf16_batched"
+        | "laminar_sparse_kv_attn_sink_bf16"
+        | "laminar_sparse_kv_attn_sink_nvfp4" => Some(([u(1)?, u(0)?, 1], [128, 1, 1])),
+        "laminar_gqa_attn_bf16_splitk" => Some(([u(2)?, u(1)?, u(9)?], [128, 1, 1])),
+        "laminar_gqa_attn_bf16_batched_splitk" => Some(([u(1)?, u(0)?, u(8)?], [128, 1, 1])),
+        "laminar_gqa_attn_nvfp4_splitk" => Some(([u(2)?, u(1)?, u(6)?], [128, 1, 1])),
+        "laminar_gqa_attn_nvfp4_splitk_batched" => Some(([u(1)?, u(0)?, u(5)?], [128, 1, 1])),
         "laminar_gqa_attn_splitk_reduce" => {
             let n_toks = u(0)?;
             let n_q = u(1)?;
             let head_dim = u(2)?;
             Some(([n_q, n_toks, 1], [head_dim.max(1), 1, 1]))
-        }
-        "laminar_gqa_attn_sink_bf16" => Some(([u(2)?, u(1)?, 1], [128, 1, 1])),
-        "laminar_sparse_kv_attn_sink_bf16" | "laminar_sparse_kv_attn_sink_nvfp4" => {
-            Some(([u(1)?, u(0)?, 1], [128, 1, 1]))
         }
         "laminar_indexer_score_bf16" => Some(([u(3)?, u(0)?, 1], [128, 1, 1])),
         "laminar_rope_interleaved_partial_bf16" => Some(([u(1)?, u(0)?, 1], [64, 1, 1])),

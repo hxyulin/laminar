@@ -11,11 +11,380 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail, ensure};
 
-use super::block_ir::{
-    AsyncCopyOp, BlockBinaryOp, BlockExpr, BlockKernel, BlockQuantAccess, BlockStmt, BlockUnaryOp,
-    ForStep, LaneStmt, MmaTailGuard, MmaTileOp, ScalarType, TileMmaCompute, TileMmaDirectDst,
-    VecLoadStore,
+use super::{
+    block_ir::{
+        AsyncCopyOp, BlockBinaryOp, BlockExpr, BlockKernel, BlockQuantAccess, BlockStmt,
+        BlockUnaryOp, CopyTileOp, ForStep, FragStoreOp, LaneStmt, MmaAccumOp, MmaTailGuard,
+        MmaTileOp, ScalarType, TileMmaCompute, TileMmaDirectDst, VecLoadStore,
+    },
+    schedule::TargetArch,
 };
+
+/// Canonical variable prefix encoding `arch == "<slug>"` target predicates in [`BlockExpr::Var`].
+pub const ARCH_PREDICATE_VAR_PREFIX: &str = "__laminar_arch_eq_";
+
+/// Canonical variable prefix encoding `backend == "<slug>"` target predicates in [`BlockExpr::Var`].
+pub const BACKEND_PREDICATE_VAR_PREFIX: &str = "__laminar_backend_eq_";
+
+/// Coarse backend family matched by `backend == "..."` predicates in `BlockIr` `comptime_if`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetBackend {
+    /// NVIDIA CUDA (`cuda_sm75`..`cuda_sm121a`).
+    Cuda,
+    /// AMD ROCm / HIP (`rocm_gfx1201`).
+    Rocm,
+    /// Apple Silicon Metal (`metal` / `metal_m5`).
+    Metal,
+    /// Vulkan 1.3 / GLSL 4.60 (`vulkan`).
+    Vulkan,
+    /// Intel Level Zero / OpenCL-C 2.0 (`level_zero`).
+    LevelZero,
+    /// WebGPU WGSL 1.0 (`webgpu`).
+    WebGpu,
+    /// WebGL2 (`webgl2`).
+    WebGl2,
+    /// Host CPU C++20 SIMD (`cpu_avx512`, `cpu_avx2`, `cpu_neon`).
+    Cpu,
+}
+
+impl TargetBackend {
+    /// All supported backend families in canonical order.
+    pub const ALL: [Self; 8] = [
+        Self::Cuda,
+        Self::Rocm,
+        Self::Metal,
+        Self::Vulkan,
+        Self::LevelZero,
+        Self::WebGpu,
+        Self::WebGl2,
+        Self::Cpu,
+    ];
+
+    /// Maps a concrete [`TargetArch`] to its coarse [`TargetBackend`] family.
+    #[must_use]
+    pub const fn from_target_arch(arch: TargetArch) -> Self {
+        if arch.is_cuda() {
+            Self::Cuda
+        } else if arch.is_rocm() {
+            Self::Rocm
+        } else if arch.is_cpu() {
+            Self::Cpu
+        } else {
+            match arch {
+                TargetArch::Metal => Self::Metal,
+                TargetArch::VulkanCoopMat => Self::Vulkan,
+                TargetArch::LevelZero => Self::LevelZero,
+                TargetArch::WebGpu => Self::WebGpu,
+                TargetArch::WebGl2 => Self::WebGl2,
+                _ => Self::Cuda,
+            }
+        }
+    }
+
+    /// Canonical snake_case backend name used in `.lam` `backend == "..."` predicates.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+            Self::LevelZero => "level_zero",
+            Self::WebGpu => "webgpu",
+            Self::WebGl2 => "webgl2",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    /// Parses a `.lam` backend identifier string (case-insensitive, accepts common aliases).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cuda" | "nvidia" => Some(Self::Cuda),
+            "rocm" | "hip" | "amd" => Some(Self::Rocm),
+            "metal" | "msl" | "apple" => Some(Self::Metal),
+            "vulkan" | "vk" | "glsl" => Some(Self::Vulkan),
+            "level_zero" | "level-zero" | "l0" | "opencl" => Some(Self::LevelZero),
+            "webgpu" | "wgsl" => Some(Self::WebGpu),
+            "webgl2" | "webgl" => Some(Self::WebGl2),
+            "cpu" | "cpp" | "host" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical snake_case architecture slug for `.lam` `arch == "..."` predicates.
+#[must_use]
+pub const fn canonical_arch_slug(arch: TargetArch) -> &'static str {
+    match arch {
+        TargetArch::CudaSm75 => "cuda_sm75",
+        TargetArch::CudaSm80 => "cuda_sm80",
+        TargetArch::CudaSm86 => "cuda_sm86",
+        TargetArch::CudaSm89 => "cuda_sm89",
+        TargetArch::CudaSm90a => "cuda_sm90a",
+        TargetArch::CudaSm120a => "cuda_sm120a",
+        TargetArch::CudaSm121a => "cuda_sm121a",
+        TargetArch::RocmGfx1201 => "rocm_gfx1201",
+        TargetArch::Metal => "metal",
+        TargetArch::VulkanCoopMat => "vulkan",
+        TargetArch::LevelZero => "level_zero",
+        TargetArch::WebGpu => "webgpu",
+        TargetArch::WebGl2 => "webgl2",
+        TargetArch::CpuAvx512 => "cpu_avx512",
+        TargetArch::CpuAvx2 => "cpu_avx2",
+        TargetArch::CpuNeon => "cpu_neon",
+    }
+}
+
+/// Parses a `.lam` `arch == "..."` target architecture string (accepts both `_` and `-` forms
+/// plus common aliases like `"sm_120a"`, `"gfx1201"`, and `"metal_m5"`).
+#[must_use]
+pub fn parse_target_arch_name(s: &str) -> Option<TargetArch> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "cuda_sm75" | "cuda-sm75" | "sm_75" | "sm75" => Some(TargetArch::CudaSm75),
+        "cuda_sm80" | "cuda-sm80" | "sm_80" | "sm80" => Some(TargetArch::CudaSm80),
+        "cuda_sm86" | "cuda-sm86" | "sm_86" | "sm86" => Some(TargetArch::CudaSm86),
+        "cuda_sm89" | "cuda-sm89" | "sm_89" | "sm89" => Some(TargetArch::CudaSm89),
+        "cuda_sm90a" | "cuda-sm90a" | "sm_90a" | "sm90a" => Some(TargetArch::CudaSm90a),
+        "cuda_sm120a" | "cuda-sm120a" | "sm_120a" | "sm120a" => Some(TargetArch::CudaSm120a),
+        "cuda_sm121a" | "cuda-sm121a" | "sm_121a" | "sm121a" => Some(TargetArch::CudaSm121a),
+        "rocm_gfx1201" | "rocm-gfx1201" | "gfx1201" => Some(TargetArch::RocmGfx1201),
+        "metal" | "metal_m5" | "metal-m5" | "metal4" | "apple_metal" | "apple-metal" => {
+            Some(TargetArch::Metal)
+        }
+        "vulkan" | "vulkan_coop_mat" | "vulkan-coop-mat" => Some(TargetArch::VulkanCoopMat),
+        "level_zero" | "level-zero" | "l0" => Some(TargetArch::LevelZero),
+        "webgpu" | "wgsl" => Some(TargetArch::WebGpu),
+        "webgl2" => Some(TargetArch::WebGl2),
+        "cpu_avx512" | "cpu-avx512" => Some(TargetArch::CpuAvx512),
+        "cpu_avx2" | "cpu-avx2" => Some(TargetArch::CpuAvx2),
+        "cpu_neon" | "cpu-neon" => Some(TargetArch::CpuNeon),
+        _ => None,
+    }
+}
+
+/// Target-architecture / backend compile-time predicate evaluated during Pass 0
+/// (`specialize_block_kernel_for_target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComptimePredicate {
+    /// Matches a specific [`TargetArch`] (e.g. `arch == "cuda_sm120a"`).
+    Arch(TargetArch),
+    /// Matches a coarse [`TargetBackend`] family (e.g. `backend == "rocm"`).
+    Backend(TargetBackend),
+    /// Target supports Hopper/Blackwell Programmatic Dependent Launch (`sm_90a+`).
+    HasPdl,
+    /// Target supports Blackwell block-scaled FP4 MMA (`sm_120a`/`sm_121a`).
+    HasBlackwellFp4,
+    /// Target supports native FP8 matrix instructions (`sm_89+` or `gfx1201`).
+    HasFp8Mma,
+    /// Target supports Ampere ISA (`cp.async`, BF16 MMA, `sm_80+`).
+    HasAmpereIsa,
+    /// Target supports Hopper ISA (TMA, clusters, PDL, `sm_90a+`).
+    HasHopperIsa,
+    /// Target supports Hopper WGMMA (`sm_90a`).
+    HasWgmma,
+    /// Target supports 16-CTA clusters (`sm_120a`).
+    SupportsCluster16,
+}
+
+impl ComptimePredicate {
+    /// Evaluates this predicate against a concrete [`TargetArch`].
+    #[must_use]
+    pub const fn eval(self, arch: TargetArch) -> bool {
+        match self {
+            Self::Arch(expected) => {
+                // Compare via discriminant equality (const-friendly).
+                (arch as u8) == (expected as u8)
+            }
+            Self::Backend(expected) => {
+                (TargetBackend::from_target_arch(arch) as u8) == (expected as u8)
+            }
+            Self::HasPdl | Self::HasHopperIsa => arch.has_hopper_isa(),
+            Self::HasBlackwellFp4 => arch.has_blackwell_fp4(),
+            Self::HasFp8Mma => arch.has_fp8_mma(),
+            Self::HasAmpereIsa => arch.has_ampere_isa(),
+            Self::HasWgmma => arch.has_wgmma(),
+            Self::SupportsCluster16 => arch.supports_cluster16(),
+        }
+    }
+
+    /// Canonical [`BlockExpr`] representation for lossless `.lam` round-tripping and Pass-0
+    /// evaluation.
+    #[must_use]
+    pub fn to_block_expr(self) -> BlockExpr {
+        match self {
+            Self::Arch(arch) => BlockExpr::Var(format!(
+                "{ARCH_PREDICATE_VAR_PREFIX}{}",
+                canonical_arch_slug(arch)
+            )),
+            Self::Backend(backend) => BlockExpr::Var(format!(
+                "{BACKEND_PREDICATE_VAR_PREFIX}{}",
+                backend.as_str()
+            )),
+            Self::HasPdl => BlockExpr::Var("has_pdl".to_owned()),
+            Self::HasBlackwellFp4 => BlockExpr::Var("has_blackwell_fp4".to_owned()),
+            Self::HasFp8Mma => BlockExpr::Var("has_fp8_mma".to_owned()),
+            Self::HasAmpereIsa => BlockExpr::Var("has_ampere_isa".to_owned()),
+            Self::HasHopperIsa => BlockExpr::Var("has_hopper_isa".to_owned()),
+            Self::HasWgmma => BlockExpr::Var("has_wgmma".to_owned()),
+            Self::SupportsCluster16 => BlockExpr::Var("supports_cluster16".to_owned()),
+        }
+    }
+
+    /// Decodes a canonical [`BlockExpr::Var`] symbol back into a [`ComptimePredicate`].
+    #[must_use]
+    pub fn from_var_name(name: &str) -> Option<Self> {
+        if let Some(slug) = name.strip_prefix(ARCH_PREDICATE_VAR_PREFIX) {
+            return parse_target_arch_name(slug).map(Self::Arch);
+        }
+        if let Some(slug) = name.strip_prefix(BACKEND_PREDICATE_VAR_PREFIX) {
+            return TargetBackend::parse(slug).map(Self::Backend);
+        }
+        match name {
+            "has_pdl" => Some(Self::HasPdl),
+            "has_blackwell_fp4" => Some(Self::HasBlackwellFp4),
+            "has_fp8_mma" => Some(Self::HasFp8Mma),
+            "has_ampere_isa" => Some(Self::HasAmpereIsa),
+            "has_hopper_isa" => Some(Self::HasHopperIsa),
+            "has_wgmma" => Some(Self::HasWgmma),
+            "supports_cluster16" => Some(Self::SupportsCluster16),
+            "is_cuda" => Some(Self::Backend(TargetBackend::Cuda)),
+            "is_rocm" => Some(Self::Backend(TargetBackend::Rocm)),
+            "is_metal" => Some(Self::Backend(TargetBackend::Metal)),
+            "is_vulkan" => Some(Self::Backend(TargetBackend::Vulkan)),
+            "is_cpu" => Some(Self::Backend(TargetBackend::Cpu)),
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` when `ident` is a built-in target-architecture / backend compile-time
+/// identifier evaluated in Pass 0 (`specialize_block_kernel_for_target`) rather than during
+/// frontend generic monomorphization.
+#[must_use]
+pub fn is_target_comptime_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "arch"
+            | "backend"
+            | "has_pdl"
+            | "has_blackwell_fp4"
+            | "has_fp8_mma"
+            | "has_ampere_isa"
+            | "has_hopper_isa"
+            | "has_wgmma"
+            | "supports_cluster16"
+            | "is_cuda"
+            | "is_rocm"
+            | "is_metal"
+            | "is_vulkan"
+            | "is_cpu"
+            | "warp_size"
+            | "cuda_sm"
+            | "max_smem_bytes"
+    ) || ident.starts_with(ARCH_PREDICATE_VAR_PREFIX)
+        || ident.starts_with(BACKEND_PREDICATE_VAR_PREFIX)
+}
+
+/// Builds the canonical Pass-0 compile-time environment for `arch`, binding all `arch == "..."`,
+/// `backend == "..."`, capability predicates, and numeric target properties (`warp_size`,
+/// `cuda_sm`, `max_smem_bytes`).
+#[must_use]
+pub fn target_comptime_env(arch: TargetArch) -> BTreeMap<String, BlockComptimeValue> {
+    let mut env = BTreeMap::new();
+    for candidate in TargetArch::ALL {
+        env.insert(
+            format!(
+                "{ARCH_PREDICATE_VAR_PREFIX}{}",
+                canonical_arch_slug(candidate)
+            ),
+            BlockComptimeValue::Bool(ComptimePredicate::Arch(candidate).eval(arch)),
+        );
+    }
+    for backend in TargetBackend::ALL {
+        env.insert(
+            format!("{BACKEND_PREDICATE_VAR_PREFIX}{}", backend.as_str()),
+            BlockComptimeValue::Bool(ComptimePredicate::Backend(backend).eval(arch)),
+        );
+    }
+    env.insert(
+        "has_pdl".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::HasPdl.eval(arch)),
+    );
+    env.insert(
+        "has_blackwell_fp4".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::HasBlackwellFp4.eval(arch)),
+    );
+    env.insert(
+        "has_fp8_mma".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::HasFp8Mma.eval(arch)),
+    );
+    env.insert(
+        "has_ampere_isa".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::HasAmpereIsa.eval(arch)),
+    );
+    env.insert(
+        "has_hopper_isa".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::HasHopperIsa.eval(arch)),
+    );
+    env.insert(
+        "has_wgmma".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::HasWgmma.eval(arch)),
+    );
+    env.insert(
+        "supports_cluster16".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::SupportsCluster16.eval(arch)),
+    );
+    env.insert(
+        "is_cuda".to_owned(),
+        BlockComptimeValue::Bool(arch.is_cuda()),
+    );
+    env.insert(
+        "is_rocm".to_owned(),
+        BlockComptimeValue::Bool(arch.is_rocm()),
+    );
+    env.insert(
+        "is_metal".to_owned(),
+        BlockComptimeValue::Bool(arch == TargetArch::Metal),
+    );
+    env.insert(
+        "is_vulkan".to_owned(),
+        BlockComptimeValue::Bool(arch == TargetArch::VulkanCoopMat),
+    );
+    env.insert("is_cpu".to_owned(), BlockComptimeValue::Bool(arch.is_cpu()));
+    let warp_size = match arch {
+        TargetArch::LevelZero => 16,
+        TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 1,
+        _ => 32,
+    };
+    env.insert("warp_size".to_owned(), BlockComptimeValue::U32(warp_size));
+    env.insert(
+        "cuda_sm".to_owned(),
+        BlockComptimeValue::U32(arch.cuda_sm_num().unwrap_or(0)),
+    );
+    env.insert(
+        "max_smem_bytes".to_owned(),
+        BlockComptimeValue::U32(
+            u32::try_from(arch.max_smem_bytes().unwrap_or(0)).unwrap_or(u32::MAX),
+        ),
+    );
+    env
+}
+
+/// Pass 0 with target-architecture specialization: merges [`target_comptime_env`] for `arch`
+/// with caller-supplied `extra_env` (explicit caller entries take precedence) and specializes
+/// `kernel`.
+pub fn specialize_block_kernel_for_target(
+    kernel: &BlockKernel,
+    arch: TargetArch,
+    extra_env: &BTreeMap<String, BlockComptimeValue>,
+) -> Result<BlockKernel> {
+    let mut merged = target_comptime_env(arch);
+    for (k, &v) in extra_env {
+        merged.insert(k.clone(), v);
+    }
+    specialize_block_kernel(kernel, &merged)
+}
 
 /// Maximum static unroll count permitted for a single `ComptimeFor` loop.
 const MAX_COMPTIME_UNROLL: u64 = 1024;
@@ -75,6 +444,11 @@ fn stmts_have_comptime(stmts: &[BlockStmt]) -> bool {
                         if stmts_have_comptime(tail_fallback)
                 )
         }
+        BlockStmt::FragStore(fs) => matches!(
+            &fs.guard,
+            Some(MmaTailGuard::UniformGuarded { tail_fallback, .. })
+                if stmts_have_comptime(tail_fallback)
+        ),
         _ => false,
     })
 }
@@ -292,6 +666,80 @@ fn spec_block_stmts(
             }),
             BlockStmt::AsyncCopy(op) => out.push(BlockStmt::AsyncCopy(spec_async_copy(op, env))),
             BlockStmt::MmaTile(mma) => out.push(BlockStmt::MmaTile(spec_mma_tile(mma, env)?)),
+            BlockStmt::CopyTile(ct) => out.push(BlockStmt::CopyTile(CopyTileOp {
+                label: ct.label.clone(),
+                src_space: ct.src_space,
+                src_buf: ct.src_buf.clone(),
+                src_offset: spec_expr(&ct.src_offset, env),
+                src_stride: spec_expr(&ct.src_stride, env),
+                dst_space: ct.dst_space,
+                dst_buf: ct.dst_buf.clone(),
+                dst_offset: spec_expr(&ct.dst_offset, env),
+                dst_stride: spec_expr(&ct.dst_stride, env),
+                elem_ty: ct.elem_ty,
+                rows: ct.rows,
+                cols: ct.cols,
+                swizzle: ct.swizzle,
+                align: ct.align.clone(),
+                row_limit: ct.row_limit.as_ref().map(|e| spec_expr(e, env)),
+                col_limit: ct.col_limit.as_ref().map(|e| spec_expr(e, env)),
+            })),
+            BlockStmt::FragZero {
+                name,
+                rows,
+                cols,
+                elem_ty,
+            } => out.push(BlockStmt::FragZero {
+                name: name.clone(),
+                rows: *rows,
+                cols: *cols,
+                elem_ty: *elem_ty,
+            }),
+            BlockStmt::MmaAccum(ma) => out.push(BlockStmt::MmaAccum(MmaAccumOp {
+                label: ma.label.clone(),
+                acc: ma.acc.clone(),
+                a_buf: ma.a_buf.clone(),
+                a_offset: spec_expr(&ma.a_offset, env),
+                a_stride: spec_expr(&ma.a_stride, env),
+                a_swizzle: ma.a_swizzle,
+                a_ty: ma.a_ty,
+                b_buf: ma.b_buf.clone(),
+                b_offset: spec_expr(&ma.b_offset, env),
+                b_stride: spec_expr(&ma.b_stride, env),
+                b_swizzle: ma.b_swizzle,
+                b_ty: ma.b_ty,
+                b_transposed: ma.b_transposed,
+                m: ma.m,
+                n: ma.n,
+                k: ma.k,
+            })),
+            BlockStmt::FragStore(fs) => {
+                let guard = match &fs.guard {
+                    None => None,
+                    Some(MmaTailGuard::StaticallyFull) => Some(MmaTailGuard::StaticallyFull),
+                    Some(MmaTailGuard::UniformGuarded {
+                        guard_cond,
+                        tail_fallback,
+                    }) => Some(MmaTailGuard::UniformGuarded {
+                        guard_cond: spec_expr(guard_cond, env),
+                        tail_fallback: spec_block_stmts(tail_fallback, env)?,
+                    }),
+                };
+                out.push(BlockStmt::FragStore(FragStoreOp {
+                    label: fs.label.clone(),
+                    src: fs.src.clone(),
+                    dst_space: fs.dst_space,
+                    dst_buf: fs.dst_buf.clone(),
+                    dst_offset: spec_expr(&fs.dst_offset, env),
+                    dst_stride: spec_expr(&fs.dst_stride, env),
+                    m: fs.m,
+                    n: fs.n,
+                    dst_ty: fs.dst_ty,
+                    row_limit: fs.row_limit.as_ref().map(|e| spec_expr(e, env)),
+                    col_limit: fs.col_limit.as_ref().map(|e| spec_expr(e, env)),
+                    guard,
+                }));
+            }
             BlockStmt::Pdl(p) => out.push(BlockStmt::Pdl(*p)),
             BlockStmt::Comment(c) => out.push(BlockStmt::Comment(c.clone())),
         }
@@ -559,6 +1007,21 @@ fn spec_expr(expr: &BlockExpr, env: &BTreeMap<String, BlockComptimeValue>) -> Bl
             if let Some(folded) = fold_const_binary(*op, &l, &r) {
                 return folded;
             }
+            match (*op, &l, &r) {
+                (BlockBinaryOp::And, BlockExpr::BoolLit(false), _)
+                | (BlockBinaryOp::And, _, BlockExpr::BoolLit(false)) => {
+                    return BlockExpr::BoolLit(false);
+                }
+                (BlockBinaryOp::Or, BlockExpr::BoolLit(true), _)
+                | (BlockBinaryOp::Or, _, BlockExpr::BoolLit(true)) => {
+                    return BlockExpr::BoolLit(true);
+                }
+                (BlockBinaryOp::And, BlockExpr::BoolLit(true), _)
+                | (BlockBinaryOp::Or, BlockExpr::BoolLit(false), _) => return r,
+                (BlockBinaryOp::And, _, BlockExpr::BoolLit(true))
+                | (BlockBinaryOp::Or, _, BlockExpr::BoolLit(false)) => return l,
+                _ => {}
+            }
             BlockExpr::Binary {
                 op: *op,
                 lhs: Box::new(l),
@@ -733,7 +1196,7 @@ fn alpha_rename_block_stmts(
                 renames.insert(name.clone(), fresh.clone());
                 *name = fresh;
             }
-            BlockStmt::LocalArray { name, .. } => {
+            BlockStmt::LocalArray { name, .. } | BlockStmt::FragZero { name, .. } => {
                 let fresh = format!("{name}{suffix}");
                 renames.insert(name.clone(), fresh.clone());
                 *name = fresh;
@@ -870,6 +1333,48 @@ fn alpha_rename_block_stmts(
                     guard_cond,
                     tail_fallback,
                 } = &mut mma.tail_guard
+                {
+                    alpha_rename_expr(guard_cond, renames);
+                    alpha_rename_block_stmts(tail_fallback, suffix, &mut renames.clone());
+                }
+            }
+            BlockStmt::CopyTile(ct) => {
+                alpha_rename_expr(&mut ct.src_offset, renames);
+                alpha_rename_expr(&mut ct.src_stride, renames);
+                alpha_rename_expr(&mut ct.dst_offset, renames);
+                alpha_rename_expr(&mut ct.dst_stride, renames);
+                if let Some(rl) = &mut ct.row_limit {
+                    alpha_rename_expr(rl, renames);
+                }
+                if let Some(cl) = &mut ct.col_limit {
+                    alpha_rename_expr(cl, renames);
+                }
+            }
+            BlockStmt::MmaAccum(ma) => {
+                if let Some(mapped) = renames.get(&ma.acc) {
+                    ma.acc.clone_from(mapped);
+                }
+                alpha_rename_expr(&mut ma.a_offset, renames);
+                alpha_rename_expr(&mut ma.a_stride, renames);
+                alpha_rename_expr(&mut ma.b_offset, renames);
+                alpha_rename_expr(&mut ma.b_stride, renames);
+            }
+            BlockStmt::FragStore(fs) => {
+                if let Some(mapped) = renames.get(&fs.src) {
+                    fs.src.clone_from(mapped);
+                }
+                alpha_rename_expr(&mut fs.dst_offset, renames);
+                alpha_rename_expr(&mut fs.dst_stride, renames);
+                if let Some(rl) = &mut fs.row_limit {
+                    alpha_rename_expr(rl, renames);
+                }
+                if let Some(cl) = &mut fs.col_limit {
+                    alpha_rename_expr(cl, renames);
+                }
+                if let Some(MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                }) = &mut fs.guard
                 {
                     alpha_rename_expr(guard_cond, renames);
                     alpha_rename_block_stmts(tail_fallback, suffix, &mut renames.clone());

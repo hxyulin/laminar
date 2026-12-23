@@ -15,8 +15,9 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        ForStep, LaneStmt, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, ScalarType,
-        SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
+        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaSourceKind,
+        MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SwizzleMode, SyncOp, SyncScope, TileMmaCompute,
+        VecLoadStore,
     },
     memory_model::MetalMemFlags,
     spec::QuantEncoding,
@@ -211,6 +212,11 @@ fn scan_metal_atomic_block_stmts(
             BlockStmt::MmaTile(mma) => {
                 scan_metal_atomic_block_stmts(&mma.fast_body, u32_bufs, f32_bufs);
                 if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
+                    scan_metal_atomic_block_stmts(tail_fallback, u32_bufs, f32_bufs);
+                }
+            }
+            BlockStmt::FragStore(fs) => {
+                if let Some(MmaTailGuard::UniformGuarded { tail_fallback, .. }) = &fs.guard {
                     scan_metal_atomic_block_stmts(tail_fallback, u32_bufs, f32_bufs);
                 }
             }
@@ -531,6 +537,23 @@ impl MetalPrinter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 },
+                BlockStmt::CopyTile(ct) => {
+                    self.emit_copy_tile(out, ct, indent);
+                }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    self.emit_frag_zero(out, name, *rows, *cols, *elem_ty, indent);
+                }
+                BlockStmt::MmaAccum(ma) => {
+                    self.emit_mma_accum(out, ma, indent);
+                }
+                BlockStmt::FragStore(fs) => {
+                    self.emit_frag_store(out, fs, indent);
+                }
                 BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
                 }
@@ -886,6 +909,206 @@ impl MetalPrinter {
         let _ = writeln!(out, "{pad}}}");
     }
 
+    fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src_buf = metal_safe_ident(&ct.src_buf);
+        let dst_buf = metal_safe_ident(&ct.dst_buf);
+        let src_off = self.emit_expr(&ct.src_offset);
+        let src_stride = self.emit_expr(&ct.src_stride);
+        let dst_off = self.emit_expr(&ct.dst_offset);
+        let dst_stride = self.emit_expr(&ct.dst_stride);
+        let rlim = ct
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.rows), |e| self.emit_expr(e));
+        let clim = ct
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.cols), |e| self.emit_expr(e));
+        let total = ct.rows * ct.cols;
+        let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+        let swizzle_dst = ct.dst_space == MemSpace::Shared;
+        let src_rel = if swizzle_src {
+            metal_swizzle_offset(ct.swizzle, "_r", "_c", "_src_st")
+        } else {
+            "ulong(_r) * ulong(_src_st) + ulong(_c)".to_owned()
+        };
+        let dst_rel = if swizzle_dst {
+            metal_swizzle_offset(ct.swizzle, "_r", "_c", "_dst_st")
+        } else {
+            "ulong(_r) * ulong(_dst_st) + ulong(_c)".to_owned()
+        };
+        let zero = format_metal_init_lit(0.0, ct.elem_ty);
+        let assign_stmt = if ct.dst_space == MemSpace::Shared {
+            format!(
+                "{dst_buf}[_dst_off + {dst_rel}] = (_r < _rlim && _c < _clim) ? {src_buf}[_src_off + {src_rel}] : {zero};"
+            )
+        } else {
+            format!(
+                "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
+            )
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// CopyTile `{}` ({}x{}, {:?} -> {:?}, swizzle={:?})\n\
+             {pad}{{\n\
+             {pad1}const uint _nt = tpg_v.x * tpg_v.y * tpg_v.z;\n\
+             {pad1}const ulong _src_off = ulong({src_off});\n\
+             {pad1}const uint _src_st = uint({src_stride});\n\
+             {pad1}const ulong _dst_off = ulong({dst_off});\n\
+             {pad1}const uint _dst_st = uint({dst_stride});\n\
+             {pad1}const uint _rlim = min(uint({rlim}), {}u);\n\
+             {pad1}const uint _clim = min(uint({clim}), {}u);\n\
+             {pad1}for (uint _i = tid; _i < {total}u; _i += _nt) {{\n\
+             {pad1}    const uint _r = _i / {}u;\n\
+             {pad1}    const uint _c = _i % {}u;\n\
+             {pad1}    {assign_stmt}\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ct.label,
+            ct.rows,
+            ct.cols,
+            ct.src_space,
+            ct.dst_space,
+            ct.swizzle,
+            ct.rows,
+            ct.cols,
+            ct.cols,
+            ct.cols
+        );
+    }
+
+    fn emit_frag_zero(
+        &self,
+        out: &mut String,
+        name: &str,
+        rows: u8,
+        cols: u8,
+        elem_ty: ScalarType,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let sname = metal_safe_ident(name);
+        let total_elems = u32::from(rows) * u32::from(cols);
+        let elems_per_thread = total_elems.div_ceil(self.launch_threads.max(1)).max(1);
+        let _ = writeln!(
+            out,
+            "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, register-resident tile accumulator)\n\
+             {pad}float {sname}[{elems_per_thread}] = {{0.0f}};"
+        );
+    }
+
+    fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let acc = metal_safe_ident(&ma.acc);
+        let a_buf = metal_safe_ident(&ma.a_buf);
+        let b_buf = metal_safe_ident(&ma.b_buf);
+        let a_off = self.emit_expr(&ma.a_offset);
+        let a_st = self.emit_expr(&ma.a_stride);
+        let b_off = self.emit_expr(&ma.b_offset);
+        let b_st = self.emit_expr(&ma.b_stride);
+        let m = u32::from(ma.m);
+        let n = u32::from(ma.n);
+        let k = u32::from(ma.k);
+        let mn_total = m * n;
+        let elems_per_thread = mn_total.div_ceil(self.launch_threads.max(1)).max(1);
+        let a_rel = metal_swizzle_offset(ma.a_swizzle, "_r", "_kk", "_a_st");
+        let b_rel = if ma.b_transposed {
+            metal_swizzle_offset(ma.b_swizzle, "_c", "_kk", "_b_st")
+        } else {
+            metal_swizzle_offset(ma.b_swizzle, "_kk", "_c", "_b_st")
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
+             {pad}{{\n\
+             {pad1}const uint _nt = tpg_v.x * tpg_v.y * tpg_v.z;\n\
+             {pad1}const ulong _a_off = ulong({a_off});\n\
+             {pad1}const uint _a_st = uint({a_st});\n\
+             {pad1}const ulong _b_off = ulong({b_off});\n\
+             {pad1}const uint _b_st = uint({b_st});\n\
+             {pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+             {pad1}    const uint _mn = tid + _ei * _nt;\n\
+             {pad1}    if (_mn >= {mn_total}u) break;\n\
+             {pad1}    const uint _r = _mn / {n}u;\n\
+             {pad1}    const uint _c = _mn % {n}u;\n\
+             {pad1}    float _sum = {acc}[_ei];\n\
+             {pad1}    for (uint _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}        _sum = fma(float({a_buf}[_a_off + {a_rel}]), float({b_buf}[_b_off + {b_rel}]), _sum);\n\
+             {pad1}    }}\n\
+             {pad1}    {acc}[_ei] = _sum;\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ma.label, ma.acc, ma.a_buf, ma.b_buf
+        );
+    }
+
+    fn emit_frag_store(&mut self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let g = self.emit_expr(guard_cond);
+            let _ = writeln!(out, "{pad}if ({g}) {{");
+            self.emit_frag_store_body(out, fs, indent + 1);
+            let _ = writeln!(out, "{pad}}} else {{");
+            self.emit_block_stmts(out, tail_fallback, indent + 1);
+            let _ = writeln!(out, "{pad}}}");
+        } else {
+            self.emit_frag_store_body(out, fs, indent);
+        }
+    }
+
+    fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src = metal_safe_ident(&fs.src);
+        let dst = metal_safe_ident(&fs.dst_buf);
+        let dst_off = self.emit_expr(&fs.dst_offset);
+        let dst_st = self.emit_expr(&fs.dst_stride);
+        let m = u32::from(fs.m);
+        let n = u32::from(fs.n);
+        let mn_total = m * n;
+        let elems_per_thread = mn_total.div_ceil(self.launch_threads.max(1)).max(1);
+        let rlim = fs
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{m}u"), |e| self.emit_expr(e));
+        let clim = fs
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e));
+        let dst_mty = metal_scalar_type(fs.dst_ty);
+        let store_val = if fs.dst_ty == ScalarType::F32 {
+            format!("{src}[_ei]")
+        } else {
+            format!("{dst_mty}({src}[_ei])")
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// FragStore `{}` ({m}x{n}, src={} -> dst={})\n\
+             {pad}{{\n\
+             {pad1}const uint _nt = tpg_v.x * tpg_v.y * tpg_v.z;\n\
+             {pad1}const ulong _dst_off = ulong({dst_off});\n\
+             {pad1}const uint _dst_st = uint({dst_st});\n\
+             {pad1}const uint _rlim = min(uint({rlim}), {m}u);\n\
+             {pad1}const uint _clim = min(uint({clim}), {n}u);\n\
+             {pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+             {pad1}    const uint _mn = tid + _ei * _nt;\n\
+             {pad1}    if (_mn >= {mn_total}u) break;\n\
+             {pad1}    const uint _r = _mn / {n}u;\n\
+             {pad1}    const uint _c = _mn % {n}u;\n\
+             {pad1}    if (_r < _rlim && _c < _clim) {dst}[_dst_off + ulong(_r) * ulong(_dst_st) + ulong(_c)] = {store_val};\n\
+             {pad1}}}\n\
+             {pad}}}",
+            fs.label, fs.src, fs.dst_buf
+        );
+    }
+
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
         let vty = metal_vec_type(vs.elem_ty, vs.lanes);
         let sbuf = metal_safe_ident(&vs.buf);
@@ -1209,7 +1432,21 @@ fn metal_block_type(ty: BlockType) -> String {
     match ty {
         BlockType::Scalar(s) => metal_scalar_type(s).to_owned(),
         BlockType::Vector { elem, lanes } => metal_vec_type(elem, lanes).to_owned(),
-        BlockType::Array { elem, .. } => metal_scalar_type(elem).to_owned(),
+        BlockType::Array { elem, .. } | BlockType::TileFragment { elem, .. } => {
+            metal_scalar_type(elem).to_owned()
+        }
+    }
+}
+
+fn metal_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
+    match swizzle {
+        SwizzleMode::None => format!("(ulong({row}) * ulong({stride}) + ulong({col}))"),
+        SwizzleMode::Xor { bits, base, shift } => {
+            let mask = (1u32 << bits) - 1;
+            format!(
+                "((ulong({row}) * ulong({stride}) + ulong({col})) ^ (((ulong({row}) >> {base}u) & {mask}u) << {shift}u))"
+            )
+        }
     }
 }
 

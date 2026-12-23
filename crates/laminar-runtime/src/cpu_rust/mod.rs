@@ -699,21 +699,9 @@ impl RustCpuRuntime {
         bufs: &mut [&mut [u8]],
         scalars: &[RustCpuScalar],
     ) -> anyhow::Result<()> {
-        if laminar_core::dsl::canonical_compiled_block_kernel(symbol).is_some() {
-            let eval_scalars: Vec<laminar_core::dsl::EvalScalar> = scalars
-                .iter()
-                .map(|&s| match s {
-                    RustCpuScalar::U32(v) => laminar_core::dsl::EvalScalar::U32(v),
-                    RustCpuScalar::F32(v) => laminar_core::dsl::EvalScalar::F32(v),
-                })
-                .collect();
-            return laminar_core::dsl::eval_canonical_block_ir(
-                symbol,
-                bufs,
-                &eval_scalars,
-                laminar_core::dsl::EvalPrecision::F32,
-            );
-        }
+        // Fast native SIMD/parallel Rust CPU implementations run first for heavy compute ops
+        // (GEMM, GQA attention, MoE, Mamba-2, DFlash-2); every other canonical `BlockIr` kernel
+        // falls through to the universal `eval_canonical_block_ir` interpreter in the wildcard arm.
         match symbol {
             // --- NVFP4 W4A16 & Dense BF16 GEMV/GEMM (11) ---
             "laminar_gemv_nvfp4_bf16" => self.k_gemv_nvfp4_bf16(bufs, scalars),
@@ -894,7 +882,24 @@ impl RustCpuRuntime {
             "laminar_dflash_attn_bf16" => self.k_dflash_attn_bf16(bufs, scalars),
             "laminar_sample_topkp_dflash_f32" => Self::k_sample_topkp_dflash_f32(bufs, scalars),
 
-            other => bail!("unsupported Rust CPU kernel symbol `{other}`"),
+            other => {
+                if laminar_core::dsl::canonical_compiled_block_kernel(other).is_some() {
+                    let eval_scalars: Vec<laminar_core::dsl::EvalScalar> = scalars
+                        .iter()
+                        .map(|&s| match s {
+                            RustCpuScalar::U32(v) => laminar_core::dsl::EvalScalar::U32(v),
+                            RustCpuScalar::F32(v) => laminar_core::dsl::EvalScalar::F32(v),
+                        })
+                        .collect();
+                    return laminar_core::dsl::eval_canonical_block_ir(
+                        other,
+                        bufs,
+                        &eval_scalars,
+                        laminar_core::dsl::EvalPrecision::F32,
+                    );
+                }
+                bail!("unsupported Rust CPU kernel symbol `{other}`")
+            }
         }
     }
 }

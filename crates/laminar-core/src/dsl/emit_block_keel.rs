@@ -27,7 +27,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        ForStep, LaneStmt, MemSpace, MmaTailGuard, ScalarType, Uniformity,
+        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, ScalarType,
+        SwizzleMode, Uniformity,
     },
     block_passes::BlockPassReport,
     lower_to_block_ir::try_lower_to_block_ir,
@@ -470,7 +471,9 @@ impl<'a> KeelFuncEmitter<'a> {
                     BlockType::Vector { elem, lanes } => {
                         self.ensure_local_array_slot(name, *elem, usize::from(*lanes));
                     }
-                    BlockType::Scalar(s) | BlockType::Array { elem: s, .. } => {
+                    BlockType::Scalar(s)
+                    | BlockType::Array { elem: s, .. }
+                    | BlockType::TileFragment { elem: s, .. } => {
                         self.ensure_var_slot(name, *s);
                     }
                 },
@@ -513,6 +516,34 @@ impl<'a> KeelFuncEmitter<'a> {
                         self.preallocate_block_locals(tail_fallback);
                     }
                 }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    if !self.slots.contains_key(name) {
+                        let kt = KTy::from_scalar(*elem_ty);
+                        let count = usize::from(*rows) * usize::from(*cols);
+                        let bytes = kt.byte_size().saturating_mul(count as u32);
+                        let slot_id = self.alloc_slot(bytes, kt.byte_size().max(4));
+                        self.slots.insert(
+                            name.clone(),
+                            SlotInfo {
+                                slot_id,
+                                elem_ty: kt,
+                                scalar_ty: *elem_ty,
+                                per_lane: false,
+                                array_len: count,
+                            },
+                        );
+                    }
+                }
+                BlockStmt::FragStore(fs) => {
+                    if let Some(MmaTailGuard::UniformGuarded { tail_fallback, .. }) = &fs.guard {
+                        self.preallocate_block_locals(tail_fallback);
+                    }
+                }
                 _ => {}
             }
         }
@@ -525,7 +556,9 @@ impl<'a> KeelFuncEmitter<'a> {
                     BlockType::Vector { elem, lanes } => {
                         self.ensure_local_array_slot(name, *elem, usize::from(*lanes));
                     }
-                    BlockType::Scalar(s) | BlockType::Array { elem: s, .. } => {
+                    BlockType::Scalar(s)
+                    | BlockType::Array { elem: s, .. }
+                    | BlockType::TileFragment { elem: s, .. } => {
                         self.ensure_var_slot_with_uniformity(name, *s, true);
                     }
                 },
@@ -844,8 +877,444 @@ impl<'a> KeelFuncEmitter<'a> {
                     self.switch_to(merge_blk);
                 }
             },
+            BlockStmt::CopyTile(ct) => self.lower_copy_tile(ct),
+            BlockStmt::FragZero {
+                name,
+                rows,
+                cols,
+                elem_ty,
+            } => self.lower_frag_zero(name, *rows, *cols, *elem_ty),
+            BlockStmt::MmaAccum(ma) => self.lower_mma_accum(ma),
+            BlockStmt::FragStore(fs) => self.lower_frag_store(fs),
             _ => {}
         }
+    }
+
+    fn emit_keel_swizzle_offset(
+        &mut self,
+        swizzle: SwizzleMode,
+        row64: usize,
+        col64: usize,
+        stride64: usize,
+    ) -> usize {
+        let r_st = self.emit_bin("imul", row64, stride64);
+        let linear = self.emit_bin("iadd", r_st, col64);
+        match swizzle {
+            SwizzleMode::None => linear,
+            SwizzleMode::Xor { bits, base, shift } => {
+                let shifted_r = if base == 0 {
+                    row64
+                } else {
+                    let b = self.emit_iconst(KTy::I64, i64::from(base));
+                    self.emit_bin("ushr", row64, b)
+                };
+                let mask_val = (1i64 << bits) - 1;
+                let mask = self.emit_iconst(KTy::I64, mask_val);
+                let masked = self.emit_bin("and", shifted_r, mask);
+                let sh = self.emit_iconst(KTy::I64, i64::from(shift));
+                let xbits = self.emit_bin("shl", masked, sh);
+                self.emit_bin("xor", linear, xbits)
+            }
+        }
+    }
+
+    fn emit_keel_mem_addr_val(
+        &mut self,
+        space: MemSpace,
+        buf: &str,
+        idx64: usize,
+    ) -> (usize, KTy, ScalarType) {
+        match space {
+            MemSpace::Global | MemSpace::Constant => {
+                let &(base_ptr, st) = self.buffers.get(buf).unwrap_or(&(0, ScalarType::F32));
+                let mem_ty = KTy::from_scalar(st);
+                let stride = self.emit_iconst(KTy::I64, i64::from(mem_ty.byte_size()));
+                let byte_off = self.emit_bin("imul", idx64, stride);
+                let addr = self.emit_bin("ptradd", base_ptr, byte_off);
+                (addr, mem_ty, st)
+            }
+            MemSpace::Shared | MemSpace::Register => {
+                let info = self.slots.get(buf).cloned().unwrap_or(SlotInfo {
+                    slot_id: 0,
+                    elem_ty: KTy::F32,
+                    scalar_ty: ScalarType::F32,
+                    per_lane: false,
+                    array_len: 1,
+                });
+                let base_ptr = self.emit_stack_addr(info.slot_id);
+                let stride = self.emit_iconst(KTy::I64, i64::from(info.elem_ty.byte_size()));
+                let byte_off = self.emit_bin("imul", idx64, stride);
+                let addr = self.emit_bin("ptradd", base_ptr, byte_off);
+                (addr, info.elem_ty, info.scalar_ty)
+            }
+        }
+    }
+
+    fn emit_keel_elem_to_f32(&mut self, raw: usize, mem_ty: KTy, st: ScalarType) -> usize {
+        match st {
+            ScalarType::Bf16 => {
+                let u32v = self.coerce_val(raw, mem_ty, KTy::I32, true);
+                let sh = self.emit_iconst(KTy::I32, 16);
+                let shifted = self.emit_bin("shl", u32v, sh);
+                let r = self.fresh_val();
+                self.push_inst(format!("v{r} = bitcast.f32 v{shifted}"));
+                r
+            }
+            ScalarType::F16 => {
+                let u32v = self.coerce_val(raw, mem_ty, KTy::I32, true);
+                let r = self.fresh_val();
+                self.push_inst(format!("v{r} = call @laminar_f16_to_f32(v{u32v})"));
+                r
+            }
+            _ => self.coerce_val(raw, mem_ty, KTy::F32, st.is_unsigned_int()),
+        }
+    }
+
+    fn emit_expr_u64(&mut self, expr: &BlockExpr) -> usize {
+        let (v, t) = self.emit_expr(expr);
+        self.coerce_val(v, t, KTy::I64, true)
+    }
+
+    fn lower_copy_tile(&mut self, ct: &CopyTileOp) {
+        let src_off = self.emit_expr_u64(&ct.src_offset);
+        let src_st = self.emit_expr_u64(&ct.src_stride);
+        let dst_off = self.emit_expr_u64(&ct.dst_offset);
+        let dst_st = self.emit_expr_u64(&ct.dst_stride);
+        let rlim = match &ct.row_limit {
+            Some(e) => self.emit_expr_u64(e),
+            None => self.emit_iconst(KTy::I64, i64::from(ct.rows)),
+        };
+        let clim = match &ct.col_limit {
+            Some(e) => self.emit_expr_u64(e),
+            None => self.emit_iconst(KTy::I64, i64::from(ct.cols)),
+        };
+
+        let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+        let swizzle_dst = ct.dst_space == MemSpace::Shared;
+
+        let zero_r = self.emit_iconst(KTy::I64, 0);
+        let r_p = self.fresh_val();
+        let r_hdr = self.new_block(&[(r_p, KTy::I64)]);
+        let r_body = self.new_block(&[]);
+        let r_exit = self.new_block(&[]);
+        self.terminate(format!("jump b{r_hdr}(v{zero_r})"));
+
+        self.switch_to(r_hdr);
+        let r_max = self.emit_iconst(KTy::I64, i64::from(ct.rows));
+        let r_cond = self.emit_icmp("ult", r_p, r_max);
+        self.terminate(format!("brif v{r_cond}, b{r_body}, b{r_exit}"));
+
+        self.switch_to(r_body);
+        let zero_c = self.emit_iconst(KTy::I64, 0);
+        let c_p = self.fresh_val();
+        let c_hdr = self.new_block(&[(c_p, KTy::I64)]);
+        let c_body = self.new_block(&[]);
+        let c_exit = self.new_block(&[]);
+        self.terminate(format!("jump b{c_hdr}(v{zero_c})"));
+
+        self.switch_to(c_hdr);
+        let c_max = self.emit_iconst(KTy::I64, i64::from(ct.cols));
+        let c_cond = self.emit_icmp("ult", c_p, c_max);
+        self.terminate(format!("brif v{c_cond}, b{c_body}, b{c_exit}"));
+
+        self.switch_to(c_body);
+        let in_r = self.emit_icmp("ult", r_p, rlim);
+        let in_c = self.emit_icmp("ult", c_p, clim);
+        let in_b = self.emit_bin("and", in_r, in_c);
+        let dst_rel = if swizzle_dst {
+            self.emit_keel_swizzle_offset(ct.swizzle, r_p, c_p, dst_st)
+        } else {
+            let t = self.emit_bin("imul", r_p, dst_st);
+            self.emit_bin("iadd", t, c_p)
+        };
+        let dst_idx = self.emit_bin("iadd", dst_off, dst_rel);
+        let (dst_addr, dst_mem_ty, _) =
+            self.emit_keel_mem_addr_val(ct.dst_space, &ct.dst_buf, dst_idx);
+
+        let ib_blk = self.new_block(&[]);
+        let oob_blk = self.new_block(&[]);
+        let next_blk = self.new_block(&[]);
+        self.terminate(format!("brif v{in_b}, b{ib_blk}, b{oob_blk}"));
+
+        self.switch_to(ib_blk);
+        let src_rel = if swizzle_src {
+            self.emit_keel_swizzle_offset(ct.swizzle, r_p, c_p, src_st)
+        } else {
+            let t = self.emit_bin("imul", r_p, src_st);
+            self.emit_bin("iadd", t, c_p)
+        };
+        let src_idx = self.emit_bin("iadd", src_off, src_rel);
+        let (src_addr, src_mem_ty, src_scalar_ty) =
+            self.emit_keel_mem_addr_val(ct.src_space, &ct.src_buf, src_idx);
+        let raw = self.fresh_val();
+        self.push_inst(format!("v{raw} = load.{} v{src_addr}", src_mem_ty.name()));
+        let cv = self.coerce_val(raw, src_mem_ty, dst_mem_ty, src_scalar_ty.is_unsigned_int());
+        self.push_inst(format!("store v{cv}, v{dst_addr}"));
+        self.terminate(format!("jump b{next_blk}"));
+
+        self.switch_to(oob_blk);
+        if ct.dst_space == MemSpace::Shared {
+            let zv = match dst_mem_ty {
+                KTy::F32 => self.emit_fconst_f32(0.0),
+                KTy::F64 => {
+                    let r = self.fresh_val();
+                    self.push_inst(format!("v{r} = fconst.f64 0x0000000000000000"));
+                    r
+                }
+                other => self.emit_iconst(other, 0),
+            };
+            self.push_inst(format!("store v{zv}, v{dst_addr}"));
+        }
+        self.terminate(format!("jump b{next_blk}"));
+
+        self.switch_to(next_blk);
+        let one_c = self.emit_iconst(KTy::I64, 1);
+        let c_next = self.emit_bin("iadd", c_p, one_c);
+        self.terminate(format!("jump b{c_hdr}(v{c_next})"));
+
+        self.switch_to(c_exit);
+        let one_r = self.emit_iconst(KTy::I64, 1);
+        let r_next = self.emit_bin("iadd", r_p, one_r);
+        self.terminate(format!("jump b{r_hdr}(v{r_next})"));
+
+        self.switch_to(r_exit);
+    }
+
+    fn lower_frag_zero(&mut self, name: &str, rows: u8, cols: u8, elem_ty: ScalarType) {
+        let total = i64::from(rows) * i64::from(cols);
+        let kt = KTy::from_scalar(elem_ty);
+        let slot_id = self.slots.get(name).map_or(0, |s| s.slot_id);
+        let base_ptr = self.emit_stack_addr(slot_id);
+        let zv = match kt {
+            KTy::F32 => self.emit_fconst_f32(0.0),
+            KTy::F64 => {
+                let r = self.fresh_val();
+                self.push_inst(format!("v{r} = fconst.f64 0x0000000000000000"));
+                r
+            }
+            other => self.emit_iconst(other, 0),
+        };
+        let zero_i = self.emit_iconst(KTy::I64, 0);
+        let i_p = self.fresh_val();
+        let hdr = self.new_block(&[(i_p, KTy::I64)]);
+        let body = self.new_block(&[]);
+        let exit = self.new_block(&[]);
+        self.terminate(format!("jump b{hdr}(v{zero_i})"));
+
+        self.switch_to(hdr);
+        let lim = self.emit_iconst(KTy::I64, total);
+        let cond = self.emit_icmp("ult", i_p, lim);
+        self.terminate(format!("brif v{cond}, b{body}, b{exit}"));
+
+        self.switch_to(body);
+        let esz = self.emit_iconst(KTy::I64, i64::from(kt.byte_size()));
+        let boff = self.emit_bin("imul", i_p, esz);
+        let addr = self.emit_bin("ptradd", base_ptr, boff);
+        self.push_inst(format!("store v{zv}, v{addr}"));
+        let one = self.emit_iconst(KTy::I64, 1);
+        let inext = self.emit_bin("iadd", i_p, one);
+        self.terminate(format!("jump b{hdr}(v{inext})"));
+
+        self.switch_to(exit);
+    }
+
+    fn lower_mma_accum(&mut self, ma: &MmaAccumOp) {
+        let a_off = self.emit_expr_u64(&ma.a_offset);
+        let a_st = self.emit_expr_u64(&ma.a_stride);
+        let b_off = self.emit_expr_u64(&ma.b_offset);
+        let b_st = self.emit_expr_u64(&ma.b_stride);
+
+        let n64 = self.emit_iconst(KTy::I64, i64::from(ma.n));
+        let zero_r = self.emit_iconst(KTy::I64, 0);
+        let r_p = self.fresh_val();
+        let r_hdr = self.new_block(&[(r_p, KTy::I64)]);
+        let r_body = self.new_block(&[]);
+        let r_exit = self.new_block(&[]);
+        self.terminate(format!("jump b{r_hdr}(v{zero_r})"));
+
+        self.switch_to(r_hdr);
+        let m_lim = self.emit_iconst(KTy::I64, i64::from(ma.m));
+        let r_cond = self.emit_icmp("ult", r_p, m_lim);
+        self.terminate(format!("brif v{r_cond}, b{r_body}, b{r_exit}"));
+
+        self.switch_to(r_body);
+        let zero_c = self.emit_iconst(KTy::I64, 0);
+        let c_p = self.fresh_val();
+        let c_hdr = self.new_block(&[(c_p, KTy::I64)]);
+        let c_body = self.new_block(&[]);
+        let c_exit = self.new_block(&[]);
+        self.terminate(format!("jump b{c_hdr}(v{zero_c})"));
+
+        self.switch_to(c_hdr);
+        let c_cond = self.emit_icmp("ult", c_p, n64);
+        self.terminate(format!("brif v{c_cond}, b{c_body}, b{c_exit}"));
+
+        self.switch_to(c_body);
+        let rn = self.emit_bin("imul", r_p, n64);
+        let f_idx = self.emit_bin("iadd", rn, c_p);
+        let (f_addr, _, _) = self.emit_keel_mem_addr_val(MemSpace::Register, &ma.acc, f_idx);
+        let init_acc = self.fresh_val();
+        self.push_inst(format!("v{init_acc} = load.f32 v{f_addr}"));
+
+        let zero_k = self.emit_iconst(KTy::I64, 0);
+        let k_p = self.fresh_val();
+        let acc_p = self.fresh_val();
+        let k_hdr = self.new_block(&[(k_p, KTy::I64), (acc_p, KTy::F32)]);
+        let k_body = self.new_block(&[]);
+        let k_exit = self.new_block(&[]);
+        self.terminate(format!("jump b{k_hdr}(v{zero_k}, v{init_acc})"));
+
+        self.switch_to(k_hdr);
+        let k_lim = self.emit_iconst(KTy::I64, i64::from(ma.k));
+        let k_cond = self.emit_icmp("ult", k_p, k_lim);
+        self.terminate(format!("brif v{k_cond}, b{k_body}, b{k_exit}"));
+
+        self.switch_to(k_body);
+        let a_rel = self.emit_keel_swizzle_offset(ma.a_swizzle, r_p, k_p, a_st);
+        let a_idx = self.emit_bin("iadd", a_off, a_rel);
+        let (a_addr, a_mem_ty, _) = self.emit_keel_mem_addr_val(MemSpace::Shared, &ma.a_buf, a_idx);
+        let a_raw = self.fresh_val();
+        self.push_inst(format!("v{a_raw} = load.{} v{a_addr}", a_mem_ty.name()));
+        let a_f32 = self.emit_keel_elem_to_f32(a_raw, a_mem_ty, ma.a_ty);
+
+        let b_rel = if ma.b_transposed {
+            self.emit_keel_swizzle_offset(ma.b_swizzle, c_p, k_p, b_st)
+        } else {
+            self.emit_keel_swizzle_offset(ma.b_swizzle, k_p, c_p, b_st)
+        };
+        let b_idx = self.emit_bin("iadd", b_off, b_rel);
+        let (b_addr, b_mem_ty, _) = self.emit_keel_mem_addr_val(MemSpace::Shared, &ma.b_buf, b_idx);
+        let b_raw = self.fresh_val();
+        self.push_inst(format!("v{b_raw} = load.{} v{b_addr}", b_mem_ty.name()));
+        let b_f32 = self.emit_keel_elem_to_f32(b_raw, b_mem_ty, ma.b_ty);
+
+        let prod = self.emit_bin("fmul", a_f32, b_f32);
+        let next_acc = self.emit_bin("fadd", acc_p, prod);
+        let one_k = self.emit_iconst(KTy::I64, 1);
+        let k_next = self.emit_bin("iadd", k_p, one_k);
+        self.terminate(format!("jump b{k_hdr}(v{k_next}, v{next_acc})"));
+
+        self.switch_to(k_exit);
+        self.push_inst(format!("store v{acc_p}, v{f_addr}"));
+        let one_c = self.emit_iconst(KTy::I64, 1);
+        let c_next = self.emit_bin("iadd", c_p, one_c);
+        self.terminate(format!("jump b{c_hdr}(v{c_next})"));
+
+        self.switch_to(c_exit);
+        let one_r = self.emit_iconst(KTy::I64, 1);
+        let r_next = self.emit_bin("iadd", r_p, one_r);
+        self.terminate(format!("jump b{r_hdr}(v{r_next})"));
+
+        self.switch_to(r_exit);
+    }
+
+    fn lower_frag_store(&mut self, fs: &FragStoreOp) {
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let (cv, ct) = self.emit_expr(guard_cond);
+            let c8 = self.coerce_to_bool_i8(cv, ct);
+            let fast_blk = self.new_block(&[]);
+            let fb_blk = self.new_block(&[]);
+            let merge_blk = self.new_block(&[]);
+            self.terminate(format!("brif v{c8}, b{fast_blk}, b{fb_blk}"));
+            self.switch_to(fast_blk);
+            self.lower_frag_store_body(fs);
+            if !self.terminated {
+                self.terminate(format!("jump b{merge_blk}"));
+            }
+            self.switch_to(fb_blk);
+            self.lower_block_stmts(tail_fallback);
+            if !self.terminated {
+                self.terminate(format!("jump b{merge_blk}"));
+            }
+            self.switch_to(merge_blk);
+        } else {
+            self.lower_frag_store_body(fs);
+        }
+    }
+
+    fn lower_frag_store_body(&mut self, fs: &FragStoreOp) {
+        let dst_off = self.emit_expr_u64(&fs.dst_offset);
+        let dst_st = self.emit_expr_u64(&fs.dst_stride);
+        let rlim = match &fs.row_limit {
+            Some(e) => self.emit_expr_u64(e),
+            None => self.emit_iconst(KTy::I64, i64::from(fs.m)),
+        };
+        let clim = match &fs.col_limit {
+            Some(e) => self.emit_expr_u64(e),
+            None => self.emit_iconst(KTy::I64, i64::from(fs.n)),
+        };
+        let n64 = self.emit_iconst(KTy::I64, i64::from(fs.n));
+
+        let zero_r = self.emit_iconst(KTy::I64, 0);
+        let r_p = self.fresh_val();
+        let r_hdr = self.new_block(&[(r_p, KTy::I64)]);
+        let r_body = self.new_block(&[]);
+        let r_exit = self.new_block(&[]);
+        self.terminate(format!("jump b{r_hdr}(v{zero_r})"));
+
+        self.switch_to(r_hdr);
+        let m_lim = self.emit_iconst(KTy::I64, i64::from(fs.m));
+        let r_cond1 = self.emit_icmp("ult", r_p, m_lim);
+        let r_cond2 = self.emit_icmp("ult", r_p, rlim);
+        let r_cond = self.emit_bin("and", r_cond1, r_cond2);
+        self.terminate(format!("brif v{r_cond}, b{r_body}, b{r_exit}"));
+
+        self.switch_to(r_body);
+        let zero_c = self.emit_iconst(KTy::I64, 0);
+        let c_p = self.fresh_val();
+        let c_hdr = self.new_block(&[(c_p, KTy::I64)]);
+        let c_body = self.new_block(&[]);
+        let c_exit = self.new_block(&[]);
+        self.terminate(format!("jump b{c_hdr}(v{zero_c})"));
+
+        self.switch_to(c_hdr);
+        let c_cond1 = self.emit_icmp("ult", c_p, n64);
+        let c_cond2 = self.emit_icmp("ult", c_p, clim);
+        let c_cond = self.emit_bin("and", c_cond1, c_cond2);
+        self.terminate(format!("brif v{c_cond}, b{c_body}, b{c_exit}"));
+
+        self.switch_to(c_body);
+        let rn = self.emit_bin("imul", r_p, n64);
+        let f_idx = self.emit_bin("iadd", rn, c_p);
+        let (f_addr, _, _) = self.emit_keel_mem_addr_val(MemSpace::Register, &fs.src, f_idx);
+        let fv = self.fresh_val();
+        self.push_inst(format!("v{fv} = load.f32 v{f_addr}"));
+        let out_v = match fs.dst_ty {
+            ScalarType::Bf16 => {
+                let r = self.fresh_val();
+                self.push_inst(format!("v{r} = call @laminar_f32_to_bf16(v{fv})"));
+                r
+            }
+            ScalarType::F16 => {
+                let r = self.fresh_val();
+                self.push_inst(format!("v{r} = call @laminar_f32_to_f16(v{fv})"));
+                r
+            }
+            other => {
+                let dt = KTy::from_scalar(other);
+                self.coerce_val(fv, KTy::F32, dt, other.is_unsigned_int())
+            }
+        };
+        let row_base = self.emit_bin("imul", r_p, dst_st);
+        let elem_off = self.emit_bin("iadd", row_base, c_p);
+        let d_idx = self.emit_bin("iadd", dst_off, elem_off);
+        let (d_addr, _, _) = self.emit_keel_mem_addr_val(fs.dst_space, &fs.dst_buf, d_idx);
+        self.push_inst(format!("store v{out_v}, v{d_addr}"));
+
+        let one_c = self.emit_iconst(KTy::I64, 1);
+        let c_next = self.emit_bin("iadd", c_p, one_c);
+        self.terminate(format!("jump b{c_hdr}(v{c_next})"));
+
+        self.switch_to(c_exit);
+        let one_r = self.emit_iconst(KTy::I64, 1);
+        let r_next = self.emit_bin("iadd", r_p, one_r);
+        self.terminate(format!("jump b{r_hdr}(v{r_next})"));
+
+        self.switch_to(r_exit);
     }
 
     fn lower_warp_op_stmt(&mut self, stmt: &BlockStmt) {
@@ -2308,6 +2777,10 @@ fn is_cta_level_stmt(stmt: &BlockStmt, report: &BlockPassReport) -> bool {
         | BlockStmt::Sync(_)
         | BlockStmt::BlockReduce { .. }
         | BlockStmt::MmaTile(_)
+        | BlockStmt::CopyTile(_)
+        | BlockStmt::FragZero { .. }
+        | BlockStmt::MmaAccum(_)
+        | BlockStmt::FragStore(_)
         | BlockStmt::Pdl(_)
         | BlockStmt::ComptimeIf { .. }
         | BlockStmt::ComptimeFor { .. }
@@ -2349,6 +2822,10 @@ const fn common_ty(a: KTy, b: KTy) -> KTy {
 // Helper Usage Scanner & Inline Pure-Keel Codec Helpers
 // ============================================================================
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scans every BlockStmt variant for required inline Keel codec helpers."
+)]
 fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
     for stmt in stmts {
         match stmt {
@@ -2422,6 +2899,50 @@ fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
                     guard_cond,
                     tail_fallback,
                 } = &mma.tail_guard
+                {
+                    scan_expr_helpers(guard_cond, needs);
+                    scan_block_helpers(tail_fallback, needs);
+                }
+            }
+            BlockStmt::CopyTile(ct) => {
+                scan_expr_helpers(&ct.src_offset, needs);
+                scan_expr_helpers(&ct.src_stride, needs);
+                scan_expr_helpers(&ct.dst_offset, needs);
+                scan_expr_helpers(&ct.dst_stride, needs);
+                if let Some(rl) = &ct.row_limit {
+                    scan_expr_helpers(rl, needs);
+                }
+                if let Some(cl) = &ct.col_limit {
+                    scan_expr_helpers(cl, needs);
+                }
+            }
+            BlockStmt::MmaAccum(ma) => {
+                if ma.a_ty == ScalarType::F16 || ma.b_ty == ScalarType::F16 {
+                    needs.f16_to_f32 = true;
+                }
+                scan_expr_helpers(&ma.a_offset, needs);
+                scan_expr_helpers(&ma.a_stride, needs);
+                scan_expr_helpers(&ma.b_offset, needs);
+                scan_expr_helpers(&ma.b_stride, needs);
+            }
+            BlockStmt::FragStore(fs) => {
+                if fs.dst_ty == ScalarType::Bf16 {
+                    needs.f32_to_bf16 = true;
+                } else if fs.dst_ty == ScalarType::F16 {
+                    needs.f32_to_f16 = true;
+                }
+                scan_expr_helpers(&fs.dst_offset, needs);
+                scan_expr_helpers(&fs.dst_stride, needs);
+                if let Some(rl) = &fs.row_limit {
+                    scan_expr_helpers(rl, needs);
+                }
+                if let Some(cl) = &fs.col_limit {
+                    scan_expr_helpers(cl, needs);
+                }
+                if let Some(MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                }) = &fs.guard
                 {
                     scan_expr_helpers(guard_cond, needs);
                     scan_block_helpers(tail_fallback, needs);

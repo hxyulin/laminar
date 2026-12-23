@@ -407,6 +407,15 @@ fn emit_rocm_body(
     program: &KernelProgram,
     entry_symbol: &str,
 ) -> anyhow::Result<([u32; 3], [u32; 3])> {
+    // Preserve RDNA 4 64x64 WMMA fast-path tactic for `laminar_gemm_bf16`.
+    if let KernelBody::TiledGemmDesc(g) = &program.body
+        && g.extra_params.is_empty()
+        && g.epilogue.is_none()
+        && g.is_u32_bf16()
+        && !(g.bm <= 4 && g.bn <= 8)
+    {
+        return Ok(emit_tiled_gemm_desc_rocm(src, entry_symbol, g, program));
+    }
     if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
         let (mut kernel, _report) = res?;
         entry_symbol.clone_into(&mut kernel.name);

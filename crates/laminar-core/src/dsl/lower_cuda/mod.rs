@@ -387,8 +387,14 @@ fn emit_cuda_body(
         ));
     }
     if let KernelBody::AttentionDesc(a) = &program.body
-        && a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
-        && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16)
+        && ((a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
+            && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16))
+            || (a.op == crate::dsl::attention_ir::AttentionOp::GqaAttn
+                && a.kv_enc == QuantEncoding::Bf16)
+            || (a.op == crate::dsl::attention_ir::AttentionOp::GqaSplitk
+                && matches!(a.kv_enc, QuantEncoding::Bf16 | QuantEncoding::Nvfp4))
+            || (a.op == crate::dsl::attention_ir::AttentionOp::DflashBlockAttn
+                && a.kv_enc == QuantEncoding::Bf16))
     {
         return Ok(super::lower_attention_cuda::emit_attention_desc_cuda(
             src,
@@ -396,6 +402,40 @@ fn emit_cuda_body(
             a,
             program,
             arch,
+            is_sm89,
+            pdl_enabled,
+        ));
+    }
+    if let KernelBody::TiledGemmDesc(g) = &program.body
+        && g.extra_params.is_empty()
+        && g.epilogue.is_none()
+        && g.is_u32_bf16()
+        && !(g.bm <= 4 && g.bn <= 8)
+    {
+        return Ok(super::lower_tiled_gemm_cuda::emit_tiled_gemm_desc_cuda(
+            src,
+            entry_symbol,
+            g,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        ));
+    }
+    if let KernelBody::MoeDesc(m) = &program.body
+        && m.params.is_empty()
+        && m.batch_mode == crate::dsl::moe_ir::MoeBatchMode::TokenParallel
+        && m.weight_enc == crate::dsl::moe_ir::MoeWeightEnc::Mxfp4
+        && matches!(
+            m.op,
+            crate::dsl::moe_ir::MoeOp::ExpertGateUp | crate::dsl::moe_ir::MoeOp::ExpertDownCombine
+        )
+    {
+        return Ok(super::lower_moe_cuda::emit_moe_desc_cuda(
+            src,
+            entry_symbol,
+            m,
+            program,
             is_sm89,
             pdl_enabled,
         ));

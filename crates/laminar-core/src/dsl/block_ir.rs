@@ -147,6 +147,15 @@ pub enum BlockType {
         /// Static element count.
         len: usize,
     },
+    /// Register-resident cooperative warp/CTA matrix accumulator fragment (e.g. `16x16 f32`).
+    TileFragment {
+        /// Accumulator element scalar type (typically `ScalarType::F32`).
+        elem: ScalarType,
+        /// Static tile row dimension.
+        rows: u8,
+        /// Static tile column dimension.
+        cols: u8,
+    },
 }
 
 impl BlockType {
@@ -163,6 +172,9 @@ impl BlockType {
             Self::Scalar(s) => s.byte_size(),
             Self::Vector { elem, lanes } => elem.byte_size() * (lanes as usize),
             Self::Array { elem, len } => elem.byte_size() * len,
+            Self::TileFragment { elem, rows, cols } => {
+                elem.byte_size() * (rows as usize) * (cols as usize)
+            }
         }
     }
 }
@@ -603,6 +615,171 @@ pub struct MmaTileOp {
     pub fast_body: Vec<BlockStmt>,
     /// Tail-extent safety guard verified by Pass 3.
     pub tail_guard: MmaTailGuard,
+}
+
+/// Shared-memory swizzle layout eliminating bank conflicts on 2D tile loads and stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SwizzleMode {
+    /// Linear unswizzled row-major layout (`col`).
+    #[default]
+    None,
+    /// Bank-conflict-free XOR swizzle:
+    /// `col ^ (((row >> base) & ((1 << bits) - 1)) << shift)`.
+    Xor {
+        /// Number of row bits masked into the XOR pattern (`<= 4`).
+        bits: u8,
+        /// Row right-shift before masking.
+        base: u8,
+        /// Column/offset left-shift applied to the masked row bits (`>= 1`).
+        shift: u8,
+    },
+}
+
+impl SwizzleMode {
+    /// Computes the swizzled column coordinate:
+    /// `col ^ (((row >> base) & ((1 << bits) - 1)) << shift)`.
+    #[must_use]
+    pub const fn apply_col(self, row: usize, col: usize) -> usize {
+        match self {
+            Self::None => col,
+            Self::Xor { bits, base, shift } => {
+                let mask = (1usize << (bits as u32)) - 1;
+                col ^ (((row >> (base as u32)) & mask) << (shift as u32))
+            }
+        }
+    }
+
+    /// Computes the swizzled linear element offset inside a 2D tile of stride `stride`:
+    /// `(row * stride + col) ^ (((row >> base) & ((1 << bits) - 1)) << shift)`.
+    ///
+    /// Identical to `row * stride + self.apply_col(row, col)` whenever `stride` is a
+    /// multiple of `1 << (bits + shift)`, while remaining bijective and strictly in-bounds
+    /// within `[0, rows * stride)` for compact power-of-two tile strides (e.g. `stride = 16`
+    /// with `Xor { bits: 3, base: 0, shift: 3 }`).
+    #[must_use]
+    pub const fn apply_offset(self, row: usize, col: usize, stride: usize) -> usize {
+        match self {
+            Self::None => row * stride + col,
+            Self::Xor { bits, base, shift } => {
+                let mask = (1usize << (bits as u32)) - 1;
+                let xor_bits = ((row >> (base as u32)) & mask) << (shift as u32);
+                (row * stride + col) ^ xor_bits
+            }
+        }
+    }
+}
+
+/// Cooperative CTA 2D tile transfer between `Global` and `Shared` memory with optional
+/// XOR bank-conflict swizzling and bounds-guarded zero-fill.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CopyTileOp {
+    /// Diagnostic label.
+    pub label: String,
+    /// Source address space (`MemSpace::Global` or `MemSpace::Shared`).
+    pub src_space: MemSpace,
+    /// Source buffer or shared-allocation name.
+    pub src_buf: String,
+    /// Base element offset in `src_buf` (`CtaUniform`).
+    pub src_offset: BlockExpr,
+    /// Source row stride in elements (`CtaUniform`).
+    pub src_stride: BlockExpr,
+    /// Destination address space (`MemSpace::Shared` or `MemSpace::Global`).
+    pub dst_space: MemSpace,
+    /// Destination buffer or shared-allocation name.
+    pub dst_buf: String,
+    /// Base element offset in `dst_buf` (`CtaUniform`).
+    pub dst_offset: BlockExpr,
+    /// Destination row stride in elements (`CtaUniform`).
+    pub dst_stride: BlockExpr,
+    /// Element scalar type.
+    pub elem_ty: ScalarType,
+    /// Static tile height in rows.
+    pub rows: u32,
+    /// Static tile width in columns.
+    pub cols: u32,
+    /// Shared-memory swizzle mode applied on the `MemSpace::Shared` side.
+    pub swizzle: SwizzleMode,
+    /// Alignment proof attached to the tile copy.
+    pub align: AlignProof,
+    /// Optional CTA-uniform valid row count (`r < row_limit`; OOB rows are zero-filled on `Shared` dst).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_limit: Option<BlockExpr>,
+    /// Optional CTA-uniform valid column count (`c < col_limit`; OOB cols are zero-filled on `Shared` dst).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_limit: Option<BlockExpr>,
+}
+
+/// Persistent-accumulator tile MMA: `acc += A_tile * B_tile^T` (when `b_transposed`) or
+/// `acc += A_tile * B_tile` (when `!b_transposed`), reading `A` and `B` from `Shared` buffers
+/// (respecting `a_swizzle` and `b_swizzle`) and accumulating directly into a register-resident
+/// [`BlockType::TileFragment`] across K-loop iterations with zero shared-memory round-trips.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MmaAccumOp {
+    /// Diagnostic label.
+    pub label: String,
+    /// Register-resident [`BlockType::TileFragment`] accumulator name (declared via `FragZero`).
+    pub acc: String,
+    /// Shared-memory buffer name for operand A.
+    pub a_buf: String,
+    /// Base element offset inside `a_buf` (`CtaUniform`).
+    pub a_offset: BlockExpr,
+    /// Row stride of A in elements (`CtaUniform`).
+    pub a_stride: BlockExpr,
+    /// Shared-memory swizzle layout of operand A.
+    pub a_swizzle: SwizzleMode,
+    /// Element scalar type of operand A (`Bf16`, `F16`, or `F32`).
+    pub a_ty: ScalarType,
+    /// Shared-memory buffer name for operand B.
+    pub b_buf: String,
+    /// Base element offset inside `b_buf` (`CtaUniform`).
+    pub b_offset: BlockExpr,
+    /// Row stride of B in elements (`CtaUniform`).
+    pub b_stride: BlockExpr,
+    /// Shared-memory swizzle layout of operand B.
+    pub b_swizzle: SwizzleMode,
+    /// Element scalar type of operand B (`Bf16`, `F16`, or `F32`).
+    pub b_ty: ScalarType,
+    /// When `true`, B is `[n, k]` row-major (`A @ B^T`); when `false`, B is `[k, n]` (`A @ B`).
+    pub b_transposed: bool,
+    /// Tile M dimension (must match `acc.rows`).
+    pub m: u8,
+    /// Tile N dimension (must match `acc.cols`).
+    pub n: u8,
+    /// Tile K dimension.
+    pub k: u8,
+}
+
+/// Stores a register-resident [`BlockType::TileFragment`] out to `Global` or `Shared` memory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FragStoreOp {
+    /// Diagnostic label.
+    pub label: String,
+    /// Source [`BlockType::TileFragment`] variable name (declared via `FragZero`).
+    pub src: String,
+    /// Destination address space (`MemSpace::Global` or `MemSpace::Shared`).
+    pub dst_space: MemSpace,
+    /// Destination buffer or shared-allocation name.
+    pub dst_buf: String,
+    /// Base element offset inside `dst_buf` (`CtaUniform`).
+    pub dst_offset: BlockExpr,
+    /// Destination row stride in elements (`CtaUniform`).
+    pub dst_stride: BlockExpr,
+    /// Tile M dimension (must match `src.rows`).
+    pub m: u8,
+    /// Tile N dimension (must match `src.cols`).
+    pub n: u8,
+    /// Destination element scalar type (`F32`, `Bf16`, or `F16`).
+    pub dst_ty: ScalarType,
+    /// Optional CTA-uniform valid row count (`r < row_limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_limit: Option<BlockExpr>,
+    /// Optional CTA-uniform valid column count (`c < col_limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_limit: Option<BlockExpr>,
+    /// Optional tail-extent safety guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<MmaTailGuard>,
 }
 
 /// Blackwell Programmatic Dependent Launch (PDL) control operation.
@@ -1205,6 +1382,26 @@ pub enum BlockStmt {
     AsyncCopy(AsyncCopyOp),
     /// Tensor-core / cooperative-matrix / Metal 4 `matmul2d` tile multiply-accumulate.
     MmaTile(MmaTileOp),
+    /// Cooperative CTA 2D tile copy between `Global` and `Shared` with optional XOR swizzle
+    /// and bounds-guarded zero-fill.
+    CopyTile(CopyTileOp),
+    /// Declares and zero-initializes a register-resident cooperative [`BlockType::TileFragment`]
+    /// accumulator live across K-loop iterations.
+    FragZero {
+        /// Accumulator fragment variable name.
+        name: String,
+        /// Tile M dimension (rows).
+        rows: u8,
+        /// Tile N dimension (cols).
+        cols: u8,
+        /// Accumulator element scalar type (typically `ScalarType::F32`).
+        elem_ty: ScalarType,
+    },
+    /// Persistent-accumulator tile MMA (`acc += A_tile * B_tile^T` or `A_tile * B_tile`)
+    /// keeping `acc` register-resident across K-loop iterations.
+    MmaAccum(MmaAccumOp),
+    /// Stores a register-resident [`BlockType::TileFragment`] out to `Global` or `Shared`.
+    FragStore(FragStoreOp),
     /// Blackwell Programmatic Dependent Launch (`Wait` / `Trigger`).
     Pdl(PdlOp),
     /// Compile-time branch eliminated by Pass 0 (`specialize_block_kernel`) before Pass 1–4.

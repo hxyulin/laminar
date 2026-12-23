@@ -626,7 +626,9 @@ pub(super) fn verify_dflash_suite(
             ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => {
                 ([n_q as u32, blk_len as u32, 1], [32, 1, 1])
             }
-            ActiveBackendKind::Cuda => ([n_kv as u32, blk_len as u32, 1], [128, 1, 1]),
+            ActiveBackendKind::Cuda | ActiveBackendKind::Rocm => {
+                ([n_kv as u32, blk_len as u32, 1], [128, 1, 1])
+            }
             ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                 ([n_q as u32, blk_len as u32, 1], [128, 1, 1])
             }

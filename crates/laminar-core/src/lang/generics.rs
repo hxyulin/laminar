@@ -902,6 +902,12 @@ impl Cursor<'_> {
         match tok.kind {
             TokenKind::Int(n) => {
                 self.bump();
+                if let TokenKind::Ident(ref suf) = self.peek().kind
+                    && self.peek().span.line == tok.span.line
+                    && matches!(suf.as_str(), "u" | "u32" | "u64" | "i" | "i32" | "i64")
+                {
+                    self.bump();
+                }
                 let v = i64::try_from(n).map_err(|_| {
                     ParseError::new(tok.span, format!("comptime integer `{n}` exceeds i64::MAX"))
                 })?;
@@ -2154,6 +2160,48 @@ fn expand_token_slice(
     Ok(())
 }
 
+fn expr_references_target_predicate(expr: &ComptimeExpr, env: &ComptimeEnv) -> bool {
+    match expr {
+        ComptimeExpr::Ident(name) => {
+            !env.contains_key(name) && crate::dsl::block_comptime::is_target_comptime_ident(name)
+        }
+        ComptimeExpr::IdentInterp(inner) | ComptimeExpr::Unary { expr: inner, .. } => {
+            expr_references_target_predicate(inner, env)
+        }
+        ComptimeExpr::Binary { lhs, rhs, .. } => {
+            expr_references_target_predicate(lhs, env) || expr_references_target_predicate(rhs, env)
+        }
+        ComptimeExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_references_target_predicate(cond, env)
+                || expr_references_target_predicate(then_expr, env)
+                || expr_references_target_predicate(else_expr, env)
+        }
+        ComptimeExpr::Int(_) | ComptimeExpr::Bool(_) | ComptimeExpr::Str(_) => false,
+    }
+}
+
+fn emit_braced_expansion(
+    tokens: &[Token],
+    env: &ComptimeEnv,
+    span: Span,
+    out: &mut Vec<Token>,
+) -> Result<(), ParseError> {
+    out.push(Token {
+        kind: TokenKind::LBrace,
+        span,
+    });
+    expand_token_slice(tokens, env, out)?;
+    out.push(Token {
+        kind: TokenKind::RBrace,
+        span,
+    });
+    Ok(())
+}
+
 fn expand_comptime_if_tokens(
     tokens: &[Token],
     pos: &mut usize,
@@ -2161,25 +2209,77 @@ fn expand_comptime_if_tokens(
     out: &mut Vec<Token>,
 ) -> Result<(), ParseError> {
     let mut taken = false;
+    let mut deferred = false;
     loop {
         let if_span = tokens[*pos].span;
-        *pos += 1; // consume `if`
+        *pos += 1; // consume `if` or `comptime_if`
+        let cond_start = *pos;
         let mut cur = Cursor { tokens, pos };
         let cond = cur.parse_comptime_expr(false)?;
+        let cond_end = *pos;
         let (tstart, tend) = capture_braced_slice(tokens, pos)?;
-        if !taken && eval_bool(&cond, env, if_span)? {
-            taken = true;
-            expand_token_slice(&tokens[tstart..tend], env, out)?;
+        if !taken {
+            if expr_references_target_predicate(&cond, env) {
+                if deferred {
+                    out.push(Token {
+                        kind: TokenKind::Ident("else".to_owned()),
+                        span: if_span,
+                    });
+                }
+                deferred = true;
+                out.push(Token {
+                    kind: TokenKind::Ident("comptime_if".to_owned()),
+                    span: if_span,
+                });
+                out.push(Token {
+                    kind: TokenKind::LParen,
+                    span: if_span,
+                });
+                expand_token_slice(&tokens[cond_start..cond_end], env, out)?;
+                out.push(Token {
+                    kind: TokenKind::RParen,
+                    span: if_span,
+                });
+                emit_braced_expansion(&tokens[tstart..tend], env, if_span, out)?;
+            } else if eval_bool(&cond, env, if_span)? {
+                taken = true;
+                if deferred {
+                    out.push(Token {
+                        kind: TokenKind::Ident("else".to_owned()),
+                        span: if_span,
+                    });
+                    emit_braced_expansion(&tokens[tstart..tend], env, if_span, out)?;
+                } else {
+                    expand_token_slice(&tokens[tstart..tend], env, out)?;
+                }
+            }
         }
         if *pos < tokens.len() && matches!(&tokens[*pos].kind, TokenKind::Ident(s) if s == "else") {
+            let else_span = tokens[*pos].span;
             *pos += 1; // consume `else`
-            if *pos < tokens.len() && matches!(&tokens[*pos].kind, TokenKind::Ident(s) if s == "if")
+            if *pos < tokens.len()
+                && matches!(&tokens[*pos].kind, TokenKind::Ident(s) if s == "if" || s == "comptime_if")
             {
+                continue;
+            }
+            if *pos + 1 < tokens.len()
+                && matches!(&tokens[*pos].kind, TokenKind::Ident(s) if s == "comptime")
+                && matches!(&tokens[*pos + 1].kind, TokenKind::Ident(s) if s == "if")
+            {
+                *pos += 1; // consume `comptime`, now at `if`
                 continue;
             }
             let (estart, eend) = capture_braced_slice(tokens, pos)?;
             if !taken {
-                expand_token_slice(&tokens[estart..eend], env, out)?;
+                if deferred {
+                    out.push(Token {
+                        kind: TokenKind::Ident("else".to_owned()),
+                        span: else_span,
+                    });
+                    emit_braced_expansion(&tokens[estart..eend], env, else_span, out)?;
+                } else {
+                    expand_token_slice(&tokens[estart..eend], env, out)?;
+                }
             }
         }
         break;

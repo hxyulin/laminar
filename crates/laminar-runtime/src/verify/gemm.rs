@@ -74,6 +74,11 @@ pub(super) fn verify_gemm_suite(
                 GuardedBufArg::input_u8(sc_u8),
                 GuardedBufArg::output_bf16(n),
             ];
+            let gemv_rows_per_cta = if kind == ActiveBackendKind::Rocm {
+                4u32
+            } else {
+                8u32
+            };
             let steps = vec![DispatchStep {
                 symbol: "laminar_gemv_nvfp4_bf16",
                 buf_indices: vec![0, 1, 2, 3],
@@ -82,7 +87,7 @@ pub(super) fn verify_gemm_suite(
                     ScalarArg::U32(n as u32),
                     ScalarArg::U32(k as u32),
                 ],
-                grid: [(n as u32).div_ceil(8), 1, 1],
+                grid: [(n as u32).div_ceil(gemv_rows_per_cta), 1, 1],
                 block: [128, 1, 1],
             }];
             let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
@@ -108,11 +113,12 @@ pub(super) fn verify_gemm_suite(
     }
 
     // 8. laminar_gemm_nvfp4_bf16 (Small-M tiled GEMM: NormalRandom + ScaleRescaleStress + partial M/N)
-    let small_m_block = match kind {
-        ActiveBackendKind::Metal4 => [256, 1, 1],
-        ActiveBackendKind::Metal31 => [64, 1, 1],
-        ActiveBackendKind::Cuda => [128, 1, 1],
-        ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => [16, 16, 1],
+    let (small_m_bn, small_m_block) = match kind {
+        ActiveBackendKind::Metal4 => (16u32, [256, 1, 1]),
+        ActiveBackendKind::Metal31 => (16u32, [64, 1, 1]),
+        ActiveBackendKind::Cuda => (16u32, [128, 1, 1]),
+        ActiveBackendKind::Rocm => (64u32, [128, 1, 1]),
+        ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (16u32, [16, 16, 1]),
     };
     if cfg.matches_kernel("laminar_gemm_nvfp4_bf16") {
         for (case_name, m, n, k, stress, suite_tag) in [
@@ -174,7 +180,7 @@ pub(super) fn verify_gemm_suite(
                     ScalarArg::U32(n as u32),
                     ScalarArg::U32(k as u32),
                 ],
-                grid: [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
+                grid: [(n as u32).div_ceil(small_m_bn), (m as u32).div_ceil(16), 1],
                 block: small_m_block,
             }];
             let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
@@ -243,11 +249,14 @@ pub(super) fn verify_gemm_suite(
                 GuardedBufArg::input_u8(sc_u8),
                 GuardedBufArg::output_bf16(m * n),
             ];
-            let tile_m = match kind {
+            let (tile_m, tile_n, prefill_block) = match kind {
                 ActiveBackendKind::Cuda | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
-                    64u32
+                    (64u32, 64u32, [128, 1, 1])
                 }
-                ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => 128u32,
+                ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => {
+                    (128u32, 64u32, [128, 1, 1])
+                }
+                ActiveBackendKind::Rocm => (128u32, 128u32, [256, 1, 1]),
             };
             let steps = vec![DispatchStep {
                 symbol: "laminar_gemm_nvfp4_prefill_bf16",
@@ -258,8 +267,8 @@ pub(super) fn verify_gemm_suite(
                     ScalarArg::U32(n as u32),
                     ScalarArg::U32(k as u32),
                 ],
-                grid: [(n as u32).div_ceil(64), (m as u32).div_ceil(tile_m), 1],
-                block: [128, 1, 1],
+                grid: [(n as u32).div_ceil(tile_n), (m as u32).div_ceil(tile_m), 1],
+                block: prefill_block,
             }];
             let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
             let contract = VerifyContract {
@@ -355,7 +364,13 @@ pub(super) fn verify_gemm_suite(
                 GuardedBufArg::output_bf16(n_kv),
                 GuardedBufArg::output_bf16(n_q),
             ];
-            let bx_total = (n_q as u32).div_ceil(8) * 2 + (n_kv as u32).div_ceil(8) * 2;
+            let qkvg_rows_per_cta = if kind == ActiveBackendKind::Rocm {
+                4u32
+            } else {
+                8u32
+            };
+            let bx_total = (n_q as u32).div_ceil(qkvg_rows_per_cta) * 2
+                + (n_kv as u32).div_ceil(qkvg_rows_per_cta) * 2;
             let steps = vec![DispatchStep {
                 symbol: "laminar_gemv_nvfp4_qkvg_bf16",
                 buf_indices: (0..13).collect(),
@@ -555,6 +570,7 @@ pub(super) fn verify_gemm_suite(
                 ActiveBackendKind::Metal4 => (16u32, [256, 1, 1]),
                 ActiveBackendKind::Metal31 => (32u32, [128, 1, 1]),
                 ActiveBackendKind::Cuda => (16u32, [128, 1, 1]),
+                ActiveBackendKind::Rocm => (64u32, [128, 1, 1]),
                 ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (16u32, [16, 16, 1]),
             };
             let bx_total = (n_q as u32).div_ceil(bn_qkvg) * 2 + (n_kv as u32).div_ceil(bn_qkvg) * 2;
@@ -650,7 +666,7 @@ pub(super) fn verify_gemm_suite(
             ];
             let (bn_gu, blk_gu) = match kind {
                 ActiveBackendKind::Metal4 => (16u32, [256, 1, 1]),
-                ActiveBackendKind::Metal31 => (32u32, [128, 1, 1]),
+                ActiveBackendKind::Metal31 | ActiveBackendKind::Rocm => (32u32, [128, 1, 1]),
                 ActiveBackendKind::Cuda => (16u32, [128, 1, 1]),
                 ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (16u32, [16, 16, 1]),
             };
@@ -763,13 +779,16 @@ pub(super) fn verify_gemm_suite(
                 GuardedBufArg::output_bf16(m * n_kv),
                 GuardedBufArg::output_bf16(m * n_q),
             ];
-            let tile_m = match kind {
+            let (tile_m, tile_n, qkvg_block) = match kind {
                 ActiveBackendKind::Cuda | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
-                    64u32
+                    (64u32, 64u32, [128, 1, 1])
                 }
-                ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => 128u32,
+                ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => {
+                    (128u32, 64u32, [128, 1, 1])
+                }
+                ActiveBackendKind::Rocm => (128u32, 128u32, [256, 1, 1]),
             };
-            let bx_total = (n_q as u32).div_ceil(64) * 2 + (n_kv as u32).div_ceil(64) * 2;
+            let bx_total = (n_q as u32).div_ceil(tile_n) * 2 + (n_kv as u32).div_ceil(tile_n) * 2;
             let steps = vec![DispatchStep {
                 symbol: "laminar_gemm_nvfp4_prefill_qkvg_bf16",
                 buf_indices: (0..13).collect(),
@@ -784,7 +803,7 @@ pub(super) fn verify_gemm_suite(
                     ScalarArg::U32(k as u32),
                 ],
                 grid: [bx_total, (m as u32).div_ceil(tile_m), 1],
-                block: [128, 1, 1],
+                block: qkvg_block,
             }];
             let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
             let g1 = concat_slices(&[&out.run1[9], &out.run1[10], &out.run1[11], &out.run1[12]]);
@@ -864,7 +883,9 @@ pub(super) fn verify_gemm_suite(
                 ActiveBackendKind::Cuda | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                     64u32
                 }
-                ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => 128u32,
+                ActiveBackendKind::Metal4
+                | ActiveBackendKind::Metal31
+                | ActiveBackendKind::Rocm => 128u32,
             };
             let steps = vec![DispatchStep {
                 symbol: "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
@@ -957,6 +978,7 @@ pub(super) fn verify_gemm_suite(
                     ActiveBackendKind::Metal4
                     | ActiveBackendKind::Metal31
                     | ActiveBackendKind::Cuda => ([(vocab as u32).div_ceil(8), 1, 1], [128, 1, 1]),
+                    ActiveBackendKind::Rocm => ([(vocab as u32).div_ceil(4), 1, 1], [128, 1, 1]),
                     ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                         ([(vocab as u32).div_ceil(16), 1, 1], [16, 16, 1])
                     }
@@ -967,7 +989,7 @@ pub(super) fn verify_gemm_suite(
                         [(vocab as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
                         [256, 1, 1],
                     ),
-                    ActiveBackendKind::Metal31 => (
+                    ActiveBackendKind::Metal31 | ActiveBackendKind::Rocm => (
                         [(vocab as u32).div_ceil(64), (m as u32).div_ceil(16), 1],
                         [128, 1, 1],
                     ),
@@ -1070,6 +1092,7 @@ pub(super) fn verify_gemm_suite(
                         [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1]
                     }
                 }
+                ActiveBackendKind::Rocm => [(n as u32).div_ceil(64), (m as u32).div_ceil(64), 1],
                 ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                     [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1]
                 }

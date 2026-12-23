@@ -103,6 +103,7 @@ pub mod lower_to_block_ir;
 mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_frontier_ext;
 pub mod lower_to_block_ir_horizon2;
+pub mod lower_to_block_ir_horizon3;
 mod lower_to_block_ir_phase2b;
 mod lower_to_block_ir_phase3;
 mod lower_to_block_ir_phase4;
@@ -164,10 +165,11 @@ pub use attention_ir::{
 pub use block_comptime::{BlockComptimeValue, has_unspecialized_comptime, specialize_block_kernel};
 pub use block_ir::{
     AlignProof, AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
-    BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep,
-    LaneStmt, LaunchGeometry, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp,
-    QuantDecodeMode, ScalarType, SharedAlloc, SyncKind, SyncOp as BlockSyncOp, SyncScope,
-    SynthesizedBarrier, TileMmaCompute, TileMmaDirectDst, Uniformity, VecLoadStore,
+    BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
+    CopyTileOp, ForStep, FragStoreOp, LaneStmt, LaunchGeometry, MemSpace, MmaAccumOp,
+    MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, QuantDecodeMode, ScalarType, SharedAlloc,
+    SwizzleMode, SyncKind, SyncOp as BlockSyncOp, SyncScope, SynthesizedBarrier, TileMmaCompute,
+    TileMmaDirectDst, Uniformity, VecLoadStore,
 };
 pub use block_passes::{
     BlockPassError, BlockPassReport, run_block_passes, synthesize_memory_barriers,
@@ -241,7 +243,8 @@ pub use lower_t16_metal::{
     build_t16_metal_pair_lut_bytes, build_t16_metal_pair_lut_bytes_gauss,
 };
 pub use lower_to_block_ir::{
-    BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
+    BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES,
+    BLOCK_IR_HORIZON2_KERNEL_NAMES, BLOCK_IR_HORIZON3_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
     BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, BLOCK_IR_PHASE3_KERNEL_NAMES,
     BLOCK_IR_PHASE4_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES, apply_schedule_transforms,
     try_lower_to_block_ir,

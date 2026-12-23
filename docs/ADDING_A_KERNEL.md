@@ -1,6 +1,6 @@
 # Adding a Kernel to Laminar
 
-Choose **Path 1** whenever the op is elementwise, a row reduction, or a bounded 2D/4D spatial loop (`map` / `reduce_rows` / `for`). Only use **Path 2** for Tensor-Core GEMM, CSR MoE, FlashAttention, or specialized pipelined schedules.
+Choose **Path 1** (`map` / `reduce_rows` / `for` `ScalarKernel`) for elementwise, row-reduction, or bounded spatial ops, or **Path 1b** (`.lam` `block { ... }` with generics, `comptime if arch == ...`, `shared`, `sync`, `atomic_add`, `dot4_i8`, `frag`, `copy_tile` XOR swizzle, and `mma_accum`) for shared-memory / Tensor-Core CTA kernels with zero Rust backend code. Only use **Path 2** for peak arch-specific tactics (Blackwell `tcgen05`/TMA, RDNA 4 split-warp WMMA).
 
 ---
 

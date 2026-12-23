@@ -14,8 +14,8 @@ use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
-        BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, MmaTailGuard,
-        MmaTileOp, ScalarType, TileMmaCompute,
+        BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep, FragStoreOp, LaneStmt,
+        MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, SwizzleMode, TileMmaCompute,
     },
     scalar_ir::{
         ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarKernelSpec, ScalarUnaryOp,
@@ -523,6 +523,29 @@ impl CpuPrinter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 },
+                BlockStmt::CopyTile(ct) => {
+                    self.emit_copy_tile(out, ct, indent);
+                }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    let sname = cpp_safe_ident(name);
+                    let total = usize::from(*rows) * usize::from(*cols);
+                    let _ = writeln!(
+                        out,
+                        "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?})\n\
+                         {pad}float {sname}[{total}] = {{0.0f}};"
+                    );
+                }
+                BlockStmt::MmaAccum(ma) => {
+                    self.emit_mma_accum(out, ma, indent);
+                }
+                BlockStmt::FragStore(fs) => {
+                    self.emit_frag_store(out, fs, indent);
+                }
                 BlockStmt::Sync(_)
                 | BlockStmt::AsyncCopy(_)
                 | BlockStmt::Pdl(_)
@@ -744,6 +767,175 @@ impl CpuPrinter {
                 self.scalar_vars.remove(&name);
             }
         }
+    }
+
+    fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src_buf = cpp_safe_ident(&ct.src_buf);
+        let dst_buf = cpp_safe_ident(&ct.dst_buf);
+        let src_off = self.emit_expr(&ct.src_offset, false);
+        let src_st = self.emit_expr(&ct.src_stride, false);
+        let dst_off = self.emit_expr(&ct.dst_offset, false);
+        let dst_st = self.emit_expr(&ct.dst_stride, false);
+        let rlim = ct
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.rows), |e| self.emit_expr(e, false));
+        let clim = ct
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.cols), |e| self.emit_expr(e, false));
+        let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+        let swizzle_dst = ct.dst_space == MemSpace::Shared;
+        let src_rel = if swizzle_src {
+            cpu_swizzle_offset(ct.swizzle, "_r", "_c", "_src_st")
+        } else {
+            "(static_cast<size_t>(_r) * _src_st + _c)".to_owned()
+        };
+        let dst_rel = if swizzle_dst {
+            cpu_swizzle_offset(ct.swizzle, "_r", "_c", "_dst_st")
+        } else {
+            "(static_cast<size_t>(_r) * _dst_st + _c)".to_owned()
+        };
+        let zero = format!("static_cast<{}>(0)", cpu_scalar_type(ct.elem_ty));
+        let assign_stmt = if ct.dst_space == MemSpace::Shared {
+            format!(
+                "{dst_buf}[_dst_off + {dst_rel}] = (_r < _rlim && _c < _clim) ? {src_buf}[_src_off + {src_rel}] : {zero};"
+            )
+        } else {
+            format!(
+                "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
+            )
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// CopyTile `{}` ({}x{}, swizzle={:?})\n\
+             {pad}{{\n\
+             {pad1}const size_t _src_off = static_cast<size_t>({src_off});\n\
+             {pad1}const size_t _src_st = static_cast<size_t>({src_st});\n\
+             {pad1}const size_t _dst_off = static_cast<size_t>({dst_off});\n\
+             {pad1}const size_t _dst_st = static_cast<size_t>({dst_st});\n\
+             {pad1}const uint32_t _rlim = std::min<uint32_t>(static_cast<uint32_t>({rlim}), {}u);\n\
+             {pad1}const uint32_t _clim = std::min<uint32_t>(static_cast<uint32_t>({clim}), {}u);\n\
+             {pad1}for (uint32_t _r = 0u; _r < {}u; ++_r) {{\n\
+             {pad1}    for (uint32_t _c = 0u; _c < {}u; ++_c) {{\n\
+             {pad1}        {assign_stmt}\n\
+             {pad1}    }}\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ct.label, ct.rows, ct.cols, ct.swizzle, ct.rows, ct.cols, ct.rows, ct.cols
+        );
+    }
+
+    fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let acc = cpp_safe_ident(&ma.acc);
+        let a_buf = cpp_safe_ident(&ma.a_buf);
+        let b_buf = cpp_safe_ident(&ma.b_buf);
+        let a_off = self.emit_expr(&ma.a_offset, false);
+        let a_st = self.emit_expr(&ma.a_stride, false);
+        let b_off = self.emit_expr(&ma.b_offset, false);
+        let b_st = self.emit_expr(&ma.b_stride, false);
+        let m = u32::from(ma.m);
+        let n = u32::from(ma.n);
+        let k = u32::from(ma.k);
+        let to_f32 = |expr: &str, ty: ScalarType| match ty {
+            ScalarType::F16 => format!("f16_to_f32(static_cast<uint16_t>({expr}))"),
+            ScalarType::Bf16 => format!("bf16_to_f32(static_cast<uint16_t>({expr}))"),
+            _ => format!("static_cast<float>({expr})"),
+        };
+        let a_rel = cpu_swizzle_offset(ma.a_swizzle, "_r", "_kk", "_a_st");
+        let b_rel = if ma.b_transposed {
+            cpu_swizzle_offset(ma.b_swizzle, "_c", "_kk", "_b_st")
+        } else {
+            cpu_swizzle_offset(ma.b_swizzle, "_kk", "_c", "_b_st")
+        };
+        let a_elem = to_f32(&format!("{a_buf}[_a_off + {a_rel}]"), ma.a_ty);
+        let b_elem = to_f32(&format!("{b_buf}[_b_off + {b_rel}]"), ma.b_ty);
+        let _ = writeln!(
+            out,
+            "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
+             {pad}{{\n\
+             {pad1}const size_t _a_off = static_cast<size_t>({a_off});\n\
+             {pad1}const size_t _a_st = static_cast<size_t>({a_st});\n\
+             {pad1}const size_t _b_off = static_cast<size_t>({b_off});\n\
+             {pad1}const size_t _b_st = static_cast<size_t>({b_st});\n\
+             {pad1}for (uint32_t _r = 0u; _r < {m}u; ++_r) {{\n\
+             {pad1}    for (uint32_t _c = 0u; _c < {n}u; ++_c) {{\n\
+             {pad1}        float _sum = {acc}[_r * {n}u + _c];\n\
+             {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}            _sum = std::fma({a_elem}, {b_elem}, _sum);\n\
+             {pad1}        }}\n\
+             {pad1}        {acc}[_r * {n}u + _c] = _sum;\n\
+             {pad1}    }}\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ma.label, ma.acc, ma.a_buf, ma.b_buf
+        );
+    }
+
+    fn emit_frag_store(&mut self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let g = self.emit_expr(guard_cond, false);
+            let _ = writeln!(out, "{pad}if ({g}) {{");
+            self.emit_frag_store_body(out, fs, indent + 1);
+            let _ = writeln!(out, "{pad}}} else {{");
+            self.emit_block_stmts(out, tail_fallback, indent + 1);
+            let _ = writeln!(out, "{pad}}}");
+        } else {
+            self.emit_frag_store_body(out, fs, indent);
+        }
+    }
+
+    fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src = cpp_safe_ident(&fs.src);
+        let dst = cpp_safe_ident(&fs.dst_buf);
+        let dst_off = self.emit_expr(&fs.dst_offset, false);
+        let dst_st = self.emit_expr(&fs.dst_stride, false);
+        let m = u32::from(fs.m);
+        let n = u32::from(fs.n);
+        let rlim = fs
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{m}u"), |e| self.emit_expr(e, false));
+        let clim = fs
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e, false));
+        let store_val = match fs.dst_ty {
+            ScalarType::F16 => format!("f32_to_f16({src}[_r * {n}u + _c])"),
+            ScalarType::Bf16 => format!("f32_to_bf16({src}[_r * {n}u + _c])"),
+            ScalarType::F32 => format!("{src}[_r * {n}u + _c]"),
+            other => format!(
+                "static_cast<{}>({src}[_r * {n}u + _c])",
+                cpu_scalar_type(other)
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// FragStore `{}` ({m}x{n}, src={} -> dst={})\n\
+             {pad}{{\n\
+             {pad1}const size_t _dst_off = static_cast<size_t>({dst_off});\n\
+             {pad1}const size_t _dst_st = static_cast<size_t>({dst_st});\n\
+             {pad1}const uint32_t _rlim = std::min<uint32_t>(static_cast<uint32_t>({rlim}), {m}u);\n\
+             {pad1}const uint32_t _clim = std::min<uint32_t>(static_cast<uint32_t>({clim}), {n}u);\n\
+             {pad1}for (uint32_t _r = 0u; _r < _rlim; ++_r) {{\n\
+             {pad1}    for (uint32_t _c = 0u; _c < _clim; ++_c) {{\n\
+             {pad1}        {dst}[_dst_off + static_cast<size_t>(_r) * _dst_st + _c] = {store_val};\n\
+             {pad1}    }}\n\
+             {pad1}}}\n\
+             {pad}}}",
+            fs.label, fs.src, fs.dst_buf
+        );
     }
 
     fn emit_tile_mma_compute(
@@ -1107,6 +1299,20 @@ const fn cpu_scalar_type(ty: ScalarType) -> &'static str {
         ScalarType::U64 => "uint64_t",
         ScalarType::F32 => "float",
         ScalarType::F64 => "double",
+    }
+}
+
+fn cpu_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
+    match swizzle {
+        SwizzleMode::None => {
+            format!("(static_cast<size_t>({row}) * {stride} + static_cast<size_t>({col}))")
+        }
+        SwizzleMode::Xor { bits, base, shift } => {
+            let mask = (1u32 << bits) - 1;
+            format!(
+                "((static_cast<size_t>({row}) * {stride} + static_cast<size_t>({col})) ^ (((static_cast<size_t>({row}) >> {base}u) & {mask}u) << {shift}u))"
+            )
+        }
     }
 }
 

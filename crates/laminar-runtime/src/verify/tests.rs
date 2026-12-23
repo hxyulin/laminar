@@ -249,3 +249,31 @@ fn kernel_filter_compiles_and_executes_only_matching_kernels() {
     };
     assert!(verify_canonical_contracts(&empty_cfg).is_err());
 }
+
+#[test]
+fn rocm_backend_parse_and_bundle_partitioning_work_without_hip_hardware() {
+    assert_eq!(VerifyBackend::parse("rocm").unwrap(), VerifyTarget::Rocm);
+    assert_eq!(VerifyBackend::parse("hip").unwrap(), VerifyTarget::Rocm);
+    assert_eq!(
+        VerifyBackend::parse("rocm-gfx1201").unwrap(),
+        VerifyTarget::Rocm
+    );
+
+    let cfg = VerifyConfig {
+        target: VerifyTarget::Rocm,
+        suite: VerifySuiteFilter::All,
+        ..VerifyConfig::default()
+    };
+    let programs = select_verified_programs(&cfg).expect("select verified programs");
+    let (supported, _skipped) = rocm::partition_rocm_programs(&programs, TargetArch::RocmGfx1201);
+    assert!(
+        supported.len() >= 30,
+        "expected broad ROCm canonical support across norm/gemm/attn/moe/mamba/dflash, got {}",
+        supported.len()
+    );
+    let hip_bundle =
+        emit_rocm_bundle(&supported, TargetArch::RocmGfx1201).expect("emit ROCm HIP bundle");
+    assert!(hip_bundle.contains("laminar_rmsnorm_bf16"));
+    assert!(hip_bundle.contains("laminar_gemv_nvfp4_bf16"));
+    assert!(hip_bundle.contains("laminar_gqa_attn_bf16"));
+}

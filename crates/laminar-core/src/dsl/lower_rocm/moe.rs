@@ -1,14 +1,16 @@
 //! AMD ROCm / HIP (`gfx1201`) lowering for [`crate::dsl::moe_ir::MoeSpec`].
 //!
-//! Lowers canonical MoE routers (`Softmax`, `SigmoidBias`, `GroupTopk`) and expert MLP ops
-//! (`ExpertW1Act`, `ExpertGateUp`, `ExpertDownCombine`) across `Bf16`, `Nvfp4`, and `Mxfp4`
-//! with `wave32` reductions and zero register spills (`0 B`).
+//! All canonical MoE routers (`SigmoidBias`, `Softmax`, `GroupTopk`), CSR grouping
+//! (`ExpertCsrGroup`, `ExpertGroup`), and dense `Bf16` / `Nvfp4` / `Nvfp4Pe` / `Mxfp4` expert
+//! ops (`ExpertW1Act`, `ExpertGateUp`, `ExpertDownCombine`) are lowered universally via `BlockIr`
+//! -> `emit_block_rocm.rs`. This module retains only the specialized `Softmax256` router and
+//! fallback stubs for unpromoted CSR / AbsVQ / QTIP / T16 encodings.
 
 use std::fmt::Write as _;
 
 use crate::dsl::{
     lower_rocm::format_rocm_tile_signature,
-    moe_ir::{MoeActivation, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
+    moe_ir::{MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
     spec::KernelProgram,
 };
 
@@ -26,9 +28,60 @@ pub(crate) fn emit_moe_desc_rocm(
 
     match spec.op {
         MoeOp::RouterTopK => emit_router_rocm(out, sym, spec, &sig),
-        MoeOp::ExpertW1Act => emit_expert_w1_act_rocm(out, sym, spec, &sig),
-        MoeOp::ExpertGateUp => emit_expert_gate_up_rocm(out, sym, spec, &sig),
-        MoeOp::ExpertDownCombine => emit_expert_down_combine_rocm(out, sym, spec, &sig),
+        MoeOp::ExpertW1Act
+            if spec.params.is_empty()
+                && spec.batch_mode == MoeBatchMode::TokenParallel
+                && matches!(
+                    spec.weight_enc,
+                    MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4
+                ) =>
+        {
+            unreachable!(
+                "Dense ExpertW1Act ({:?}) is lowered by BlockIr Horizon 3",
+                spec.weight_enc
+            )
+        }
+        MoeOp::ExpertGateUp
+            if spec.params.is_empty()
+                && spec.batch_mode == MoeBatchMode::TokenParallel
+                && matches!(
+                    spec.weight_enc,
+                    MoeWeightEnc::Bf16
+                        | MoeWeightEnc::Nvfp4
+                        | MoeWeightEnc::Nvfp4Pe
+                        | MoeWeightEnc::Mxfp4
+                ) =>
+        {
+            unreachable!(
+                "Dense ExpertGateUp ({:?}) is lowered by BlockIr Horizon 2/3",
+                spec.weight_enc
+            )
+        }
+        MoeOp::ExpertDownCombine
+            if spec.params.is_empty()
+                && spec.batch_mode == MoeBatchMode::TokenParallel
+                && matches!(
+                    spec.weight_enc,
+                    MoeWeightEnc::Bf16
+                        | MoeWeightEnc::Nvfp4
+                        | MoeWeightEnc::Nvfp4Pe
+                        | MoeWeightEnc::Mxfp4
+                ) =>
+        {
+            unreachable!(
+                "Dense ExpertDownCombine ({:?}) is lowered by BlockIr Horizon 2/3",
+                spec.weight_enc
+            )
+        }
+        MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
+            let _ = writeln!(
+                out,
+                "\n// Placeholder ROCm MoE kernel ({:?}, {:?}, {:?})\n\
+                 extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{}}",
+                spec.op, spec.weight_enc, spec.batch_mode
+            );
+            ([1, 1, 1], [128, 1, 1])
+        }
         MoeOp::ExpertGroup | MoeOp::ExpertCsrGroup => {
             unreachable!("MoeOp::{:?} is lowered via universal BlockIr", spec.op)
         }
@@ -83,177 +136,4 @@ fn emit_router_rocm(
             ([1, 1, 1], [128, 1, 1])
         }
     }
-}
-
-fn emit_expert_w1_act_rocm(
-    out: &mut String,
-    sym: &str,
-    spec: &MoeSpec,
-    sig: &str,
-) -> ([u32; 3], [u32; 3]) {
-    let act_expr = match spec.activation {
-        MoeActivation::Relu2 => "float _r = fmaxf(acc, 0.0f); float out_v = _r * _r;",
-        MoeActivation::SwiGlu => "float out_v = laminar_rocm::fast_silu_f32(acc);",
-        _ => "float out_v = fmaxf(acc, 0.0f);",
-    };
-    let body = match spec.weight_enc {
-        MoeWeightEnc::Bf16 => format!(
-            "    const uint16_t* w_row = w1 + (static_cast<uint64_t>(exp_id) * hidden_dim + row) * latent_dim;\n\
-             \x20   float acc = 0.0f;\n\
-             \x20   for (uint32_t k = lane; k < latent_dim; k += 32u) {{\n\
-             \x20       acc = fmaf(laminar_rocm::bf16_to_f32(w_row[k]), laminar_rocm::bf16_to_f32(x_row[k]), acc);\n\
-             \x20   }}\n\
-             \x20   acc = laminar_rocm::warp_sum_f32(acc);\n\
-             \x20   if (lane == 0u) {{ {act_expr} expert_hidden[(static_cast<uint64_t>(tok) * topk + k_slot) * hidden_dim + row] = laminar_rocm::f32_to_bf16(out_v); }}"
-        ),
-        MoeWeightEnc::Nvfp4 => format!(
-            "    const uint32_t n_blk16 = latent_dim >> 4u;\n\
-             \x20   const uint64_t w_base_row = static_cast<uint64_t>(exp_id) * hidden_dim + row;\n\
-             \x20   const uint64_t* wq_row = reinterpret_cast<const uint64_t*>(w1_q + w_base_row * (latent_dim >> 1u));\n\
-             \x20   const uint8_t* ws_row = w1_s + w_base_row * n_blk16;\n\
-             \x20   float acc = 0.0f;\n\
-             \x20   for (uint32_t b = lane; b < n_blk16; b += 32u) {{\n\
-             \x20       uint64_t pack = wq_row[b];\n\
-             \x20       float sc = laminar_rocm::e4m3_to_f32(ws_row[b]);\n\
-             \x20       float sub = 0.0f;\n\
-             \x20       #pragma unroll\n\
-             \x20       for (int j = 0; j < 8; ++j) {{\n\
-             \x20           uint32_t bq = static_cast<uint32_t>((pack >> (j * 8)) & 0xFFu);\n\
-             \x20           sub = fmaf(laminar_rocm::kE2M1F32[bq & 0xFu], laminar_rocm::bf16_to_f32(x_row[b*16u + 2u*j]), sub);\n\
-             \x20           sub = fmaf(laminar_rocm::kE2M1F32[(bq >> 4u) & 0xFu], laminar_rocm::bf16_to_f32(x_row[b*16u + 2u*j + 1u]), sub);\n\
-             \x20       }}\n\
-             \x20       acc = fmaf(sub, sc, acc);\n\
-             \x20   }}\n\
-             \x20   acc = laminar_rocm::warp_sum_f32(acc) * global_scale;\n\
-             \x20   if (lane == 0u) {{ {act_expr} expert_hidden[(static_cast<uint64_t>(tok) * topk + k_slot) * hidden_dim + row] = laminar_rocm::f32_to_bf16(out_v); }}"
-        ),
-        MoeWeightEnc::Mxfp4 => format!(
-            "    const uint32_t n_blk32 = latent_dim >> 5u;\n\
-             \x20   const uint64_t w_base_row = static_cast<uint64_t>(exp_id) * hidden_dim + row;\n\
-             \x20   const uint8_t* wq_row = w1_q + w_base_row * (latent_dim >> 1u);\n\
-             \x20   const uint8_t* ws_row = w1_s + w_base_row * n_blk32;\n\
-             \x20   float acc = 0.0f;\n\
-             \x20   for (uint32_t k = lane; k < latent_dim; k += 32u) {{\n\
-             \x20       float sc = laminar_rocm::ue8m0_to_f32(ws_row[k >> 5u]);\n\
-             \x20       uint8_t b = wq_row[k >> 1u];\n\
-             \x20       uint32_t nib = ((k & 1u) == 0u) ? (b & 0xFu) : ((b >> 4u) & 0xFu);\n\
-             \x20       acc = fmaf(laminar_rocm::kE2M1F32[nib] * sc, laminar_rocm::bf16_to_f32(x_row[k]), acc);\n\
-             \x20   }}\n\
-             \x20   acc = laminar_rocm::warp_sum_f32(acc);\n\
-             \x20   if (lane == 0u) {{ {act_expr} expert_hidden[(static_cast<uint64_t>(tok) * topk + k_slot) * hidden_dim + row] = laminar_rocm::f32_to_bf16(out_v); }}"
-        ),
-        _ => "    (void)exp_id; (void)x_row;".to_owned(),
-    };
-    let w_enc = spec.weight_enc;
-    let _ = writeln!(
-        out,
-        "\n// ROCm MoE ExpertW1Act ({w_enc:?})\n\
-         extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
-             const uint32_t row = blockIdx.x * 4u + warp;\n\
-             const uint32_t tk = blockIdx.y;\n\
-             if (row >= hidden_dim || tk >= num_tokens * topk) return;\n\
-             const uint32_t tok = tk / topk, k_slot = tk % topk;\n\
-             const uint32_t exp_id = topk_ids[tk];\n\
-             const uint16_t* x_row = latent_in + static_cast<uint64_t>(tok) * latent_dim;\n\
-         {body}\n\
-         }}"
-    );
-    ([1, 1, 1], [128, 1, 1])
-}
-
-fn emit_expert_gate_up_rocm(
-    out: &mut String,
-    sym: &str,
-    spec: &MoeSpec,
-    sig: &str,
-) -> ([u32; 3], [u32; 3]) {
-    let body = match spec.weight_enc {
-        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
-            unreachable!("Dense ExpertGateUp (Bf16/Nvfp4/Nvfp4Pe) is lowered by BlockIr Horizon 2")
-        }
-        _ => "    (void)exp_id; (void)x_row;",
-    };
-    let w_enc = spec.weight_enc;
-    let _ = writeln!(
-        out,
-        "\n// ROCm MoE ExpertGateUp ({w_enc:?})\n\
-         extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
-             const uint32_t row = blockIdx.x * 4u + warp;\n\
-             const uint32_t tk = blockIdx.y;\n\
-             if (row >= hidden_dim || tk >= num_tokens * topk) return;\n\
-             const uint32_t tok = tk / topk;\n\
-             const uint32_t exp_id = topk_ids[tk];\n\
-             const uint16_t* x_row = latent_in + static_cast<uint64_t>(tok) * latent_dim;\n\
-         {body}\n\
-         }}"
-    );
-    ([1, 1, 1], [128, 1, 1])
-}
-
-fn emit_expert_down_combine_rocm(
-    out: &mut String,
-    sym: &str,
-    spec: &MoeSpec,
-    sig: &str,
-) -> ([u32; 3], [u32; 3]) {
-    let body = match spec.weight_enc {
-        MoeWeightEnc::Bf16 => {
-            "    float tot = 0.0f;\n\
-             \x20   for (uint32_t ks = 0u; ks < topk; ++ks) {\n\
-             \x20       uint32_t tk = tok * topk + ks;\n\
-             \x20       uint32_t exp_id = topk_ids[tk];\n\
-             \x20       float rw = topk_weights[tk];\n\
-             \x20       const uint16_t* h_row = expert_hidden + static_cast<uint64_t>(tk) * hidden_dim;\n\
-             \x20       const uint16_t* w_row = w2 + (static_cast<uint64_t>(exp_id) * latent_dim + row) * hidden_dim;\n\
-             \x20       float acc = 0.0f;\n\
-             \x20       for (uint32_t k = lane; k < hidden_dim; k += 32u) acc = fmaf(laminar_rocm::bf16_to_f32(w_row[k]), laminar_rocm::bf16_to_f32(h_row[k]), acc);\n\
-             \x20       tot = fmaf(laminar_rocm::warp_sum_f32(acc), rw, tot);\n\
-             \x20   }\n\
-             \x20   if (lane == 0u) latent_out[static_cast<uint64_t>(tok) * latent_dim + row] = laminar_rocm::f32_to_bf16(tot);"
-        }
-        MoeWeightEnc::Nvfp4 => {
-            "    const uint32_t n_blk16 = hidden_dim >> 4u;\n\
-             \x20   float tot = 0.0f;\n\
-             \x20   for (uint32_t ks = 0u; ks < topk; ++ks) {\n\
-             \x20       uint32_t tk = tok * topk + ks;\n\
-             \x20       uint32_t exp_id = topk_ids[tk];\n\
-             \x20       float rw = topk_weights[tk] * global_scale;\n\
-             \x20       const uint16_t* h_row = expert_hidden + static_cast<uint64_t>(tk) * hidden_dim;\n\
-             \x20       const uint64_t w_base = static_cast<uint64_t>(exp_id) * latent_dim + row;\n\
-             \x20       const uint64_t* wq_row = reinterpret_cast<const uint64_t*>(w2_q + w_base * (hidden_dim >> 1u));\n\
-             \x20       const uint8_t* ws_row = w2_s + w_base * n_blk16;\n\
-             \x20       float acc = 0.0f;\n\
-             \x20       for (uint32_t b = lane; b < n_blk16; b += 32u) {\n\
-             \x20           uint64_t pack = wq_row[b];\n\
-             \x20           float sc = laminar_rocm::e4m3_to_f32(ws_row[b]);\n\
-             \x20           float sub = 0.0f;\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int j = 0; j < 8; ++j) {\n\
-             \x20               uint32_t bq = static_cast<uint32_t>((pack >> (j * 8)) & 0xFFu);\n\
-             \x20               sub = fmaf(laminar_rocm::kE2M1F32[bq & 0xFu], laminar_rocm::bf16_to_f32(h_row[b*16u + 2u*j]), sub);\n\
-             \x20               sub = fmaf(laminar_rocm::kE2M1F32[(bq >> 4u) & 0xFu], laminar_rocm::bf16_to_f32(h_row[b*16u + 2u*j + 1u]), sub);\n\
-             \x20           }\n\
-             \x20           acc = fmaf(sub, sc, acc);\n\
-             \x20       }\n\
-             \x20       tot = fmaf(laminar_rocm::warp_sum_f32(acc), rw, tot);\n\
-             \x20   }\n\
-             \x20   if (lane == 0u) latent_out[static_cast<uint64_t>(tok) * latent_dim + row] = laminar_rocm::f32_to_bf16(tot);"
-        }
-        _ => "    (void)tok; (void)row;",
-    };
-    let w_enc = spec.weight_enc;
-    let _ = writeln!(
-        out,
-        "\n// ROCm MoE ExpertDownCombine ({w_enc:?})\n\
-         extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
-             const uint32_t row = blockIdx.x * 4u + warp;\n\
-             const uint32_t tok = blockIdx.y;\n\
-             if (row >= latent_dim || tok >= num_tokens) return;\n\
-         {body}\n\
-         }}"
-    );
-    ([1, 1, 1], [128, 1, 1])
 }

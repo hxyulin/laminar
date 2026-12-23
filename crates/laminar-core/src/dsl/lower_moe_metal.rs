@@ -373,10 +373,6 @@ fn emit_router_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) -> 
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits exact Metal routed expert W1 kernels across MXFP4, NVFP4, BF16, and AbsVQ."
-)]
 fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) -> [u32; 3] {
     let epilogue_store = match spec.activation {
         MoeActivation::ClampedRelu2 => {
@@ -390,36 +386,13 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
     };
 
     let inner = match spec.weight_enc {
-        MoeWeightEnc::Mxfp4 => {
-            r"    uint n_blocks = p.latent_dim >> 5;
-    uint row_q_bytes = p.latent_dim >> 1;
-    ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);
-    device const uchar* q_ptr = w1_q + expert_row * ulong(row_q_bytes);
-    device const uchar* s_ptr = w1_s + expert_row * ulong(n_blocks);
-    device const bfloat* x_ptr = latent_in + ulong(row) * ulong(p.latent_dim);
-    uint lane_blk = lane >> 3;
-    uint lane_in_blk = (lane & 7u) * 2u;
-    uint lane_x_off = (lane & 7u) * 4u;
-    float acc = 0.0f;
-    for (uint b0 = 0; b0 < n_blocks; b0 += 4u) {
-        uint b = b0 + lane_blk;
-        if (b < n_blocks) {
-            float sc = laminar_moe_metal::e8m0_to_float(s_ptr[b]);
-            uint q_off = b * 16u + lane_in_blk;
-            uchar byte0 = q_ptr[q_off];
-            uchar byte1 = q_ptr[q_off + 1u];
-            bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 32u + lane_x_off);
-            float sub = fma(laminar_metal::E2M1_LUT[byte0 & 0xFu], float(xv.x),
-                        fma(laminar_metal::E2M1_LUT[byte0 >> 4],   float(xv.y),
-                        fma(laminar_metal::E2M1_LUT[byte1 & 0xFu], float(xv.z),
-                            laminar_metal::E2M1_LUT[byte1 >> 4]  * float(xv.w))));
-            acc = fma(sub, sc, acc);
+        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4 => {
+            unreachable!(
+                "Dense ExpertW1Act ({:?}) is lowered by BlockIr Horizon 3",
+                spec.weight_enc
+            )
         }
-    }
-    acc = simd_sum(acc);"
-                .to_owned()
-        }
-        MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
+        MoeWeightEnc::Nvfp4Pe => {
             r"    uint n_blocks16 = p.latent_dim >> 4u;
     uint row_q_bytes = p.latent_dim >> 1u;
     ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);
@@ -459,8 +432,7 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
                 "ulong(row)",
             )
         }
-        MoeWeightEnc::Bf16
-        | MoeWeightEnc::Fp8E4m3
+        MoeWeightEnc::Fp8E4m3
         | MoeWeightEnc::Fp8B128
         | MoeWeightEnc::Mxfp8
         | MoeWeightEnc::Int8 => {
@@ -504,52 +476,14 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
     ]
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits exact Metal routed expert Gate+Up+SwiGLU across NVFP4, NVFP4-PE, MXFP4, AbsVQ-4D-256, and BF16."
-)]
 fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) -> [u32; 3] {
     let body = match spec.weight_enc {
-        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
-            unreachable!("Dense ExpertGateUp (Bf16/Nvfp4/Nvfp4Pe) is lowered by BlockIr Horizon 2")
+        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe | MoeWeightEnc::Mxfp4 => {
+            unreachable!(
+                "Dense ExpertGateUp ({:?}) is lowered by BlockIr Horizon 2/3",
+                spec.weight_enc
+            )
         }
-        MoeWeightEnc::Mxfp4 => r"    uint n_blocks = p.hidden_dim >> 5u;
-    uint row_q_bytes = p.hidden_dim >> 1u;
-    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
-    device const uchar* gq = w_gate_q + expert_row * ulong(row_q_bytes);
-    device const uchar* gs = w_gate_s + expert_row * ulong(n_blocks);
-    device const uchar* uq = w_up_q + expert_row * ulong(row_q_bytes);
-    device const uchar* us = w_up_s + expert_row * ulong(n_blocks);
-    device const bfloat* x_ptr = x + ulong(row) * ulong(p.hidden_dim);
-    uint lane_blk = lane >> 3u;
-    uint lane_in_blk = (lane & 7u) * 2u;
-    uint lane_x_off = (lane & 7u) * 4u;
-    float acc_g = 0.0f;
-    float acc_u = 0.0f;
-    for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
-        uint b = b0 + lane_blk;
-        if (b < n_blocks) {
-            uint q_off = b * 16u + lane_in_blk;
-            bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 32u + lane_x_off);
-            float scg = laminar_moe_metal::e8m0_to_float(gs[b]);
-            uchar g0 = gq[q_off], g1 = gq[q_off + 1u];
-            float dg = fma(laminar_metal::E2M1_LUT[g0 & 0xFu], float(xv.x),
-                       fma(laminar_metal::E2M1_LUT[g0 >> 4u],  float(xv.y),
-                       fma(laminar_metal::E2M1_LUT[g1 & 0xFu], float(xv.z),
-                           laminar_metal::E2M1_LUT[g1 >> 4u] * float(xv.w))));
-            acc_g = fma(dg, scg, acc_g);
-            float scu = laminar_moe_metal::e8m0_to_float(us[b]);
-            uchar u0 = uq[q_off], u1 = uq[q_off + 1u];
-            float du = fma(laminar_metal::E2M1_LUT[u0 & 0xFu], float(xv.x),
-                       fma(laminar_metal::E2M1_LUT[u0 >> 4u],  float(xv.y),
-                       fma(laminar_metal::E2M1_LUT[u1 & 0xFu], float(xv.z),
-                           laminar_metal::E2M1_LUT[u1 >> 4u] * float(xv.w))));
-            acc_u = fma(du, scu, acc_u);
-        }
-    }
-    acc_g = simd_sum(acc_g);
-    acc_u = simd_sum(acc_u);"
-            .to_owned(),
         enc if enc.is_absvq() => {
             let q = enc.quant_decode_spec().expect("absvq decode spec");
             let ch_b = q.chunk_bytes;
@@ -633,10 +567,6 @@ fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &
     ]
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits exact Metal routed expert W2 + weighted combine kernels across MXFP4, NVFP4, BF16, and AbsVQ."
-)]
 fn emit_expert_w2_combine_metal(
     out: &mut String,
     sym: &str,
@@ -644,77 +574,13 @@ fn emit_expert_w2_combine_metal(
     sig: &str,
 ) -> [u32; 3] {
     let body = match spec.weight_enc {
-        MoeWeightEnc::Mxfp4 => {
-            r"    uint n_blocks = p.hidden_dim >> 5;
-    uint row_q_bytes = p.hidden_dim >> 1;
-    uint lane_blk = lane >> 3;
-    uint lane_in_blk = (lane & 7u) * 2u;
-    uint lane_x_off = (lane & 7u) * 4u;
-    float total = 0.0f;
-    for (uint slot = 0; slot < p.topk; ++slot) {
-        uint expert_id = topk_ids[ulong(row) * ulong(p.topk) + ulong(slot)];
-        float weight = topk_weights[ulong(row) * ulong(p.topk) + ulong(slot)];
-        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
-        device const uchar* q_ptr = w2_q + expert_row * ulong(row_q_bytes);
-        device const uchar* s_ptr = w2_s + expert_row * ulong(n_blocks);
-        device const bfloat* h_ptr = expert_hidden + (ulong(row) * ulong(p.topk) + ulong(slot)) * ulong(p.hidden_dim);
-        float acc = 0.0f;
-        for (uint b0 = 0; b0 < n_blocks; b0 += 4u) {
-            uint b = b0 + lane_blk;
-            if (b < n_blocks) {
-                float sc = laminar_moe_metal::e8m0_to_float(s_ptr[b]);
-                uint q_off = b * 16u + lane_in_blk;
-                uchar byte0 = q_ptr[q_off];
-                uchar byte1 = q_ptr[q_off + 1u];
-                bfloat4 hv = *(device const bfloat4*)(h_ptr + b * 32u + lane_x_off);
-                float sub = fma(laminar_metal::E2M1_LUT[byte0 & 0xFu], float(hv.x),
-                            fma(laminar_metal::E2M1_LUT[byte0 >> 4],   float(hv.y),
-                            fma(laminar_metal::E2M1_LUT[byte1 & 0xFu], float(hv.z),
-                                laminar_metal::E2M1_LUT[byte1 >> 4]  * float(hv.w))));
-                acc = fma(sub, sc, acc);
-            }
-        }
-        total = fma(acc, weight, total);
-    }"
-                .to_owned()
-        }
-        MoeWeightEnc::Nvfp4Pe => {
-            unreachable!("Dense ExpertDownCombine (Nvfp4Pe) is lowered by BlockIr Horizon 2")
-        }
-        MoeWeightEnc::Nvfp4 => {
-            let gs_mul = "p.global_scale";
-            format!(
-                "    uint n_blocks16 = p.hidden_dim >> 4u;\n\
-                 uint row_q_bytes = p.hidden_dim >> 1u;\n\
-                 uint lane_blk = lane >> 2u;\n\
-                 uint lane_sub = (lane & 3u) * 2u;\n\
-                 uint lane_x = (lane & 3u) * 4u;\n\
-                 float total = 0.0f;\n\
-                 for (uint slot = 0u; slot < p.topk; ++slot) {{\n\
-                     ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);\n\
-                     uint expert_id = topk_ids[slot_idx];\n\
-                     float weight = topk_weights[slot_idx] * {gs_mul};\n\
-                     ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);\n\
-                     device const uchar* q_ptr = w2_q + expert_row * ulong(row_q_bytes);\n\
-                     device const uchar* s_ptr = w2_s + expert_row * ulong(n_blocks16);\n\
-                     device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);\n\
-                     float acc = 0.0f;\n\
-                     for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {{\n\
-                         uint b = b0 + lane_blk;\n\
-                         if (b < n_blocks16) {{\n\
-                             float sc = ::e4m3_to_f32(s_ptr[b]);\n\
-                             uchar b_lo = q_ptr[b * 8u + lane_sub];\n\
-                             uchar b_hi = q_ptr[b * 8u + lane_sub + 1u];\n\
-                             bfloat4 hv = *(device const bfloat4*)(h_ptr + b * 16u + lane_x);\n\
-                             float sub = fma(laminar_metal::E2M1_LUT[b_lo & 0xFu], float(hv.x),\n\
-                                         fma(laminar_metal::E2M1_LUT[b_lo >> 4u],  float(hv.y),\n\
-                                         fma(laminar_metal::E2M1_LUT[b_hi & 0xFu], float(hv.z),\n\
-                                             laminar_metal::E2M1_LUT[b_hi >> 4u] * float(hv.w))));\n\
-                             acc = fma(sub, sc, acc);\n\
-                         }}\n\
-                     }}\n\
-                     total = fma(acc, weight, total);\n\
-                 }}"
+        MoeWeightEnc::Bf16
+        | MoeWeightEnc::Nvfp4
+        | MoeWeightEnc::Nvfp4Pe
+        | MoeWeightEnc::Mxfp4 => {
+            unreachable!(
+                "Dense ExpertDownCombine ({:?}) is lowered by BlockIr Horizon 2/3",
+                spec.weight_enc
             )
         }
         enc if enc.is_absvq() => {
@@ -758,8 +624,7 @@ fn emit_expert_w2_combine_metal(
                  }}"
             )
         }
-        MoeWeightEnc::Bf16
-        | MoeWeightEnc::Fp8E4m3
+        MoeWeightEnc::Fp8E4m3
         | MoeWeightEnc::Fp8B128
         | MoeWeightEnc::Mxfp8
         | MoeWeightEnc::Int8 => {

@@ -424,12 +424,26 @@ pub fn emit_level_zero(
             emit_l0_block_program(&mut src, &entry_symbol, program, target)?
         }
         KernelBody::TiledGemmDesc(spec) => {
-            emit_l0_tiled_gemm_desc(&mut src, &entry_symbol, spec, target)
+            if crate::dsl::try_lower_to_block_ir(program).is_some() {
+                emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+            } else {
+                emit_l0_tiled_gemm_desc(&mut src, &entry_symbol, spec, target)
+            }
         }
         KernelBody::AttentionDesc(spec) => {
-            emit_l0_attention_desc(&mut src, &entry_symbol, spec, target)
+            if crate::dsl::try_lower_to_block_ir(program).is_some() {
+                emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+            } else {
+                emit_l0_attention_desc(&mut src, &entry_symbol, spec, target)
+            }
         }
-        KernelBody::MoeDesc(spec) => emit_l0_moe_desc(&mut src, &entry_symbol, spec, target),
+        KernelBody::MoeDesc(spec) => {
+            if crate::dsl::try_lower_to_block_ir(program).is_some() {
+                emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+            } else {
+                emit_l0_moe_desc(&mut src, &entry_symbol, spec, target)
+            }
+        }
         KernelBody::UtilityDesc(spec)
             if matches!(
                 spec.op,

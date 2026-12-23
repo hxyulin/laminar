@@ -554,49 +554,7 @@ pub fn emit_attention_desc_metal(
             unreachable!("AttentionOp::DflashQkNormKvAppend is lowered by BlockIr Phase 2B")
         }
         AttentionOp::DflashBlockAttn => {
-            let _ = writeln!(
-                out,
-                "    uint qh = tgid.x;\n\
-                     uint t = tgid.y;\n\
-                     if (qh >= p.n_q || t >= p.blk_len) return;\n\
-                     uint kvh = qh / (p.n_q / p.n_kv);\n\
-                     uint q_pos = p.ctx_len + t;\n\
-                     uint ctx_start = (q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;\n\
-                     ulong q_off = (ulong(t) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
-                     float4 qv = float4(*(device const bfloat4*)(q + q_off)) * p.scale;\n\
-                     float m_run = -1e30f;\n\
-                     float l_run = 0.0f;\n\
-                     float4 o_run = float4(0.0f);\n\
-                     for (uint p_idx = ctx_start; p_idx < p.ctx_len; ++p_idx) {{\n\
-                         uint slot = p_idx % p.kv_cap;\n\
-                         ulong kv_off = (ulong(slot) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
-                         float4 kv = float4(*(device const bfloat4*)(kv_k + kv_off));\n\
-                         float4 vv = float4(*(device const bfloat4*)(kv_v + kv_off));\n\
-                         float score = simd_sum(dot(qv, kv));\n\
-                         float m_new = max(m_run, score);\n\
-                         float alpha = exp(m_run - m_new);\n\
-                         float pw = exp(score - m_new);\n\
-                         o_run = o_run * alpha + vv * pw;\n\
-                         l_run = l_run * alpha + pw;\n\
-                         m_run = m_new;\n\
-                     }}\n\
-                     for (uint b_idx = 0u; b_idx < p.blk_len; ++b_idx) {{\n\
-                         ulong kv_off = (ulong(b_idx) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
-                         float4 kv = float4(*(device const bfloat4*)(k_blk + kv_off));\n\
-                         float4 vv = float4(*(device const bfloat4*)(v_blk + kv_off));\n\
-                         float score = simd_sum(dot(qv, kv));\n\
-                         float m_new = max(m_run, score);\n\
-                         float alpha = exp(m_run - m_new);\n\
-                         float pw = exp(score - m_new);\n\
-                         o_run = o_run * alpha + vv * pw;\n\
-                         l_run = l_run * alpha + pw;\n\
-                         m_run = m_new;\n\
-                     }}\n\
-                     float4 res = (l_run > 0.0f) ? (o_run / l_run) : float4(0.0f);\n\
-                     *(device bfloat4*)(out_y + q_off) = bfloat4(res);\n\
-                 }}"
-            );
-            [spec.num_q_heads as u32, 1, 1]
+            unreachable!("AttentionOp::DflashBlockAttn is lowered by BlockIr Horizon 3")
         }
         AttentionOp::SparseKvAttnSink => {
             super::lower_sparse_attn_metal::emit_sparse_kv_attn_sink_metal_body(out, spec)

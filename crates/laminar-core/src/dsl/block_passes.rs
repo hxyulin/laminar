@@ -40,8 +40,9 @@ use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AlignProof, AsyncCopyOp, BlockBinaryOp, BlockExpr, BlockKernel, BlockQuantAccess,
-        BlockStmt, ForStep, LaneStmt, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp,
-        ScalarType, SyncKind, SyncOp, SyncScope, Uniformity, VecLoadStore,
+        BlockStmt, CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaSourceKind,
+        MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SwizzleMode, SyncKind, SyncOp, SyncScope,
+        Uniformity, VecLoadStore,
     },
     memory_model::{
         AccessKind, AccessScope, BackendMemoryModel, BackendMemoryViolation, BackendSyncOp,
@@ -151,6 +152,20 @@ pub enum BlockPassError {
     /// Pass 3: `MmaTileOp` on `DeviceTensor` inside a dynamic loop lacked a non-empty `UniformGuarded` tail fallback.
     UncheckedMmaTail {
         /// MMA operation label.
+        label: String,
+        /// Explanation.
+        detail: String,
+    },
+    /// Pass 3: Invalid [`SwizzleMode`] parameters (`bits > 4` or `shift < 1`).
+    InvalidSwizzle {
+        /// Operation label.
+        label: String,
+        /// Explanation.
+        detail: String,
+    },
+    /// Pass 3: Invalid [`BlockType::TileFragment`] declaration, use, or dimension mismatch.
+    InvalidTileFragment {
+        /// Operation label or fragment name.
         label: String,
         /// Explanation.
         detail: String,
@@ -267,6 +282,18 @@ impl fmt::Display for BlockPassError {
                 write!(
                     f,
                     "[BlockIr Pass 3] unchecked MMA tile tail `{label}`: {detail}"
+                )
+            }
+            Self::InvalidSwizzle { label, detail } => {
+                write!(
+                    f,
+                    "[BlockIr Pass 3] invalid swizzle mode on `{label}`: {detail}"
+                )
+            }
+            Self::InvalidTileFragment { label, detail } => {
+                write!(
+                    f,
+                    "[BlockIr Pass 3] invalid tile fragment `{label}`: {detail}"
                 )
             }
             Self::Fp16FastMathOverflow { detail } => {
@@ -623,6 +650,97 @@ fn check_block_stmts_uniformity(
                     check_block_stmts_uniformity(tail_fallback, ctrl, env)?;
                 }
             }
+            BlockStmt::CopyTile(ct) => {
+                for (field, expr) in [
+                    ("src_offset", Some(&ct.src_offset)),
+                    ("src_stride", Some(&ct.src_stride)),
+                    ("dst_offset", Some(&ct.dst_offset)),
+                    ("dst_stride", Some(&ct.dst_stride)),
+                    ("row_limit", ct.row_limit.as_ref()),
+                    ("col_limit", ct.col_limit.as_ref()),
+                ] {
+                    if let Some(expr) = expr {
+                        let u = expr_uniformity(expr, env).join(ctrl);
+                        if u != Uniformity::CtaUniform {
+                            return Err(BlockPassError::NonUniformControlFlow {
+                                construct: format!("CopyTile::{field}"),
+                                detail: format!(
+                                    "CopyTile `{}` field `{field}` has uniformity {u:?} (expected CtaUniform)",
+                                    ct.label
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            BlockStmt::FragZero { name, .. } => {
+                if ctrl != Uniformity::CtaUniform {
+                    return Err(BlockPassError::NonUniformControlFlow {
+                        construct: "FragZero".to_owned(),
+                        detail: format!(
+                            "FragZero `{name}` executed under non-CtaUniform control ({ctrl:?})"
+                        ),
+                    });
+                }
+                env.insert(name.clone(), Uniformity::LaneVarying);
+            }
+            BlockStmt::MmaAccum(ma) => {
+                for (field, expr) in [
+                    ("a_offset", &ma.a_offset),
+                    ("a_stride", &ma.a_stride),
+                    ("b_offset", &ma.b_offset),
+                    ("b_stride", &ma.b_stride),
+                ] {
+                    let u = expr_uniformity(expr, env).join(ctrl);
+                    if u != Uniformity::CtaUniform {
+                        return Err(BlockPassError::NonUniformControlFlow {
+                            construct: format!("MmaAccum::{field}"),
+                            detail: format!(
+                                "MmaAccum `{}` field `{field}` has uniformity {u:?} (expected CtaUniform)",
+                                ma.label
+                            ),
+                        });
+                    }
+                }
+            }
+            BlockStmt::FragStore(fs) => {
+                for (field, expr) in [
+                    ("dst_offset", Some(&fs.dst_offset)),
+                    ("dst_stride", Some(&fs.dst_stride)),
+                    ("row_limit", fs.row_limit.as_ref()),
+                    ("col_limit", fs.col_limit.as_ref()),
+                ] {
+                    if let Some(expr) = expr {
+                        let u = expr_uniformity(expr, env).join(ctrl);
+                        if u != Uniformity::CtaUniform {
+                            return Err(BlockPassError::NonUniformControlFlow {
+                                construct: format!("FragStore::{field}"),
+                                detail: format!(
+                                    "FragStore `{}` field `{field}` has uniformity {u:?} (expected CtaUniform)",
+                                    fs.label
+                                ),
+                            });
+                        }
+                    }
+                }
+                if let Some(MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                }) = &fs.guard
+                {
+                    let u = expr_uniformity(guard_cond, env).join(ctrl);
+                    if u != Uniformity::CtaUniform {
+                        return Err(BlockPassError::NonUniformControlFlow {
+                            construct: "FragStore::UniformGuarded".to_owned(),
+                            detail: format!(
+                                "FragStore tail guard `{}` has uniformity {u:?} (expected CtaUniform)",
+                                fs.label
+                            ),
+                        });
+                    }
+                    check_block_stmts_uniformity(tail_fallback, ctrl, env)?;
+                }
+            }
             BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                 return Err(BlockPassError::UnspecializedComptime {
                     detail: "ComptimeIf/ComptimeFor must be specialized by Pass 0 before Pass 1"
@@ -808,6 +926,11 @@ fn count_block_reduces(stmts: &[BlockStmt], counts: &mut BTreeMap<String, usize>
                     count_block_reduces(tail_fallback, counts);
                 }
             }
+            BlockStmt::FragStore(fs) => {
+                if let Some(MmaTailGuard::UniformGuarded { tail_fallback, .. }) = &fs.guard {
+                    count_block_reduces(tail_fallback, counts);
+                }
+            }
             _ => {}
         }
     }
@@ -836,7 +959,8 @@ fn synth_block_stmts(
             }
             BlockStmt::LocalArray { .. }
             | BlockStmt::Comment(_)
-            | BlockStmt::Pdl(PdlOp::Trigger) => {}
+            | BlockStmt::Pdl(PdlOp::Trigger)
+            | BlockStmt::FragZero { .. } => {}
             BlockStmt::AtomicRmw {
                 space,
                 buf,
@@ -1138,6 +1262,98 @@ fn synth_block_stmts(
                     guard_cond,
                     tail_fallback,
                 } = &mut mma.tail_guard
+                {
+                    check_expr_mem_reads(guard_cond, state, pdl_enabled, pdl_ro)?;
+                    let mut fb_state = state.clone();
+                    synth_block_stmts(
+                        tail_fallback,
+                        &mut fb_state,
+                        in_loop,
+                        has_shared,
+                        pdl_enabled,
+                        pdl_ro,
+                        reduce_counts,
+                        barriers_synthesized,
+                        trailing_barriers_inserted,
+                    )?;
+                    state.join_from(&fb_state);
+                }
+            }
+            BlockStmt::CopyTile(ct) => {
+                check_expr_mem_reads(&ct.src_offset, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(&ct.src_stride, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(&ct.dst_offset, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(&ct.dst_stride, state, pdl_enabled, pdl_ro)?;
+                if let Some(rl) = &ct.row_limit {
+                    check_expr_mem_reads(rl, state, pdl_enabled, pdl_ro)?;
+                }
+                if let Some(cl) = &ct.col_limit {
+                    check_expr_mem_reads(cl, state, pdl_enabled, pdl_ro)?;
+                }
+                if ct.src_space == MemSpace::Global
+                    && pdl_enabled
+                    && !state.pdl_waited
+                    && !pdl_ro.contains(&ct.src_buf)
+                {
+                    return Err(BlockPassError::PdlPreWaitMutableRead {
+                        buf: ct.src_buf.clone(),
+                        detail: format!(
+                            "CopyTile `{}` reads mutable global buffer `{}` before Pdl(Wait)",
+                            ct.label, ct.src_buf
+                        ),
+                    });
+                }
+                if ct.src_space == MemSpace::Shared
+                    && (state.async_uncommitted
+                        || state.async_in_flight
+                        || state.async_waited_needs_sync)
+                {
+                    return Err(BlockPassError::UnwaitedAsyncCopy {
+                        label: ct.label.clone(),
+                        detail:
+                            "CopyTile reads shared tile while cp.async copies are still pending"
+                                .to_owned(),
+                    });
+                }
+                if ct.dst_space == MemSpace::Shared {
+                    state.dirty_shared = true;
+                } else if ct.dst_space == MemSpace::Global {
+                    state.dirty_global = true;
+                }
+            }
+            BlockStmt::MmaAccum(ma) => {
+                check_expr_mem_reads(&ma.a_offset, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(&ma.a_stride, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(&ma.b_offset, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(&ma.b_stride, state, pdl_enabled, pdl_ro)?;
+                if state.async_uncommitted || state.async_in_flight || state.async_waited_needs_sync
+                {
+                    return Err(BlockPassError::UnwaitedAsyncCopy {
+                        label: ma.label.clone(),
+                        detail:
+                            "MmaAccum reads shared tiles while cp.async copies are still pending"
+                                .to_owned(),
+                    });
+                }
+            }
+            BlockStmt::FragStore(fs) => {
+                check_expr_mem_reads(&fs.dst_offset, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(&fs.dst_stride, state, pdl_enabled, pdl_ro)?;
+                if let Some(rl) = &fs.row_limit {
+                    check_expr_mem_reads(rl, state, pdl_enabled, pdl_ro)?;
+                }
+                if let Some(cl) = &fs.col_limit {
+                    check_expr_mem_reads(cl, state, pdl_enabled, pdl_ro)?;
+                }
+                if fs.dst_space == MemSpace::Shared {
+                    state.dirty_shared = true;
+                } else if fs.dst_space == MemSpace::Global {
+                    state.dirty_global = true;
+                }
+                if let Some(MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                }) = &mut fs.guard
                 {
                     check_expr_mem_reads(guard_cond, state, pdl_enabled, pdl_ro)?;
                     let mut fb_state = state.clone();
@@ -1490,6 +1706,8 @@ struct ProofEnv {
     active_guards: Vec<BlockExpr>,
     /// Currently nested inside a dynamic-bound loop.
     in_dynamic_loop: bool,
+    /// Declared register-resident [`BlockType::TileFragment`] accumulators: `name -> (rows, cols, elem_ty)`.
+    fragments: BTreeMap<String, (u8, u8, ScalarType)>,
 }
 
 /// Runs Pass 3 (alignment proofs, `BlockQuantAccess` bounds, `MmaTileOp` tail guards,
@@ -1713,6 +1931,32 @@ fn verify_block_stmts_pass3(
                 verify_block_stmts_pass3(&mma.fast_body, env, vec_count, quant_count, mma_count)?;
                 verify_mma_tail_guard(mma, env, vec_count, quant_count, mma_count)?;
                 *mma_count += 1;
+            }
+            BlockStmt::CopyTile(ct) => {
+                verify_copy_tile_pass3(ct, env, vec_count, quant_count)?;
+            }
+            BlockStmt::FragZero {
+                name,
+                rows,
+                cols,
+                elem_ty,
+            } => {
+                if *rows == 0 || *cols == 0 || !rows.is_multiple_of(8) || !cols.is_multiple_of(8) {
+                    return Err(BlockPassError::InvalidTileFragment {
+                        label: name.clone(),
+                        detail: format!(
+                            "FragZero `{name}` dimensions ({rows}x{cols}) must be non-zero multiples of 8"
+                        ),
+                    });
+                }
+                env.fragments.insert(name.clone(), (*rows, *cols, *elem_ty));
+            }
+            BlockStmt::MmaAccum(ma) => {
+                verify_mma_accum_pass3(ma, env, vec_count, quant_count)?;
+                *mma_count += 1;
+            }
+            BlockStmt::FragStore(fs) => {
+                verify_frag_store_pass3(fs, env, vec_count, quant_count, mma_count)?;
             }
             BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                 return Err(BlockPassError::UnspecializedComptime {
@@ -2035,6 +2279,172 @@ fn verify_quant_access(q: &BlockQuantAccess, env: &ProofEnv) -> Result<(), Block
             q.label, q.data_buf, q.scale_buf
         ),
     })
+}
+
+fn verify_swizzle_mode(label: &str, swizzle: SwizzleMode) -> Result<(), BlockPassError> {
+    if let SwizzleMode::Xor { bits, shift, .. } = swizzle
+        && (bits > 4 || shift < 1)
+    {
+        return Err(BlockPassError::InvalidSwizzle {
+            label: label.to_owned(),
+            detail: format!(
+                "SwizzleMode::Xor requires bits <= 4 and shift >= 1, got bits={bits}, shift={shift}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_copy_tile_pass3(
+    ct: &CopyTileOp,
+    env: &ProofEnv,
+    vec_count: &mut usize,
+    quant_count: &mut usize,
+) -> Result<(), BlockPassError> {
+    if ct.rows == 0 || ct.cols == 0 {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: ct.label.clone(),
+            detail: format!(
+                "CopyTile `{}` requires non-zero tile dimensions, got {}x{}",
+                ct.label, ct.rows, ct.cols
+            ),
+        });
+    }
+    if !matches!(ct.src_space, MemSpace::Global | MemSpace::Shared)
+        || !matches!(ct.dst_space, MemSpace::Global | MemSpace::Shared)
+    {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: ct.label.clone(),
+            detail: format!(
+                "CopyTile `{}` only supports Global/Shared transfers (got {:?} -> {:?})",
+                ct.label, ct.src_space, ct.dst_space
+            ),
+        });
+    }
+    verify_swizzle_mode(&ct.label, ct.swizzle)?;
+    verify_expr_pass3(&ct.src_offset, env, vec_count, quant_count)?;
+    verify_expr_pass3(&ct.src_stride, env, vec_count, quant_count)?;
+    verify_expr_pass3(&ct.dst_offset, env, vec_count, quant_count)?;
+    verify_expr_pass3(&ct.dst_stride, env, vec_count, quant_count)?;
+    if let Some(rl) = &ct.row_limit {
+        verify_expr_pass3(rl, env, vec_count, quant_count)?;
+    }
+    if let Some(cl) = &ct.col_limit {
+        verify_expr_pass3(cl, env, vec_count, quant_count)?;
+    }
+    if !matches!(ct.align, AlignProof::Unaligned) {
+        let check_offset = if ct.src_space == MemSpace::Global {
+            &ct.src_offset
+        } else {
+            &ct.dst_offset
+        };
+        verify_scalar_align(&ct.label, ct.elem_ty, check_offset, &ct.align, env)?;
+        *vec_count += 1;
+    }
+    Ok(())
+}
+
+fn verify_mma_accum_pass3(
+    ma: &MmaAccumOp,
+    env: &ProofEnv,
+    vec_count: &mut usize,
+    quant_count: &mut usize,
+) -> Result<(), BlockPassError> {
+    verify_swizzle_mode(&ma.label, ma.a_swizzle)?;
+    verify_swizzle_mode(&ma.label, ma.b_swizzle)?;
+    if ma.m == 0
+        || ma.n == 0
+        || ma.k == 0
+        || !ma.m.is_multiple_of(8)
+        || !ma.n.is_multiple_of(8)
+        || !ma.k.is_multiple_of(8)
+    {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: ma.label.clone(),
+            detail: format!(
+                "MmaAccum `{}` dimensions ({}x{}x{}) must be non-zero multiples of 8",
+                ma.label, ma.m, ma.n, ma.k
+            ),
+        });
+    }
+    let Some(&(frag_rows, frag_cols, _)) = env.fragments.get(&ma.acc) else {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: ma.label.clone(),
+            detail: format!(
+                "MmaAccum `{}` references undeclared TileFragment `{}` (declare with FragZero first)",
+                ma.label, ma.acc
+            ),
+        });
+    };
+    if frag_rows != ma.m || frag_cols != ma.n {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: ma.label.clone(),
+            detail: format!(
+                "MmaAccum `{}` dimensions ({}x{}) do not match TileFragment `{}` ({frag_rows}x{frag_cols})",
+                ma.label, ma.m, ma.n, ma.acc
+            ),
+        });
+    }
+    verify_expr_pass3(&ma.a_offset, env, vec_count, quant_count)?;
+    verify_expr_pass3(&ma.a_stride, env, vec_count, quant_count)?;
+    verify_expr_pass3(&ma.b_offset, env, vec_count, quant_count)?;
+    verify_expr_pass3(&ma.b_stride, env, vec_count, quant_count)?;
+    Ok(())
+}
+
+fn verify_frag_store_pass3(
+    fs: &FragStoreOp,
+    env: &mut ProofEnv,
+    vec_count: &mut usize,
+    quant_count: &mut usize,
+    mma_count: &mut usize,
+) -> Result<(), BlockPassError> {
+    if !matches!(fs.dst_space, MemSpace::Global | MemSpace::Shared) {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: fs.label.clone(),
+            detail: format!(
+                "FragStore `{}` destination space must be Global or Shared (got {:?})",
+                fs.label, fs.dst_space
+            ),
+        });
+    }
+    let Some(&(frag_rows, frag_cols, _)) = env.fragments.get(&fs.src) else {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: fs.label.clone(),
+            detail: format!(
+                "FragStore `{}` references undeclared TileFragment `{}` (declare with FragZero first)",
+                fs.label, fs.src
+            ),
+        });
+    };
+    if frag_rows != fs.m || frag_cols != fs.n {
+        return Err(BlockPassError::InvalidTileFragment {
+            label: fs.label.clone(),
+            detail: format!(
+                "FragStore `{}` dimensions ({}x{}) do not match TileFragment `{}` ({frag_rows}x{frag_cols})",
+                fs.label, fs.m, fs.n, fs.src
+            ),
+        });
+    }
+    verify_expr_pass3(&fs.dst_offset, env, vec_count, quant_count)?;
+    verify_expr_pass3(&fs.dst_stride, env, vec_count, quant_count)?;
+    if let Some(rl) = &fs.row_limit {
+        verify_expr_pass3(rl, env, vec_count, quant_count)?;
+    }
+    if let Some(cl) = &fs.col_limit {
+        verify_expr_pass3(cl, env, vec_count, quant_count)?;
+    }
+    if let Some(MmaTailGuard::UniformGuarded {
+        guard_cond,
+        tail_fallback,
+    }) = &fs.guard
+    {
+        verify_expr_pass3(guard_cond, env, vec_count, quant_count)?;
+        let mut fe = env.clone();
+        fe.active_guards.push(negate_guard(guard_cond));
+        verify_block_stmts_pass3(tail_fallback, &mut fe, vec_count, quant_count, mma_count)?;
+    }
+    Ok(())
 }
 
 fn verify_mma_tail_guard(
@@ -2452,7 +2862,8 @@ fn collect_backend_ops_block(
             }
             BlockStmt::LocalArray { .. }
             | BlockStmt::Comment(_)
-            | BlockStmt::Pdl(PdlOp::Trigger) => {}
+            | BlockStmt::Pdl(PdlOp::Trigger)
+            | BlockStmt::FragZero { .. } => {}
             BlockStmt::AtomicRmw {
                 space,
                 buf,
@@ -2883,6 +3294,201 @@ fn collect_backend_ops_block(
                     )?;
                 }
                 if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
+                    collect_backend_ops_block(
+                        backend,
+                        tail_fallback,
+                        regions,
+                        alloc_counts,
+                        pdl_enabled,
+                        pdl_ro,
+                        out,
+                    )?;
+                }
+            }
+            BlockStmt::CopyTile(ct) => {
+                for expr in [
+                    Some(&ct.src_offset),
+                    Some(&ct.src_stride),
+                    Some(&ct.dst_offset),
+                    Some(&ct.dst_stride),
+                    ct.row_limit.as_ref(),
+                    ct.col_limit.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    collect_backend_ops_expr(
+                        backend,
+                        expr,
+                        &ct.label,
+                        regions,
+                        pdl_enabled,
+                        pdl_ro,
+                        out,
+                    )?;
+                }
+                if ct.src_space == MemSpace::Global
+                    && backend == BackendMemoryModel::Cuda
+                    && pdl_enabled
+                {
+                    out.push(BackendSyncOp::CudaGlobalLoad {
+                        label: format!("copy_tile_src_{}", ct.label),
+                        is_read_only: pdl_ro.contains(&ct.src_buf),
+                    });
+                }
+                if ct.src_space == MemSpace::Shared {
+                    let src_reg = *regions.get(&ct.src_buf).ok_or_else(|| {
+                        BlockPassError::UndeclaredSharedAlloc {
+                            name: ct.src_buf.clone(),
+                        }
+                    })?;
+                    out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                        label: format!("copy_tile_read_{}", ct.label),
+                        region: src_reg,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }));
+                }
+                if ct.dst_space == MemSpace::Shared {
+                    let dst_reg = *regions.get(&ct.dst_buf).ok_or_else(|| {
+                        BlockPassError::UndeclaredSharedAlloc {
+                            name: ct.dst_buf.clone(),
+                        }
+                    })?;
+                    let dst_count = alloc_counts.get(&ct.dst_buf).copied().unwrap_or(0);
+                    let required = (ct.rows as usize) * (ct.cols as usize);
+                    if dst_count < required {
+                        return Err(BlockPassError::InvalidSharedInit {
+                            name: ct.dst_buf.clone(),
+                            detail: format!(
+                                "CopyTile `{}` requires at least {} ({}x{}) slots in `{}`, found {}",
+                                ct.label, required, ct.rows, ct.cols, ct.dst_buf, dst_count
+                            ),
+                        });
+                    }
+                    out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                        label: format!("copy_tile_write_{}", ct.label),
+                        region: dst_reg,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }));
+                }
+            }
+            BlockStmt::MmaAccum(ma) => {
+                for expr in [&ma.a_offset, &ma.a_stride, &ma.b_offset, &ma.b_stride] {
+                    collect_backend_ops_expr(
+                        backend,
+                        expr,
+                        &ma.label,
+                        regions,
+                        pdl_enabled,
+                        pdl_ro,
+                        out,
+                    )?;
+                }
+                let a_reg = *regions.get(&ma.a_buf).ok_or_else(|| {
+                    BlockPassError::UndeclaredSharedAlloc {
+                        name: ma.a_buf.clone(),
+                    }
+                })?;
+                let b_reg = *regions.get(&ma.b_buf).ok_or_else(|| {
+                    BlockPassError::UndeclaredSharedAlloc {
+                        name: ma.b_buf.clone(),
+                    }
+                })?;
+                let a_count = alloc_counts.get(&ma.a_buf).copied().unwrap_or(0);
+                let req_a = usize::from(ma.m) * usize::from(ma.k);
+                if a_count < req_a {
+                    return Err(BlockPassError::InvalidSharedInit {
+                        name: ma.a_buf.clone(),
+                        detail: format!(
+                            "MmaAccum `{}` requires at least {} ({}x{}) slots in `{}`, found {}",
+                            ma.label, req_a, ma.m, ma.k, ma.a_buf, a_count
+                        ),
+                    });
+                }
+                let b_count = alloc_counts.get(&ma.b_buf).copied().unwrap_or(0);
+                let req_b = usize::from(ma.n) * usize::from(ma.k);
+                if b_count < req_b {
+                    return Err(BlockPassError::InvalidSharedInit {
+                        name: ma.b_buf.clone(),
+                        detail: format!(
+                            "MmaAccum `{}` requires at least {} ({}x{}) slots in `{}`, found {}",
+                            ma.label, req_b, ma.n, ma.k, ma.b_buf, b_count
+                        ),
+                    });
+                }
+                out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                    label: format!("mma_accum_read_a_{}", ma.label),
+                    region: a_reg,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }));
+                out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                    label: format!("mma_accum_read_b_{}", ma.label),
+                    region: b_reg,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }));
+            }
+            BlockStmt::FragStore(fs) => {
+                for expr in [
+                    Some(&fs.dst_offset),
+                    Some(&fs.dst_stride),
+                    fs.row_limit.as_ref(),
+                    fs.col_limit.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    collect_backend_ops_expr(
+                        backend,
+                        expr,
+                        &fs.label,
+                        regions,
+                        pdl_enabled,
+                        pdl_ro,
+                        out,
+                    )?;
+                }
+                if fs.dst_space == MemSpace::Shared {
+                    let dst_reg = *regions.get(&fs.dst_buf).ok_or_else(|| {
+                        BlockPassError::UndeclaredSharedAlloc {
+                            name: fs.dst_buf.clone(),
+                        }
+                    })?;
+                    let dst_count = alloc_counts.get(&fs.dst_buf).copied().unwrap_or(0);
+                    let required = usize::from(fs.m) * usize::from(fs.n);
+                    if dst_count < required {
+                        return Err(BlockPassError::InvalidSharedInit {
+                            name: fs.dst_buf.clone(),
+                            detail: format!(
+                                "FragStore `{}` requires at least {} ({}x{}) slots in `{}`, found {}",
+                                fs.label, required, fs.m, fs.n, fs.dst_buf, dst_count
+                            ),
+                        });
+                    }
+                    out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                        label: format!("frag_store_write_{}", fs.label),
+                        region: dst_reg,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }));
+                }
+                if let Some(MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                }) = &fs.guard
+                {
+                    collect_backend_ops_expr(
+                        backend,
+                        guard_cond,
+                        &fs.label,
+                        regions,
+                        pdl_enabled,
+                        pdl_ro,
+                        out,
+                    )?;
                     collect_backend_ops_block(
                         backend,
                         tail_fallback,

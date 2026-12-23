@@ -2060,13 +2060,7 @@ impl Parser {
                 }
                 let (aname, _) = self.expect_ident("argument name")?;
                 self.expect(&TokenKind::Colon)?;
-                let (encoding, shape) = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "Tensor")
-                {
-                    let tt = self.parse_tensor_type()?;
-                    (tt.dtype, Some(tt.shape))
-                } else {
-                    (self.expect_encoding()?, None)
-                };
+                let (encoding, shape) = self.parse_buffer_type_spec()?;
                 args.push(KernelArgSpec {
                     name: aname,
                     role,
@@ -2097,6 +2091,33 @@ impl Parser {
             param_order,
             raw_order,
         })
+    }
+
+    fn parse_buffer_type_spec(
+        &mut self,
+    ) -> Result<(QuantEncoding, Option<Vec<DimExpr>>), ParseError> {
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "Tensor") {
+            let tt = self.parse_tensor_type()?;
+            return Ok((tt.dtype, Some(tt.shape)));
+        }
+        let enc = self.expect_encoding()?;
+        let shape = if self.at(&TokenKind::LBracket) {
+            self.bump();
+            let mut dims = Vec::new();
+            while !self.at(&TokenKind::RBracket) {
+                dims.push(self.parse_dim_expr()?);
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBracket)?;
+            Some(dims)
+        } else {
+            None
+        };
+        Ok((enc, shape))
     }
 
     fn parse_scalar_type(&mut self) -> Result<String, ParseError> {

@@ -10,8 +10,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        ForStep, LaneStmt, MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncOp, SyncScope,
-        TileMmaCompute, VecLoadStore,
+        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp,
+        PdlOp, ScalarType, SwizzleMode, SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
     },
     spec::ArgRole,
 };
@@ -133,6 +133,7 @@ pub fn emit_block_kernel_cuda(
         * kernel.launch.block_dim[2].max(1);
     let mut ctx = CudaPrinter {
         var_types,
+        frag_info: BTreeMap::new(),
         reduce_id: 0,
         pdl_enabled,
         block_threads,
@@ -145,6 +146,7 @@ pub fn emit_block_kernel_cuda(
 
 struct CudaPrinter {
     var_types: BTreeMap<String, ScalarType>,
+    frag_info: BTreeMap<String, (u8, u8, ScalarType, bool)>,
     reduce_id: usize,
     pdl_enabled: bool,
     block_threads: u32,
@@ -467,6 +469,23 @@ impl CudaPrinter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 },
+                BlockStmt::CopyTile(ct) => {
+                    self.emit_copy_tile(out, ct, indent);
+                }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    self.emit_frag_zero(out, name, *rows, *cols, *elem_ty, indent);
+                }
+                BlockStmt::MmaAccum(ma) => {
+                    self.emit_mma_accum(out, ma, indent);
+                }
+                BlockStmt::FragStore(fs) => {
+                    self.emit_frag_store(out, fs, indent);
+                }
                 BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
                 }
@@ -907,6 +926,439 @@ impl CudaPrinter {
         );
     }
 
+    fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src_buf = cuda_safe_ident(&ct.src_buf);
+        let dst_buf = cuda_safe_ident(&ct.dst_buf);
+        let src_off = self.emit_expr(&ct.src_offset);
+        let src_stride = self.emit_expr(&ct.src_stride);
+        let dst_off = self.emit_expr(&ct.dst_offset);
+        let dst_stride = self.emit_expr(&ct.dst_stride);
+        let rlim = ct
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.rows), |e| self.emit_expr(e));
+        let clim = ct
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.cols), |e| self.emit_expr(e));
+        let total = ct.rows * ct.cols;
+        let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+        let swizzle_dst = ct.dst_space == MemSpace::Shared;
+        let src_rel = if swizzle_src {
+            cuda_swizzle_offset(ct.swizzle, "_r", "_c", "_src_st")
+        } else {
+            "static_cast<size_t>(_r) * static_cast<size_t>(_src_st) + static_cast<size_t>(_c)"
+                .to_owned()
+        };
+        let dst_rel = if swizzle_dst {
+            cuda_swizzle_offset(ct.swizzle, "_r", "_c", "_dst_st")
+        } else {
+            "static_cast<size_t>(_r) * static_cast<size_t>(_dst_st) + static_cast<size_t>(_c)"
+                .to_owned()
+        };
+        let zero = cuda_zero_lit(ct.elem_ty);
+        let assign_stmt = if ct.dst_space == MemSpace::Shared {
+            format!(
+                "{dst_buf}[_dst_off + {dst_rel}] = (_r < _rlim && _c < _clim) ? {src_buf}[_src_off + {src_rel}] : {zero};"
+            )
+        } else {
+            format!(
+                "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
+            )
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// CopyTile `{}` ({}x{}, {:?} -> {:?}, swizzle={:?})\n\
+             {pad}{{\n\
+             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}const size_t _src_off = static_cast<size_t>({src_off});\n\
+             {pad1}const uint32_t _src_st = static_cast<uint32_t>({src_stride});\n\
+             {pad1}const size_t _dst_off = static_cast<size_t>({dst_off});\n\
+             {pad1}const uint32_t _dst_st = static_cast<uint32_t>({dst_stride});\n\
+             {pad1}const uint32_t _rlim = min(static_cast<uint32_t>({rlim}), {}u);\n\
+             {pad1}const uint32_t _clim = min(static_cast<uint32_t>({clim}), {}u);\n\
+             {pad1}for (uint32_t _i = _tid; _i < {total}u; _i += _nt) {{\n\
+             {pad1}    const uint32_t _r = _i / {}u;\n\
+             {pad1}    const uint32_t _c = _i % {}u;\n\
+             {pad1}    {assign_stmt}\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ct.label,
+            ct.rows,
+            ct.cols,
+            ct.src_space,
+            ct.dst_space,
+            ct.swizzle,
+            ct.rows,
+            ct.cols,
+            ct.cols,
+            ct.cols
+        );
+    }
+
+    fn emit_frag_zero(
+        &mut self,
+        out: &mut String,
+        name: &str,
+        rows: u8,
+        cols: u8,
+        elem_ty: ScalarType,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let sname = cuda_safe_ident(name);
+        let use_mma_layout = rows.is_multiple_of(16)
+            && cols.is_multiple_of(16)
+            && self.block_threads >= 32
+            && self.block_threads.is_multiple_of(32);
+        self.frag_info
+            .insert(name.to_owned(), (rows, cols, elem_ty, use_mma_layout));
+        let slots = if use_mma_layout {
+            let total_tiles = (u32::from(rows) / 16) * (u32::from(cols) / 16);
+            let num_warps = (self.block_threads / 32).max(1);
+            total_tiles.div_ceil(num_warps).max(1) * 8
+        } else {
+            let total_elems = u32::from(rows) * u32::from(cols);
+            total_elems.div_ceil(self.block_threads.max(1)).max(1)
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, register-resident)\n\
+             {pad}float {sname}[{slots}] = {{0.0f}};"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits native PTX mma.sync.aligned.m16n8k16 persistent-accumulator path plus scalar FMA fallback."
+    )]
+    fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let acc = cuda_safe_ident(&ma.acc);
+        let a_buf = cuda_safe_ident(&ma.a_buf);
+        let b_buf = cuda_safe_ident(&ma.b_buf);
+        let a_off = self.emit_expr(&ma.a_offset);
+        let a_st = self.emit_expr(&ma.a_stride);
+        let b_off = self.emit_expr(&ma.b_offset);
+        let b_st = self.emit_expr(&ma.b_stride);
+        let m = u32::from(ma.m);
+        let n = u32::from(ma.n);
+        let k = u32::from(ma.k);
+        let use_mma_layout = self.frag_info.get(&ma.acc).is_some_and(|info| info.3);
+
+        let a_f32 = |r: &str, kk: &str| {
+            let rel = cuda_swizzle_offset(ma.a_swizzle, r, kk, "_a_st");
+            let elem = format!("{a_buf}[_a_off + {rel}]");
+            match ma.a_ty {
+                ScalarType::F16 => format!("__half2float({elem})"),
+                ScalarType::Bf16 => format!("__bfloat162float({elem})"),
+                _ => format!("static_cast<float>({elem})"),
+            }
+        };
+        let b_f32 = |c: &str, kk: &str| {
+            let rel = if ma.b_transposed {
+                cuda_swizzle_offset(ma.b_swizzle, c, kk, "_b_st")
+            } else {
+                cuda_swizzle_offset(ma.b_swizzle, kk, c, "_b_st")
+            };
+            let elem = format!("{b_buf}[_b_off + {rel}]");
+            match ma.b_ty {
+                ScalarType::F16 => format!("__half2float({elem})"),
+                ScalarType::Bf16 => format!("__bfloat162float({elem})"),
+                _ => format!("static_cast<float>({elem})"),
+            }
+        };
+
+        let _ = writeln!(
+            out,
+            "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
+             {pad}{{\n\
+             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}const size_t _a_off = static_cast<size_t>({a_off});\n\
+             {pad1}const uint32_t _a_st = static_cast<uint32_t>({a_st});\n\
+             {pad1}const size_t _b_off = static_cast<size_t>({b_off});\n\
+             {pad1}const uint32_t _b_st = static_cast<uint32_t>({b_st});",
+            ma.label, ma.acc, ma.a_buf, ma.b_buf
+        );
+
+        if use_mma_layout {
+            let tiles_m = m / 16;
+            let tiles_n = n / 16;
+            let total_tiles = tiles_m * tiles_n;
+            let num_warps = (self.block_threads / 32).max(1);
+            let tiles_per_warp = total_tiles.div_ceil(num_warps).max(1);
+            let can_ptx = ((ma.a_ty == ScalarType::Bf16 && ma.b_ty == ScalarType::Bf16)
+                || (ma.a_ty == ScalarType::F16 && ma.b_ty == ScalarType::F16))
+                && k.is_multiple_of(16);
+
+            let _ = writeln!(
+                out,
+                "{pad1}const uint32_t _warp = _tid >> 5u;\n\
+                 {pad1}const uint32_t _lane = _tid & 31u;\n\
+                 {pad1}const uint32_t _nw = _nt >> 5u;\n\
+                 {pad1}const uint32_t _gid = _lane >> 2u;\n\
+                 {pad1}const uint32_t _t4 = _lane & 3u;"
+            );
+            if can_ptx {
+                let ptx_ty = if ma.a_ty == ScalarType::F16 {
+                    "f16"
+                } else {
+                    "bf16"
+                };
+                let fetch_a_word = |r: &str, kk: &str| {
+                    let rel = cuda_swizzle_offset(ma.a_swizzle, r, kk, "_a_st");
+                    format!("_a_u16[_a_off + {rel}]")
+                };
+                let fetch_weight_word = |col: &str, kk: &str| {
+                    let rel = if ma.b_transposed {
+                        cuda_swizzle_offset(ma.b_swizzle, col, kk, "_b_st")
+                    } else {
+                        cuda_swizzle_offset(ma.b_swizzle, kk, col, "_b_st")
+                    };
+                    format!("_b_u16[_b_off + {rel}]")
+                };
+                let _ = writeln!(
+                    out,
+                    "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n\
+                     {pad1}const uint16_t* _a_u16 = reinterpret_cast<const uint16_t*>({a_buf});\n\
+                     {pad1}const uint16_t* _b_u16 = reinterpret_cast<const uint16_t*>({b_buf});\n\
+                     {pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                     {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
+                     {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                     {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                     {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                     {pad1}    const uint32_t _r0 = _tm + _gid;\n\
+                     {pad1}    const uint32_t _r1 = _tm + 8u + _gid;\n\
+                     {pad1}    const uint32_t _bl = _tn + _gid;\n\
+                     {pad1}    const uint32_t _br = _tn + 8u + _gid;\n\
+                     {pad1}    const uint32_t _base = _ti * 8u;\n\
+                     {pad1}    #pragma unroll\n\
+                     {pad1}    for (uint32_t _ks = 0u; _ks < {k}u; _ks += 16u) {{\n\
+                     {pad1}        const uint32_t _k0 = _ks + _t4 * 2u;\n\
+                     {pad1}        const uint32_t _k1 = _k0 + 1u;\n\
+                     {pad1}        const uint32_t _k2 = _ks + 8u + _t4 * 2u;\n\
+                     {pad1}        const uint32_t _k3 = _k2 + 1u;\n\
+                     {pad1}        const uint32_t _a0 = static_cast<uint32_t>({a00}) | (static_cast<uint32_t>({a01}) << 16u);\n\
+                     {pad1}        const uint32_t _a1 = static_cast<uint32_t>({a10}) | (static_cast<uint32_t>({a11}) << 16u);\n\
+                     {pad1}        const uint32_t _a2 = static_cast<uint32_t>({a02}) | (static_cast<uint32_t>({a03}) << 16u);\n\
+                     {pad1}        const uint32_t _a3 = static_cast<uint32_t>({a12}) | (static_cast<uint32_t>({a13}) << 16u);\n\
+                     {pad1}        uint32_t _b0 = static_cast<uint32_t>({bl0}) | (static_cast<uint32_t>({bl1}) << 16u);\n\
+                     {pad1}        uint32_t _b1 = static_cast<uint32_t>({bl2}) | (static_cast<uint32_t>({bl3}) << 16u);\n\
+                     {pad1}        asm volatile(\n\
+                     {pad1}            \"mma.sync.aligned.m16n8k16.row.col.f32.{ptx_ty}.{ptx_ty}.f32 {{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\"\n\
+                     {pad1}            : \"+f\"({acc}[_base + 0u]), \"+f\"({acc}[_base + 1u]), \"+f\"({acc}[_base + 2u]), \"+f\"({acc}[_base + 3u])\n\
+                     {pad1}            : \"r\"(_a0), \"r\"(_a1), \"r\"(_a2), \"r\"(_a3), \"r\"(_b0), \"r\"(_b1));\n\
+                     {pad1}        _b0 = static_cast<uint32_t>({br0}) | (static_cast<uint32_t>({br1}) << 16u);\n\
+                     {pad1}        _b1 = static_cast<uint32_t>({br2}) | (static_cast<uint32_t>({br3}) << 16u);\n\
+                     {pad1}        asm volatile(\n\
+                     {pad1}            \"mma.sync.aligned.m16n8k16.row.col.f32.{ptx_ty}.{ptx_ty}.f32 {{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\"\n\
+                     {pad1}            : \"+f\"({acc}[_base + 4u]), \"+f\"({acc}[_base + 5u]), \"+f\"({acc}[_base + 6u]), \"+f\"({acc}[_base + 7u])\n\
+                     {pad1}            : \"r\"(_a0), \"r\"(_a1), \"r\"(_a2), \"r\"(_a3), \"r\"(_b0), \"r\"(_b1));\n\
+                     {pad1}    }}\n\
+                     {pad1}}}\n\
+                     #else",
+                    a00 = fetch_a_word("_r0", "_k0"),
+                    a01 = fetch_a_word("_r0", "_k1"),
+                    a10 = fetch_a_word("_r1", "_k0"),
+                    a11 = fetch_a_word("_r1", "_k1"),
+                    a02 = fetch_a_word("_r0", "_k2"),
+                    a03 = fetch_a_word("_r0", "_k3"),
+                    a12 = fetch_a_word("_r1", "_k2"),
+                    a13 = fetch_a_word("_r1", "_k3"),
+                    bl0 = fetch_weight_word("_bl", "_k0"),
+                    bl1 = fetch_weight_word("_bl", "_k1"),
+                    bl2 = fetch_weight_word("_bl", "_k2"),
+                    bl3 = fetch_weight_word("_bl", "_k3"),
+                    br0 = fetch_weight_word("_br", "_k0"),
+                    br1 = fetch_weight_word("_br", "_k1"),
+                    br2 = fetch_weight_word("_br", "_k2"),
+                    br3 = fetch_weight_word("_br", "_k3"),
+                );
+            }
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                 {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
+                 {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                 {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _r0 = _tm + _gid;\n\
+                 {pad1}    const uint32_t _r1 = _tm + 8u + _gid;\n\
+                 {pad1}    const uint32_t _cl0 = _tn + _t4 * 2u;\n\
+                 {pad1}    const uint32_t _cl1 = _cl0 + 1u;\n\
+                 {pad1}    const uint32_t _cr0 = _tn + 8u + _t4 * 2u;\n\
+                 {pad1}    const uint32_t _cr1 = _cr0 + 1u;\n\
+                 {pad1}    const uint32_t _base = _ti * 8u;\n\
+                 {pad1}    for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                 {pad1}        const float _va0 = {ar0};\n\
+                 {pad1}        const float _va1 = {ar1};\n\
+                 {pad1}        const float _vbl0 = {bcl0};\n\
+                 {pad1}        const float _vbl1 = {bcl1};\n\
+                 {pad1}        const float _vbr0 = {bcr0};\n\
+                 {pad1}        const float _vbr1 = {bcr1};\n\
+                 {pad1}        {acc}[_base + 0u] = fmaf(_va0, _vbl0, {acc}[_base + 0u]);\n\
+                 {pad1}        {acc}[_base + 1u] = fmaf(_va0, _vbl1, {acc}[_base + 1u]);\n\
+                 {pad1}        {acc}[_base + 2u] = fmaf(_va1, _vbl0, {acc}[_base + 2u]);\n\
+                 {pad1}        {acc}[_base + 3u] = fmaf(_va1, _vbl1, {acc}[_base + 3u]);\n\
+                 {pad1}        {acc}[_base + 4u] = fmaf(_va0, _vbr0, {acc}[_base + 4u]);\n\
+                 {pad1}        {acc}[_base + 5u] = fmaf(_va0, _vbr1, {acc}[_base + 5u]);\n\
+                 {pad1}        {acc}[_base + 6u] = fmaf(_va1, _vbr0, {acc}[_base + 6u]);\n\
+                 {pad1}        {acc}[_base + 7u] = fmaf(_va1, _vbr1, {acc}[_base + 7u]);\n\
+                 {pad1}    }}\n\
+                 {pad1}}}",
+                ar0 = a_f32("_r0", "_kk"),
+                ar1 = a_f32("_r1", "_kk"),
+                bcl0 = b_f32("_cl0", "_kk"),
+                bcl1 = b_f32("_cl1", "_kk"),
+                bcr0 = b_f32("_cr0", "_kk"),
+                bcr1 = b_f32("_cr1", "_kk"),
+            );
+            if can_ptx {
+                let _ = writeln!(out, "#endif");
+            }
+        } else {
+            let mn_total = m * n;
+            let elems_per_thread = mn_total.div_ceil(self.block_threads.max(1)).max(1);
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint32_t _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+                 {pad1}    const uint32_t _mn = _tid + _ei * _nt;\n\
+                 {pad1}    if (_mn >= {mn_total}u) break;\n\
+                 {pad1}    const uint32_t _r = _mn / {n}u;\n\
+                 {pad1}    const uint32_t _c = _mn % {n}u;\n\
+                 {pad1}    for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                 {pad1}        {acc}[_ei] = fmaf({ae}, {be}, {acc}[_ei]);\n\
+                 {pad1}    }}\n\
+                 {pad1}}}",
+                ae = a_f32("_r", "_kk"),
+                be = b_f32("_c", "_kk"),
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+
+    fn emit_frag_store(&mut self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let g = self.emit_expr(guard_cond);
+            let _ = writeln!(out, "{pad}if ({g}) {{");
+            self.emit_frag_store_body(out, fs, indent + 1);
+            let _ = writeln!(out, "{pad}}} else {{");
+            self.emit_block_stmts(out, tail_fallback, indent + 1);
+            let _ = writeln!(out, "{pad}}}");
+        } else {
+            self.emit_frag_store_body(out, fs, indent);
+        }
+    }
+
+    fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src = cuda_safe_ident(&fs.src);
+        let dst = cuda_safe_ident(&fs.dst_buf);
+        let dst_off = self.emit_expr(&fs.dst_offset);
+        let dst_st = self.emit_expr(&fs.dst_stride);
+        let m = u32::from(fs.m);
+        let n = u32::from(fs.n);
+        let rlim = fs
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{m}u"), |e| self.emit_expr(e));
+        let clim = fs
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e));
+        let use_mma_layout = self.frag_info.get(&fs.src).is_some_and(|info| info.3);
+        let store_val = |v: &str| match fs.dst_ty {
+            ScalarType::F16 => format!("__float2half_rn({v})"),
+            ScalarType::Bf16 => format!("__float2bfloat16({v})"),
+            ScalarType::F32 => v.to_owned(),
+            other => format!("static_cast<{}>({v})", cuda_scalar_type(other)),
+        };
+
+        let _ = writeln!(
+            out,
+            "{pad}// FragStore `{}` ({m}x{n}, src={} -> dst={})\n\
+             {pad}{{\n\
+             {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}const size_t _dst_off = static_cast<size_t>({dst_off});\n\
+             {pad1}const uint32_t _dst_st = static_cast<uint32_t>({dst_st});\n\
+             {pad1}const uint32_t _rlim = min(static_cast<uint32_t>({rlim}), {m}u);\n\
+             {pad1}const uint32_t _clim = min(static_cast<uint32_t>({clim}), {n}u);",
+            fs.label, fs.src, fs.dst_buf
+        );
+        if use_mma_layout {
+            let tiles_m = m / 16;
+            let tiles_n = n / 16;
+            let total_tiles = tiles_m * tiles_n;
+            let num_warps = (self.block_threads / 32).max(1);
+            let tiles_per_warp = total_tiles.div_ceil(num_warps).max(1);
+            let coords = [
+                ("0u", "_r0", "_cl0"),
+                ("1u", "_r0", "_cl1"),
+                ("2u", "_r1", "_cl0"),
+                ("3u", "_r1", "_cl1"),
+                ("4u", "_r0", "_cr0"),
+                ("5u", "_r0", "_cr1"),
+                ("6u", "_r1", "_cr0"),
+                ("7u", "_r1", "_cr1"),
+            ];
+            let _ = writeln!(
+                out,
+                "{pad1}const uint32_t _warp = _tid >> 5u;\n\
+                 {pad1}const uint32_t _lane = _tid & 31u;\n\
+                 {pad1}const uint32_t _nw = _nt >> 5u;\n\
+                 {pad1}const uint32_t _gid = _lane >> 2u;\n\
+                 {pad1}const uint32_t _t4 = _lane & 3u;\n\
+                 {pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                 {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
+                 {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                 {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _r0 = _tm + _gid;\n\
+                 {pad1}    const uint32_t _r1 = _tm + 8u + _gid;\n\
+                 {pad1}    const uint32_t _cl0 = _tn + _t4 * 2u;\n\
+                 {pad1}    const uint32_t _cl1 = _cl0 + 1u;\n\
+                 {pad1}    const uint32_t _cr0 = _tn + 8u + _t4 * 2u;\n\
+                 {pad1}    const uint32_t _cr1 = _cr0 + 1u;\n\
+                 {pad1}    const uint32_t _base = _ti * 8u;"
+            );
+            for (slot, rv, cv) in coords {
+                let sv = store_val(&format!("{src}[_base + {slot}]"));
+                let _ = writeln!(
+                    out,
+                    "{pad1}    if ({rv} < _rlim && {cv} < _clim) {dst}[_dst_off + static_cast<size_t>({rv}) * static_cast<size_t>(_dst_st) + static_cast<size_t>({cv})] = {sv};"
+                );
+            }
+            let _ = writeln!(out, "{pad1}}}");
+        } else {
+            let mn_total = m * n;
+            let elems_per_thread = mn_total.div_ceil(self.block_threads.max(1)).max(1);
+            let sv = store_val(&format!("{src}[_ei]"));
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint32_t _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+                 {pad1}    const uint32_t _mn = _tid + _ei * _nt;\n\
+                 {pad1}    if (_mn >= {mn_total}u) break;\n\
+                 {pad1}    const uint32_t _r = _mn / {n}u;\n\
+                 {pad1}    const uint32_t _c = _mn % {n}u;\n\
+                 {pad1}    if (_r < _rlim && _c < _clim) {dst}[_dst_off + static_cast<size_t>(_r) * static_cast<size_t>(_dst_st) + static_cast<size_t>(_c)] = {sv};\n\
+                 {pad1}}}"
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
         let vty = cuda_vec_type(vs.elem_ty, vs.lanes);
         let sbuf = cuda_safe_ident(&vs.buf);
@@ -1287,7 +1739,34 @@ fn cuda_block_type(ty: BlockType) -> String {
     match ty {
         BlockType::Scalar(s) => cuda_scalar_type(s).to_owned(),
         BlockType::Vector { elem, lanes } => cuda_vec_type(elem, lanes).to_owned(),
-        BlockType::Array { elem, .. } => cuda_scalar_type(elem).to_owned(),
+        BlockType::Array { elem, .. } | BlockType::TileFragment { elem, .. } => {
+            cuda_scalar_type(elem).to_owned()
+        }
+    }
+}
+
+fn cuda_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
+    match swizzle {
+        SwizzleMode::None => format!(
+            "(static_cast<size_t>({row}) * static_cast<size_t>({stride}) + static_cast<size_t>({col}))"
+        ),
+        SwizzleMode::Xor { bits, base, shift } => {
+            let mask = (1u32 << bits) - 1;
+            format!(
+                "((static_cast<size_t>({row}) * static_cast<size_t>({stride}) + static_cast<size_t>({col})) ^ (((static_cast<size_t>({row}) >> {base}u) & {mask}u) << {shift}u))"
+            )
+        }
+    }
+}
+
+const fn cuda_zero_lit(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::Bf16 => "__float2bfloat16(0.0f)",
+        ScalarType::F16 => "__float2half_rn(0.0f)",
+        ScalarType::F32 => "0.0f",
+        ScalarType::F64 => "0.0",
+        ScalarType::Bool => "false",
+        _ => "0",
     }
 }
 

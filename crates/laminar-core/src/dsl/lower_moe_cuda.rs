@@ -684,72 +684,13 @@ fn emit_expert_w1_cuda(
     };
 
     let inner = match spec.weight_enc {
-        MoeWeightEnc::Mxfp4 => {
-            r"    const uint32_t n_blocks = latent_dim >> 5u;
-    const uint32_t row_q_bytes = latent_dim >> 1u;
-    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(hidden_dim) + out_n;
-    const uint8_t* q_ptr = w1_q + expert_row * static_cast<uint64_t>(row_q_bytes);
-    const uint8_t* s_ptr = w1_s + expert_row * static_cast<uint64_t>(n_blocks);
-    const __nv_bfloat16* x_ptr = latent_in + static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim);
-    float acc = 0.0f;
-    uint32_t b0 = 0u;
-    const uint32_t lane_blk16 = lane >> 1u;
-    const uint32_t lane_half = lane & 1u;
-    for (; b0 + 16u <= n_blocks; b0 += 16u) {
-        const uint32_t b = b0 + lane_blk16;
-        const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
-        const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 4u) + (lane_half << 3u));
-        const uint32_t* x_bf16x2 = reinterpret_cast<const uint32_t*>(x_ptr + (b << 5u) + (lane_half << 4u));
-        const float sub = siphon_dsl::dot16_e2m1_bf16(x_bf16x2, q8.x, q8.y);
-        acc = fmaf(sub, sc, acc);
-    }
-    const uint32_t lane_blk8 = lane >> 2u;
-    const uint32_t lane_sub8 = lane & 3u;
-    for (; b0 + 8u <= n_blocks; b0 += 8u) {
-        const uint32_t b = b0 + lane_blk8;
-        const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
-        const uint32_t q4 = *reinterpret_cast<const uint32_t*>(q_ptr + (b << 4u) + (lane_sub8 << 2u));
-        const uint4 xv = *reinterpret_cast<const uint4*>(x_ptr + (b << 5u) + (lane_sub8 << 3u));
-        const float2 w0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);
-        const float2 w1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);
-        const float2 w2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);
-        const float2 w3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);
-        float sub = fmaf(siphon_dsl::bf16_lo(xv.x), w0.x, 0.0f);
-        sub = fmaf(siphon_dsl::bf16_hi(xv.x), w0.y, sub);
-        sub = fmaf(siphon_dsl::bf16_lo(xv.y), w1.x, sub);
-        sub = fmaf(siphon_dsl::bf16_hi(xv.y), w1.y, sub);
-        sub = fmaf(siphon_dsl::bf16_lo(xv.z), w2.x, sub);
-        sub = fmaf(siphon_dsl::bf16_hi(xv.z), w2.y, sub);
-        sub = fmaf(siphon_dsl::bf16_lo(xv.w), w3.x, sub);
-        sub = fmaf(siphon_dsl::bf16_hi(xv.w), w3.y, sub);
-        acc = fmaf(sub, sc, acc);
-    }
-    const uint32_t lane_blk4 = lane >> 3u;
-    const uint32_t lane_sub4 = lane & 7u;
-    for (; b0 + 4u <= n_blocks; b0 += 4u) {
-        const uint32_t b = b0 + lane_blk4;
-        const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
-        const uint16_t q2 = *reinterpret_cast<const uint16_t*>(q_ptr + (b << 4u) + (lane_sub4 << 1u));
-        const uint2 xv = *reinterpret_cast<const uint2*>(x_ptr + (b << 5u) + (lane_sub4 << 2u));
-        const float2 w0 = siphon_dsl::e2m1x2_to_float2(q2 & 0xffu);
-        const float2 w1 = siphon_dsl::e2m1x2_to_float2(q2 >> 8u);
-        float sub = fmaf(siphon_dsl::bf16_lo(xv.x), w0.x, 0.0f);
-        sub = fmaf(siphon_dsl::bf16_hi(xv.x), w0.y, sub);
-        sub = fmaf(siphon_dsl::bf16_lo(xv.y), w1.x, sub);
-        sub = fmaf(siphon_dsl::bf16_hi(xv.y), w1.y, sub);
-        acc = fmaf(sub, sc, acc);
-    }
-    for (uint32_t b = b0; b < n_blocks; ++b) {
-        const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
-        const uint8_t qb = q_ptr[(b << 4u) + (lane >> 1u)];
-        const float2 wf = siphon_dsl::e2m1x2_to_float2(qb);
-        const float w_val = ((lane & 1u) == 0u) ? wf.x : wf.y;
-        acc = fmaf(w_val * __bfloat162float(x_ptr[(b << 5u) + lane]), sc, acc);
-    }
-    acc = siphon_dsl::warp_sum_f32(acc);"
-                .to_owned()
+        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4 => {
+            unreachable!(
+                "Dense ExpertW1Act ({:?}) is lowered by BlockIr Horizon 3",
+                spec.weight_enc
+            )
         }
-        MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
+        MoeWeightEnc::Nvfp4Pe => {
             r"    const uint32_t n_blocks16 = latent_dim >> 4u;
     const uint32_t row_q_bytes = latent_dim >> 1u;
     const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(hidden_dim) + out_n;
@@ -813,8 +754,7 @@ fn emit_expert_w1_cuda(
                  acc = siphon_dsl::warp_sum_f32(acc);"
             )
         }
-        MoeWeightEnc::Bf16
-        | MoeWeightEnc::Fp8E4m3
+        MoeWeightEnc::Fp8E4m3
         | MoeWeightEnc::Fp8B128
         | MoeWeightEnc::Mxfp8
         | MoeWeightEnc::Int8 => {
@@ -1439,41 +1379,10 @@ fn emit_expert_w2_combine_cuda(
         ];
     }
     let body = match spec.weight_enc {
-        MoeWeightEnc::Nvfp4Pe => {
-            unreachable!("Dense ExpertDownCombine (Nvfp4Pe) is lowered by BlockIr Horizon 2")
-        }
-        MoeWeightEnc::Nvfp4 => {
-            let gs_mul = "global_scale";
-            format!(
-                "    const uint32_t n_blocks16 = hidden_dim >> 4u;\n\
-                 const uint32_t row_q_bytes = hidden_dim >> 1u;\n\
-                 float total = 0.0f;\n\
-                 for (uint32_t slot = 0u; slot < topk; ++slot) {{\n\
-                     const uint64_t slot_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot;\n\
-                     const uint32_t expert_id = topk_ids[slot_idx];\n\
-                     const float weight = topk_weights[slot_idx] * {gs_mul};\n\
-                     const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;\n\
-                     const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_q_bytes);\n\
-                     const uint8_t* s_ptr = w2_s + expert_row * static_cast<uint64_t>(n_blocks16);\n\
-                     const __nv_bfloat16* h_ptr = expert_hidden + slot_idx * static_cast<uint64_t>(hidden_dim);\n\
-                     float acc = 0.0f;\n\
-                     uint32_t b0 = 0u;\n\
-                     for (; b0 + 32u <= n_blocks16; b0 += 32u) {{\n\
-                         const uint32_t b = b0 + lane;\n\
-                         const float sc = siphon_dsl::e4m3_to_f32(s_ptr[b]);\n\
-                         const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));\n\
-                         const uint32_t* h_bf16x2 = reinterpret_cast<const uint32_t*>(h_ptr + (b << 4u));\n\
-                         acc = fmaf(siphon_dsl::dot16_e2m1_bf16(h_bf16x2, q8.x, q8.y), sc, acc);\n\
-                     }}\n\
-                     if (b0 + lane < n_blocks16) {{\n\
-                         const uint32_t b = b0 + lane;\n\
-                         const float sc = siphon_dsl::e4m3_to_f32(s_ptr[b]);\n\
-                         const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));\n\
-                         const uint32_t* h_bf16x2 = reinterpret_cast<const uint32_t*>(h_ptr + (b << 4u));\n\
-                         acc = fmaf(siphon_dsl::dot16_e2m1_bf16(h_bf16x2, q8.x, q8.y), sc, acc);\n\
-                     }}\n\
-                     total = fmaf(acc, weight, total);\n\
-                 }}"
+        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
+            unreachable!(
+                "Dense ExpertDownCombine ({:?}) is lowered by BlockIr Horizon 2/3",
+                spec.weight_enc
             )
         }
         MoeWeightEnc::AbsVq4096 => {
@@ -1510,8 +1419,7 @@ fn emit_expert_w2_combine_cuda(
     }"
                 .to_owned()
         }
-        MoeWeightEnc::Bf16
-        | MoeWeightEnc::Fp8E4m3
+        MoeWeightEnc::Fp8E4m3
         | MoeWeightEnc::Fp8B128
         | MoeWeightEnc::Mxfp8
         | MoeWeightEnc::Int8 => {

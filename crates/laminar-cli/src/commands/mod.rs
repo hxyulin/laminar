@@ -23,6 +23,7 @@ pub(crate) mod emit_build;
 pub(crate) mod graph_solve;
 pub(crate) mod inspect_manifest;
 pub(crate) mod lsp;
+pub(crate) mod prove;
 pub(crate) mod symbols_expand;
 pub(crate) mod verify;
 
@@ -45,6 +46,7 @@ pub(crate) use inspect_manifest::{
     run_targets, targets_command,
 };
 pub(crate) use lsp::{lsp_command, run_lsp};
+pub(crate) use prove::{prove_command, run_prove};
 pub(crate) use symbols_expand::{expand_command, run_expand, run_symbols, symbols_command};
 pub(crate) use verify::{run_verify, verify_command};
 

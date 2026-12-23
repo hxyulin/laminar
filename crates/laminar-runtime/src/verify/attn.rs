@@ -395,7 +395,7 @@ pub(super) fn verify_attn_suite(
                     ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [128, 1, 1])
                 }
                 ActiveBackendKind::Cuda => ([n_kv as u32, n_toks as u32, 1], [128, 1, 1]),
-                ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+                ActiveBackendKind::Rocm | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                     ([n_q as u32, n_toks as u32, 1], [128, 1, 1])
                 }
             };
@@ -541,7 +541,7 @@ pub(super) fn verify_attn_suite(
                     [32, 1, 1],
                     [head_dim as u32, 1, 1],
                 ),
-                ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (
+                ActiveBackendKind::Rocm | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (
                     [n_q as u32, n_toks as u32, n_splits as u32],
                     [128, 1, 1],
                     [128, 1, 1],
@@ -723,7 +723,7 @@ pub(super) fn verify_attn_suite(
                     [n_kv as u32, n_toks as u32, n_splits as u32],
                     [head_dim as u32, 1, 1],
                 ),
-                ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+                ActiveBackendKind::Rocm | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                     ([n_q as u32, n_toks as u32, n_splits as u32], [128, 1, 1])
                 }
             };
@@ -1062,7 +1062,7 @@ pub(super) fn verify_attn_suite(
                 ([n_kv as u32, batch as u32, 1], [256, 1, 1])
             }
             ActiveBackendKind::Cuda => ([n_kv as u32, batch as u32, 1], [128, 1, 1]),
-            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+            ActiveBackendKind::Rocm | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                 ([n_q as u32, batch as u32, 1], [128, 1, 1])
             }
         };
@@ -1163,7 +1163,7 @@ pub(super) fn verify_attn_suite(
                 [32, 1, 1],
                 [head_dim as u32, 1, 1],
             ),
-            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (
+            ActiveBackendKind::Rocm | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (
                 [n_q as u32, batch as u32, n_splits as u32],
                 [128, 1, 1],
                 [128, 1, 1],
@@ -1297,7 +1297,7 @@ pub(super) fn verify_attn_suite(
                 [n_kv as u32, batch as u32, n_splits as u32],
                 [head_dim as u32, 1, 1],
             ),
-            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+            ActiveBackendKind::Rocm | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                 ([n_q as u32, batch as u32, n_splits as u32], [128, 1, 1])
             }
         };
@@ -1418,9 +1418,10 @@ pub(super) fn verify_attn_suite(
         }
         let red_block = match kind {
             ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => [32, 1, 1],
-            ActiveBackendKind::Cuda | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
-                [head_dim as u32, 1, 1]
-            }
+            ActiveBackendKind::Cuda
+            | ActiveBackendKind::Rocm
+            | ActiveBackendKind::Vulkan
+            | ActiveBackendKind::Cpu => [head_dim as u32, 1, 1],
         };
         let bufs = vec![
             GuardedBufArg::input_f32(&part_o),

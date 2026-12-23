@@ -13,12 +13,12 @@ use commands::{
     GraphPlanOptions, SolveCliOptions, audit_command, auto_schedule_command, autotune_command,
     compile_graph_command, compile_model_command, coopt_command, doctor_command,
     eval_graph_command, expand_command, graph_command, inspect_command, jit_command, load_stdlib,
-    lsp_command, manifest_command, recipes_command, run_audit, run_audit_lowered,
+    lsp_command, manifest_command, prove_command, recipes_command, run_audit, run_audit_lowered,
     run_auto_schedule, run_autotune, run_bindgen, run_build, run_check_with_options,
     run_compile_graph, run_compile_model, run_coopt, run_doctor, run_emit, run_emit_keel,
     run_eval_graph, run_expand, run_export_stdlib, run_fmt, run_graph, run_inspect, run_jit,
-    run_list, run_lsp, run_manifest, run_recipes, run_solve, run_symbols, run_targets, run_verify,
-    solve_command, stdlib_arg, symbols_command, targets_command, verify_command,
+    run_list, run_lsp, run_manifest, run_prove, run_recipes, run_solve, run_symbols, run_targets,
+    run_verify, solve_command, stdlib_arg, symbols_command, targets_command, verify_command,
 };
 
 #[expect(
@@ -315,6 +315,7 @@ fn command() -> Command {
             compile_graph_command(),
             eval_graph_command(),
             verify_command(),
+            prove_command(),
             symbols_command(),
             expand_command(),
             lsp_command(),
@@ -1013,6 +1014,35 @@ fn main() -> ExitCode {
                 files,
             )
         }
+        "prove" => {
+            let backend = sub_m
+                .remove_one::<String>("backend")
+                .unwrap_or_else(|| "auto".to_owned());
+            let suite = sub_m
+                .remove_one::<String>("suite")
+                .unwrap_or_else(|| "all".to_owned());
+            let kernel_list: Vec<String> = sub_m
+                .remove_many::<String>("kernel")
+                .map_or_else(Vec::new, Iterator::collect);
+            let kernel_filter = (!kernel_list.is_empty()).then(|| kernel_list.join(","));
+            let record_ledger = sub_m.remove_one::<PathBuf>("record_ledger");
+            let compare_ledger = sub_m.remove_one::<PathBuf>("compare_ledger");
+            let max_regression_pct = sub_m.remove_one::<f64>("max_regression_pct").unwrap_or(5.0);
+            let warmup = sub_m.remove_one::<usize>("warmup").unwrap_or(3);
+            let iters = sub_m.remove_one::<usize>("iters").unwrap_or(10);
+            let json = sub_m.get_flag("json");
+            run_prove(
+                &backend,
+                &suite,
+                kernel_filter,
+                record_ledger.as_deref(),
+                compare_ledger.as_deref(),
+                max_regression_pct,
+                warmup,
+                iters,
+                json,
+            )
+        }
         "symbols" => {
             let pattern = sub_m.remove_one::<String>("pattern");
             let paths: Vec<PathBuf> = sub_m
@@ -1155,6 +1185,71 @@ mod tests {
         );
         assert!(vsub_m.get_flag("stress"));
         assert!(vsub_m.get_flag("json"));
+    }
+
+    #[test]
+    fn parses_verify_rocm_and_prove_subcommands() {
+        let rocm_verify = command()
+            .try_get_matches_from([
+                "laminar",
+                "verify",
+                "--backend",
+                "rocm",
+                "--kernel",
+                "laminar_rmsnorm_bf16",
+            ])
+            .expect("verify --backend rocm should parse");
+        let (sub_name, sub_matches) = rocm_verify.subcommand().expect("verify");
+        assert_eq!(sub_name, "verify");
+        assert_eq!(
+            sub_matches.get_one::<String>("target").map(String::as_str),
+            Some("rocm")
+        );
+
+        let prove_cmd = command()
+            .try_get_matches_from([
+                "laminar",
+                "prove",
+                "--backend",
+                "rocm",
+                "--kernel",
+                "laminar_rmsnorm_bf16",
+                "--record-ledger",
+                "/tmp/out_ledger.json",
+                "--compare-ledger",
+                "/tmp/base_ledger.json",
+                "--max-regression-pct",
+                "3.5",
+                "--warmup",
+                "4",
+                "--iters",
+                "12",
+                "--json",
+            ])
+            .expect("prove should parse");
+        let (prove_name, prove_matches) = prove_cmd.subcommand().expect("prove");
+        assert_eq!(prove_name, "prove");
+        assert_eq!(
+            prove_matches
+                .get_one::<String>("backend")
+                .map(String::as_str),
+            Some("rocm")
+        );
+        assert_eq!(
+            prove_matches.get_one::<PathBuf>("record_ledger"),
+            Some(&PathBuf::from("/tmp/out_ledger.json"))
+        );
+        assert_eq!(
+            prove_matches.get_one::<PathBuf>("compare_ledger"),
+            Some(&PathBuf::from("/tmp/base_ledger.json"))
+        );
+        assert_eq!(
+            prove_matches.get_one::<f64>("max_regression_pct"),
+            Some(&3.5)
+        );
+        assert_eq!(prove_matches.get_one::<usize>("warmup"), Some(&4));
+        assert_eq!(prove_matches.get_one::<usize>("iters"), Some(&12));
+        assert!(prove_matches.get_flag("json"));
     }
 
     #[test]

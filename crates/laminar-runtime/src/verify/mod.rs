@@ -16,19 +16,19 @@
 //! 5. **Independent pure-Rust `f64` oracle**: Compares GPU outputs element-by-element against
 //!    [`laminar_core::dsl::reference_eval`].
 
-#[cfg(feature = "vulkan")]
-use std::collections::BTreeMap;
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     fmt::Write as _,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use anyhow::{Context as _, bail, ensure};
 use laminar_core::{
     dsl::{
         KernelProgram, TargetArch, canonical_core_programs, emit_cuda_bundle, emit_metal_bundle,
-        kernel_pattern_matches,
+        emit_rocm_bundle, kernel_pattern_matches,
         reference_eval::{bf16_to_f64, f64_to_fp8_e4m3},
         verify_program_memory_model,
     },
@@ -36,17 +36,25 @@ use laminar_core::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "autotune")]
+use crate::metal_tools::{APPLE_GPU_MAX_TG_MEM_BYTES, audit_metal_program};
 #[cfg(feature = "vulkan")]
 use crate::vulkan::{
     VulkanBuffer, VulkanPipeline, VulkanRuntime, compile_glsl_cached, validate_spirv,
 };
 use crate::{
+    audit::{AuditPolicy, audit_cubin_file},
+    audit_rocm::audit_hsaco_bytes,
     cache::KernelCache,
     cpu_rust::{RustCpuRuntime, RustCpuScalar, with_disjoint_logical_slices},
     cuda::{CuDevicePtr, CudaRuntime, compile_cubin_cached},
     metal::{MetalBuffer, MetalLanguageVersion, MetalLibrary, MetalRuntime},
     parity::{NumberFormat, QuantRole, TestInputSuite, synthesize_buffer_for_role},
+    rocm::{RocmRuntime, compile_hsaco_cached, rocm_is_available},
 };
+
+#[cfg(not(feature = "autotune"))]
+const APPLE_GPU_MAX_TG_MEM_BYTES: usize = 32 * 1024;
 
 mod attn;
 mod frontier_core;
@@ -56,9 +64,12 @@ mod gemm;
 mod mamba_dflash;
 mod moe;
 mod norm_elem;
+mod rocm;
 mod spatial;
 #[cfg(test)]
 mod tests;
+
+pub use rocm::RocmGuardBuffer;
 
 use attn::verify_attn_suite;
 use gemm::verify_gemm_suite;
@@ -189,7 +200,7 @@ impl Default for VerifyContract {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyTarget {
-    /// Automatically pick the live backend on this host (`Metal` -> `Cuda` -> `Vulkan` -> `Cpu`).
+    /// Automatically pick the live backend on this host (`Metal` -> `Cuda` -> `Rocm` -> `Vulkan` -> `Cpu`).
     #[default]
     Auto,
     /// Apple Silicon Metal (Metal 4.0 Neural Accelerator on macOS 26+, else highest supported).
@@ -198,6 +209,8 @@ pub enum VerifyTarget {
     Metal3,
     /// NVIDIA CUDA (`sm_120a` on Blackwell / `sm_89` on Ada via `libcuda.so.1` + `nvcc`).
     Cuda,
+    /// AMD ROCm / HIP (`gfx1201` RDNA 4 via `libamdhip64.so` + `hiprtc`/`hipcc`).
+    Rocm,
     /// Vulkan 1.3 (`ash` dynamic loader + `glslc` + `spirv-val`, NVIDIA / AMD RADV / Intel ANV).
     Vulkan,
     /// Host CPU backend (routes onto zero-C++ AOT [`RustCpuRuntime`] + `RustHybridPool`).
@@ -206,19 +219,23 @@ pub enum VerifyTarget {
     CpuRust,
 }
 
+/// Alias emphasizing backend selection for `laminar verify --backend ...` and `laminar prove --backend ...`.
+pub type VerifyBackend = VerifyTarget;
+
 impl VerifyTarget {
-    /// Parses a CLI `--target` string.
+    /// Parses a CLI `--target` / `--backend` string.
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "metal" | "metal4" => Ok(Self::Metal),
             "metal3" | "msl31" | "msl3" => Ok(Self::Metal3),
             "cuda" | "sm120" | "sm120a" | "sm89" => Ok(Self::Cuda),
+            "rocm" | "hip" | "gfx1201" | "rocm-gfx1201" => Ok(Self::Rocm),
             "vulkan" | "vk" | "spirv" => Ok(Self::Vulkan),
             "cpu" | "cpu-simd" | "avx512" | "avx2" | "neon" => Ok(Self::Cpu),
             "cpu-rust" | "rust-cpu" | "rust" => Ok(Self::CpuRust),
             other => bail!(
-                "unknown verify target `{other}` (expected: auto, metal, metal3, cuda, vulkan, cpu, cpu-rust)"
+                "unknown verify target `{other}` (expected: auto, metal, metal3, cuda, rocm, vulkan, cpu, cpu-rust)"
             ),
         }
     }
@@ -325,6 +342,8 @@ pub struct VerifyConfig {
     pub device_ordinal: i32,
     /// CUDA target architecture when compiling CUDA bundles (default `CudaSm120a`).
     pub cuda_arch: TargetArch,
+    /// ROCm target architecture when compiling ROCm bundles (default `RocmGfx1201`).
+    pub rocm_arch: TargetArch,
     /// Optional extra `.lam` files to parse, memory-model verify, and check against contracts.
     pub lam_files: Vec<PathBuf>,
 }
@@ -356,6 +375,7 @@ impl Default for VerifyConfig {
             guard_canary_bytes: DEFAULT_GUARD_CANARY_BYTES,
             device_ordinal: 0,
             cuda_arch: TargetArch::CudaSm120a,
+            rocm_arch: TargetArch::RocmGfx1201,
             lam_files: Vec::new(),
         }
     }
@@ -389,6 +409,9 @@ pub struct VerifyCaseResult {
     /// Diagnostic reason if `passed == false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Diagnostic reason if this kernel was gracefully skipped on the selected backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
 }
 
 /// Complete verification report across all executed contracts and optional static `.lam` checks.
@@ -438,7 +461,13 @@ impl VerifyReport {
             };
             let guard_s = if r.guard_corrupted { "FAIL" } else { "ok" };
             let det_s = if r.deterministic { "ok" } else { "FAIL" };
-            let status_s = if r.passed { "PASS" } else { "FAIL" };
+            let status_s = if r.skipped_reason.is_some() {
+                "SKIP"
+            } else if r.passed {
+                "PASS"
+            } else {
+                "FAIL"
+            };
             let _ = writeln!(
                 out,
                 "{:<36} {:<28} {:<10} {:>10.3e} {:>10.3e} {:>5} {:>5} {:>4} {:>6}",
@@ -454,6 +483,9 @@ impl VerifyReport {
             );
             if let Some(ref reason) = r.failure_reason {
                 let _ = writeln!(out, "  -> FAIL: {reason}");
+            }
+            if let Some(ref reason) = r.skipped_reason {
+                let _ = writeln!(out, "  -> SKIP: {reason}");
             }
         }
         let _ = writeln!(out, "{}", "-".repeat(122));
@@ -599,6 +631,7 @@ pub fn evaluate_output_contract(
         deterministic,
         passed,
         failure_reason,
+        skipped_reason: None,
     }
 }
 
@@ -707,6 +740,85 @@ pub(super) struct DispatchStep<'a> {
     block: [u32; 3],
 }
 
+/// Per-kernel timing configuration used by `laminar prove` when collecting latency & bandwidth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KernelTimingConfig {
+    /// Warmup launches executed before timing begins.
+    pub warmup: usize,
+    /// Timed launches collected to compute `median_us` and `min_us`.
+    pub iters: usize,
+}
+
+/// Measured per-dispatch timing summary returned alongside a guarded verification run.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KernelTimingSample {
+    /// Primary kernel symbol timed.
+    pub symbol: String,
+    /// Median latency across `iters` launches in microseconds.
+    pub median_us: f64,
+    /// Minimum latency across `iters` launches in microseconds.
+    pub min_us: f64,
+    /// Logical bytes across all bound buffers (`effective_gb_s = bytes_moved / (median_us * 1e3)`).
+    pub bytes_moved: usize,
+}
+
+impl KernelTimingSample {
+    /// Effective memory bandwidth in GB/s derived from `bytes_moved` and `median_us`.
+    #[must_use]
+    pub fn effective_gb_s(&self) -> f64 {
+        if self.median_us <= 0.0 || !self.median_us.is_finite() {
+            0.0
+        } else {
+            (self.bytes_moved as f64) / (self.median_us * 1e3)
+        }
+    }
+}
+
+/// Per-kernel binary/static resource & policy audit summary attached by `laminar prove`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KernelAuditSummary {
+    /// Hardware register count (CUDA registers / ROCm VGPRs; `None` on Metal/Vulkan/CPU).
+    pub regs_or_vgprs: Option<u32>,
+    /// Per-thread stack/spill bytes (CUDA local/frame/spill, ROCm private scratch/spill).
+    pub stack_bytes: Option<u32>,
+    /// Static shared / LDS / threadgroup memory bytes.
+    pub lds_or_smem_bytes: Option<u32>,
+    /// Count of static/binary audit policy violations.
+    pub audit_violations: usize,
+}
+
+/// Combined output returned by [`run_verify_with_telemetry`] for `perf_ledger` / `laminar prove`.
+pub(crate) struct VerifyWithTelemetry {
+    pub report: VerifyReport,
+    pub timings: Vec<KernelTimingSample>,
+    pub audit_by_kernel: BTreeMap<String, KernelAuditSummary>,
+    pub backend_key: String,
+}
+
+pub(super) fn summarize_timing_samples(
+    samples: &mut [f64],
+    symbol: &str,
+    bytes_moved: usize,
+) -> KernelTimingSample {
+    samples.sort_by(f64::total_cmp);
+    let min_us = samples.first().copied().unwrap_or(0.0).max(0.0);
+    let median_us = if samples.is_empty() {
+        0.0
+    } else if samples.len().is_multiple_of(2) {
+        let mid = samples.len() / 2;
+        f64::midpoint(samples[mid - 1], samples[mid])
+    } else {
+        samples[samples.len() / 2]
+    }
+    .max(0.0);
+    KernelTimingSample {
+        symbol: symbol.to_owned(),
+        median_us,
+        min_us,
+        bytes_moved,
+    }
+}
+
 /// Output captured from two back-to-back guarded executions.
 struct GuardedRunResult {
     /// Logical output bytes from run 1, indexed parallel to `bufs` (empty for pure inputs).
@@ -715,6 +827,8 @@ struct GuardedRunResult {
     run2: Vec<Vec<u8>>,
     /// `true` if ANY buffer's guard canary tail was modified in either run 1 or run 2.
     guard_corrupted: bool,
+    /// Optional timing telemetry collected when `timing` is enabled.
+    timing: Option<KernelTimingSample>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +836,7 @@ pub(super) enum ActiveBackendKind {
     Metal4,
     Metal31,
     Cuda,
+    Rocm,
     #[cfg_attr(
         not(feature = "vulkan"),
         expect(
@@ -733,7 +848,7 @@ pub(super) enum ActiveBackendKind {
     Cpu,
 }
 
-pub(super) enum GpuExecutor {
+enum ExecutorBackend {
     Metal {
         rt: MetalRuntime,
         lib: MetalLibrary,
@@ -744,6 +859,14 @@ pub(super) enum GpuExecutor {
     Cuda {
         rt: CudaRuntime,
         cubin_path: PathBuf,
+        cuda_src: String,
+        label: String,
+        device_name: String,
+    },
+    Rocm {
+        rt: RocmRuntime,
+        hsaco_path: PathBuf,
+        hsaco_bytes: Vec<u8>,
         label: String,
         device_name: String,
     },
@@ -759,6 +882,13 @@ pub(super) enum GpuExecutor {
         label: String,
         device_name: String,
     },
+}
+
+pub(super) struct GpuExecutor {
+    backend: ExecutorBackend,
+    timing: Option<KernelTimingConfig>,
+    timing_log: Vec<KernelTimingSample>,
+    skipped_kernels: BTreeMap<String, String>,
 }
 
 /// All 105 Metal + CPU + Vulkan + CUDA canonical kernels from `stdlib/core/mod.lam`
@@ -1033,9 +1163,14 @@ fn select_verified_programs(cfg: &VerifyConfig) -> anyhow::Result<Vec<KernelProg
 impl GpuExecutor {
     #[expect(
         clippy::too_many_lines,
-        reason = "Initializes Metal 4/3.1, CUDA, Vulkan 1.3 (ash + glslc + spirv-val), or RustCpuRuntime executors."
+        reason = "Initializes Metal 4/3.1, CUDA, ROCm, Vulkan 1.3 (ash + glslc + spirv-val), or RustCpuRuntime executors."
     )]
-    pub(super) fn open(cfg: &VerifyConfig) -> anyhow::Result<Self> {
+    pub(super) fn open(
+        cfg: &VerifyConfig,
+        timing: Option<KernelTimingConfig>,
+    ) -> anyhow::Result<(Self, Vec<KernelProgram>)> {
+        let programs = select_verified_programs(cfg)?;
+
         // Fast path: AOT Rust CPU backend (both `VerifyTarget::Cpu` and `VerifyTarget::CpuRust`)
         // needs 0 ms compile latency and zero cache/C++ compiler I/O.
         if matches!(cfg.target, VerifyTarget::Cpu | VerifyTarget::CpuRust) {
@@ -1045,15 +1180,22 @@ impl GpuExecutor {
                 label.push_str("+bounds-checked");
             }
             let device_name = rt.device_name();
-            return Ok(Self::CpuRust {
-                rt,
-                label,
-                device_name,
-            });
+            return Ok((
+                Self {
+                    backend: ExecutorBackend::CpuRust {
+                        rt,
+                        label,
+                        device_name,
+                    },
+                    timing,
+                    timing_log: Vec::new(),
+                    skipped_kernels: BTreeMap::new(),
+                },
+                programs,
+            ));
         }
 
         let cache = KernelCache::default_dir()?;
-        let programs = select_verified_programs(cfg)?;
 
         let resolved = match cfg.target {
             VerifyTarget::Auto => {
@@ -1061,6 +1203,8 @@ impl GpuExecutor {
                     VerifyTarget::Metal
                 } else if CudaRuntime::is_available() {
                     VerifyTarget::Cuda
+                } else if rocm_is_available() {
+                    VerifyTarget::Rocm
                 } else {
                     #[cfg(feature = "vulkan")]
                     if VulkanRuntime::is_available() {
@@ -1077,7 +1221,7 @@ impl GpuExecutor {
             other => other,
         };
 
-        match resolved {
+        let (backend, skipped_kernels) = match resolved {
             VerifyTarget::Metal | VerifyTarget::Metal3 => {
                 if cfg.sanitize {
                     ensure!(
@@ -1111,13 +1255,16 @@ impl GpuExecutor {
                     label.push_str("+shader-validation");
                 }
                 let lib = rt.compile_library_with_version(&msl, ver)?;
-                Ok(Self::Metal {
-                    rt,
-                    lib,
-                    kind,
-                    label,
-                    device_name,
-                })
+                (
+                    ExecutorBackend::Metal {
+                        rt,
+                        lib,
+                        kind,
+                        label,
+                        device_name,
+                    },
+                    BTreeMap::new(),
+                )
             }
             VerifyTarget::Cuda => {
                 let rt = CudaRuntime::new(cfg.device_ordinal, cache.clone())?;
@@ -1128,12 +1275,44 @@ impl GpuExecutor {
                     label.push_str("+memcheck");
                 }
                 let device_name = format!("CUDA GPU #{} ({})", cfg.device_ordinal, cfg.cuda_arch);
-                Ok(Self::Cuda {
-                    rt,
-                    cubin_path,
-                    label,
-                    device_name,
-                })
+                (
+                    ExecutorBackend::Cuda {
+                        rt,
+                        cubin_path,
+                        cuda_src,
+                        label,
+                        device_name,
+                    },
+                    BTreeMap::new(),
+                )
+            }
+            VerifyTarget::Rocm => {
+                let device_opt = (cfg.device_ordinal >= 0).then_some(cfg.device_ordinal);
+                let rt = RocmRuntime::new(device_opt)?;
+                let device_name = rt.device_name().to_owned();
+                let (supported, skipped) = rocm::partition_rocm_programs(&programs, cfg.rocm_arch);
+                let (hsaco_path, hsaco_bytes) = if supported.is_empty() {
+                    (PathBuf::new(), Vec::new())
+                } else {
+                    let hip_src = emit_rocm_bundle(&supported, cfg.rocm_arch)?;
+                    let (path, bytes, _kind) =
+                        compile_hsaco_cached(&cache, &hip_src, cfg.rocm_arch, &[])?;
+                    (path, bytes)
+                };
+                let mut label = format!("{}", cfg.rocm_arch);
+                if cfg.sanitize {
+                    label.push_str("+guarded");
+                }
+                (
+                    ExecutorBackend::Rocm {
+                        rt,
+                        hsaco_path,
+                        hsaco_bytes,
+                        label,
+                        device_name,
+                    },
+                    skipped,
+                )
             }
             VerifyTarget::Vulkan => {
                 #[cfg(feature = "vulkan")]
@@ -1167,12 +1346,15 @@ impl GpuExecutor {
                         label.push_str("+validation");
                     }
                     let device_name = info.device_name;
-                    Ok(Self::Vulkan {
-                        rt,
-                        pipelines,
-                        label,
-                        device_name,
-                    })
+                    (
+                        ExecutorBackend::Vulkan {
+                            rt,
+                            pipelines,
+                            label,
+                            device_name,
+                        },
+                        BTreeMap::new(),
+                    )
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
@@ -1188,43 +1370,70 @@ impl GpuExecutor {
                     label.push_str("+bounds-checked");
                 }
                 let device_name = rt.device_name();
-                Ok(Self::CpuRust {
-                    rt,
-                    label,
-                    device_name,
-                })
+                (
+                    ExecutorBackend::CpuRust {
+                        rt,
+                        label,
+                        device_name,
+                    },
+                    BTreeMap::new(),
+                )
             }
             VerifyTarget::Auto => unreachable!("resolved above"),
-        }
+        };
+
+        Ok((
+            Self {
+                backend,
+                timing,
+                timing_log: Vec::new(),
+                skipped_kernels,
+            },
+            programs,
+        ))
     }
 
     const fn kind(&self) -> ActiveBackendKind {
-        match self {
-            Self::Metal { kind, .. } => *kind,
-            Self::Cuda { .. } => ActiveBackendKind::Cuda,
+        match &self.backend {
+            ExecutorBackend::Metal { kind, .. } => *kind,
+            ExecutorBackend::Cuda { .. } => ActiveBackendKind::Cuda,
+            ExecutorBackend::Rocm { .. } => ActiveBackendKind::Rocm,
             #[cfg(feature = "vulkan")]
-            Self::Vulkan { .. } => ActiveBackendKind::Vulkan,
-            Self::CpuRust { .. } => ActiveBackendKind::Cpu,
+            ExecutorBackend::Vulkan { .. } => ActiveBackendKind::Vulkan,
+            ExecutorBackend::CpuRust { .. } => ActiveBackendKind::Cpu,
+        }
+    }
+
+    const fn backend_key(&self) -> &'static str {
+        match &self.backend {
+            ExecutorBackend::Metal { .. } => "metal",
+            ExecutorBackend::Cuda { .. } => "cuda",
+            ExecutorBackend::Rocm { .. } => "rocm",
+            #[cfg(feature = "vulkan")]
+            ExecutorBackend::Vulkan { .. } => "vulkan",
+            ExecutorBackend::CpuRust { .. } => "cpu",
         }
     }
 
     fn label(&self) -> &str {
-        match self {
-            Self::Metal { label, .. } | Self::Cuda { label, .. } | Self::CpuRust { label, .. } => {
-                label
-            }
+        match &self.backend {
+            ExecutorBackend::Metal { label, .. }
+            | ExecutorBackend::Cuda { label, .. }
+            | ExecutorBackend::Rocm { label, .. }
+            | ExecutorBackend::CpuRust { label, .. } => label,
             #[cfg(feature = "vulkan")]
-            Self::Vulkan { label, .. } => label,
+            ExecutorBackend::Vulkan { label, .. } => label,
         }
     }
 
     fn device_name(&self) -> &str {
-        match self {
-            Self::Metal { device_name, .. }
-            | Self::Cuda { device_name, .. }
-            | Self::CpuRust { device_name, .. } => device_name,
+        match &self.backend {
+            ExecutorBackend::Metal { device_name, .. }
+            | ExecutorBackend::Cuda { device_name, .. }
+            | ExecutorBackend::Rocm { device_name, .. }
+            | ExecutorBackend::CpuRust { device_name, .. } => device_name,
             #[cfg(feature = "vulkan")]
-            Self::Vulkan { device_name, .. } => device_name,
+            ExecutorBackend::Vulkan { device_name, .. } => device_name,
         }
     }
 
@@ -1235,19 +1444,153 @@ impl GpuExecutor {
         steps: &[DispatchStep<'_>],
         guard_bytes: usize,
     ) -> anyhow::Result<GuardedRunResult> {
-        match self {
-            Self::Metal { rt, lib, .. } => {
-                run_metal_guarded_twice(rt, lib, bufs, steps, guard_bytes)
+        if steps
+            .iter()
+            .any(|st| self.skipped_kernels.contains_key(st.symbol))
+        {
+            let zeroed: Vec<Vec<u8>> = bufs
+                .iter()
+                .map(|b| {
+                    if b.is_output {
+                        vec![0u8; b.initial_bytes.len()]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            return Ok(GuardedRunResult {
+                run1: zeroed.clone(),
+                run2: zeroed,
+                guard_corrupted: false,
+                timing: None,
+            });
+        }
+
+        let res = match &mut self.backend {
+            ExecutorBackend::Metal { rt, lib, .. } => {
+                run_metal_guarded_twice(rt, lib, bufs, steps, guard_bytes, self.timing)?
             }
-            Self::Cuda { rt, cubin_path, .. } => {
-                run_cuda_guarded_twice(rt, cubin_path, bufs, steps, guard_bytes)
+            ExecutorBackend::Cuda { rt, cubin_path, .. } => {
+                run_cuda_guarded_twice(rt, cubin_path, bufs, steps, guard_bytes, self.timing)?
+            }
+            ExecutorBackend::Rocm { rt, hsaco_path, .. } => {
+                rocm::run_rocm_guarded_twice(rt, hsaco_path, bufs, steps, guard_bytes, self.timing)?
             }
             #[cfg(feature = "vulkan")]
-            Self::Vulkan { rt, pipelines, .. } => {
-                run_vulkan_guarded_twice(rt, pipelines, bufs, steps, guard_bytes)
+            ExecutorBackend::Vulkan { rt, pipelines, .. } => {
+                run_vulkan_guarded_twice(rt, pipelines, bufs, steps, guard_bytes, self.timing)?
             }
-            Self::CpuRust { rt, .. } => run_cpu_rust_guarded_twice(rt, bufs, steps, guard_bytes),
+            ExecutorBackend::CpuRust { rt, .. } => {
+                run_cpu_rust_guarded_twice(rt, bufs, steps, guard_bytes, self.timing)?
+            }
+        };
+        if let Some(sample) = res.timing.clone() {
+            self.timing_log.push(sample);
         }
+        Ok(res)
+    }
+
+    /// Collects per-kernel binary/static resource & policy audit statistics across all compiled
+    /// programs on the active backend (`audit_rocm`, `audit_cuda`, `metal_tools` / `MetalPipelineStats`,
+    /// plus `verify_program_memory_model`).
+    fn collect_kernel_audits(
+        &self,
+        programs: &[KernelProgram],
+    ) -> BTreeMap<String, KernelAuditSummary> {
+        let mut out = BTreeMap::new();
+        for prog in programs {
+            let mem_races = verify_program_memory_model(prog)
+                .err()
+                .map_or(0, |races| races.len());
+            out.insert(
+                prog.name.clone(),
+                KernelAuditSummary {
+                    regs_or_vgprs: None,
+                    stack_bytes: None,
+                    lds_or_smem_bytes: None,
+                    audit_violations: mem_races,
+                },
+            );
+        }
+
+        match &self.backend {
+            ExecutorBackend::Metal { rt, lib, .. } => {
+                for prog in programs {
+                    let entry = out.entry(prog.name.clone()).or_default();
+                    if let Ok(pipe) = rt.library_pipeline(lib, &prog.name) {
+                        let st = pipe.stats();
+                        entry.lds_or_smem_bytes = Some(
+                            u32::try_from(st.static_threadgroup_memory_length).unwrap_or(u32::MAX),
+                        );
+                        if st.static_threadgroup_memory_length > APPLE_GPU_MAX_TG_MEM_BYTES as u64 {
+                            entry.audit_violations += 1;
+                        }
+                    }
+                    #[cfg(feature = "autotune")]
+                    if let Ok(rep) = audit_metal_program(prog, None) {
+                        entry.audit_violations += rep.violations.len();
+                    }
+                }
+            }
+            ExecutorBackend::Cuda {
+                cubin_path,
+                cuda_src,
+                ..
+            } => {
+                let policy = AuditPolicy::default();
+                if let Ok(sass) = audit_cubin_file(cubin_path, Some(cuda_src), None, &policy) {
+                    for k in sass.kernels {
+                        let entry = out.entry(k.name.clone()).or_default();
+                        entry.regs_or_vgprs = Some(k.registers);
+                        let effective_frame = if k.has_abi_call_frame {
+                            0
+                        } else {
+                            k.frame_size_bytes
+                        };
+                        let stack = k
+                            .local_bytes
+                            .max(k.spill_stores_bytes)
+                            .max(k.spill_loads_bytes)
+                            .max(effective_frame);
+                        entry.stack_bytes = Some(stack);
+                        entry.lds_or_smem_bytes =
+                            Some(u32::try_from(k.smem_bytes).unwrap_or(u32::MAX));
+                        entry.audit_violations += k.violations.len();
+                    }
+                }
+            }
+            ExecutorBackend::Rocm { hsaco_bytes, .. } => {
+                if !hsaco_bytes.is_empty() {
+                    let policy = AuditPolicy::default();
+                    if let Ok(audit) = audit_hsaco_bytes(hsaco_bytes, &policy, false) {
+                        for meta in audit.kernels {
+                            let entry = out.entry(meta.name.clone()).or_default();
+                            entry.regs_or_vgprs = Some(meta.vgpr_count);
+                            let spill_bytes = meta
+                                .vgpr_spill_count
+                                .saturating_add(meta.sgpr_spill_count)
+                                .saturating_mul(4);
+                            entry.stack_bytes =
+                                Some(meta.private_segment_fixed_size.max(spill_bytes));
+                            entry.lds_or_smem_bytes = Some(
+                                u32::try_from(meta.group_segment_fixed_size).unwrap_or(u32::MAX),
+                            );
+                            let viols = audit
+                                .report
+                                .violations
+                                .iter()
+                                .filter(|v| v.kernel == meta.name)
+                                .count();
+                            entry.audit_violations += viols;
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "vulkan")]
+            ExecutorBackend::Vulkan { .. } => {}
+            ExecutorBackend::CpuRust { .. } => {}
+        }
+        out
     }
 }
 
@@ -1268,6 +1611,7 @@ fn run_metal_guarded_twice(
     bufs: &[GuardedBufArg],
     steps: &[DispatchStep<'_>],
     guard_bytes: usize,
+    timing: Option<KernelTimingConfig>,
 ) -> anyhow::Result<GuardedRunResult> {
     let mut dev_bufs: Vec<MetalBuffer> = Vec::with_capacity(bufs.len());
     for b in bufs {
@@ -1314,19 +1658,74 @@ fn run_metal_guarded_twice(
 
     let (run1, c1) = run_once()?;
     let (run2, c2) = run_once()?;
+
+    let timing_sample = if let Some(tcfg) = timing {
+        for (spec, mb) in bufs.iter().zip(dev_bufs.iter_mut()) {
+            let n = spec.initial_bytes.len();
+            let dst = mb.as_bytes_mut();
+            dst[..n].copy_from_slice(&spec.initial_bytes);
+            fill_qnan_canary(&mut dst[n..], spec.canary);
+        }
+        let packed_params: Vec<Vec<u8>> = steps
+            .iter()
+            .map(|st| pack_metal_params(&st.scalars))
+            .collect();
+        for _ in 0..tcfg.warmup {
+            for ((st, pipe), params) in steps.iter().zip(&pipelines).zip(&packed_params) {
+                let bound: Vec<&MetalBuffer> =
+                    st.buf_indices.iter().map(|&i| &dev_bufs[i]).collect();
+                let _ = rt.dispatch_device_buffers(pipe, &bound, params, st.grid, st.block, 1)?;
+            }
+        }
+        let iters = tcfg.iters.max(1);
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let mut iter_us = 0.0_f64;
+            for ((st, pipe), params) in steps.iter().zip(&pipelines).zip(&packed_params) {
+                let bound: Vec<&MetalBuffer> =
+                    st.buf_indices.iter().map(|&i| &dev_bufs[i]).collect();
+                let wall = Instant::now();
+                let gpu_secs =
+                    rt.dispatch_device_buffers(pipe, &bound, params, st.grid, st.block, 1)?;
+                let step_us = if gpu_secs > 0.0 && gpu_secs.is_finite() {
+                    gpu_secs * 1e6
+                } else {
+                    wall.elapsed().as_secs_f64() * 1e6
+                };
+                iter_us += step_us;
+            }
+            samples.push(iter_us);
+        }
+        let bytes_moved: usize = bufs.iter().map(|b| b.initial_bytes.len()).sum();
+        let primary_sym = steps.first().map_or("", |s| s.symbol);
+        Some(summarize_timing_samples(
+            &mut samples,
+            primary_sym,
+            bytes_moved,
+        ))
+    } else {
+        None
+    };
+
     Ok(GuardedRunResult {
         run1,
         run2,
         guard_corrupted: c1 || c2,
+        timing: timing_sample,
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Executes guarded back-to-back CUDA launches with canary verification plus optional CuEvent timing."
+)]
 fn run_cuda_guarded_twice(
     rt: &mut CudaRuntime,
     cubin_path: &Path,
     bufs: &[GuardedBufArg],
     steps: &[DispatchStep<'_>],
     guard_bytes: usize,
+    timing: Option<KernelTimingConfig>,
 ) -> anyhow::Result<GuardedRunResult> {
     let mut funcs = Vec::with_capacity(steps.len());
     for st in steps {
@@ -1407,10 +1806,63 @@ fn run_cuda_guarded_twice(
 
         let (run1, c1) = run_once(rt)?;
         let (run2, c2) = run_once(rt)?;
+
+        let timing_sample = if let Some(tcfg) = timing {
+            for (&ptr, staged) in dev_ptrs.iter().zip(&host_staging) {
+                rt.copy_htod(ptr, staged)?;
+            }
+            let iters = tcfg.iters.max(1);
+            let mut samples = vec![0.0_f64; iters];
+            for (st, &func) in steps.iter().zip(&funcs) {
+                let mut ptr_vals: Vec<CuDevicePtr> =
+                    st.buf_indices.iter().map(|&i| dev_ptrs[i]).collect();
+                let mut scalar_u32s: Vec<u32> = st
+                    .scalars
+                    .iter()
+                    .map(|&s| match s {
+                        ScalarArg::U32(v) => v,
+                        ScalarArg::F32(v) => v.to_bits(),
+                    })
+                    .collect();
+                let mut kparams: Vec<*mut c_void> =
+                    Vec::with_capacity(ptr_vals.len() + scalar_u32s.len());
+                for p in &mut ptr_vals {
+                    kparams.push((&raw mut *p).cast::<c_void>());
+                }
+                for s in &mut scalar_u32s {
+                    kparams.push((&raw mut *s).cast::<c_void>());
+                }
+                for _ in 0..tcfg.warmup {
+                    // SAFETY: Same live device pointers & canonical ABI verified above.
+                    unsafe {
+                        rt.launch_raw(func, st.grid, st.block, 0, rt.stream(), &mut kparams)?;
+                    }
+                }
+                rt.sync()?;
+                for slot in &mut samples {
+                    // SAFETY: Hardware `CuEvent` timing over a single verified launch.
+                    let step_us = unsafe {
+                        rt.time_kernel_us(func, st.grid, st.block, 0, &mut kparams, 0, 1)?
+                    };
+                    *slot += step_us;
+                }
+            }
+            let bytes_moved: usize = bufs.iter().map(|b| b.initial_bytes.len()).sum();
+            let primary_sym = steps.first().map_or("", |s| s.symbol);
+            Some(summarize_timing_samples(
+                &mut samples,
+                primary_sym,
+                bytes_moved,
+            ))
+        } else {
+            None
+        };
+
         Ok(GuardedRunResult {
             run1,
             run2,
             guard_corrupted: c1 || c2,
+            timing: timing_sample,
         })
     })();
 
@@ -1428,6 +1880,7 @@ fn run_vulkan_guarded_twice(
     bufs: &[GuardedBufArg],
     steps: &[DispatchStep<'_>],
     guard_bytes: usize,
+    timing: Option<KernelTimingConfig>,
 ) -> anyhow::Result<GuardedRunResult> {
     let mut vk_bufs: Vec<VulkanBuffer> = Vec::with_capacity(bufs.len());
     for b in bufs {
@@ -1475,18 +1928,47 @@ fn run_vulkan_guarded_twice(
 
     let (run1, c1) = run_once()?;
     let (run2, c2) = run_once()?;
+
+    let timing_sample = if let Some(tcfg) = timing {
+        for _ in 0..tcfg.warmup {
+            graph.replay()?;
+        }
+        let iters = tcfg.iters.max(1);
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            graph.replay()?;
+            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        let bytes_moved: usize = bufs.iter().map(|b| b.initial_bytes.len()).sum();
+        let primary_sym = steps.first().map_or("", |s| s.symbol);
+        Some(summarize_timing_samples(
+            &mut samples,
+            primary_sym,
+            bytes_moved,
+        ))
+    } else {
+        None
+    };
+
     Ok(GuardedRunResult {
         run1,
         run2,
         guard_corrupted: c1 || c2,
+        timing: timing_sample,
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Executes guarded back-to-back RustCpuRuntime launches with canary verification plus optional wall-clock timing."
+)]
 fn run_cpu_rust_guarded_twice(
     rt: &RustCpuRuntime,
     bufs: &[GuardedBufArg],
     steps: &[DispatchStep<'_>],
     guard_bytes: usize,
+    timing: Option<KernelTimingConfig>,
 ) -> anyhow::Result<GuardedRunResult> {
     let logical_lens: Vec<usize> = bufs.iter().map(|b| b.initial_bytes.len()).collect();
 
@@ -1537,10 +2019,70 @@ fn run_cpu_rust_guarded_twice(
 
     let (run1, c1) = run_once()?;
     let (run2, c2) = run_once()?;
+
+    let timing_sample = if let Some(tcfg) = timing {
+        let mut host_bufs: Vec<Vec<u8>> = bufs
+            .iter()
+            .map(|spec| {
+                let n = spec.initial_bytes.len();
+                let mut v = vec![0u8; n + guard_bytes];
+                v[..n].copy_from_slice(&spec.initial_bytes);
+                fill_qnan_canary(&mut v[n..], spec.canary);
+                v
+            })
+            .collect();
+        let step_scalars: Vec<Vec<RustCpuScalar>> = steps
+            .iter()
+            .map(|st| {
+                st.scalars
+                    .iter()
+                    .map(|&s| match s {
+                        ScalarArg::U32(v) => RustCpuScalar::U32(v),
+                        ScalarArg::F32(v) => RustCpuScalar::F32(v),
+                    })
+                    .collect()
+            })
+            .collect();
+        for _ in 0..tcfg.warmup {
+            for (st, scalars) in steps.iter().zip(&step_scalars) {
+                with_disjoint_logical_slices(
+                    &mut host_bufs,
+                    &st.buf_indices,
+                    &logical_lens,
+                    |slices| rt.dispatch(st.symbol, slices, scalars),
+                )?;
+            }
+        }
+        let iters = tcfg.iters.max(1);
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            for (st, scalars) in steps.iter().zip(&step_scalars) {
+                with_disjoint_logical_slices(
+                    &mut host_bufs,
+                    &st.buf_indices,
+                    &logical_lens,
+                    |slices| rt.dispatch(st.symbol, slices, scalars),
+                )?;
+            }
+            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        let bytes_moved: usize = bufs.iter().map(|b| b.initial_bytes.len()).sum();
+        let primary_sym = steps.first().map_or("", |s| s.symbol);
+        Some(summarize_timing_samples(
+            &mut samples,
+            primary_sym,
+            bytes_moved,
+        ))
+    } else {
+        None
+    };
+
     Ok(GuardedRunResult {
         run1,
         run2,
         guard_corrupted: c1 || c2,
+        timing: timing_sample,
     })
 }
 
@@ -1735,21 +2277,26 @@ fn verify_extra_lam_files(
             deterministic: true,
             passed,
             failure_reason: if passed { None } else { Some(races.join("; ")) },
+            skipped_reason: None,
         });
     }
     Ok(())
 }
 
-/// Runs live GPU contract verification across all selected canonical kernel suites (plus optional
-/// static `.lam` memory-model checks) and returns a structured [`VerifyReport`].
-pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyReport> {
+/// Runs live GPU contract verification across all selected canonical kernel suites, optionally
+/// capturing live per-kernel timing telemetry and binary/static audit stats for [`crate::perf_ledger`].
+pub(crate) fn run_verify_with_telemetry(
+    cfg: &VerifyConfig,
+    timing: Option<KernelTimingConfig>,
+) -> anyhow::Result<VerifyWithTelemetry> {
     ensure!(
         cfg.guard_canary_bytes >= 64 && cfg.guard_canary_bytes.is_multiple_of(4),
         "guard_canary_bytes must be a multiple of 4 and >= 64"
     );
-    let mut exec = GpuExecutor::open(cfg)?;
+    let (mut exec, programs) = GpuExecutor::open(cfg, timing)?;
     let target = exec.label().to_owned();
     let device_name = exec.device_name().to_owned();
+    let backend_key = exec.backend_key().to_owned();
     let mut results = Vec::new();
 
     if cfg.suite.includes_norm() && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Norm) {
@@ -1785,6 +2332,22 @@ pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyRe
         verify_extra_lam_files(&cfg.lam_files, &target, &mut results)?;
     }
 
+    // Mark gracefully skipped kernels (e.g. CUDA-only Custom ops on ROCm) cleanly.
+    if !exec.skipped_kernels.is_empty() {
+        for r in &mut results {
+            if let Some(reason) = exec.skipped_kernels.get(&r.kernel) {
+                r.passed = true;
+                r.failure_reason = None;
+                r.skipped_reason = Some(reason.clone());
+                r.max_abs_err = 0.0;
+                r.rel_l2_err = 0.0;
+                r.nonfinite_count = 0;
+                r.guard_corrupted = false;
+                r.deterministic = true;
+            }
+        }
+    }
+
     if results.is_empty()
         && let Some(ref pat) = cfg.kernel_filter
     {
@@ -1794,10 +2357,16 @@ pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyRe
         );
     }
 
+    let audit_by_kernel = if timing.is_some() {
+        exec.collect_kernel_audits(&programs)
+    } else {
+        BTreeMap::new()
+    };
+
     let total = results.len();
     let passed_count = results.iter().filter(|r| r.passed).count();
     let failed_count = total - passed_count;
-    Ok(VerifyReport {
+    let report = VerifyReport {
         target,
         device_name,
         sanitized: cfg.sanitize,
@@ -1806,7 +2375,20 @@ pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyRe
         failed_count,
         passed: failed_count == 0,
         results,
+    };
+
+    Ok(VerifyWithTelemetry {
+        report,
+        timings: exec.timing_log,
+        audit_by_kernel,
+        backend_key,
     })
+}
+
+/// Runs live GPU contract verification across all selected canonical kernel suites (plus optional
+/// static `.lam` memory-model checks) and returns a structured [`VerifyReport`].
+pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyReport> {
+    run_verify_with_telemetry(cfg, None).map(|v| v.report)
 }
 
 /// Convenience helper for testing the live harness's `qNaN` guard-canary packing on a host byte

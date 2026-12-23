@@ -10,8 +10,8 @@ use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
-        BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, MmaTailGuard,
-        MmaTileOp, ScalarType, TileMmaCompute,
+        BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep, FragStoreOp, LaneStmt,
+        MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, SwizzleMode, TileMmaCompute,
     },
     spec::QuantEncoding,
 };
@@ -113,6 +113,7 @@ pub fn emit_block_kernel_l0(out: &mut String, kernel: &BlockKernel) -> ([u32; 3]
     let ctx = L0Printer {
         needs_warp32,
         use_subgroup16_reduce,
+        threads,
     };
     for stmt in &kernel.body {
         ctx.emit_block_stmt(out, stmt, "    ");
@@ -262,6 +263,19 @@ fn block_stmts_reference_shared(
                 || mma.compute.as_ref().is_some_and(|c| c.c_shared == name)
                 || block_stmts_reference_shared(&mma.fast_body, name, use_subgroup16_reduce)
         }
+        BlockStmt::CopyTile(ct) => {
+            (ct.src_space == MemSpace::Shared && ct.src_buf == name)
+                || (ct.dst_space == MemSpace::Shared && ct.dst_buf == name)
+        }
+        BlockStmt::MmaAccum(ma) => ma.a_buf == name || ma.b_buf == name,
+        BlockStmt::FragStore(fs) => {
+            (fs.dst_space == MemSpace::Shared && fs.dst_buf == name)
+                || matches!(
+                    &fs.guard,
+                    Some(MmaTailGuard::UniformGuarded { tail_fallback, .. })
+                        if block_stmts_reference_shared(tail_fallback, name, use_subgroup16_reduce)
+                )
+        }
         _ => false,
     })
 }
@@ -324,6 +338,7 @@ fn expr_references_buf(expr: &BlockExpr, name: &str) -> bool {
 struct L0Printer {
     needs_warp32: bool,
     use_subgroup16_reduce: bool,
+    threads: u32,
 }
 
 impl L0Printer {
@@ -909,6 +924,23 @@ impl L0Printer {
                     let _ = writeln!(out, "{ind}}}");
                 }
             },
+            BlockStmt::CopyTile(ct) => {
+                self.emit_copy_tile(out, ct, ind);
+            }
+            BlockStmt::FragZero {
+                name,
+                rows,
+                cols,
+                elem_ty,
+            } => {
+                self.emit_frag_zero(out, name, *rows, *cols, *elem_ty, ind);
+            }
+            BlockStmt::MmaAccum(ma) => {
+                self.emit_mma_accum(out, ma, ind);
+            }
+            BlockStmt::FragStore(fs) => {
+                self.emit_frag_store(out, fs, ind);
+            }
             BlockStmt::AsyncCopy(_)
             | BlockStmt::Pdl(_)
             | BlockStmt::VecStore(_)
@@ -916,6 +948,202 @@ impl L0Printer {
             | BlockStmt::ComptimeFor { .. }
             | BlockStmt::Comment(_) => {}
         }
+    }
+
+    fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, ind: &str) {
+        let src_buf = l0_safe_ident(&ct.src_buf);
+        let dst_buf = l0_safe_ident(&ct.dst_buf);
+        let src_off = self.emit_expr(&ct.src_offset);
+        let src_st = self.emit_expr(&ct.src_stride);
+        let dst_off = self.emit_expr(&ct.dst_offset);
+        let dst_st = self.emit_expr(&ct.dst_stride);
+        let rlim = ct
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.rows), |e| self.emit_expr(e));
+        let clim = ct
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.cols), |e| self.emit_expr(e));
+        let total = ct.rows * ct.cols;
+        let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+        let swizzle_dst = ct.dst_space == MemSpace::Shared;
+        let src_rel = if swizzle_src {
+            l0_swizzle_offset(ct.swizzle, "_r", "_c", "_src_st")
+        } else {
+            "((ulong)_r * _src_st + _c)".to_owned()
+        };
+        let dst_rel = if swizzle_dst {
+            l0_swizzle_offset(ct.swizzle, "_r", "_c", "_dst_st")
+        } else {
+            "((ulong)_r * _dst_st + _c)".to_owned()
+        };
+        let zero = format_l0_init_lit(0.0, ct.elem_ty);
+        let assign_stmt = if ct.dst_space == MemSpace::Shared {
+            format!(
+                "{dst_buf}[_dst_off + {dst_rel}] = (_r < _rlim && _c < _clim) ? {src_buf}[_src_off + {src_rel}] : {zero};"
+            )
+        } else {
+            format!(
+                "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
+            )
+        };
+        let _ = writeln!(
+            out,
+            "{ind}// CopyTile `{}` ({}x{}, swizzle={:?})\n\
+             {ind}{{\n\
+             {ind}    const uint _tid = (uint)get_local_id(0);\n\
+             {ind}    const uint _nt = (uint)get_local_size(0);\n\
+             {ind}    const ulong _src_off = (ulong)({src_off});\n\
+             {ind}    const ulong _src_st = (ulong)({src_st});\n\
+             {ind}    const ulong _dst_off = (ulong)({dst_off});\n\
+             {ind}    const ulong _dst_st = (ulong)({dst_st});\n\
+             {ind}    const uint _rlim = min((uint)({rlim}), {}u);\n\
+             {ind}    const uint _clim = min((uint)({clim}), {}u);\n\
+             {ind}    for (uint _i = _tid; _i < {total}u; _i += _nt) {{\n\
+             {ind}        const uint _r = _i / {}u;\n\
+             {ind}        const uint _c = _i % {}u;\n\
+             {ind}        {assign_stmt}\n\
+             {ind}    }}\n\
+             {ind}}}",
+            ct.label, ct.rows, ct.cols, ct.swizzle, ct.rows, ct.cols, ct.cols, ct.cols
+        );
+    }
+
+    fn emit_frag_zero(
+        &self,
+        out: &mut String,
+        name: &str,
+        rows: u8,
+        cols: u8,
+        elem_ty: ScalarType,
+        ind: &str,
+    ) {
+        let sname = l0_safe_ident(name);
+        let total_elems = u32::from(rows) * u32::from(cols);
+        let elems_per_thread = total_elems.div_ceil(self.threads.max(1)).max(1);
+        let _ = writeln!(
+            out,
+            "{ind}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, register-resident)\n\
+             {ind}float {sname}[{elems_per_thread}];\n\
+             {ind}for (uint _fi = 0u; _fi < {elems_per_thread}u; ++_fi) {{ {sname}[_fi] = 0.0f; }}"
+        );
+    }
+
+    fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, ind: &str) {
+        let acc = l0_safe_ident(&ma.acc);
+        let a_buf = l0_safe_ident(&ma.a_buf);
+        let b_buf = l0_safe_ident(&ma.b_buf);
+        let a_off = self.emit_expr(&ma.a_offset);
+        let a_st = self.emit_expr(&ma.a_stride);
+        let b_off = self.emit_expr(&ma.b_offset);
+        let b_st = self.emit_expr(&ma.b_stride);
+        let m = u32::from(ma.m);
+        let n = u32::from(ma.n);
+        let k = u32::from(ma.k);
+        let mn_total = m * n;
+        let elems_per_thread = mn_total.div_ceil(self.threads.max(1)).max(1);
+        let to_f32 = |expr: &str, ty: ScalarType| match ty {
+            ScalarType::Bf16 => format!("l0_bf16_to_f32((ushort)({expr}))"),
+            _ => format!("((float)({expr}))"),
+        };
+        let a_rel = l0_swizzle_offset(ma.a_swizzle, "_r", "_kk", "_a_st");
+        let b_rel = if ma.b_transposed {
+            l0_swizzle_offset(ma.b_swizzle, "_c", "_kk", "_b_st")
+        } else {
+            l0_swizzle_offset(ma.b_swizzle, "_kk", "_c", "_b_st")
+        };
+        let a_elem = to_f32(&format!("{a_buf}[_a_off + {a_rel}]"), ma.a_ty);
+        let b_elem = to_f32(&format!("{b_buf}[_b_off + {b_rel}]"), ma.b_ty);
+        let _ = writeln!(
+            out,
+            "{ind}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
+             {ind}{{\n\
+             {ind}    const uint _tid = (uint)get_local_id(0);\n\
+             {ind}    const uint _nt = (uint)get_local_size(0);\n\
+             {ind}    const ulong _a_off = (ulong)({a_off});\n\
+             {ind}    const ulong _a_st = (ulong)({a_st});\n\
+             {ind}    const ulong _b_off = (ulong)({b_off});\n\
+             {ind}    const ulong _b_st = (ulong)({b_st});\n\
+             {ind}    for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+             {ind}        const uint _mn = _tid + _ei * _nt;\n\
+             {ind}        if (_mn >= {mn_total}u) break;\n\
+             {ind}        const uint _r = _mn / {n}u;\n\
+             {ind}        const uint _c = _mn % {n}u;\n\
+             {ind}        float _sum = {acc}[_ei];\n\
+             {ind}        for (uint _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {ind}            _sum = fma({a_elem}, {b_elem}, _sum);\n\
+             {ind}        }}\n\
+             {ind}        {acc}[_ei] = _sum;\n\
+             {ind}    }}\n\
+             {ind}}}",
+            ma.label, ma.acc, ma.a_buf, ma.b_buf
+        );
+    }
+
+    fn emit_frag_store(&self, out: &mut String, fs: &FragStoreOp, ind: &str) {
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let g = self.emit_expr(guard_cond);
+            let _ = writeln!(out, "{ind}if ({g}) {{");
+            let inner = format!("{ind}    ");
+            self.emit_frag_store_body(out, fs, &inner);
+            let _ = writeln!(out, "{ind}}} else {{");
+            for s in tail_fallback {
+                self.emit_block_stmt(out, s, &inner);
+            }
+            let _ = writeln!(out, "{ind}}}");
+        } else {
+            self.emit_frag_store_body(out, fs, ind);
+        }
+    }
+
+    fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, ind: &str) {
+        let src = l0_safe_ident(&fs.src);
+        let dst = l0_safe_ident(&fs.dst_buf);
+        let dst_off = self.emit_expr(&fs.dst_offset);
+        let dst_st = self.emit_expr(&fs.dst_stride);
+        let m = u32::from(fs.m);
+        let n = u32::from(fs.n);
+        let mn_total = m * n;
+        let elems_per_thread = mn_total.div_ceil(self.threads.max(1)).max(1);
+        let rlim = fs
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{m}u"), |e| self.emit_expr(e));
+        let clim = fs
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e));
+        let store_val = match fs.dst_ty {
+            ScalarType::Bf16 => format!("l0_f32_to_bf16({src}[_ei])"),
+            ScalarType::F16 => format!("(half)({src}[_ei])"),
+            ScalarType::F32 => format!("{src}[_ei]"),
+            other => format!("({})({src}[_ei])", ocl_block_scalar_ty(other)),
+        };
+        let _ = writeln!(
+            out,
+            "{ind}// FragStore `{}` ({m}x{n}, src={} -> dst={})\n\
+             {ind}{{\n\
+             {ind}    const uint _tid = (uint)get_local_id(0);\n\
+             {ind}    const uint _nt = (uint)get_local_size(0);\n\
+             {ind}    const ulong _dst_off = (ulong)({dst_off});\n\
+             {ind}    const ulong _dst_st = (ulong)({dst_st});\n\
+             {ind}    const uint _rlim = min((uint)({rlim}), {m}u);\n\
+             {ind}    const uint _clim = min((uint)({clim}), {n}u);\n\
+             {ind}    for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+             {ind}        const uint _mn = _tid + _ei * _nt;\n\
+             {ind}        if (_mn >= {mn_total}u) break;\n\
+             {ind}        const uint _r = _mn / {n}u;\n\
+             {ind}        const uint _c = _mn % {n}u;\n\
+             {ind}        if (_r < _rlim && _c < _clim) {dst}[_dst_off + (ulong)_r * _dst_st + _c] = {store_val};\n\
+             {ind}    }}\n\
+             {ind}}}",
+            fs.label, fs.src, fs.dst_buf
+        );
     }
 
     fn emit_tile_mma_compute(
@@ -986,6 +1214,18 @@ impl L0Printer {
              {ind}    }}\n\
              {ind}}}"
         );
+    }
+}
+
+fn l0_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
+    match swizzle {
+        SwizzleMode::None => format!("((ulong){row} * {stride} + (ulong){col})"),
+        SwizzleMode::Xor { bits, base, shift } => {
+            let mask = (1u32 << bits) - 1;
+            format!(
+                "(((ulong){row} * {stride} + (ulong){col}) ^ ((((ulong){row} >> {base}u) & {mask}u) << {shift}u))"
+            )
+        }
     }
 }
 

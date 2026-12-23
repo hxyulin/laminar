@@ -224,13 +224,30 @@ fn emit_metal_body(
     bundle_idx: Option<usize>,
 ) -> anyhow::Result<[u32; 3]> {
     if let KernelBody::AttentionDesc(a) = &program.body
-        && a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
-        && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16)
+        && ((a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
+            && matches!(a.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Bf16))
+            || (a.op == crate::dsl::attention_ir::AttentionOp::GqaAttn
+                && a.kv_enc == QuantEncoding::Bf16)
+            || (a.op == crate::dsl::attention_ir::AttentionOp::GqaSplitk
+                && matches!(a.kv_enc, QuantEncoding::Bf16 | QuantEncoding::Nvfp4)))
     {
         return Ok(super::lower_attention_metal::emit_attention_desc_metal(
             src,
             entry_symbol,
             a,
+            program,
+        ));
+    }
+    if let KernelBody::TiledGemmDesc(g) = &program.body
+        && g.extra_params.is_empty()
+        && g.epilogue.is_none()
+        && g.is_u32_bf16()
+        && !(g.bm <= 4 && g.bn <= 8)
+    {
+        return Ok(super::lower_tiled_gemm_metal::emit_tiled_gemm_desc_metal(
+            src,
+            entry_symbol,
+            g,
             program,
         ));
     }

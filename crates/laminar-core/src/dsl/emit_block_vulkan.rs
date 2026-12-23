@@ -15,8 +15,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        ForStep, LaneStmt, MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncKind, SyncOp,
-        TileMmaCompute, VecLoadStore,
+        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp,
+        PdlOp, ScalarType, SwizzleMode, SyncKind, SyncOp, TileMmaCompute, VecLoadStore,
     },
     memory_model::VulkanMemoryBarrier,
     spec::QuantEncoding,
@@ -252,10 +252,47 @@ fn scan_vk_block_stmts(stmts: &[BlockStmt], needs: &mut VulkanSubgroupNeeds) {
                     scan_vk_block_stmts(tail_fallback, needs);
                 }
             }
+            BlockStmt::CopyTile(ct) => {
+                scan_vk_expr(&ct.src_offset, needs);
+                scan_vk_expr(&ct.src_stride, needs);
+                scan_vk_expr(&ct.dst_offset, needs);
+                scan_vk_expr(&ct.dst_stride, needs);
+                if let Some(rl) = &ct.row_limit {
+                    scan_vk_expr(rl, needs);
+                }
+                if let Some(cl) = &ct.col_limit {
+                    scan_vk_expr(cl, needs);
+                }
+            }
+            BlockStmt::MmaAccum(ma) => {
+                scan_vk_expr(&ma.a_offset, needs);
+                scan_vk_expr(&ma.a_stride, needs);
+                scan_vk_expr(&ma.b_offset, needs);
+                scan_vk_expr(&ma.b_stride, needs);
+            }
+            BlockStmt::FragStore(fs) => {
+                scan_vk_expr(&fs.dst_offset, needs);
+                scan_vk_expr(&fs.dst_stride, needs);
+                if let Some(rl) = &fs.row_limit {
+                    scan_vk_expr(rl, needs);
+                }
+                if let Some(cl) = &fs.col_limit {
+                    scan_vk_expr(cl, needs);
+                }
+                if let Some(MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                }) = &fs.guard
+                {
+                    scan_vk_expr(guard_cond, needs);
+                    scan_vk_block_stmts(tail_fallback, needs);
+                }
+            }
             BlockStmt::ComptimeFor { body, .. } => {
                 scan_vk_block_stmts(body, needs);
             }
             BlockStmt::LocalArray { .. }
+            | BlockStmt::FragZero { .. }
             | BlockStmt::Sync(_)
             | BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
             | BlockStmt::Pdl(_)
@@ -533,6 +570,7 @@ pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32;
         atomic_f32_bufs: sg_needs.atomic_f32_bufs,
         reduce_id: 0,
         block_x: lx,
+        block_threads: lx.max(1) * ly.max(1) * lz.max(1),
         use_subgroups: sg_needs.basic,
     };
     ctx.emit_block_stmts(out, &kernel.body, 1);
@@ -548,6 +586,7 @@ struct VulkanPrinter {
     atomic_f32_bufs: BTreeSet<String>,
     reduce_id: usize,
     block_x: u32,
+    block_threads: u32,
     use_subgroups: bool,
 }
 
@@ -815,6 +854,23 @@ impl VulkanPrinter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 },
+                BlockStmt::CopyTile(ct) => {
+                    self.emit_copy_tile(out, ct, indent);
+                }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    self.emit_frag_zero(out, name, *rows, *cols, *elem_ty, indent);
+                }
+                BlockStmt::MmaAccum(ma) => {
+                    self.emit_mma_accum(out, ma, indent);
+                }
+                BlockStmt::FragStore(fs) => {
+                    self.emit_frag_store(out, fs, indent);
+                }
                 BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
                 }
@@ -940,6 +996,214 @@ impl VulkanPrinter {
                 }
             }
         }
+    }
+
+    fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src_buf = glsl_safe_ident(&ct.src_buf);
+        let dst_buf = glsl_safe_ident(&ct.dst_buf);
+        let src_off = self.emit_expr(&ct.src_offset);
+        let src_st = self.emit_expr(&ct.src_stride);
+        let dst_off = self.emit_expr(&ct.dst_offset);
+        let dst_st = self.emit_expr(&ct.dst_stride);
+        let rlim = ct
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.rows), |e| self.emit_expr(e));
+        let clim = ct
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{}u", ct.cols), |e| self.emit_expr(e));
+        let total = ct.rows * ct.cols;
+        let swizzle_src = ct.src_space == MemSpace::Shared && ct.dst_space != MemSpace::Shared;
+        let swizzle_dst = ct.dst_space == MemSpace::Shared;
+        let src_rel = if swizzle_src {
+            glsl_swizzle_offset(ct.swizzle, "_r", "_c", "_src_st")
+        } else {
+            "(_r * _src_st + _c)".to_owned()
+        };
+        let dst_rel = if swizzle_dst {
+            glsl_swizzle_offset(ct.swizzle, "_r", "_c", "_dst_st")
+        } else {
+            "(_r * _dst_st + _c)".to_owned()
+        };
+        let zero = format_glsl_init_lit(0.0, ct.elem_ty);
+        let assign_stmt = if ct.dst_space == MemSpace::Shared {
+            format!(
+                "{dst_buf}[_dst_off + {dst_rel}] = (_r < _rlim && _c < _clim) ? {src_buf}[_src_off + {src_rel}] : {zero};"
+            )
+        } else {
+            format!(
+                "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
+            )
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// CopyTile `{}` ({}x{}, {:?} -> {:?}, swizzle={:?})\n\
+             {pad}{{\n\
+             {pad1}uint _nt = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;\n\
+             {pad1}uint _src_off = uint({src_off});\n\
+             {pad1}uint _src_st = uint({src_st});\n\
+             {pad1}uint _dst_off = uint({dst_off});\n\
+             {pad1}uint _dst_st = uint({dst_st});\n\
+             {pad1}uint _rlim = min(uint({rlim}), {}u);\n\
+             {pad1}uint _clim = min(uint({clim}), {}u);\n\
+             {pad1}for (uint _i = gl_LocalInvocationIndex; _i < {total}u; _i += _nt) {{\n\
+             {pad1}    uint _r = _i / {}u;\n\
+             {pad1}    uint _c = _i % {}u;\n\
+             {pad1}    {assign_stmt}\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ct.label,
+            ct.rows,
+            ct.cols,
+            ct.src_space,
+            ct.dst_space,
+            ct.swizzle,
+            ct.rows,
+            ct.cols,
+            ct.cols,
+            ct.cols
+        );
+    }
+
+    fn emit_frag_zero(
+        &self,
+        out: &mut String,
+        name: &str,
+        rows: u8,
+        cols: u8,
+        elem_ty: ScalarType,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let sname = glsl_safe_ident(name);
+        let total_elems = u32::from(rows) * u32::from(cols);
+        let elems_per_thread = total_elems.div_ceil(self.block_threads.max(1)).max(1);
+        let _ = writeln!(
+            out,
+            "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, register-resident)\n\
+             {pad}float {sname}[{elems_per_thread}];\n\
+             {pad}for (uint _fi = 0u; _fi < {elems_per_thread}u; ++_fi) {{ {sname}[_fi] = 0.0; }}"
+        );
+    }
+
+    fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let acc = glsl_safe_ident(&ma.acc);
+        let a_buf = glsl_safe_ident(&ma.a_buf);
+        let b_buf = glsl_safe_ident(&ma.b_buf);
+        let a_off = self.emit_expr(&ma.a_offset);
+        let a_st = self.emit_expr(&ma.a_stride);
+        let b_off = self.emit_expr(&ma.b_offset);
+        let b_st = self.emit_expr(&ma.b_stride);
+        let m = u32::from(ma.m);
+        let n = u32::from(ma.n);
+        let k = u32::from(ma.k);
+        let mn_total = m * n;
+        let elems_per_thread = mn_total.div_ceil(self.block_threads.max(1)).max(1);
+        let to_f32 = |expr: &str, ty: ScalarType| match ty {
+            ScalarType::F16 => format!("unpackHalf2x16(uint({expr})).x"),
+            ScalarType::Bf16 => format!("bf16_to_f32({expr})"),
+            _ => format!("float({expr})"),
+        };
+        let a_rel = glsl_swizzle_offset(ma.a_swizzle, "_r", "_kk", "_a_st");
+        let b_rel = if ma.b_transposed {
+            glsl_swizzle_offset(ma.b_swizzle, "_c", "_kk", "_b_st")
+        } else {
+            glsl_swizzle_offset(ma.b_swizzle, "_kk", "_c", "_b_st")
+        };
+        let a_elem = to_f32(&format!("{a_buf}[_a_off + {a_rel}]"), ma.a_ty);
+        let b_elem = to_f32(&format!("{b_buf}[_b_off + {b_rel}]"), ma.b_ty);
+        let _ = writeln!(
+            out,
+            "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
+             {pad}{{\n\
+             {pad1}uint _nt = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;\n\
+             {pad1}uint _a_off = uint({a_off});\n\
+             {pad1}uint _a_st = uint({a_st});\n\
+             {pad1}uint _b_off = uint({b_off});\n\
+             {pad1}uint _b_st = uint({b_st});\n\
+             {pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+             {pad1}    uint _mn = gl_LocalInvocationIndex + _ei * _nt;\n\
+             {pad1}    if (_mn >= {mn_total}u) break;\n\
+             {pad1}    uint _r = _mn / {n}u;\n\
+             {pad1}    uint _c = _mn % {n}u;\n\
+             {pad1}    float _sum = {acc}[_ei];\n\
+             {pad1}    for (uint _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}        _sum = fma({a_elem}, {b_elem}, _sum);\n\
+             {pad1}    }}\n\
+             {pad1}    {acc}[_ei] = _sum;\n\
+             {pad1}}}\n\
+             {pad}}}",
+            ma.label, ma.acc, ma.a_buf, ma.b_buf
+        );
+    }
+
+    fn emit_frag_store(&mut self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let g = self.emit_expr(guard_cond);
+            let _ = writeln!(out, "{pad}if ({g}) {{");
+            self.emit_frag_store_body(out, fs, indent + 1);
+            let _ = writeln!(out, "{pad}}} else {{");
+            self.emit_block_stmts(out, tail_fallback, indent + 1);
+            let _ = writeln!(out, "{pad}}}");
+        } else {
+            self.emit_frag_store_body(out, fs, indent);
+        }
+    }
+
+    fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, indent: usize) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let src = glsl_safe_ident(&fs.src);
+        let dst = glsl_safe_ident(&fs.dst_buf);
+        let dst_off = self.emit_expr(&fs.dst_offset);
+        let dst_st = self.emit_expr(&fs.dst_stride);
+        let m = u32::from(fs.m);
+        let n = u32::from(fs.n);
+        let mn_total = m * n;
+        let elems_per_thread = mn_total.div_ceil(self.block_threads.max(1)).max(1);
+        let rlim = fs
+            .row_limit
+            .as_ref()
+            .map_or_else(|| format!("{m}u"), |e| self.emit_expr(e));
+        let clim = fs
+            .col_limit
+            .as_ref()
+            .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e));
+        let store_val = match fs.dst_ty {
+            ScalarType::F16 => format!("uint16_t(packHalf2x16(vec2({src}[_ei], 0.0)) & 0xFFFFu)"),
+            ScalarType::Bf16 => format!("f32_to_bf16({src}[_ei])"),
+            ScalarType::F32 => format!("{src}[_ei]"),
+            other => format!("{}({src}[_ei])", glsl_scalar_type(other)),
+        };
+        let _ = writeln!(
+            out,
+            "{pad}// FragStore `{}` ({m}x{n}, src={} -> dst={})\n\
+             {pad}{{\n\
+             {pad1}uint _nt = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;\n\
+             {pad1}uint _dst_off = uint({dst_off});\n\
+             {pad1}uint _dst_st = uint({dst_st});\n\
+             {pad1}uint _rlim = min(uint({rlim}), {m}u);\n\
+             {pad1}uint _clim = min(uint({clim}), {n}u);\n\
+             {pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+             {pad1}    uint _mn = gl_LocalInvocationIndex + _ei * _nt;\n\
+             {pad1}    if (_mn >= {mn_total}u) break;\n\
+             {pad1}    uint _r = _mn / {n}u;\n\
+             {pad1}    uint _c = _mn % {n}u;\n\
+             {pad1}    if (_r < _rlim && _c < _clim) {dst}[_dst_off + _r * _dst_st + _c] = {store_val};\n\
+             {pad1}}}\n\
+             {pad}}}",
+            fs.label, fs.src, fs.dst_buf
+        );
     }
 
     fn emit_tile_mma_compute(
@@ -1412,6 +1676,16 @@ fn emit_vulkan_sync(out: &mut String, op: &SyncOp, pad: &str) {
     }
 }
 
+fn glsl_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
+    match swizzle {
+        SwizzleMode::None => format!("({row} * {stride} + {col})"),
+        SwizzleMode::Xor { bits, base, shift } => {
+            let mask = (1u32 << bits) - 1;
+            format!("(({row} * {stride} + {col}) ^ ((({row} >> {base}u) & {mask}u) << {shift}u))")
+        }
+    }
+}
+
 fn glsl_safe_ident(name: &str) -> String {
     match name {
         "packed" => "packed_buf".to_owned(),
@@ -1520,7 +1794,9 @@ const fn glsl_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
 
 const fn glsl_block_type(ty: BlockType) -> &'static str {
     match ty {
-        BlockType::Scalar(s) | BlockType::Array { elem: s, .. } => glsl_scalar_type(s),
+        BlockType::Scalar(s)
+        | BlockType::Array { elem: s, .. }
+        | BlockType::TileFragment { elem: s, .. } => glsl_scalar_type(s),
         BlockType::Vector { elem, lanes } => glsl_vec_type(elem, lanes),
     }
 }

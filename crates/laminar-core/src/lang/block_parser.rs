@@ -18,9 +18,10 @@ use crate::dsl::{
     block_ir::{
         AlignProof, AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        ForStep, LaneStmt, LaunchGeometry, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp,
-        QuantDecodeMode, ScalarType, SharedAlloc, SyncKind, SyncOp, SyncScope, SynthesizedBarrier,
-        TileMmaCompute, TileMmaDirectDst, VecLoadStore,
+        CopyTileOp, ForStep, FragStoreOp, LaneStmt, LaunchGeometry, MemSpace, MmaAccumOp,
+        MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, QuantDecodeMode, ScalarType, SharedAlloc,
+        SwizzleMode, SyncKind, SyncOp, SyncScope, SynthesizedBarrier, TileMmaCompute,
+        TileMmaDirectDst, VecLoadStore,
     },
     memory_model::AccessScope,
 };
@@ -29,6 +30,7 @@ use super::{
     ParseError, Span,
     lexer::{Token, TokenKind, tokenize},
     parser::default_read_only,
+    types::DimExpr,
 };
 
 /// Parses a single `.lam` `kernel ... { block { ... } [schedule { ... }] }` definition directly
@@ -458,20 +460,108 @@ impl<'a> BlockParser<'a> {
         }
     }
 
-    fn expect_u32(&mut self, what: &str) -> Result<u32, ParseError> {
+    fn at_comptime_if(&self) -> bool {
+        self.at_ident("comptime_if")
+            || (self.at_ident("comptime")
+                && matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "if"))
+    }
+
+    fn at_comptime_for(&self) -> bool {
+        self.at_ident("comptime_for")
+            || (self.at_ident("comptime")
+                && matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "for"))
+    }
+
+    fn bump_comptime_if(&mut self) -> Result<Span, ParseError> {
+        if self.at_ident("comptime_if") {
+            Ok(self.bump().span)
+        } else {
+            let sp = self.expect_keyword("comptime")?;
+            self.expect_keyword("if")?;
+            Ok(sp)
+        }
+    }
+
+    fn bump_comptime_for(&mut self) -> Result<Span, ParseError> {
+        if self.at_ident("comptime_for") {
+            Ok(self.bump().span)
+        } else {
+            let sp = self.expect_keyword("comptime")?;
+            self.expect_keyword("for")?;
+            Ok(sp)
+        }
+    }
+
+    fn expect_const_u64(&mut self, what: &str) -> Result<u64, ParseError> {
+        self.parse_const_add(what)
+    }
+
+    fn parse_const_add(&mut self, what: &str) -> Result<u64, ParseError> {
+        let mut lhs = self.parse_const_mul(what)?;
+        loop {
+            if self.at(&TokenKind::Plus) {
+                self.bump();
+                let rhs = self.parse_const_mul(what)?;
+                lhs = lhs.saturating_add(rhs);
+            } else if self.at(&TokenKind::Minus) {
+                let sp = self.bump().span;
+                let rhs = self.parse_const_mul(what)?;
+                lhs = lhs.checked_sub(rhs).ok_or_else(|| {
+                    ParseError::new(sp, format!("{what} expression underflows below 0"))
+                })?;
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_const_mul(&mut self, what: &str) -> Result<u64, ParseError> {
+        let mut lhs = self.parse_const_atom(what)?;
+        loop {
+            if self.at(&TokenKind::Star) {
+                self.bump();
+                let rhs = self.parse_const_atom(what)?;
+                lhs = lhs.saturating_mul(rhs);
+            } else if self.at(&TokenKind::Slash) {
+                let sp = self.bump().span;
+                let rhs = self.parse_const_atom(what)?;
+                if rhs == 0 {
+                    return Err(ParseError::new(sp, format!("division by zero in {what}")));
+                }
+                lhs /= rhs;
+            } else if self.at(&TokenKind::Percent) {
+                let sp = self.bump().span;
+                let rhs = self.parse_const_atom(what)?;
+                if rhs == 0 {
+                    return Err(ParseError::new(sp, format!("remainder by zero in {what}")));
+                }
+                lhs %= rhs;
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_const_atom(&mut self, what: &str) -> Result<u64, ParseError> {
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            let v = self.parse_const_add(what)?;
+            self.expect(&TokenKind::RParen)?;
+            return Ok(v);
+        }
         let tok = self.bump();
         match tok.kind {
             TokenKind::Int(v) => {
-                // Consume optional `u` / `u32` suffix if present on same line.
+                // Consume optional `u` / `u32` / `u64` / `usize` suffix if present on same line.
                 if let TokenKind::Ident(ref s) = self.peek().kind
                     && self.peek().span.line == tok.span.line
-                    && matches!(s.as_str(), "u" | "u32")
+                    && matches!(s.as_str(), "u" | "u32" | "u64" | "usize")
                 {
                     self.bump();
                 }
-                u32::try_from(v).map_err(|_| {
-                    ParseError::new(tok.span, format!("{what} value `{v}` exceeds u32::MAX"))
-                })
+                Ok(v)
             }
             other => Err(ParseError::new(
                 tok.span,
@@ -480,15 +570,87 @@ impl<'a> BlockParser<'a> {
         }
     }
 
+    fn expect_u32(&mut self, what: &str) -> Result<u32, ParseError> {
+        let span = self.peek().span;
+        let v = self.expect_const_u64(what)?;
+        u32::try_from(v)
+            .map_err(|_| ParseError::new(span, format!("{what} value `{v}` exceeds u32::MAX")))
+    }
+
     fn expect_usize(&mut self, what: &str) -> Result<usize, ParseError> {
-        let tok = self.bump();
+        let span = self.peek().span;
+        let v = self.expect_const_u64(what)?;
+        usize::try_from(v)
+            .map_err(|_| ParseError::new(span, format!("{what} value `{v}` exceeds usize::MAX")))
+    }
+
+    fn parse_dim_expr(&mut self) -> Result<DimExpr, ParseError> {
+        let mut lhs = self.parse_dim_term()?;
+        loop {
+            if self.at(&TokenKind::Plus) {
+                self.bump();
+                let rhs = self.parse_dim_term()?;
+                lhs = DimExpr::Add(Box::new(lhs), Box::new(rhs));
+            } else if self.at(&TokenKind::Minus) {
+                self.bump();
+                let rhs = self.parse_dim_term()?;
+                lhs = DimExpr::Sub(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_dim_term(&mut self) -> Result<DimExpr, ParseError> {
+        let mut lhs = self.parse_dim_atom()?;
+        loop {
+            if self.at(&TokenKind::Star) {
+                self.bump();
+                let rhs = self.parse_dim_atom()?;
+                lhs = DimExpr::Mul(Box::new(lhs), Box::new(rhs));
+            } else if self.at(&TokenKind::Slash) {
+                self.bump();
+                let rhs = self.parse_dim_atom()?;
+                lhs = DimExpr::Div(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_dim_atom(&mut self) -> Result<DimExpr, ParseError> {
+        let tok = self.peek().clone();
         match tok.kind {
-            TokenKind::Int(v) => usize::try_from(v).map_err(|_| {
-                ParseError::new(tok.span, format!("{what} value `{v}` exceeds usize::MAX"))
-            }),
+            TokenKind::Int(n) => {
+                self.bump();
+                Ok(DimExpr::Const(n))
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let inner = self.parse_dim_expr()?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(inner)
+            }
+            TokenKind::Ident(ref s)
+                if s == "ceil_div" && self.peek_at(1).kind == TokenKind::LParen =>
+            {
+                self.bump();
+                self.expect(&TokenKind::LParen)?;
+                let a = self.parse_dim_expr()?;
+                self.expect(&TokenKind::Comma)?;
+                let b = self.parse_dim_expr()?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(DimExpr::CeilDiv(Box::new(a), Box::new(b)))
+            }
+            TokenKind::Ident(s) => {
+                self.bump();
+                Ok(DimExpr::Sym(s))
+            }
             other => Err(ParseError::new(
                 tok.span,
-                format!("expected {what} integer, found {}", other.describe()),
+                format!("expected dimension expression, found {}", other.describe()),
             )),
         }
     }
@@ -549,6 +711,19 @@ impl<'a> BlockParser<'a> {
             let len = self.expect_usize("array length")?;
             self.expect(&TokenKind::RBracket)?;
             return Ok(BlockType::Array { elem, len });
+        }
+        if self.at_ident("frag") && self.peek_at(1).kind == TokenKind::Lt {
+            let span = self.bump().span;
+            self.expect(&TokenKind::Lt)?;
+            let elem = self.expect_scalar_type("fragment element type")?;
+            self.expect(&TokenKind::Comma)?;
+            let rows = u8::try_from(self.expect_u32("fragment rows")?)
+                .map_err(|_| ParseError::new(span, "fragment rows exceeds u8::MAX"))?;
+            self.expect(&TokenKind::Comma)?;
+            let cols = u8::try_from(self.expect_u32("fragment cols")?)
+                .map_err(|_| ParseError::new(span, "fragment cols exceeds u8::MAX"))?;
+            self.expect(&TokenKind::Gt)?;
+            return Ok(BlockType::TileFragment { elem, rows, cols });
         }
         let (ident, span) = self.expect_ident(what)?;
         if let Some(st) = parse_scalar_type_opt(&ident) {
@@ -700,14 +875,51 @@ impl<'a> BlockParser<'a> {
                 }
                 let (aname, _) = self.expect_ident("buffer parameter name")?;
                 self.expect(&TokenKind::Colon)?;
-                let encoding = self.expect_quant_encoding("buffer element encoding")?;
+                let (encoding, shape) = if self.at_ident("Tensor") {
+                    self.bump();
+                    self.expect(&TokenKind::Lt)?;
+                    self.expect(&TokenKind::LBracket)?;
+                    let mut dims = Vec::new();
+                    while !self.at(&TokenKind::RBracket) {
+                        dims.push(self.parse_dim_expr()?);
+                        if self.at(&TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBracket)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let enc = self.expect_quant_encoding("Tensor element encoding")?;
+                    self.expect(&TokenKind::Gt)?;
+                    (enc, Some(dims))
+                } else {
+                    let enc = self.expect_quant_encoding("buffer element encoding")?;
+                    let shape = if self.at(&TokenKind::LBracket) {
+                        self.bump();
+                        let mut dims = Vec::new();
+                        while !self.at(&TokenKind::RBracket) {
+                            dims.push(self.parse_dim_expr()?);
+                            if self.at(&TokenKind::Comma) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RBracket)?;
+                        Some(dims)
+                    } else {
+                        None
+                    };
+                    (enc, shape)
+                };
                 params.push(KernelAbiParam::Buffer(KernelArgSpec {
                     name: aname,
                     role,
                     encoding,
                     layout,
                     read_only,
-                    shape: None,
+                    shape,
                 }));
             }
             if self.at(&TokenKind::Comma) {
@@ -790,7 +1002,7 @@ impl<'a> BlockParser<'a> {
                     ));
                 }
             }
-            if self.at(&TokenKind::Comma) {
+            if self.at(&TokenKind::Comma) || self.at(&TokenKind::Semi) {
                 self.bump();
             } else {
                 break;
@@ -949,11 +1161,11 @@ impl<'a> BlockParser<'a> {
             return self.parse_block_lane_for();
         }
 
-        if self.at_ident("comptime_if") {
+        if self.at_comptime_if() {
             return self.parse_block_comptime_if();
         }
 
-        if self.at_ident("comptime_for") {
+        if self.at_comptime_for() {
             return self.parse_block_comptime_for();
         }
 
@@ -1034,6 +1246,25 @@ impl<'a> BlockParser<'a> {
         if self.at_ident("mma_tile") {
             let mma = self.parse_mma_tile_stmt()?;
             return Ok(BlockStmt::MmaTile(mma));
+        }
+
+        if self.at_ident("copy_tile") {
+            let ct = self.parse_copy_tile_stmt()?;
+            return Ok(BlockStmt::CopyTile(ct));
+        }
+
+        if self.at_ident("frag_zero") {
+            return self.parse_frag_zero_stmt();
+        }
+
+        if self.at_ident("mma_accum") {
+            let ma = self.parse_mma_accum_stmt()?;
+            return Ok(BlockStmt::MmaAccum(ma));
+        }
+
+        if self.at_ident("frag_store") {
+            let fs = self.parse_frag_store_stmt()?;
+            return Ok(BlockStmt::FragStore(fs));
         }
 
         if self.at_ident("comment") && self.peek_at(1).kind == TokenKind::LParen {
@@ -1323,13 +1554,20 @@ impl<'a> BlockParser<'a> {
     }
 
     fn parse_block_comptime_if(&mut self) -> Result<BlockStmt, ParseError> {
-        self.expect_keyword("comptime_if")?;
+        self.bump_comptime_if()?;
+        self.parse_block_comptime_if_after_kw()
+    }
+
+    fn parse_block_comptime_if_after_kw(&mut self) -> Result<BlockStmt, ParseError> {
         let cond = self.parse_expr()?;
         let then_body = self.parse_block_stmts()?;
         let else_body = if self.at_ident("else") {
             self.bump();
-            if self.at_ident("comptime_if") {
+            if self.at_comptime_if() {
                 vec![self.parse_block_comptime_if()?]
+            } else if self.at_ident("if") {
+                self.bump();
+                vec![self.parse_block_comptime_if_after_kw()?]
             } else {
                 self.parse_block_stmts()?
             }
@@ -1344,7 +1582,7 @@ impl<'a> BlockParser<'a> {
     }
 
     fn parse_block_comptime_for(&mut self) -> Result<BlockStmt, ParseError> {
-        self.expect_keyword("comptime_for")?;
+        self.bump_comptime_for()?;
         let (var, _) = self.expect_ident("comptime loop variable")?;
         self.expect_keyword("in")?;
         let start = self.parse_expr()?;
@@ -1872,6 +2110,292 @@ impl<'a> BlockParser<'a> {
         })
     }
 
+    fn parse_swizzle_mode(&mut self) -> Result<SwizzleMode, ParseError> {
+        let (kw, span) = self.expect_ident("swizzle mode (`none` or `xor`)")?;
+        match kw.as_str() {
+            "none" => Ok(SwizzleMode::None),
+            "xor" => {
+                self.expect(&TokenKind::LParen)?;
+                let bits = u8::try_from(self.expect_u32("swizzle bits")?)
+                    .map_err(|_| ParseError::new(span, "swizzle bits exceeds u8::MAX"))?;
+                self.expect(&TokenKind::Comma)?;
+                let base = u8::try_from(self.expect_u32("swizzle base")?)
+                    .map_err(|_| ParseError::new(span, "swizzle base exceeds u8::MAX"))?;
+                self.expect(&TokenKind::Comma)?;
+                let shift = u8::try_from(self.expect_u32("swizzle shift")?)
+                    .map_err(|_| ParseError::new(span, "swizzle shift exceeds u8::MAX"))?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(SwizzleMode::Xor { bits, base, shift })
+            }
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown swizzle mode `{other}`; expected `none` or `xor(bits, base, shift)`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_copy_tile_stmt(&mut self) -> Result<CopyTileOp, ParseError> {
+        self.expect_keyword("copy_tile")?;
+        self.expect(&TokenKind::Lt)?;
+        let elem_ty = self.expect_scalar_type("copy_tile element type")?;
+        self.expect(&TokenKind::Comma)?;
+        let rows = self.expect_u32("copy_tile rows")?;
+        self.expect(&TokenKind::Comma)?;
+        let cols = self.expect_u32("copy_tile cols")?;
+        self.expect(&TokenKind::Gt)?;
+        self.expect(&TokenKind::LParen)?;
+        let src_space = self.parse_mem_space()?;
+        self.expect(&TokenKind::Comma)?;
+        let (src_buf, _) = self.expect_ident("copy_tile source buffer")?;
+        self.expect(&TokenKind::Comma)?;
+        let src_offset = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let src_stride = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let dst_space = self.parse_mem_space()?;
+        self.expect(&TokenKind::Comma)?;
+        let (dst_buf, _) = self.expect_ident("copy_tile destination buffer")?;
+        self.expect(&TokenKind::Comma)?;
+        let dst_offset = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let dst_stride = self.parse_expr()?;
+        let mut swizzle = SwizzleMode::None;
+        let mut align = AlignProof::Unaligned;
+        let mut row_limit = None;
+        let mut col_limit = None;
+        let mut label = format!("copy_tile_{src_buf}_to_{dst_buf}");
+        while self.at(&TokenKind::Comma) {
+            self.bump();
+            if self.at(&TokenKind::RParen) {
+                break;
+            }
+            let (opt, ospan) = self.expect_ident("copy_tile option")?;
+            self.expect(&TokenKind::Eq)?;
+            match opt.as_str() {
+                "swizzle" => swizzle = self.parse_swizzle_mode()?,
+                "align" => align = self.parse_align_proof()?,
+                "row_limit" => row_limit = Some(self.parse_expr()?),
+                "col_limit" => col_limit = Some(self.parse_expr()?),
+                "label" => label = self.expect_string("copy_tile label")?.0,
+                other => {
+                    return Err(ParseError::new(
+                        ospan,
+                        format!("unknown copy_tile option `{other}`"),
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+        Ok(CopyTileOp {
+            label,
+            src_space,
+            src_buf,
+            src_offset,
+            src_stride,
+            dst_space,
+            dst_buf,
+            dst_offset,
+            dst_stride,
+            elem_ty,
+            rows,
+            cols,
+            swizzle,
+            align,
+            row_limit,
+            col_limit,
+        })
+    }
+
+    fn parse_frag_zero_stmt(&mut self) -> Result<BlockStmt, ParseError> {
+        let span = self.expect_keyword("frag_zero")?;
+        let (name, _) = self.expect_ident("fragment accumulator name")?;
+        self.expect(&TokenKind::Colon)?;
+        self.expect_keyword("frag")?;
+        self.expect(&TokenKind::Lt)?;
+        let elem_ty = self.expect_scalar_type("fragment element type")?;
+        self.expect(&TokenKind::Comma)?;
+        let rows = u8::try_from(self.expect_u32("fragment rows")?)
+            .map_err(|_| ParseError::new(span, "fragment rows exceeds u8::MAX"))?;
+        self.expect(&TokenKind::Comma)?;
+        let cols = u8::try_from(self.expect_u32("fragment cols")?)
+            .map_err(|_| ParseError::new(span, "fragment cols exceeds u8::MAX"))?;
+        self.expect(&TokenKind::Gt)?;
+        self.expect(&TokenKind::Semi)?;
+        self.var_types.insert(
+            name.clone(),
+            BlockType::TileFragment {
+                elem: elem_ty,
+                rows,
+                cols,
+            },
+        );
+        Ok(BlockStmt::FragZero {
+            name,
+            rows,
+            cols,
+            elem_ty,
+        })
+    }
+
+    fn parse_mma_accum_stmt(&mut self) -> Result<MmaAccumOp, ParseError> {
+        let span = self.expect_keyword("mma_accum")?;
+        self.expect(&TokenKind::Lt)?;
+        let m = u8::try_from(self.expect_u32("mma_accum M")?)
+            .map_err(|_| ParseError::new(span, "mma_accum M exceeds u8::MAX"))?;
+        self.expect(&TokenKind::Comma)?;
+        let n = u8::try_from(self.expect_u32("mma_accum N")?)
+            .map_err(|_| ParseError::new(span, "mma_accum N exceeds u8::MAX"))?;
+        self.expect(&TokenKind::Comma)?;
+        let k = u8::try_from(self.expect_u32("mma_accum K")?)
+            .map_err(|_| ParseError::new(span, "mma_accum K exceeds u8::MAX"))?;
+        self.expect(&TokenKind::Gt)?;
+        self.expect(&TokenKind::LParen)?;
+        let (acc, _) = self.expect_ident("mma_accum accumulator")?;
+        self.expect(&TokenKind::Comma)?;
+        let (a_buf, a_span) = self.expect_ident("mma_accum A buffer")?;
+        let mut a_ty = self
+            .lookup_buffer(&a_buf, a_span)
+            .map_or(ScalarType::F16, |b| b.elem_ty);
+        self.expect(&TokenKind::Comma)?;
+        let a_offset = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let a_stride = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let (b_buf, b_span) = self.expect_ident("mma_accum B buffer")?;
+        let mut b_ty = self
+            .lookup_buffer(&b_buf, b_span)
+            .map_or(ScalarType::F16, |b| b.elem_ty);
+        self.expect(&TokenKind::Comma)?;
+        let b_offset = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let b_stride = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let b_transposed = self.expect_bool("b_transposed")?;
+        let mut a_swizzle = SwizzleMode::None;
+        let mut b_swizzle = SwizzleMode::None;
+        let mut label = format!("mma_accum_{m}x{n}x{k}_{acc}");
+        while self.at(&TokenKind::Comma) {
+            self.bump();
+            if self.at(&TokenKind::RParen) {
+                break;
+            }
+            let (opt, ospan) = self.expect_ident("mma_accum option")?;
+            self.expect(&TokenKind::Eq)?;
+            match opt.as_str() {
+                "a_ty" => a_ty = self.expect_scalar_type("a_ty")?,
+                "b_ty" => b_ty = self.expect_scalar_type("b_ty")?,
+                "a_swizzle" => a_swizzle = self.parse_swizzle_mode()?,
+                "b_swizzle" => b_swizzle = self.parse_swizzle_mode()?,
+                "label" => label = self.expect_string("mma_accum label")?.0,
+                other => {
+                    return Err(ParseError::new(
+                        ospan,
+                        format!("unknown mma_accum option `{other}`"),
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+        Ok(MmaAccumOp {
+            label,
+            acc,
+            a_buf,
+            a_offset,
+            a_stride,
+            a_swizzle,
+            a_ty,
+            b_buf,
+            b_offset,
+            b_stride,
+            b_swizzle,
+            b_ty,
+            b_transposed,
+            m,
+            n,
+            k,
+        })
+    }
+
+    fn parse_frag_store_stmt(&mut self) -> Result<FragStoreOp, ParseError> {
+        let span = self.expect_keyword("frag_store")?;
+        self.expect(&TokenKind::Lt)?;
+        let dst_ty = self.expect_scalar_type("frag_store dst_ty")?;
+        self.expect(&TokenKind::Comma)?;
+        let m = u8::try_from(self.expect_u32("frag_store M")?)
+            .map_err(|_| ParseError::new(span, "frag_store M exceeds u8::MAX"))?;
+        self.expect(&TokenKind::Comma)?;
+        let n = u8::try_from(self.expect_u32("frag_store N")?)
+            .map_err(|_| ParseError::new(span, "frag_store N exceeds u8::MAX"))?;
+        self.expect(&TokenKind::Gt)?;
+        self.expect(&TokenKind::LParen)?;
+        let (src, _) = self.expect_ident("frag_store source fragment")?;
+        self.expect(&TokenKind::Comma)?;
+        let dst_space = self.parse_mem_space()?;
+        self.expect(&TokenKind::Comma)?;
+        let (dst_buf, _) = self.expect_ident("frag_store dst buffer")?;
+        self.expect(&TokenKind::Comma)?;
+        let dst_offset = self.parse_expr()?;
+        self.expect(&TokenKind::Comma)?;
+        let dst_stride = self.parse_expr()?;
+        let mut row_limit = None;
+        let mut col_limit = None;
+        let mut label = format!("frag_store_{src}_to_{dst_buf}");
+        while self.at(&TokenKind::Comma) {
+            self.bump();
+            if self.at(&TokenKind::RParen) {
+                break;
+            }
+            let (opt, ospan) = self.expect_ident("frag_store option")?;
+            self.expect(&TokenKind::Eq)?;
+            match opt.as_str() {
+                "row_limit" => row_limit = Some(self.parse_expr()?),
+                "col_limit" => col_limit = Some(self.parse_expr()?),
+                "label" => label = self.expect_string("frag_store label")?.0,
+                other => {
+                    return Err(ParseError::new(
+                        ospan,
+                        format!("unknown frag_store option `{other}`"),
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        let guard = if self.at_ident("guard") {
+            self.bump();
+            let guard_cond = self.parse_expr()?;
+            self.expect_keyword("else")?;
+            let tail_fallback = self.parse_block_stmts()?;
+            if self.at(&TokenKind::Semi) {
+                self.bump();
+            }
+            Some(MmaTailGuard::UniformGuarded {
+                guard_cond,
+                tail_fallback,
+            })
+        } else {
+            self.expect(&TokenKind::Semi)?;
+            None
+        };
+        Ok(FragStoreOp {
+            label,
+            src,
+            dst_space,
+            dst_buf,
+            dst_offset,
+            dst_stride,
+            m,
+            n,
+            dst_ty,
+            row_limit,
+            col_limit,
+            guard,
+        })
+    }
+
     fn parse_indexed_store(
         &mut self,
         buf: &str,
@@ -1926,6 +2450,10 @@ impl<'a> BlockParser<'a> {
                     | "pdl_wait"
                     | "pdl_trigger"
                     | "mma_tile"
+                    | "copy_tile"
+                    | "frag_zero"
+                    | "mma_accum"
+                    | "frag_store"
                     | "async_copy"
                     | "async_commit"
                     | "async_wait"
@@ -2004,25 +2532,12 @@ impl<'a> BlockParser<'a> {
             });
         }
 
-        if self.at_ident("comptime_if") {
-            self.bump();
-            let cond = self.parse_expr()?;
-            let then_body = self.parse_lane_stmts()?;
-            let else_body = if self.at_ident("else") {
-                self.bump();
-                self.parse_lane_stmts()?
-            } else {
-                Vec::new()
-            };
-            return Ok(LaneStmt::ComptimeIf {
-                cond,
-                then_body,
-                else_body,
-            });
+        if self.at_comptime_if() {
+            return self.parse_lane_comptime_if();
         }
 
-        if self.at_ident("comptime_for") {
-            self.bump();
+        if self.at_comptime_for() {
+            self.bump_comptime_for()?;
             let (var, _) = self.expect_ident("comptime loop variable")?;
             self.expect_keyword("in")?;
             let start = self.parse_expr()?;
@@ -2161,8 +2676,40 @@ impl<'a> BlockParser<'a> {
         Ok(lhs)
     }
 
+    fn parse_lane_comptime_if(&mut self) -> Result<LaneStmt, ParseError> {
+        self.bump_comptime_if()?;
+        self.parse_lane_comptime_if_after_kw()
+    }
+
+    fn parse_lane_comptime_if_after_kw(&mut self) -> Result<LaneStmt, ParseError> {
+        let cond = self.parse_expr()?;
+        let then_body = self.parse_lane_stmts()?;
+        let else_body = if self.at_ident("else") {
+            self.bump();
+            if self.at_comptime_if() {
+                vec![self.parse_lane_comptime_if()?]
+            } else if self.at_ident("if") {
+                self.bump();
+                vec![self.parse_lane_comptime_if_after_kw()?]
+            } else {
+                self.parse_lane_stmts()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(LaneStmt::ComptimeIf {
+            cond,
+            then_body,
+            else_body,
+        })
+    }
+
     fn parse_cmp(&mut self) -> Result<BlockExpr, ParseError> {
-        let mut lhs = self.parse_bitor()?;
+        let mut lhs = if let Some(pred) = self.try_parse_target_or_dtype_predicate()? {
+            pred
+        } else {
+            self.parse_bitor()?
+        };
         loop {
             let op = match self.peek().kind {
                 TokenKind::EqEq => BlockBinaryOp::Eq,
@@ -2178,6 +2725,75 @@ impl<'a> BlockParser<'a> {
             lhs = lhs.bin(op, rhs);
         }
         Ok(lhs)
+    }
+
+    fn try_parse_target_or_dtype_predicate(&mut self) -> Result<Option<BlockExpr>, ParseError> {
+        use crate::dsl::block_comptime::{
+            ComptimePredicate, TargetBackend, parse_target_arch_name,
+        };
+
+        if self.at_ident("arch")
+            && matches!(self.peek_at(1).kind, TokenKind::EqEq | TokenKind::BangEq)
+        {
+            self.bump();
+            let is_ne = self.bump().kind == TokenKind::BangEq;
+            let (arch_str, sspan) = self.expect_string("target architecture name")?;
+            let arch = parse_target_arch_name(&arch_str).ok_or_else(|| {
+                ParseError::new(
+                    sspan,
+                    format!(
+                        "unknown target architecture `{arch_str}`; expected e.g. `cuda_sm120a`, `cuda_sm89`, `rocm_gfx1201`, `metal`, `metal_m5`, `vulkan`, `level_zero`, `webgpu`, `cpu_avx2`, or `cpu_neon`"
+                    ),
+                )
+            })?;
+            let mut expr = ComptimePredicate::Arch(arch).to_block_expr();
+            if is_ne {
+                expr = expr.unary(BlockUnaryOp::Not);
+            }
+            return Ok(Some(expr));
+        }
+
+        if self.at_ident("backend")
+            && matches!(self.peek_at(1).kind, TokenKind::EqEq | TokenKind::BangEq)
+        {
+            self.bump();
+            let is_ne = self.bump().kind == TokenKind::BangEq;
+            let (backend_str, sspan) = self.expect_string("target backend name")?;
+            let backend = TargetBackend::parse(&backend_str).ok_or_else(|| {
+                ParseError::new(
+                    sspan,
+                    format!(
+                        "unknown target backend `{backend_str}`; expected `cuda`, `rocm`, `metal`, `vulkan`, `level_zero`, `webgpu`, `webgl2`, or `cpu`"
+                    ),
+                )
+            })?;
+            let mut expr = ComptimePredicate::Backend(backend).to_block_expr();
+            if is_ne {
+                expr = expr.unary(BlockUnaryOp::Not);
+            }
+            return Ok(Some(expr));
+        }
+
+        // Allow substituted dtype comparisons like `comptime_if (bf16 == bf16)` or `comptime_if (f16 != f32)`.
+        if let TokenKind::Ident(ref lhs_s) = self.peek().kind
+            && let Some(lhs_ty) = parse_scalar_type_opt(lhs_s)
+            && matches!(self.peek_at(1).kind, TokenKind::EqEq | TokenKind::BangEq)
+            && let TokenKind::Ident(ref rhs_s) = self.peek_at(2).kind
+            && let Some(rhs_ty) = parse_scalar_type_opt(rhs_s)
+            && self.peek_at(3).kind != TokenKind::LParen
+        {
+            self.bump();
+            let is_ne = self.bump().kind == TokenKind::BangEq;
+            self.bump();
+            let val = if is_ne {
+                lhs_ty != rhs_ty
+            } else {
+                lhs_ty == rhs_ty
+            };
+            return Ok(Some(BlockExpr::BoolLit(val)));
+        }
+
+        Ok(None)
     }
 
     fn parse_bitor(&mut self) -> Result<BlockExpr, ParseError> {
@@ -2322,7 +2938,8 @@ impl<'a> BlockParser<'a> {
                 let elem_ty = match self.infer_expr_type(&expr) {
                     BlockType::Vector { elem, .. }
                     | BlockType::Scalar(elem)
-                    | BlockType::Array { elem, .. } => elem,
+                    | BlockType::Array { elem, .. }
+                    | BlockType::TileFragment { elem, .. } => elem,
                 };
                 expr = BlockExpr::VecExtract {
                     vec: Box::new(expr),
@@ -2919,11 +3536,17 @@ impl<'a> BlockParser<'a> {
                 BlockType::Scalar(*ty)
             }
             BlockExpr::BoolLit(_) => BlockType::Scalar(ScalarType::Bool),
-            BlockExpr::Var(name) => self
-                .var_types
-                .get(name)
-                .copied()
-                .unwrap_or(BlockType::Scalar(ScalarType::U32)),
+            BlockExpr::Var(name) => {
+                if let Some(&ty) = self.var_types.get(name) {
+                    ty
+                } else if crate::dsl::block_comptime::ComptimePredicate::from_var_name(name)
+                    .is_some()
+                {
+                    BlockType::Scalar(ScalarType::Bool)
+                } else {
+                    BlockType::Scalar(ScalarType::U32)
+                }
+            }
             BlockExpr::Builtin(_) => BlockType::Scalar(ScalarType::U32),
             BlockExpr::Cast { to, .. } => BlockType::Scalar(*to),
             BlockExpr::CodecConvert { op, .. } => BlockType::Scalar(match op {

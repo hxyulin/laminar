@@ -6,7 +6,7 @@
 
 **Cross-Platform GPU & CPU Kernel Compiler, Schedule Recipe Engine, Graph IR, and In-Process Runtime**
 
-*Write one kernel in `.lam`. Compile to CUDA, Metal, Vulkan, Intel Level Zero, and CPU SIMD—with zero register spills, machine-specific schedules, and FP64-verified parity.*
+*Write one kernel in `.lam`. Compile to CUDA, ROCm, Metal, Vulkan, Intel Level Zero, WGSL, and CPU SIMD—with zero register spills, machine-specific schedules, and FP64-verified parity.*
 
 [![Docs](https://img.shields.io/badge/Docs-hxyulin.github.io%2Flaminar-10b981?style=flat-square)](https://hxyulin.github.io/laminar/)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -25,8 +25,8 @@
 
 Building high-performance compute kernels across vendors usually forces an ugly tradeoff: maintain separate hand-tuned CUDA, Metal, Vulkan, OpenCL, and C++ SIMD codebases, or accept heavy runtime overhead and missed hardware peaks from generic compilers. Laminar separates **portable kernel math** from **machine-specific scheduling** while enforcing hardware safety contracts at compile time.
 
-- **One DSL, Two Tiers of Control** — Write portable elementwise, row-reduction, and bounded spatial ops in pure `.lam` (`map`, `reduce_rows`, `for`), which lower through `BlockIr` to **all backends + an automatic FP64 reference oracle** with zero backend code. Drop into declarative hardware descriptors (`tiled_gemm`, `contract conv2d`, `attention_desc`, `moe_desc`, `scan`) whenever you need Tensor Cores, WGMMA, Metal 4 Neural Accelerators, cooperative matrices, or AVX-VNNI.
-- **Verified by Construction & Binary Audit** — `BlockIr`'s 4-pass static verifier makes divergent CTA barriers syntactically unrepresentable, synthesizes memory barriers deterministically, and enforces PDL dataflow rules. `laminar audit` verifies **0B stack frames / 0 register spills** at PTX & SASS level, and `laminar verify` checks live hardware execution against FP64 oracles with qNaN guard canaries.
+- **One DSL, Three Tiers of Control** — Write portable elementwise, row-reduction, and bounded spatial ops in pure `.lam` (`map`, `reduce_rows`, `for`), or full shared-memory / Tensor-Core CTA kernels in `.lam` `block { ... }` (with `<T: dtype, comptime K: u32>` generics, `comptime if arch == ...`, `atomic_add`, `dot4_i8`, register-resident `frag<f32, M, N>`, XOR-swizzled `copy_tile`, and `mma_accum`) — lowering through `BlockIr` to **all backends + an automatic FP64 reference oracle** with zero Rust backend code. Drop into declarative hardware descriptors (`tiled_gemm`, `contract conv2d`, `attention_desc`, `moe_desc`, `scan`) for peak arch-specific tactics.
+- **Verified by Construction, Binary Audit & Perf Ledger (`laminar prove`)** — `BlockIr`'s 4-pass static verifier makes divergent CTA barriers syntactically unrepresentable, synthesizes memory barriers deterministically, and enforces PDL dataflow rules. `laminar audit` verifies **0B stack frames / 0 register spills** on CUDA (PTX+SASS) and AMD ROCm (AMDGPU ELF64 `.note` MsgPack), and `laminar prove` combines guard-canary FP64 verification, binary audit, and per-kernel GPU perf ledgers (`perf_ledger.<target>.json`) — see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Portable Intent, Machine-Specific Recipes** — Ship one `.lam` kernel and deploy empirically tuned tiles, MMA paths, and pipeline stages across **28 hardware presets**, with plain-JSON local overrides via `--target` and `--recipe` ([recipe guide](docs/recipes.md)).
 - **Embeddable Compiler + Zero-Bloat Runtime** — Embed `laminar-core` with 100% additive Cargo backend features, run compiled kernels directly via `laminar-runtime` (disk cache, CUDA Graphs, USM zero-copy, DLPack), or accelerate PyTorch models via `torch.compile(backend="laminar")`.
 
@@ -36,7 +36,8 @@ Building high-performance compute kernels across vendors usually forces an ugly 
 
 | Backend | Target Hardware | Lowering & Execution Path |
 | :--- | :--- | :--- |
-| **NVIDIA CUDA** | Turing (`sm_75`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90a`), Blackwell (`sm_120a`) | CUDA C++ / inline PTX (`WGMMA`, `NVFP4`/`MXFP8`, `PDL`), dynamic `libcuda.so.1`, NVRTC JIT, CUDA Graphs |
+| **NVIDIA CUDA** | Turing (`sm_75`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90a`), Blackwell (`sm_120a`) | CUDA C++ / inline PTX (`mma.sync`, `WGMMA`, `NVFP4`/`MXFP8`, `PDL`), dynamic `libcuda.so.1`, NVRTC JIT, CUDA Graphs |
+| **AMD ROCm / HIP** | RDNA 4 (`gfx1201`, RX 9070 XT) | Native `wave32` HIP (`wmma_{bf16,f16}_16x16x16`, `__builtin_amdgcn_sdot4`), dynamic `libamdhip64.so` / `libhiprtc.so`, ELF64 spill audit, `laminar verify` & `laminar prove` |
 | **Apple Metal** | Apple Silicon M1–M5 | Metal 4 (`mpp::tensor_ops::matmul2d` on M5) with automatic Metal 3 (`simdgroup_matrix`) fallback, zero-Xcode runtime |
 | **Vulkan 1.2/1.3** | AMD RDNA3/4, Intel Iris Xe, NVIDIA | GLSL 4.60 → SPIR-V 1.3 (`GL_KHR_cooperative_matrix`, `fsv16` SIMD16), dynamically-loaded `VulkanRuntime` |
 | **Intel Level Zero** | Intel Gen12 / Iris Xe | OpenCL-C → SPIR-V (`dp4a`, USM zero-copy, `BayerRG8` demosaic, `TileY` VA-API `DMA-BUF`, pre-recorded graphs) |

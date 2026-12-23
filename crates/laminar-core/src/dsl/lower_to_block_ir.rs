@@ -128,8 +128,29 @@ pub const BLOCK_IR_HORIZON2_KERNEL_NAMES: [&str; 4] = [
     "laminar_moe_nvfp4_pe_w2_combine",
 ];
 
+/// Canonical Horizon 3 kernel names added to `BlockIr` (16 canonical `core` kernels:
+/// 6 GQA Attention + 1 DFlash-2 Block Attention + 8 Dense MoE Experts + `laminar_gemm_bf16`).
+pub const BLOCK_IR_HORIZON3_KERNEL_NAMES: [&str; 16] = [
+    "laminar_gqa_attn_bf16",
+    "laminar_gqa_attn_bf16_batched",
+    "laminar_gqa_attn_bf16_splitk",
+    "laminar_gqa_attn_bf16_batched_splitk",
+    "laminar_gqa_attn_nvfp4_splitk",
+    "laminar_gqa_attn_nvfp4_splitk_batched",
+    "laminar_dflash_attn_bf16",
+    "laminar_moe_bf16_w1_relu2",
+    "laminar_moe_nvfp4_w1_relu2",
+    "laminar_moe_nvfp4_w1_act",
+    "laminar_moe_mxfp4_w1_act",
+    "laminar_moe_mxfp4_gate_up_swiglu",
+    "laminar_moe_bf16_down_combine",
+    "laminar_moe_nvfp4_w2_combine",
+    "laminar_moe_mxfp4_w2_combine",
+    "laminar_gemm_bf16",
+];
+
 /// All canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Phase 3 + Phase 4 + Horizon 2 + Frontier Ops + FWHT256 Ops + Spatial Ops).
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Phase 3 + Phase 4 + Horizon 2 + Horizon 3 + Frontier Ops + FWHT256 Ops + Spatial Ops).
 pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
@@ -155,6 +176,7 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_quant_pack_nvfp4_b16_bf16",
     "laminar_fwht256_bf16_to_f32",
     "laminar_fwht256_bf16",
+    "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_dflash_conv_apply",
@@ -163,20 +185,35 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_dflash_topk_vocab",
     "laminar_sample_topkp_dflash_f32",
     "laminar_dflash_qk_norm_rope_kv_append",
+    "laminar_dflash_attn_bf16",
     "laminar_moe_router_gemm_bf16_f32",
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
     "laminar_moe_csr_group_u32",
+    "laminar_moe_bf16_w1_relu2",
+    "laminar_moe_nvfp4_w1_relu2",
+    "laminar_moe_nvfp4_w1_act",
+    "laminar_moe_mxfp4_w1_act",
     "laminar_moe_bf16_gate_up_swiglu",
     "laminar_moe_nvfp4_gate_up_swiglu",
     "laminar_moe_nvfp4_pe_gate_up_swiglu",
+    "laminar_moe_mxfp4_gate_up_swiglu",
+    "laminar_moe_bf16_down_combine",
+    "laminar_moe_nvfp4_w2_combine",
     "laminar_moe_nvfp4_pe_w2_combine",
+    "laminar_moe_mxfp4_w2_combine",
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
     "laminar_mamba_rmsnorm_gated_bf16",
     "laminar_conv1d_short_bf16",
     "laminar_delta_rule_step_bf16",
+    "laminar_gqa_attn_bf16",
+    "laminar_gqa_attn_bf16_batched",
+    "laminar_gqa_attn_bf16_splitk",
+    "laminar_gqa_attn_bf16_batched_splitk",
+    "laminar_gqa_attn_nvfp4_splitk",
+    "laminar_gqa_attn_nvfp4_splitk_batched",
     "laminar_gqa_attn_splitk_reduce",
     "laminar_gqa_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
@@ -364,6 +401,17 @@ pub fn try_lower_to_block_ir(
             MoeOp::ExpertGroup => {
                 super::lower_to_block_ir_phase4::build_expert_group(sym, abi, launch)
             }
+            MoeOp::ExpertW1Act
+                if m.batch_mode == MoeBatchMode::TokenParallel
+                    && matches!(
+                        m.weight_enc,
+                        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4
+                    ) =>
+            {
+                super::lower_to_block_ir_horizon3::build_moe_expert_w1_act_horizon3(
+                    sym, abi, launch, m,
+                )
+            }
             MoeOp::ExpertGateUp
                 if m.batch_mode == MoeBatchMode::TokenParallel
                     && matches!(
@@ -373,12 +421,31 @@ pub fn try_lower_to_block_ir(
             {
                 super::lower_to_block_ir_horizon2::build_moe_expert_gate_up(sym, abi, launch, m)
             }
+            MoeOp::ExpertGateUp
+                if m.batch_mode == MoeBatchMode::TokenParallel
+                    && m.weight_enc == MoeWeightEnc::Mxfp4 =>
+            {
+                super::lower_to_block_ir_horizon3::build_moe_expert_gate_up_mxfp4(
+                    sym, abi, launch, m,
+                )
+            }
             MoeOp::ExpertDownCombine
                 if m.batch_mode == MoeBatchMode::TokenParallel
-                    && m.weight_enc == MoeWeightEnc::Nvfp4Pe =>
+                    && matches!(
+                        m.weight_enc,
+                        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe
+                    ) =>
             {
                 super::lower_to_block_ir_horizon2::build_moe_expert_down_combine(
                     sym, abi, launch, m,
+                )
+            }
+            MoeOp::ExpertDownCombine
+                if m.batch_mode == MoeBatchMode::TokenParallel
+                    && m.weight_enc == MoeWeightEnc::Mxfp4 =>
+            {
+                super::lower_to_block_ir_horizon3::build_moe_expert_down_combine_mxfp4(
+                    sym, abi, launch,
                 )
             }
             _ => return None,
@@ -423,15 +490,26 @@ pub fn try_lower_to_block_ir(
             AttentionOp::DsaIdxKNormAppend => {
                 super::lower_to_block_ir_phase2b::build_dsa_idx_k_norm_append(sym, abi, launch)
             }
+            AttentionOp::GqaAttn if a.kv_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_horizon3::build_gqa_attn_bf16(sym, abi, launch, a)
+            }
             AttentionOp::GqaAttn
                 if matches!(a.kv_enc, QuantEncoding::F16 | QuantEncoding::Fp8E4m3) =>
             {
                 super::lower_to_block_ir_phase2b::build_gqa_attn_f16_fp8(sym, abi, launch, a)
             }
             AttentionOp::GqaSplitk
+                if matches!(a.kv_enc, QuantEncoding::Bf16 | QuantEncoding::Nvfp4) =>
+            {
+                super::lower_to_block_ir_horizon3::build_gqa_splitk_bf16_nvfp4(sym, abi, launch, a)
+            }
+            AttentionOp::GqaSplitk
                 if matches!(a.kv_enc, QuantEncoding::F16 | QuantEncoding::Fp8E4m3) =>
             {
                 super::lower_to_block_ir_phase2b::build_gqa_splitk_f16_fp8(sym, abi, launch, a)
+            }
+            AttentionOp::DflashBlockAttn if a.kv_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_horizon3::build_dflash_block_attn(sym, abi, launch)
             }
             AttentionOp::GqaAttnSink if a.kv_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier::build_gqa_attn_sink_bf16(sym, abi, launch)
@@ -465,8 +543,12 @@ pub fn try_lower_to_block_ir(
             _ => return None,
         },
         KernelBody::TiledGemmDesc(g) if g.extra_params.is_empty() && g.epilogue.is_none() => {
-            if g.is_u32_bf16() && g.bm <= 4 && g.bn <= 8 {
-                super::lower_to_block_ir_phase2b::build_gemm_bf16_small_n(sym, abi, launch)
+            if g.is_u32_bf16() {
+                if g.bm <= 4 && g.bn <= 8 {
+                    super::lower_to_block_ir_phase2b::build_gemm_bf16_small_n(sym, abi, launch)
+                } else {
+                    super::lower_to_block_ir_horizon3::build_gemm_bf16_u32(sym, abi, launch)
+                }
             } else if g.is_strided_io() && g.bm <= 8 {
                 super::lower_to_block_ir_phase2b::build_strided_io_gemv(sym, abi, launch, g)
             } else {

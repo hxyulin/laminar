@@ -9,7 +9,7 @@ use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use laminar_core::dsl::TargetArch;
 use laminar_runtime::{
     CudaRuntime, DEFAULT_GUARD_CANARY_BYTES, VerifyConfig, VerifySuiteFilter, VerifyTarget,
-    VulkanRuntime, verify_canonical_contracts,
+    VulkanRuntime, rocm_is_available, verify_canonical_contracts,
 };
 
 pub(crate) fn verify_command() -> Command {
@@ -20,9 +20,10 @@ pub(crate) fn verify_command() -> Command {
         .arg(
             Arg::new("target")
                 .long("target")
+                .visible_alias("backend")
                 .value_name("TARGET")
                 .default_value("auto")
-                .help("Execution backend (auto, metal, metal3, cuda, vulkan, cpu, cpu-rust)"),
+                .help("Execution backend (auto, metal, metal3, cuda, rocm, vulkan, cpu, cpu-rust)"),
         )
         .arg(
             Arg::new("suite")
@@ -100,6 +101,8 @@ fn resolve_target_for_sanitizer(target: VerifyTarget) -> VerifyTarget {
         VerifyTarget::Metal
     } else if CudaRuntime::is_available() {
         VerifyTarget::Cuda
+    } else if rocm_is_available() {
+        VerifyTarget::Rocm
     } else if VulkanRuntime::is_available() {
         VerifyTarget::Vulkan
     } else {
@@ -182,7 +185,9 @@ fn maybe_reexec_under_sanitizer(target: VerifyTarget) -> anyhow::Result<bool> {
             );
             Ok(true)
         }
-        VerifyTarget::Auto | VerifyTarget::Cpu | VerifyTarget::CpuRust => Ok(false),
+        VerifyTarget::Auto | VerifyTarget::Rocm | VerifyTarget::Cpu | VerifyTarget::CpuRust => {
+            Ok(false)
+        }
     }
 }
 
@@ -225,6 +230,7 @@ pub(crate) fn run_verify(
         }),
         device_ordinal: device,
         cuda_arch,
+        rocm_arch: TargetArch::RocmGfx1201,
         lam_files,
     };
 

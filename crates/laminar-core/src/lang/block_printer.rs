@@ -13,11 +13,12 @@ use std::{
 use crate::dsl::{
     ArgRole, KernelArgSpec, MemLayout, PdlTrigger,
     abi::KernelAbiParam,
+    block_comptime::{ARCH_PREDICATE_VAR_PREFIX, BACKEND_PREDICATE_VAR_PREFIX},
     block_ir::{
         AlignProof, AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MemSpace, MmaTailGuard, MmaTileOp, PdlOp, QuantDecodeMode, ScalarType, SyncKind, SyncOp,
-        SyncScope,
+        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep,
+        FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, PdlOp,
+        QuantDecodeMode, ScalarType, SwizzleMode, SyncKind, SyncOp, SyncScope,
     },
     memory_model::AccessScope,
 };
@@ -180,15 +181,21 @@ impl BlockPrinter {
                 MemLayout::PagedKv => "paged_kv",
             });
         }
+        let ty_str = match &arg.shape {
+            Some(shape) => {
+                let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+                format!("{}[{}]", arg.encoding, dims.join(", "))
+            }
+            None => arg.encoding.to_string(),
+        };
         if mods.is_empty() {
-            let _ = writeln!(self.out, "    {role_str} {}: {},", arg.name, arg.encoding);
+            let _ = writeln!(self.out, "    {role_str} {}: {ty_str},", arg.name);
         } else {
             let _ = writeln!(
                 self.out,
-                "    {role_str}({}) {}: {},",
+                "    {role_str}({}) {}: {ty_str},",
                 mods.join(", "),
-                arg.name,
-                arg.encoding
+                arg.name
             );
         }
     }
@@ -460,6 +467,35 @@ impl BlockPrinter {
                 BlockStmt::MmaTile(mma) => {
                     self.print_mma_tile_stmt(&pad, mma, indent);
                 }
+                BlockStmt::CopyTile(ct) => {
+                    self.print_copy_tile_stmt(&pad, ct);
+                }
+                BlockStmt::FragZero {
+                    name,
+                    rows,
+                    cols,
+                    elem_ty,
+                } => {
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}frag_zero {name}: frag<{}, {rows}, {cols}>;",
+                        scalar_type_name(*elem_ty)
+                    );
+                    self.var_types.insert(
+                        name.clone(),
+                        BlockType::TileFragment {
+                            elem: *elem_ty,
+                            rows: *rows,
+                            cols: *cols,
+                        },
+                    );
+                }
+                BlockStmt::MmaAccum(ma) => {
+                    self.print_mma_accum_stmt(&pad, ma);
+                }
+                BlockStmt::FragStore(fs) => {
+                    self.print_frag_store_stmt(&pad, fs, indent);
+                }
                 BlockStmt::Pdl(PdlOp::Wait) => {
                     let _ = writeln!(self.out, "{pad}pdl_wait();");
                 }
@@ -471,14 +507,7 @@ impl BlockPrinter {
                     then_body,
                     else_body,
                 } => {
-                    let c = self.fmt_expr(cond);
-                    let _ = writeln!(self.out, "{pad}comptime_if ({c}) {{");
-                    self.print_block_stmts(then_body, indent + 1);
-                    if !else_body.is_empty() {
-                        let _ = writeln!(self.out, "{pad}}} else {{");
-                        self.print_block_stmts(else_body, indent + 1);
-                    }
-                    let _ = writeln!(self.out, "{pad}}}");
+                    self.print_block_comptime_if(&pad, indent, cond, then_body, else_body, false);
                 }
                 BlockStmt::ComptimeFor {
                     var,
@@ -629,14 +658,7 @@ impl BlockPrinter {
                     then_body,
                     else_body,
                 } => {
-                    let c = self.fmt_expr(cond);
-                    let _ = writeln!(self.out, "{pad}comptime_if ({c}) {{");
-                    self.print_lane_stmts(then_body, indent + 1);
-                    if !else_body.is_empty() {
-                        let _ = writeln!(self.out, "{pad}}} else {{");
-                        self.print_lane_stmts(else_body, indent + 1);
-                    }
-                    let _ = writeln!(self.out, "{pad}}}");
+                    self.print_lane_comptime_if(&pad, indent, cond, then_body, else_body, false);
                 }
                 LaneStmt::ComptimeFor {
                     var,
@@ -898,6 +920,181 @@ impl BlockPrinter {
         }
     }
 
+    fn print_copy_tile_stmt(&mut self, pad: &str, ct: &CopyTileOp) {
+        let so = self.fmt_expr(&ct.src_offset);
+        let ss = self.fmt_expr(&ct.src_stride);
+        let doff = self.fmt_expr(&ct.dst_offset);
+        let ds = self.fmt_expr(&ct.dst_stride);
+        let _ = write!(
+            self.out,
+            "{pad}copy_tile<{}, {}, {}>({}, {}, {so}, {ss}, {}, {}, {doff}, {ds}",
+            scalar_type_name(ct.elem_ty),
+            ct.rows,
+            ct.cols,
+            fmt_mem_space(ct.src_space),
+            ct.src_buf,
+            fmt_mem_space(ct.dst_space),
+            ct.dst_buf,
+        );
+        if ct.swizzle != SwizzleMode::None {
+            let _ = write!(self.out, ", swizzle = {}", fmt_swizzle_mode(ct.swizzle));
+        }
+        if ct.align != AlignProof::Unaligned {
+            let _ = write!(self.out, ", align = {}", fmt_align_proof(&ct.align));
+        }
+        if let Some(rl) = &ct.row_limit {
+            let _ = write!(self.out, ", row_limit = {}", self.fmt_expr(rl));
+        }
+        if let Some(cl) = &ct.col_limit {
+            let _ = write!(self.out, ", col_limit = {}", self.fmt_expr(cl));
+        }
+        if ct.label != format!("copy_tile_{}_to_{}", ct.src_buf, ct.dst_buf) {
+            let _ = write!(self.out, ", label = {}", fmt_quoted(&ct.label));
+        }
+        self.out.push_str(");\n");
+    }
+
+    fn print_mma_accum_stmt(&mut self, pad: &str, ma: &MmaAccumOp) {
+        let ao = self.fmt_expr(&ma.a_offset);
+        let ast = self.fmt_expr(&ma.a_stride);
+        let bo = self.fmt_expr(&ma.b_offset);
+        let bst = self.fmt_expr(&ma.b_stride);
+        let _ = write!(
+            self.out,
+            "{pad}mma_accum<{}, {}, {}>({}, {}, {ao}, {ast}, {}, {bo}, {bst}, {}",
+            ma.m, ma.n, ma.k, ma.acc, ma.a_buf, ma.b_buf, ma.b_transposed
+        );
+        let a_inferred = self
+            .buffers
+            .get(&ma.a_buf)
+            .map_or(ScalarType::F16, |&(_, t)| t);
+        if ma.a_ty != a_inferred {
+            let _ = write!(self.out, ", a_ty = {}", scalar_type_name(ma.a_ty));
+        }
+        let b_inferred = self
+            .buffers
+            .get(&ma.b_buf)
+            .map_or(ScalarType::F16, |&(_, t)| t);
+        if ma.b_ty != b_inferred {
+            let _ = write!(self.out, ", b_ty = {}", scalar_type_name(ma.b_ty));
+        }
+        if ma.a_swizzle != SwizzleMode::None {
+            let _ = write!(self.out, ", a_swizzle = {}", fmt_swizzle_mode(ma.a_swizzle));
+        }
+        if ma.b_swizzle != SwizzleMode::None {
+            let _ = write!(self.out, ", b_swizzle = {}", fmt_swizzle_mode(ma.b_swizzle));
+        }
+        if ma.label != format!("mma_accum_{}x{}x{}_{}", ma.m, ma.n, ma.k, ma.acc) {
+            let _ = write!(self.out, ", label = {}", fmt_quoted(&ma.label));
+        }
+        self.out.push_str(");\n");
+    }
+
+    fn print_frag_store_stmt(&mut self, pad: &str, fs: &FragStoreOp, indent: usize) {
+        let doff = self.fmt_expr(&fs.dst_offset);
+        let ds = self.fmt_expr(&fs.dst_stride);
+        let _ = write!(
+            self.out,
+            "{pad}frag_store<{}, {}, {}>({}, {}, {}, {doff}, {ds}",
+            scalar_type_name(fs.dst_ty),
+            fs.m,
+            fs.n,
+            fs.src,
+            fmt_mem_space(fs.dst_space),
+            fs.dst_buf,
+        );
+        if let Some(rl) = &fs.row_limit {
+            let _ = write!(self.out, ", row_limit = {}", self.fmt_expr(rl));
+        }
+        if let Some(cl) = &fs.col_limit {
+            let _ = write!(self.out, ", col_limit = {}", self.fmt_expr(cl));
+        }
+        if fs.label != format!("frag_store_{}_to_{}", fs.src, fs.dst_buf) {
+            let _ = write!(self.out, ", label = {}", fmt_quoted(&fs.label));
+        }
+        self.out.push(')');
+        if let Some(MmaTailGuard::UniformGuarded {
+            guard_cond,
+            tail_fallback,
+        }) = &fs.guard
+        {
+            let gc = self.fmt_expr(guard_cond);
+            let _ = writeln!(self.out, " guard ({gc}) else {{");
+            self.print_block_stmts(tail_fallback, indent + 1);
+            let _ = writeln!(self.out, "{pad}}}");
+        } else {
+            self.out.push_str(";\n");
+        }
+    }
+
+    fn print_block_comptime_if(
+        &mut self,
+        pad: &str,
+        indent: usize,
+        cond: &BlockExpr,
+        then_body: &[BlockStmt],
+        else_body: &[BlockStmt],
+        is_else_if: bool,
+    ) {
+        let c = self.fmt_expr(cond);
+        if is_else_if {
+            let _ = writeln!(self.out, "{pad}}} else comptime_if ({c}) {{");
+        } else {
+            let _ = writeln!(self.out, "{pad}comptime_if ({c}) {{");
+        }
+        self.print_block_stmts(then_body, indent + 1);
+        if let [
+            BlockStmt::ComptimeIf {
+                cond: ec,
+                then_body: et,
+                else_body: ee,
+            },
+        ] = else_body
+        {
+            self.print_block_comptime_if(pad, indent, ec, et, ee, true);
+        } else if !else_body.is_empty() {
+            let _ = writeln!(self.out, "{pad}}} else {{");
+            self.print_block_stmts(else_body, indent + 1);
+            let _ = writeln!(self.out, "{pad}}}");
+        } else {
+            let _ = writeln!(self.out, "{pad}}}");
+        }
+    }
+
+    fn print_lane_comptime_if(
+        &mut self,
+        pad: &str,
+        indent: usize,
+        cond: &BlockExpr,
+        then_body: &[LaneStmt],
+        else_body: &[LaneStmt],
+        is_else_if: bool,
+    ) {
+        let c = self.fmt_expr(cond);
+        if is_else_if {
+            let _ = writeln!(self.out, "{pad}}} else comptime_if ({c}) {{");
+        } else {
+            let _ = writeln!(self.out, "{pad}comptime_if ({c}) {{");
+        }
+        self.print_lane_stmts(then_body, indent + 1);
+        if let [
+            LaneStmt::ComptimeIf {
+                cond: ec,
+                then_body: et,
+                else_body: ee,
+            },
+        ] = else_body
+        {
+            self.print_lane_comptime_if(pad, indent, ec, et, ee, true);
+        } else if !else_body.is_empty() {
+            let _ = writeln!(self.out, "{pad}}} else {{");
+            self.print_lane_stmts(else_body, indent + 1);
+            let _ = writeln!(self.out, "{pad}}}");
+        } else {
+            let _ = writeln!(self.out, "{pad}}}");
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Expressions
     // ------------------------------------------------------------------------
@@ -937,7 +1134,25 @@ impl BlockPrinter {
                 }
             }
             BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
-            BlockExpr::Var(name) => name.clone(),
+            BlockExpr::Var(name) => {
+                if let Some(slug) = name.strip_prefix(ARCH_PREDICATE_VAR_PREFIX) {
+                    let body = format!("arch == {}", fmt_quoted(slug));
+                    if 3 < parent_prec {
+                        format!("({body})")
+                    } else {
+                        body
+                    }
+                } else if let Some(slug) = name.strip_prefix(BACKEND_PREDICATE_VAR_PREFIX) {
+                    let body = format!("backend == {}", fmt_quoted(slug));
+                    if 3 < parent_prec {
+                        format!("({body})")
+                    } else {
+                        body
+                    }
+                } else {
+                    name.clone()
+                }
+            }
             BlockExpr::Builtin(b) => match b {
                 BlockBuiltin::ThreadIdxX => "tid_x()",
                 BlockBuiltin::ThreadIdxY => "tid_y()",
@@ -989,6 +1204,24 @@ impl BlockPrinter {
                     }
                 }
                 BlockUnaryOp::Not => {
+                    if let BlockExpr::Var(name) = expr.as_ref() {
+                        if let Some(slug) = name.strip_prefix(ARCH_PREDICATE_VAR_PREFIX) {
+                            let body = format!("arch != {}", fmt_quoted(slug));
+                            return if 3 < parent_prec {
+                                format!("({body})")
+                            } else {
+                                body
+                            };
+                        }
+                        if let Some(slug) = name.strip_prefix(BACKEND_PREDICATE_VAR_PREFIX) {
+                            let body = format!("backend != {}", fmt_quoted(slug));
+                            return if 3 < parent_prec {
+                                format!("({body})")
+                            } else {
+                                body
+                            };
+                        }
+                    }
                     let s = self.fmt_expr_prec(expr, 10);
                     format!("!{s}")
                 }
@@ -1191,6 +1424,16 @@ fn fmt_block_type(ty: BlockType) -> String {
         BlockType::Scalar(st) => scalar_type_name(st).to_owned(),
         BlockType::Vector { elem, lanes } => format!("{}x{lanes}", scalar_type_name(elem)),
         BlockType::Array { elem, len } => format!("[{}; {len}]", scalar_type_name(elem)),
+        BlockType::TileFragment { elem, rows, cols } => {
+            format!("frag<{}, {rows}, {cols}>", scalar_type_name(elem))
+        }
+    }
+}
+
+fn fmt_swizzle_mode(mode: SwizzleMode) -> String {
+    match mode {
+        SwizzleMode::None => "none".to_owned(),
+        SwizzleMode::Xor { bits, base, shift } => format!("xor({bits}, {base}, {shift})"),
     }
 }
 
