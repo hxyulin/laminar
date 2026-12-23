@@ -580,8 +580,7 @@ pub fn emit_moe_desc_cuda(
                 emit_expert_w2_combine_cuda(out, sym, spec, &sig, &attrs)
             }
         }
-        MoeOp::ExpertGroup => emit_expert_group_cuda(out, sym, &sig, &attrs),
-        MoeOp::ExpertCsrGroup => emit_expert_csr_group_cuda(out, sym, &sig, &attrs),
+        MoeOp::ExpertGroup | MoeOp::ExpertCsrGroup => unreachable!("lowered by BlockIr Phase 4"),
     }
 }
 
@@ -1116,33 +1115,8 @@ fn emit_expert_gate_up_cuda(
         ];
     }
     let body = match spec.weight_enc {
-        MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
-            let (gs_g, gs_u) = if spec.weight_enc == MoeWeightEnc::Nvfp4Pe {
-                ("w_gate_gs2[expert_id]", "w_up_gs2[expert_id]")
-            } else {
-                ("gs2_gate", "gs2_up")
-            };
-            format!(
-                "    const uint32_t n_blocks16 = hidden_dim >> 4u;\n\
-                 const uint32_t row_q_bytes = hidden_dim >> 1u;\n\
-                 const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;\n\
-                 const uint8_t* gq = w_gate_q + expert_row * static_cast<uint64_t>(row_q_bytes);\n\
-                 const uint8_t* gs = w_gate_s + expert_row * static_cast<uint64_t>(n_blocks16);\n\
-                 const uint8_t* uq = w_up_q + expert_row * static_cast<uint64_t>(row_q_bytes);\n\
-                 const uint8_t* us = w_up_s + expert_row * static_cast<uint64_t>(n_blocks16);\n\
-                 const __nv_bfloat16* x_ptr = x + static_cast<uint64_t>(row) * static_cast<uint64_t>(hidden_dim);\n\
-                 float acc_g = 0.0f;\n\
-                 float acc_u = 0.0f;\n\
-                 for (uint32_t b = lane; b < n_blocks16; b += 32u) {{\n\
-                     const uint32_t* x_bf16x2 = reinterpret_cast<const uint32_t*>(x_ptr + (b << 4u));\n\
-                     const uint2 qg = *reinterpret_cast<const uint2*>(gq + (b << 3u));\n\
-                     const uint2 qu = *reinterpret_cast<const uint2*>(uq + (b << 3u));\n\
-                     acc_g = fmaf(siphon_dsl::dot16_e2m1_bf16(x_bf16x2, qg.x, qg.y), siphon_dsl::e4m3_to_f32(gs[b]), acc_g);\n\
-                     acc_u = fmaf(siphon_dsl::dot16_e2m1_bf16(x_bf16x2, qu.x, qu.y), siphon_dsl::e4m3_to_f32(us[b]), acc_u);\n\
-                 }}\n\
-                 acc_g = siphon_dsl::warp_sum_f32(acc_g) * {gs_g};\n\
-                 acc_u = siphon_dsl::warp_sum_f32(acc_u) * {gs_u};"
-            )
+        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
+            unreachable!("Dense ExpertGateUp (Bf16/Nvfp4/Nvfp4Pe) is lowered by BlockIr Horizon 2")
         }
         MoeWeightEnc::AbsVq4096 => {
             r"    const uint32_t n_chunks = hidden_dim >> 8u;
@@ -1182,20 +1156,7 @@ fn emit_expert_gate_up_cuda(
                 .to_owned()
         }
         _ => {
-            r"    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;
-    const __nv_bfloat16* wg = w_gate + expert_row * static_cast<uint64_t>(hidden_dim);
-    const __nv_bfloat16* wu = w_up + expert_row * static_cast<uint64_t>(hidden_dim);
-    const __nv_bfloat16* x_ptr = x + static_cast<uint64_t>(row) * static_cast<uint64_t>(hidden_dim);
-    float acc_g = 0.0f;
-    float acc_u = 0.0f;
-    for (uint32_t c = lane; c < hidden_dim; c += 32u) {
-        const float xv = __bfloat162float(x_ptr[c]);
-        acc_g = fmaf(__bfloat162float(wg[c]), xv, acc_g);
-        acc_u = fmaf(__bfloat162float(wu[c]), xv, acc_u);
-    }
-    acc_g = siphon_dsl::warp_sum_f32(acc_g);
-    acc_u = siphon_dsl::warp_sum_f32(acc_u);"
-                .to_owned()
+            unreachable!("Dense ExpertGateUp non-AbsVQ encodings are handled above or by BlockIr")
         }
     };
     let _ = writeln!(
@@ -1478,12 +1439,11 @@ fn emit_expert_w2_combine_cuda(
         ];
     }
     let body = match spec.weight_enc {
-        MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
-            let gs_mul = if spec.weight_enc == MoeWeightEnc::Nvfp4Pe {
-                "w_gs2[expert_id]"
-            } else {
-                "global_scale"
-            };
+        MoeWeightEnc::Nvfp4Pe => {
+            unreachable!("Dense ExpertDownCombine (Nvfp4Pe) is lowered by BlockIr Horizon 2")
+        }
+        MoeWeightEnc::Nvfp4 => {
+            let gs_mul = "global_scale";
             format!(
                 "    const uint32_t n_blocks16 = hidden_dim >> 4u;\n\
                  const uint32_t row_q_bytes = hidden_dim >> 1u;\n\
@@ -1617,77 +1577,6 @@ fn emit_expert_w2_combine_cuda(
         1,
         1,
     ]
-}
-
-fn emit_expert_group_cuda(out: &mut String, sym: &str, sig: &str, attrs: &str) -> [u32; 3] {
-    let _ = writeln!(
-        out,
-        "\n// Composable MoE IR (block-1024 expert histogram, prefix scan, tile generation, and permute)\n\
-         extern \"C\" __global__ {attrs} void {sym}(\n\
-             {sig}\n\
-         ) {{\n\
-             constexpr int kMaxExperts = 1024;\n\
-             constexpr int kGroupThreads = 1024;\n\
-             constexpr int kTileT = 64;\n\
-             int4* tiles4 = reinterpret_cast<int4*>(tiles);\n\
-             __shared__ int counts[kMaxExperts];\n\
-             __shared__ int write_off[kMaxExperts];\n\
-             __shared__ int warp_sums[32];\n\
-             const int tid = static_cast<int>(threadIdx.x);\n\
-             const int lane = tid & 31;\n\
-             const int warp = tid >> 5;\n\
-             auto block_scan_1024 = [&](int val) -> int {{\n\
-                 #pragma unroll\n\
-                 for (int off = 1; off < 32; off <<= 1) {{\n\
-                     const int n = __shfl_up_sync(0xffffffffu, val, off);\n\
-                     if (lane >= off) val += n;\n\
-                 }}\n\
-                 if (lane == 31) warp_sums[warp] = val;\n\
-                 __syncthreads();\n\
-                 if (warp == 0) {{\n\
-                     int ws = warp_sums[lane];\n\
-                     #pragma unroll\n\
-                     for (int off = 1; off < 32; off <<= 1) {{\n\
-                         const int n = __shfl_up_sync(0xffffffffu, ws, off);\n\
-                         if (lane >= off) ws += n;\n\
-                     }}\n\
-                     warp_sums[lane] = ws;\n\
-                 }}\n\
-                 __syncthreads();\n\
-                 const int add = (warp > 0) ? warp_sums[warp - 1] : 0;\n\
-                 return val + add;\n\
-             }};\n\
-             counts[tid] = 0;\n\
-             __syncthreads();\n\
-             for (int p = tid; p < pairs; p += kGroupThreads) {{\n\
-                 const int e = topk_ids[p];\n\
-                 if (e >= 0 && e < num_experts) atomicAdd(&counts[e], 1);\n\
-             }}\n\
-             __syncthreads();\n\
-             const int cnt = tid < num_experts ? counts[tid] : 0;\n\
-             const int tile_cnt = (cnt + kTileT - 1) / kTileT;\n\
-             const int end_pos = block_scan_1024(cnt);\n\
-             const int start_pos = end_pos - cnt;\n\
-             if (tid < num_experts) write_off[tid] = start_pos;\n\
-             const int end_tile = block_scan_1024(tile_cnt);\n\
-             const int start_tile = end_tile - tile_cnt;\n\
-             if (tid == num_experts - 1) {{ group_counts[0] = end_tile; group_counts[1] = end_pos; }}\n\
-             if (tid < num_experts) {{\n\
-                 for (int ti = 0; ti < tile_cnt; ++ti) {{\n\
-                     tiles4[start_tile + ti] = make_int4(tid, start_pos + ti * kTileT, min(kTileT, cnt - ti * kTileT), 0);\n\
-                 }}\n\
-             }}\n\
-             __syncthreads();\n\
-             for (int p = tid; p < pairs; p += kGroupThreads) {{\n\
-                 const int e = topk_ids[p];\n\
-                 if (e >= 0 && e < num_experts) {{\n\
-                     const int dst = atomicAdd(&write_off[e], 1);\n\
-                     perm[dst] = p;\n\
-                 }}\n\
-             }}\n\
-         }}"
-    );
-    [1, 1, 1]
 }
 
 #[expect(
@@ -2065,86 +1954,6 @@ fn emit_qwen4_expert_down_combine_cuda(
              }}\n\
          }}",
         spec.weight_enc.keyword()
-    );
-    [1, 1, 1]
-}
-
-fn emit_expert_csr_group_cuda(out: &mut String, sym: &str, sig: &str, attrs: &str) -> [u32; 3] {
-    let _ = writeln!(
-        out,
-        "\n// Composable MoE IR (single-CTA deterministic GPU unique-expert CSR grouping, <=512 experts)\n\
-         extern \"C\" __global__ {attrs} void {sym}(\n\
-             {sig}\n\
-         ) {{\n\
-             __shared__ uint32_t s_counts[512];\n\
-             __shared__ uint32_t s_offsets[512];\n\
-             __shared__ uint32_t s_num_unique;\n\
-             const uint32_t tid = threadIdx.x;\n\
-             const uint32_t n_exp = (num_experts <= 512u) ? num_experts : 512u;\n\
-             s_counts[tid] = 0u;\n\
-             s_counts[tid + 256u] = 0u;\n\
-             __syncthreads();\n\
-             for (uint32_t i = tid; i < total_slots; i += 256u) {{\n\
-                 const uint32_t e = topk_ids[i];\n\
-                 if (e < n_exp) atomicAdd(&s_counts[e], 1u);\n\
-             }}\n\
-             __syncthreads();\n\
-             if (tid == 0u) {{\n\
-                 uint32_t u = 0u;\n\
-                 uint32_t off = 0u;\n\
-                 for (uint32_t e = 0u; e < n_exp; ++e) {{\n\
-                     const uint32_t c = s_counts[e];\n\
-                     if (c > 0u) {{\n\
-                         unique_expert_ids[u] = e;\n\
-                         csr_offsets[u] = off;\n\
-                         s_offsets[e] = off;\n\
-                         u += 1u;\n\
-                         off += c;\n\
-                     }}\n\
-                 }}\n\
-                 csr_offsets[u] = off;\n\
-                 num_unique_out[0] = u;\n\
-                 s_num_unique = u;\n\
-             }}\n\
-             __syncthreads();\n\
-             if (total_slots <= 1024u) {{\n\
-                 if (tid == 0u) {{\n\
-                     for (uint32_t i = 0u; i < total_slots; ++i) {{\n\
-                         const uint32_t e = topk_ids[i];\n\
-                         if (e < n_exp) {{\n\
-                             const uint32_t pos = s_offsets[e];\n\
-                             s_offsets[e] = pos + 1u;\n\
-                             sorted_tok_slot[pos] = i;\n\
-                         }}\n\
-                     }}\n\
-                 }}\n\
-             }} else {{\n\
-                 for (uint32_t i = tid; i < total_slots; i += 256u) {{\n\
-                     const uint32_t e = topk_ids[i];\n\
-                     if (e < n_exp) {{\n\
-                         const uint32_t pos = atomicAdd(&s_offsets[e], 1u);\n\
-                         sorted_tok_slot[pos] = i;\n\
-                     }}\n\
-                 }}\n\
-             }}\n\
-             __syncthreads();\n\
-             if (total_slots > 1024u) {{\n\
-                 const uint32_t nu = s_num_unique;\n\
-                 for (uint32_t u = tid; u < nu; u += 256u) {{\n\
-                     const uint32_t lo = csr_offsets[u];\n\
-                     const uint32_t hi = csr_offsets[u + 1u];\n\
-                     for (uint32_t a = lo + 1u; a < hi; ++a) {{\n\
-                         const uint32_t key = sorted_tok_slot[a];\n\
-                         uint32_t b = a;\n\
-                         while (b > lo && sorted_tok_slot[b - 1u] > key) {{\n\
-                             sorted_tok_slot[b] = sorted_tok_slot[b - 1u];\n\
-                             b -= 1u;\n\
-                         }}\n\
-                         sorted_tok_slot[b] = key;\n\
-                     }}\n\
-                 }}\n\
-             }}\n\
-         }}"
     );
     [1, 1, 1]
 }

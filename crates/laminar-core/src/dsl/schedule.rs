@@ -867,6 +867,7 @@ impl TileSchedule {
                     0
                 }
             }
+            KernelBody::BlockKernel(bk) => bk.total_shared_bytes(),
             KernelBody::Custom(custom) => custom.smem_bytes,
         };
         estimated.max(self.occupancy.max_dynamic_smem)
@@ -2138,6 +2139,17 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::ScalarKernel(s) => {
             s.validate()?;
+        }
+        KernelBody::BlockKernel(bk) => {
+            ensure!(
+                !bk.name.trim().is_empty(),
+                "BlockKernel name must not be empty"
+            );
+            ensure!(
+                !bk.abi.has_duplicate_names(),
+                "BlockKernel `{}` has duplicate ABI parameter names",
+                bk.name
+            );
         }
         KernelBody::Contract(contract) => {
             contract.validate()?;

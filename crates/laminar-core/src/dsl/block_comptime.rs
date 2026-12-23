@@ -181,6 +181,23 @@ fn spec_block_stmts(
                 scope: *scope,
                 align: align.clone(),
             }),
+            BlockStmt::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => out.push(BlockStmt::AtomicRmw {
+                dst: dst.clone(),
+                space: *space,
+                buf: buf.clone(),
+                elem_ty: *elem_ty,
+                index: spec_expr(index, env),
+                value: spec_expr(value, env),
+                op: *op,
+            }),
             BlockStmt::VecStore(v) => out.push(BlockStmt::VecStore(spec_vec_ls(v, env))),
             BlockStmt::UniformIf {
                 cond,
@@ -359,6 +376,23 @@ fn spec_lane_stmts(
                 scope: *scope,
                 align: align.clone(),
             }),
+            LaneStmt::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => out.push(LaneStmt::AtomicRmw {
+                dst: dst.clone(),
+                space: *space,
+                buf: buf.clone(),
+                elem_ty: *elem_ty,
+                index: spec_expr(index, env),
+                value: spec_expr(value, env),
+                op: *op,
+            }),
             LaneStmt::VecStore(v) => out.push(LaneStmt::VecStore(spec_vec_ls(v, env))),
             LaneStmt::If {
                 cond,
@@ -535,6 +569,11 @@ fn spec_expr(expr: &BlockExpr, env: &BTreeMap<String, BlockComptimeValue>) -> Bl
             a: Box::new(spec_expr(a, env)),
             b: Box::new(spec_expr(b, env)),
             c: Box::new(spec_expr(c, env)),
+        },
+        BlockExpr::Dot4I8 { a, b, acc } => BlockExpr::Dot4I8 {
+            a: Box::new(spec_expr(a, env)),
+            b: Box::new(spec_expr(b, env)),
+            acc: Box::new(spec_expr(acc, env)),
         },
         BlockExpr::Select {
             cond,
@@ -714,6 +753,24 @@ fn alpha_rename_block_stmts(
                 alpha_rename_expr(index, renames);
                 alpha_rename_expr(value, renames);
             }
+            BlockStmt::AtomicRmw {
+                dst,
+                buf,
+                index,
+                value,
+                ..
+            } => {
+                if let Some(d) = dst
+                    && let Some(fresh) = renames.get(d)
+                {
+                    *d = fresh.clone();
+                }
+                if let Some(fresh) = renames.get(buf) {
+                    *buf = fresh.clone();
+                }
+                alpha_rename_expr(index, renames);
+                alpha_rename_expr(value, renames);
+            }
             BlockStmt::VecStore(v) => {
                 alpha_rename_expr(&mut v.index, renames);
                 if let Some(val) = &mut v.value {
@@ -861,6 +918,24 @@ fn alpha_rename_lane_stmts(
                 alpha_rename_expr(index, renames);
                 alpha_rename_expr(value, renames);
             }
+            LaneStmt::AtomicRmw {
+                dst,
+                buf,
+                index,
+                value,
+                ..
+            } => {
+                if let Some(d) = dst
+                    && let Some(fresh) = renames.get(d)
+                {
+                    *d = fresh.clone();
+                }
+                if let Some(fresh) = renames.get(buf) {
+                    *buf = fresh.clone();
+                }
+                alpha_rename_expr(index, renames);
+                alpha_rename_expr(value, renames);
+            }
             LaneStmt::VecStore(v) => {
                 alpha_rename_expr(&mut v.index, renames);
                 if let Some(val) = &mut v.value {
@@ -923,7 +998,7 @@ fn alpha_rename_expr(expr: &mut BlockExpr, renames: &BTreeMap<String, String>) {
             alpha_rename_expr(lhs, renames);
             alpha_rename_expr(rhs, renames);
         }
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             alpha_rename_expr(a, renames);
             alpha_rename_expr(b, renames);
             alpha_rename_expr(c, renames);

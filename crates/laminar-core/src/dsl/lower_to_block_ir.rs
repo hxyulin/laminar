@@ -27,7 +27,7 @@ use crate::dsl::{
     block_passes::{BlockPassError, BlockPassReport, run_block_passes},
     dflash_ir::{DflashOp, DflashSpec},
     memory_model::AccessScope,
-    moe_ir::{MoeOp, MoeRouterMode, MoeSpec},
+    moe_ir::{MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
     schedule::{BindAxis, ReduceScope, ScheduleTransform, StageCopyKind, VectorizeProofHint},
     spec::{KernelBody, KernelProgram, QuantEncoding},
     tiled_gemm_ir::TiledGemmSwizzle,
@@ -110,8 +110,26 @@ pub const BLOCK_IR_PHASE3_KERNEL_NAMES: [&str; 3] = [
     "laminar_mamba_rmsnorm_gated_bf16",
 ];
 
+/// Canonical Horizon 1 / Phase 4 kernel names added to `BlockIr` (3 canonical `core` kernels;
+/// plus `ml5_embed_wide_init`, `qwen4_quantize_int8_rows`, `ml5_dsa_indexer_scores{,_fp8,_int4}`,
+/// `ml5_dsa_indexer_topk`, and `qwen4_expert_group` in model stdlibs).
+pub const BLOCK_IR_PHASE4_KERNEL_NAMES: [&str; 3] = [
+    "laminar_topk_f32_i32",
+    "laminar_sample_topkp_dflash_f32",
+    "laminar_moe_csr_group_u32",
+];
+
+/// Canonical Horizon 2 kernel names added to `BlockIr` (4 canonical `core` MoE kernels; plus
+/// `KernelBody::H256QuantB256f` / `qwen4_metal_h256_quant_b256f_bf16` in model stdlibs).
+pub const BLOCK_IR_HORIZON2_KERNEL_NAMES: [&str; 4] = [
+    "laminar_moe_bf16_gate_up_swiglu",
+    "laminar_moe_nvfp4_gate_up_swiglu",
+    "laminar_moe_nvfp4_pe_gate_up_swiglu",
+    "laminar_moe_nvfp4_pe_w2_combine",
+];
+
 /// All canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Phase 3 + Frontier Ops + FWHT256 Ops + Spatial Ops).
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Phase 3 + Phase 4 + Horizon 2 + Frontier Ops + FWHT256 Ops + Spatial Ops).
 pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
@@ -131,6 +149,7 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_gated_stream_inject_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
+    "laminar_topk_f32_i32",
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
     "laminar_quant_pack_nvfp4_b16_bf16",
@@ -142,11 +161,17 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_dflash_pack_taps",
     "laminar_dflash_selector_score",
     "laminar_dflash_topk_vocab",
+    "laminar_sample_topkp_dflash_f32",
     "laminar_dflash_qk_norm_rope_kv_append",
     "laminar_moe_router_gemm_bf16_f32",
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
+    "laminar_moe_csr_group_u32",
+    "laminar_moe_bf16_gate_up_swiglu",
+    "laminar_moe_nvfp4_gate_up_swiglu",
+    "laminar_moe_nvfp4_pe_gate_up_swiglu",
+    "laminar_moe_nvfp4_pe_w2_combine",
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
     "laminar_mamba_rmsnorm_gated_bf16",
@@ -190,6 +215,29 @@ pub fn try_lower_to_block_ir(
     let launch = launch_from_program(program);
 
     let mut kernel = match &program.body {
+        KernelBody::BlockKernel(bk) => {
+            let mut k = (**bk).clone();
+            sym.clone_into(&mut k.name);
+            if k.launch.block_dim[1] == 1 && k.launch.block_dim[2] == 1 {
+                k.launch.block_dim[0] = program.schedule.block_threads.max(32);
+            }
+            k.launch.min_blocks_per_sm = program.schedule.occupancy.min_blocks_per_sm;
+            k.pdl = program.schedule.pdl;
+            k.launch.cluster_size = match program.schedule.reduce_scope {
+                ReduceScope::Cluster { size } => u32::from(size),
+                _ => 0,
+            };
+            if super::block_comptime::has_unspecialized_comptime(&k) {
+                match super::block_comptime::specialize_block_kernel(
+                    &k,
+                    &std::collections::BTreeMap::new(),
+                ) {
+                    Ok(spec_k) => k = spec_k,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            k
+        }
         KernelBody::ScalarKernel(spec) => {
             match super::scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule(
                 sym,
@@ -266,6 +314,19 @@ pub fn try_lower_to_block_ir(
                     sym, abi, launch,
                 )
             }
+            UtilityOp::EmbedWideInit
+                if u.in_enc == QuantEncoding::Bf16 && u.out_enc == QuantEncoding::F32 =>
+            {
+                super::lower_to_block_ir_phase4::build_embed_wide_init(sym, abi, launch)
+            }
+            UtilityOp::QuantActInt8 if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_phase4::build_quant_act_int8(sym, abi, launch)
+            }
+            UtilityOp::TopkF32I32
+                if u.in_enc == QuantEncoding::F32 && u.out_enc == QuantEncoding::I32 =>
+            {
+                super::lower_to_block_ir_phase4::build_topk_f32_i32(sym, abi, launch)
+            }
             _ => return None,
         },
         KernelBody::DflashDesc(d) if d.params.is_empty() => match d.op {
@@ -283,17 +344,49 @@ pub fn try_lower_to_block_ir(
             DflashOp::TopkVocab if d.logits_enc == QuantEncoding::F32 => {
                 build_dflash_topk_vocab(sym, abi, launch)
             }
+            DflashOp::SampleTopkpVerify if d.logits_enc == QuantEncoding::F32 => {
+                super::lower_to_block_ir_phase4_sample::build_sample_topkp_verify(sym, abi, launch)
+            }
             _ => return None,
         },
-        KernelBody::MoeDesc(m) if m.params.is_empty() && m.op == MoeOp::RouterTopK => {
-            match m.router_mode {
+        KernelBody::MoeDesc(m) if m.params.is_empty() => match m.op {
+            MoeOp::RouterTopK => match m.router_mode {
                 MoeRouterMode::SigmoidBias => build_moe_router_sigmoid_bias(sym, abi, launch, m),
                 MoeRouterMode::Softmax => build_moe_router_softmax(sym, abi, launch),
                 MoeRouterMode::GroupTopk => {
                     super::lower_to_block_ir_frontier::build_moe_router_group_topk(sym, abi, launch)
                 }
                 MoeRouterMode::Softmax256 => return None,
+            },
+            MoeOp::ExpertCsrGroup => {
+                super::lower_to_block_ir_phase4::build_expert_csr_group(sym, abi, launch)
             }
+            MoeOp::ExpertGroup => {
+                super::lower_to_block_ir_phase4::build_expert_group(sym, abi, launch)
+            }
+            MoeOp::ExpertGateUp
+                if m.batch_mode == MoeBatchMode::TokenParallel
+                    && matches!(
+                        m.weight_enc,
+                        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe
+                    ) =>
+            {
+                super::lower_to_block_ir_horizon2::build_moe_expert_gate_up(sym, abi, launch, m)
+            }
+            MoeOp::ExpertDownCombine
+                if m.batch_mode == MoeBatchMode::TokenParallel
+                    && m.weight_enc == MoeWeightEnc::Nvfp4Pe =>
+            {
+                super::lower_to_block_ir_horizon2::build_moe_expert_down_combine(
+                    sym, abi, launch, m,
+                )
+            }
+            _ => return None,
+        },
+        KernelBody::H256QuantB256f { cols, act_enc } => {
+            super::lower_to_block_ir_horizon2::build_h256_quant_b256f(
+                sym, abi, launch, *cols, *act_enc,
+            )
         }
         KernelBody::AttentionDesc(a) if a.params.is_empty() => match a.op {
             AttentionOp::SplitkReduce => build_gqa_attn_splitk_reduce(sym, abi, launch),
@@ -360,6 +453,14 @@ pub fn try_lower_to_block_ir(
             }
             AttentionOp::IndexerScore if a.kv_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier_ext::build_indexer_score_bf16(sym, abi, launch)
+            }
+            AttentionOp::DsaIndexerScores => {
+                super::lower_to_block_ir_phase4::build_dsa_indexer_scores(
+                    sym, abi, launch, a.kv_enc,
+                )
+            }
+            AttentionOp::DsaIndexerTopk => {
+                super::lower_to_block_ir_phase4::build_dsa_indexer_topk(sym, abi, launch)
             }
             _ => return None,
         },
@@ -612,6 +713,7 @@ fn update_existing_vec_ops_expr(
                 | update_existing_vec_ops_expr(rhs, buf, width, align)
         }
         BlockExpr::Fma { a, b, c }
+        | BlockExpr::Dot4I8 { a, b, acc: c }
         | BlockExpr::Select {
             cond: a,
             then_val: b,
@@ -642,7 +744,7 @@ fn update_existing_vec_ops(
             BlockStmt::Let { expr, .. } | BlockStmt::Assign { expr, .. } => {
                 hit |= update_existing_vec_ops_expr(expr, buf, width, align);
             }
-            BlockStmt::Store { value, .. } => {
+            BlockStmt::Store { value, .. } | BlockStmt::AtomicRmw { value, .. } => {
                 hit |= update_existing_vec_ops_expr(value, buf, width, align);
             }
             BlockStmt::UniformIf {
@@ -696,7 +798,7 @@ fn update_existing_vec_ops_lane(
             LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => {
                 hit |= update_existing_vec_ops_expr(expr, buf, width, align);
             }
-            LaneStmt::Store { value, .. } => {
+            LaneStmt::Store { value, .. } | LaneStmt::AtomicRmw { value, .. } => {
                 hit |= update_existing_vec_ops_expr(value, buf, width, align);
             }
             LaneStmt::If {
@@ -735,6 +837,7 @@ fn find_load_in_expr(expr: &BlockExpr, buf: &str) -> Option<(MemSpace, ScalarTyp
             mask: rhs,
         } => find_load_in_expr(lhs, buf).or_else(|| find_load_in_expr(rhs, buf)),
         BlockExpr::Fma { a, b, c }
+        | BlockExpr::Dot4I8 { a, b, acc: c }
         | BlockExpr::Select {
             cond: a,
             then_val: b,
@@ -937,6 +1040,7 @@ fn bind_axis_in_expr(expr: &mut BlockExpr, axis: &str, builtin: BlockBuiltin) {
             bind_axis_in_expr(rhs, axis, builtin);
         }
         BlockExpr::Fma { a, b, c }
+        | BlockExpr::Dot4I8 { a, b, acc: c }
         | BlockExpr::Select {
             cond: a,
             then_val: b,
@@ -983,7 +1087,7 @@ fn bind_axis_in_block_stmts(stmts: &mut [BlockStmt], axis: &str, builtin: BlockB
                 }
             }
             BlockStmt::Assign { expr, .. } => bind_axis_in_expr(expr, axis, builtin),
-            BlockStmt::Store { index, value, .. } => {
+            BlockStmt::Store { index, value, .. } | BlockStmt::AtomicRmw { index, value, .. } => {
                 bind_axis_in_expr(index, axis, builtin);
                 bind_axis_in_expr(value, axis, builtin);
             }
@@ -1066,7 +1170,7 @@ fn bind_axis_in_lane_stmts(stmts: &mut [LaneStmt], axis: &str, builtin: BlockBui
                 }
             }
             LaneStmt::Assign { expr, .. } => bind_axis_in_expr(expr, axis, builtin),
-            LaneStmt::Store { index, value, .. } => {
+            LaneStmt::Store { index, value, .. } | LaneStmt::AtomicRmw { index, value, .. } => {
                 bind_axis_in_expr(index, axis, builtin);
                 bind_axis_in_expr(value, axis, builtin);
             }
@@ -1117,6 +1221,10 @@ fn program_entry_symbol(program: &KernelProgram) -> &str {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Derives default grid and block launch geometry across all declarative IR variants."
+)]
 pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
     let sched = &program.schedule;
     let cluster_size = match sched.reduce_scope {
@@ -1141,6 +1249,7 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
             op: UtilityOp::MambaRmsnormGated,
             ..
         }) => [8, 1, 1],
+        KernelBody::AttentionDesc(a) if a.op == AttentionOp::DsaIndexerScores => [512, 1, 1],
         KernelBody::AttentionDesc(a) if a.op == AttentionOp::SplitkReduce => {
             [a.num_q_heads as u32, 1, 1]
         }
@@ -1183,6 +1292,29 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         KernelBody::TiledGemmDesc(g) if g.is_strided_io() && g.bm <= 8 => {
             [u32::try_from(g.n.div_ceil(4)).unwrap_or(1).max(1), 1, 1]
         }
+        KernelBody::MoeDesc(m) if m.op == MoeOp::ExpertGateUp => [
+            u32::try_from(m.intermediate_dim.div_ceil(4))
+                .unwrap_or(1)
+                .max(1),
+            u32::try_from(m.top_k).unwrap_or(1).max(1),
+            1,
+        ],
+        KernelBody::MoeDesc(m) if m.op == MoeOp::ExpertDownCombine => [
+            u32::try_from(m.hidden_dim.div_ceil(4)).unwrap_or(1).max(1),
+            1,
+            1,
+        ],
+        KernelBody::H256QuantB256f { cols, .. } => {
+            let warps = (sched.block_threads.max(32) / 32).max(1);
+            [
+                u32::try_from(*cols / 256)
+                    .unwrap_or(1)
+                    .div_ceil(warps)
+                    .max(1),
+                1,
+                1,
+            ]
+        }
         KernelBody::ScalarKernel(spec) => {
             let min_threads = if sched.reduce_scope == ReduceScope::Warp {
                 32
@@ -1191,14 +1323,25 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
             };
             spec.default_grid_with_reduce(sched.block_threads.max(min_threads), sched.reduce_scope)
         }
+        KernelBody::BlockKernel(bk) => bk.launch.default_grid,
         _ => [1, 1, 1],
     };
-    let min_block_threads = match &program.body {
-        KernelBody::ScalarKernel(_) if sched.reduce_scope != ReduceScope::Warp => 16,
-        _ => 32,
+    let block_threads = match &program.body {
+        KernelBody::MoeDesc(m)
+            if matches!(
+                m.op,
+                MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine | MoeOp::ExpertW1Act
+            ) =>
+        {
+            128
+        }
+        KernelBody::ScalarKernel(_) if sched.reduce_scope != ReduceScope::Warp => {
+            sched.block_threads.max(16)
+        }
+        _ => sched.block_threads.max(32),
     };
     LaunchGeometry {
-        block_dim: [sched.block_threads.max(min_block_threads), 1, 1],
+        block_dim: [block_threads, 1, 1],
         default_grid,
         min_blocks_per_sm: sched.occupancy.min_blocks_per_sm,
         cluster_size: u32::from(cluster_size),

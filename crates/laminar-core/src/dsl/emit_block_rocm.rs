@@ -9,9 +9,9 @@ use std::{collections::BTreeMap, fmt::Write as _};
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MmaTileOp, ScalarType, SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
+        AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
+        BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
+        ForStep, LaneStmt, MmaTileOp, ScalarType, SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
     },
     spec::{ArgRole, QuantEncoding},
 };
@@ -201,6 +201,26 @@ impl RocmPrinter {
                     let idx = self.emit_expr(index);
                     let val = self.emit_expr(value);
                     let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+                }
+                BlockStmt::AtomicRmw {
+                    dst,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                    ..
+                } => {
+                    self.emit_atomic_rmw(
+                        out,
+                        dst.as_deref(),
+                        buf,
+                        *elem_ty,
+                        index,
+                        value,
+                        *op,
+                        &pad,
+                    );
                 }
                 BlockStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -430,6 +450,10 @@ impl RocmPrinter {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every LaneStmt variant to ROCm HIP C++."
+    )]
     fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
         let pad = "    ".repeat(indent);
         for stmt in stmts {
@@ -460,6 +484,26 @@ impl RocmPrinter {
                     let idx = self.emit_expr(index);
                     let val = self.emit_expr(value);
                     let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+                }
+                LaneStmt::AtomicRmw {
+                    dst,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                    ..
+                } => {
+                    self.emit_atomic_rmw(
+                        out,
+                        dst.as_deref(),
+                        buf,
+                        *elem_ty,
+                        index,
+                        value,
+                        *op,
+                        &pad,
+                    );
                 }
                 LaneStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -623,8 +667,8 @@ impl RocmPrinter {
         } else {
             (init_acc, format!("{c_buf}[_mn] = _acc;"), oob_else)
         };
-        let can_wmma_bf16 = comp.a_ty == ScalarType::Bf16
-            && comp.b_ty == ScalarType::Bf16
+        let can_wmma_16 = ((comp.a_ty == ScalarType::Bf16 && comp.b_ty == ScalarType::Bf16)
+            || (comp.a_ty == ScalarType::F16 && comp.b_ty == ScalarType::F16))
             && m > 0
             && n > 0
             && k > 0
@@ -634,7 +678,21 @@ impl RocmPrinter {
             && self.block_threads >= 32
             && self.block_threads.is_multiple_of(32);
 
-        if can_wmma_bf16 {
+        if can_wmma_16 {
+            let is_f16 = comp.a_ty == ScalarType::F16;
+            let (wmma_vec_ty, wmma_conv_fn, wmma_call) = if is_f16 {
+                (
+                    "laminar_rocm::float16x8_t",
+                    "laminar_rocm::u16_to_f16_bits",
+                    "laminar_rocm::wmma_f16_16x16x16",
+                )
+            } else {
+                (
+                    "laminar_rocm::int16x8_t",
+                    "static_cast<short>",
+                    "laminar_rocm::wmma_bf16_16x16x16",
+                )
+            };
             let tiles_m = m / 16;
             let tiles_n = n / 16;
             let total_tiles = tiles_m * tiles_n;
@@ -709,7 +767,7 @@ impl RocmPrinter {
                  {wmma_load_c}\
                  {pad1}    #pragma unroll\n\
                  {pad1}    for (uint32_t _ks = 0u; _ks < {k}u; _ks += 16u) {{\n\
-                 {pad1}        laminar_rocm::int16x8_t _ra, _rb;\n\
+                 {pad1}        {wmma_vec_ty} _ra, _rb;\n\
                  {pad1}        const uint32_t _ar = _tm + _l_idx;\n\
                  {pad1}        const uint32_t _bc = _tn + _l_idx;\n\
                  {pad1}        #pragma unroll\n\
@@ -717,10 +775,10 @@ impl RocmPrinter {
                  {pad1}            const uint32_t _kk = _ks + _l_half * 8u + _j;\n\
                  {pad1}            const uint16_t _av = (_ar < _mv) ? {a_buf}[_a_off + static_cast<size_t>(_ar) * static_cast<size_t>(_lda) + static_cast<size_t>(_kk)] : 0u;\n\
                  {pad1}            const uint16_t _bv = (_bc < _nv) ? {b_buf}[{b_wmma_idx}] : 0u;\n\
-                 {pad1}            _ra[_j] = static_cast<short>(_av);\n\
-                 {pad1}            _rb[_j] = static_cast<short>(_bv);\n\
+                 {pad1}            _ra[_j] = {wmma_conv_fn}(_av);\n\
+                 {pad1}            _rb[_j] = {wmma_conv_fn}(_bv);\n\
                  {pad1}        }}\n\
-                 {pad1}        _acc = laminar_rocm::wmma_bf16_16x16x16(_ra, _rb, _acc);\n\
+                 {pad1}        _acc = {wmma_call}(_ra, _rb, _acc);\n\
                  {pad1}    }}\n\
                  {pad1}    #pragma unroll\n\
                  {pad1}    for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
@@ -864,6 +922,15 @@ impl RocmPrinter {
                     CodecConvertOp::Ue8m0ToF32 => format!(
                         "__uint_as_float((static_cast<uint32_t>({x}) == 0u) ? 0x00400000u : (static_cast<uint32_t>({x}) << 23u))"
                     ),
+                    CodecConvertOp::F32BitsToU32 => {
+                        format!("__float_as_uint(static_cast<float>({x}))")
+                    }
+                    CodecConvertOp::U32BitsToF32 => {
+                        format!("__uint_as_float(static_cast<uint32_t>({x}))")
+                    }
+                    CodecConvertOp::F32ToOrderedU32 => {
+                        format!("laminar_rocm::float_to_ordered_u32(static_cast<float>({x}))")
+                    }
                 }
             }
             BlockExpr::Unary { op, expr } => {
@@ -919,6 +986,12 @@ impl RocmPrinter {
                     self.emit_expr(c)
                 )
             }
+            BlockExpr::Dot4I8 { a, b, acc } => format!(
+                "__builtin_amdgcn_sdot4(static_cast<int>({}), static_cast<int>({}), static_cast<int>({}), false)",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(acc)
+            ),
             BlockExpr::Select {
                 cond,
                 then_val,
@@ -1019,6 +1092,7 @@ impl RocmPrinter {
                     | CodecConvertOp::E4m3ToF32
                     | CodecConvertOp::E2m1NibbleToF32
                     | CodecConvertOp::Ue8m0ToF32
+                    | CodecConvertOp::U32BitsToF32
             ),
             BlockExpr::Load { elem_ty, .. } | BlockExpr::VecExtract { elem_ty, .. } => {
                 elem_ty.is_float()
@@ -1034,6 +1108,40 @@ impl RocmPrinter {
             BlockExpr::Select { then_val, .. } => self.is_float_expr(then_val),
             BlockExpr::WarpShuffleXor { value, .. } => self.is_float_expr(value),
             _ => false,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Emits HIP atomicAdd for both BlockStmt and LaneStmt AtomicRmw."
+    )]
+    fn emit_atomic_rmw(
+        &self,
+        out: &mut String,
+        dst: Option<&str>,
+        buf: &str,
+        elem_ty: ScalarType,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        op: AtomicOp,
+        pad: &str,
+    ) {
+        let sbuf = rocm_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        let val = self.emit_expr(value);
+        let cast_val = match elem_ty {
+            ScalarType::F32 => format!("static_cast<float>({val})"),
+            ScalarType::I32 => format!("static_cast<int>({val})"),
+            _ => format!("static_cast<uint32_t>({val})"),
+        };
+        let call = match op {
+            AtomicOp::Add => format!("atomicAdd(&{sbuf}[{idx}], {cast_val})"),
+        };
+        if let Some(d) = dst {
+            let sd = rocm_safe_ident(d);
+            let _ = writeln!(out, "{pad}{sd} = {call};");
+        } else {
+            let _ = writeln!(out, "{pad}{call};");
         }
     }
 }
@@ -1272,11 +1380,24 @@ mod tests {
         assert!(src_bf16.contains("#if defined(__gfx1201__)"));
         assert!(src_bf16.contains("#else"));
 
+        // 32x32x32 F16 tile -> emits native RDNA 4 F16 WMMA with #else scalar fallback.
+        let half_kernel = make_mma_kernel(32, 32, 32, ScalarType::F16, ScalarType::F16);
+        let mut half_src = String::new();
+        emit_block_kernel_rocm(&mut half_src, &half_kernel);
+        assert!(
+            half_src.contains("laminar_rocm::wmma_f16_16x16x16(_ra, _rb, _acc)"),
+            "expected native gfx12 f16 WMMA call in emitted ROCm source"
+        );
+        assert!(half_src.contains("laminar_rocm::float16x8_t"));
+        assert!(half_src.contains("#if defined(__gfx1201__)"));
+        assert!(half_src.contains("#else"));
+
         // Non-multiple-of-16 tile (8x8x8 BF16) -> keeps scalar FMA path only.
         let k_small = make_mma_kernel(8, 8, 8, ScalarType::Bf16, ScalarType::Bf16);
         let mut src_small = String::new();
         emit_block_kernel_rocm(&mut src_small, &k_small);
         assert!(!src_small.contains("wmma_bf16_16x16x16"));
+        assert!(!src_small.contains("wmma_f16_16x16x16"));
         assert!(src_small.contains("fmaf("));
 
         // F32 16x16x16 tile -> keeps scalar FMA path only.
@@ -1284,6 +1405,7 @@ mod tests {
         let mut src_f32 = String::new();
         emit_block_kernel_rocm(&mut src_f32, &k_f32);
         assert!(!src_f32.contains("wmma_bf16_16x16x16"));
+        assert!(!src_f32.contains("wmma_f16_16x16x16"));
         assert!(src_f32.contains("fmaf("));
     }
 }

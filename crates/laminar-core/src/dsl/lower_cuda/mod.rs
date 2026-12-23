@@ -58,9 +58,8 @@ use moe::{
     emit_argmax_partials_cuda, emit_hint4xl_moe_cuda, emit_moe_combine, emit_moe_router_cuda,
 };
 use norm_elem::{
-    emit_custom_cuda, emit_embed_lookup, emit_fused_elementwise, emit_h256_quant_b256f_cuda,
-    emit_hyper_connections_mix_cuda, emit_layer_norm, emit_ple_gather_add_cuda,
-    emit_quantize_mxfp8, emit_rms_norm, emit_softmax,
+    emit_custom_cuda, emit_embed_lookup, emit_fused_elementwise, emit_hyper_connections_mix_cuda,
+    emit_layer_norm, emit_ple_gather_add_cuda, emit_quantize_mxfp8, emit_rms_norm, emit_softmax,
 };
 use recurrent::{emit_causal_conv1d, emit_recurrent_gdn, emit_recurrent_ssm};
 use train::{
@@ -993,8 +992,8 @@ fn emit_cuda_body(
             is_sm89,
             pdl_enabled,
         ),
-        KernelBody::H256QuantB256f { cols, act_enc } => {
-            emit_h256_quant_b256f_cuda(src, entry_symbol, *cols, *act_enc, program)
+        KernelBody::H256QuantB256f { .. } => {
+            unreachable!("H256QuantB256f is lowered via universal BlockIr Horizon 2")
         }
         KernelBody::Hint4XlGemm {
             m,
@@ -1019,8 +1018,8 @@ fn emit_cuda_body(
             *out_enc,
             program,
         ),
-        KernelBody::ScalarKernel(_) => {
-            unreachable!("ScalarKernel is always lowered via try_lower_to_block_ir")
+        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
+            unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }
         KernelBody::Contract(c) => super::lower_contract_cuda::emit_contract_cuda(
             src,

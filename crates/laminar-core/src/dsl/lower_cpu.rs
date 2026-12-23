@@ -205,6 +205,25 @@ fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
     let params: Vec<TileParam> = match &program.body {
         KernelBody::Contract(c) => c.full_cuda_params(),
         KernelBody::ScalarKernel(s) => s.params.clone(),
+        KernelBody::BlockKernel(bk) => bk
+            .abi
+            .params
+            .iter()
+            .map(|p| match p {
+                crate::dsl::abi::KernelAbiParam::Buffer(arg) => TileParam::Buffer {
+                    name: arg.name.clone(),
+                    role: arg.role,
+                    encoding: arg.encoding,
+                    read_only: arg.read_only,
+                    layout: arg.layout,
+                    shape: arg.shape.clone(),
+                },
+                crate::dsl::abi::KernelAbiParam::Scalar(s) => TileParam::Scalar {
+                    name: s.name.clone(),
+                    encoding: s.encoding,
+                },
+            })
+            .collect(),
         KernelBody::TiledGemmDesc(g) => g.full_cuda_params(),
         KernelBody::AttentionDesc(a) => a.full_cuda_params(),
         KernelBody::MoeDesc(m) => m.full_cuda_params(),
@@ -726,6 +745,17 @@ pub(crate) fn emit_cpu_program_body(
                     anyhow::anyhow!("ScalarKernel `{entry_symbol}` failed to lower to BlockIr")
                 })??;
             super::emit_scalar_cpu::emit_scalar_kernel_cpu(src, entry_symbol, spec, program)
+        }
+        KernelBody::BlockKernel(_) => {
+            let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
+                .ok_or_else(|| {
+                anyhow::anyhow!("BlockKernel `{entry_symbol}` failed to lower to BlockIr")
+            })??;
+            entry_symbol.clone_into(&mut kernel.name);
+            let gx = format!("{}u", kernel.launch.default_grid[0].max(1));
+            let gy = format!("{}u", kernel.launch.default_grid[1].max(1));
+            let gz = format!("{}u", kernel.launch.default_grid[2].max(1));
+            super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, [&gx, &gy, &gz])
         }
         KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {

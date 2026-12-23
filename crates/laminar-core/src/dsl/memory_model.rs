@@ -481,7 +481,7 @@ pub fn verify_program_memory_model(
             ];
             m.verify(&ops)
         }
-        KernelBody::ScalarKernel(_) => {
+        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             // Verified by all 4 BlockIr passes (including Pass 2 barrier synthesis & Pass 4 SMEM epochs).
             Ok(())
         }

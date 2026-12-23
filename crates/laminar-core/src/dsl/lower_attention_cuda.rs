@@ -1093,68 +1093,6 @@ pub fn emit_attention_desc_cuda(
             );
             [spec.num_kv_heads as u32, 1, 1]
         }
-        AttentionOp::DsaIndexerScores => {
-            let k_load = match spec.kv_enc {
-                QuantEncoding::Fp8E4m3 => {
-                    "    const uint8_t* kc = idx_k_q + static_cast<uint64_t>(k_pos) * 128ull;\n\
-                         const uchar4 kb = *reinterpret_cast<const uchar4*>(kc + lane * 4u);\n\
-                         const float ks = idx_k_s[k_pos];\n\
-                         const float k0 = siphon_dsl::e4m3_to_f32(kb.x) * ks;\n\
-                         const float k1 = siphon_dsl::e4m3_to_f32(kb.y) * ks;\n\
-                         const float k2 = siphon_dsl::e4m3_to_f32(kb.z) * ks;\n\
-                         const float k3 = siphon_dsl::e4m3_to_f32(kb.w) * ks;"
-                }
-                QuantEncoding::Int4G32 => {
-                    "    const uint8_t* kc = idx_k_q + static_cast<uint64_t>(k_pos) * 64ull;\n\
-                         const uint16_t packed = *reinterpret_cast<const uint16_t*>(kc + lane * 2u);\n\
-                         const float ks = __half2float(idx_k_s[static_cast<uint64_t>(k_pos) * 4ull + (lane >> 3u)]);\n\
-                         const float k0 = static_cast<float>(static_cast<int32_t>(packed & 0xfu) - 8) * ks;\n\
-                         const float k1 = static_cast<float>(static_cast<int32_t>((packed >> 4u) & 0xfu) - 8) * ks;\n\
-                         const float k2 = static_cast<float>(static_cast<int32_t>((packed >> 8u) & 0xfu) - 8) * ks;\n\
-                         const float k3 = static_cast<float>(static_cast<int32_t>((packed >> 12u) & 0xfu) - 8) * ks;"
-                }
-                _ => {
-                    "    const __nv_bfloat16* kc = idx_k_cache + static_cast<uint64_t>(k_pos) * 128ull;\n\
-                         const uint2 kv = *reinterpret_cast<const uint2*>(kc + lane * 4u);\n\
-                         const float k0 = siphon_dsl::bf16_lo(kv.x);\n\
-                         const float k1 = siphon_dsl::bf16_hi(kv.x);\n\
-                         const float k2 = siphon_dsl::bf16_lo(kv.y);\n\
-                         const float k3 = siphon_dsl::bf16_hi(kv.y);"
-                }
-            };
-            let _ = writeln!(
-                out,
-                "    const uint32_t warp_id = threadIdx.x >> 5u;\n\
-                     const uint32_t lane = threadIdx.x & 31u;\n\
-                     const uint32_t row = blockIdx.y;\n\
-                     const uint32_t k_pos = blockIdx.x * 4u + warp_id;\n\
-                     if (row >= num_tokens) return;\n\
-                     const uint32_t q_pos = start_pos + row;\n\
-                     if (k_pos > q_pos) return;\n\
-                     if (k_pos == q_pos) {{\n\
-                         if (lane == 0u) scores[static_cast<uint64_t>(row) * static_cast<uint64_t>(score_stride) + k_pos] = 3.402823e38f;\n\
-                         return;\n\
-                     }}\n\
-                 {k_load}\n\
-                     const __nv_bfloat16* qr = q_idx + static_cast<uint64_t>(row) * 512ull;\n\
-                     const __nv_bfloat16* wr = kw + static_cast<uint64_t>(row) * static_cast<uint64_t>(kw_stride) + 128ull;\n\
-                     float total = 0.0f;\n\
-                     #pragma unroll\n\
-                     for (uint32_t h = 0u; h < 4u; ++h) {{\n\
-                         const uint2 qv = *reinterpret_cast<const uint2*>(qr + h * 128u + lane * 4u);\n\
-                         const float partial = fmaf(siphon_dsl::bf16_lo(qv.x), k0,\n\
-                                               fmaf(siphon_dsl::bf16_hi(qv.x), k1,\n\
-                                               fmaf(siphon_dsl::bf16_lo(qv.y), k2,\n\
-                                                    siphon_dsl::bf16_hi(qv.y) * k3)));\n\
-                         const float dot = siphon_dsl::warp_sum_f32(partial);\n\
-                         const float w = __bfloat162float(wr[h]) * weights_scale;\n\
-                         total = fmaf(w, fmaxf(0.0f, dot), total);\n\
-                     }}\n\
-                     if (lane == 0u) scores[static_cast<uint64_t>(row) * static_cast<uint64_t>(score_stride) + k_pos] = total;\n\
-                 }}"
-            );
-            [512, 1, 1]
-        }
         AttentionOp::SparseKvAttnSink => {
             super::lower_sparse_attn_cuda::emit_sparse_kv_attn_sink_cuda_body(
                 out,
@@ -1165,59 +1103,10 @@ pub fn emit_attention_desc_cuda(
         AttentionOp::DsaIdxKNormAppend
         | AttentionOp::GqaAttnSink
         | AttentionOp::RopeInterleavedPartial
-        | AttentionOp::IndexerScore => {
+        | AttentionOp::IndexerScore
+        | AttentionOp::DsaIndexerScores
+        | AttentionOp::DsaIndexerTopk => {
             unreachable!("AttentionOp is lowered by BlockIr")
-        }
-        AttentionOp::DsaIndexerTopk => {
-            let _ = writeln!(
-                out,
-                "    const uint32_t row = blockIdx.x;\n\
-                     const uint32_t tid = threadIdx.x;\n\
-                     const uint32_t warp_id = tid >> 5u;\n\
-                     const uint32_t lane = tid & 31u;\n\
-                     if (row >= num_tokens) return;\n\
-                     const uint32_t n_keys = start_pos + row + 1u;\n\
-                     if (n_keys <= topk) return;\n\
-                     const float* row_scores = scores + static_cast<uint64_t>(row) * static_cast<uint64_t>(score_stride);\n\
-                     uint32_t* out_ids = topk_indices + static_cast<uint64_t>(row) * static_cast<uint64_t>(topk);\n\
-                     __shared__ uint32_t sh_cnt[8];\n\
-                     __shared__ uint32_t out_cursor;\n\
-                     uint32_t lo = 0u, hi = 0xFFFFFFFFu;\n\
-                     while (lo < hi) {{\n\
-                         const uint32_t mid = lo + ((hi - lo) >> 1u) + 1u;\n\
-                         uint32_t local_c = 0u;\n\
-                         for (uint32_t k = tid; k < n_keys; k += 256u) {{\n\
-                             if (siphon_dsl::float_to_ordered_u32(row_scores[k]) >= mid) local_c += 1u;\n\
-                         }}\n\
-                         uint32_t s = local_c;\n\
-                         #pragma unroll\n\
-                         for (int offset = 16; offset > 0; offset >>= 1) s += __shfl_xor_sync(0xffffffffu, s, offset);\n\
-                         if (lane == 0u) sh_cnt[warp_id] = s;\n\
-                         __syncthreads();\n\
-                         uint32_t total = 0u;\n\
-                         #pragma unroll\n\
-                         for (int i = 0; i < 8; ++i) total += sh_cnt[i];\n\
-                         if (total >= topk) lo = mid; else hi = mid - 1u;\n\
-                         __syncthreads();\n\
-                     }}\n\
-                     if (tid == 0u) out_cursor = 0u;\n\
-                     __syncthreads();\n\
-                     for (uint32_t k = tid; k < n_keys; k += 256u) {{\n\
-                         if (siphon_dsl::float_to_ordered_u32(row_scores[k]) > lo) {{\n\
-                             const uint32_t pos = atomicAdd(&out_cursor, 1u);\n\
-                             if (pos < topk) out_ids[pos] = k;\n\
-                         }}\n\
-                     }}\n\
-                     __syncthreads();\n\
-                     for (uint32_t k = tid; k < n_keys; k += 256u) {{\n\
-                         if (siphon_dsl::float_to_ordered_u32(row_scores[k]) == lo) {{\n\
-                             const uint32_t pos = atomicAdd(&out_cursor, 1u);\n\
-                             if (pos < topk) out_ids[pos] = k;\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
-            [1, 1, 1]
         }
     }
 }

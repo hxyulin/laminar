@@ -15,10 +15,10 @@ use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Rem, Shl, Shr, Su
 use crate::dsl::{
     abi::KernelAbi,
     block_ir::{
-        AlignProof, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
-        BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, LaunchGeometry, MemSpace,
-        MmaSourceKind, MmaTailGuard, MmaTileOp, ScalarType, SharedAlloc, SyncKind, SyncOp,
-        SyncScope, SynthesizedBarrier, TileMmaCompute,
+        AlignProof, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp,
+        BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, LaunchGeometry,
+        MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, ScalarType, SharedAlloc, SyncKind,
+        SyncOp, SyncScope, SynthesizedBarrier, TileMmaCompute,
     },
     memory_model::AccessScope,
     schedule::PdlPolicy,
@@ -325,6 +325,24 @@ impl BlockExpr {
     #[must_use]
     pub fn ue8m0_to_f32(self) -> Self {
         self.codec(CodecConvertOp::Ue8m0ToF32)
+    }
+
+    /// Bitwise `f32` -> `u32` bitcast.
+    #[must_use]
+    pub fn f32_bits_to_u32(self) -> Self {
+        self.codec(CodecConvertOp::F32BitsToU32)
+    }
+
+    /// Bitwise `u32` -> `f32` bitcast.
+    #[must_use]
+    pub fn u32_bits_to_f32(self) -> Self {
+        self.codec(CodecConvertOp::U32BitsToF32)
+    }
+
+    /// Monotone order-preserving `f32` -> `u32` radix sort key.
+    #[must_use]
+    pub fn f32_to_ordered_u32(self) -> Self {
+        self.codec(CodecConvertOp::F32ToOrderedU32)
     }
 
     /// Numeric cast to `u64`.
@@ -1357,6 +1375,168 @@ pub fn l_store_local(
         value,
         scope: AccessScope::DisjointPerLane,
         align: AlignProof::Unaligned,
+    }
+}
+
+/// Packed 4-way signed 8-bit integer dot-product accumulate (`acc + dot4_i8(a, b)`).
+#[must_use]
+pub fn dot4_i8(a: BlockExpr, b: BlockExpr, acc: BlockExpr) -> BlockExpr {
+    BlockExpr::Dot4I8 {
+        a: Box::new(a),
+        b: Box::new(b),
+        acc: Box::new(acc),
+    }
+}
+
+/// CTA-level atomic add to shared `u32` allocation, optionally writing the old value to `dst`.
+#[must_use]
+pub fn atomic_add_shared_u32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> BlockStmt {
+    BlockStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Shared,
+        buf: buf.into(),
+        elem_ty: ScalarType::U32,
+        index,
+        value,
+        op: AtomicOp::Add,
+    }
+}
+
+/// CTA-level atomic add to shared `f32` allocation, optionally writing the old value to `dst`.
+#[must_use]
+pub fn atomic_add_shared_f32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> BlockStmt {
+    BlockStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Shared,
+        buf: buf.into(),
+        elem_ty: ScalarType::F32,
+        index,
+        value,
+        op: AtomicOp::Add,
+    }
+}
+
+/// CTA-level atomic add to global `u32` buffer, optionally writing the old value to `dst`.
+#[must_use]
+pub fn atomic_add_global_u32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> BlockStmt {
+    BlockStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Global,
+        buf: buf.into(),
+        elem_ty: ScalarType::U32,
+        index,
+        value,
+        op: AtomicOp::Add,
+    }
+}
+
+/// CTA-level atomic add to global `f32` buffer, optionally writing the old value to `dst`.
+#[must_use]
+pub fn atomic_add_global_f32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> BlockStmt {
+    BlockStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Global,
+        buf: buf.into(),
+        elem_ty: ScalarType::F32,
+        index,
+        value,
+        op: AtomicOp::Add,
+    }
+}
+
+/// Lane-level atomic add to shared `u32` allocation, optionally writing the old value to `dst`.
+#[must_use]
+pub fn l_atomic_add_shared_u32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> LaneStmt {
+    LaneStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Shared,
+        buf: buf.into(),
+        elem_ty: ScalarType::U32,
+        index,
+        value,
+        op: AtomicOp::Add,
+    }
+}
+
+/// Lane-level atomic add to shared `f32` allocation, optionally writing the old value to `dst`.
+#[must_use]
+pub fn l_atomic_add_shared_f32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> LaneStmt {
+    LaneStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Shared,
+        buf: buf.into(),
+        elem_ty: ScalarType::F32,
+        index,
+        value,
+        op: AtomicOp::Add,
+    }
+}
+
+/// Lane-level atomic add to global `u32` buffer, optionally writing the old value to `dst`.
+#[must_use]
+pub fn l_atomic_add_global_u32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> LaneStmt {
+    LaneStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Global,
+        buf: buf.into(),
+        elem_ty: ScalarType::U32,
+        index,
+        value,
+        op: AtomicOp::Add,
+    }
+}
+
+/// Lane-level atomic add to global `f32` buffer, optionally writing the old value to `dst`.
+#[must_use]
+pub fn l_atomic_add_global_f32(
+    dst: Option<&str>,
+    buf: impl Into<String>,
+    index: BlockExpr,
+    value: BlockExpr,
+) -> LaneStmt {
+    LaneStmt::AtomicRmw {
+        dst: dst.map(str::to_owned),
+        space: MemSpace::Global,
+        buf: buf.into(),
+        elem_ty: ScalarType::F32,
+        index,
+        value,
+        op: AtomicOp::Add,
     }
 }
 

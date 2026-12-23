@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
-        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MmaTailGuard, MmaTileOp, ScalarType,
-        TileMmaCompute,
+        AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
+        BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, MmaTailGuard,
+        MmaTileOp, ScalarType, TileMmaCompute,
     },
     spec::QuantEncoding,
 };
@@ -137,7 +137,7 @@ pub fn block_kernel_needs_l0_f16(kernel: &BlockKernel) -> bool {
 fn block_stmts_use_warp_ops(stmts: &[BlockStmt]) -> bool {
     stmts.iter().any(|s| match s {
         BlockStmt::Let { expr, .. } | BlockStmt::Assign { expr, .. } => expr_uses_warp_op(expr),
-        BlockStmt::Store { index, value, .. } => {
+        BlockStmt::Store { index, value, .. } | BlockStmt::AtomicRmw { index, value, .. } => {
             expr_uses_warp_op(index) || expr_uses_warp_op(value)
         }
         BlockStmt::UniformIf {
@@ -170,7 +170,7 @@ fn block_stmts_use_warp_ops(stmts: &[BlockStmt]) -> bool {
 fn lane_stmts_use_warp_ops(stmts: &[LaneStmt]) -> bool {
     stmts.iter().any(|s| match s {
         LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => expr_uses_warp_op(expr),
-        LaneStmt::Store { index, value, .. } => {
+        LaneStmt::Store { index, value, .. } | LaneStmt::AtomicRmw { index, value, .. } => {
             expr_uses_warp_op(index) || expr_uses_warp_op(value)
         }
         LaneStmt::If {
@@ -194,7 +194,7 @@ fn expr_uses_warp_op(expr: &BlockExpr) -> bool {
         | BlockExpr::CodecConvert { expr, .. }
         | BlockExpr::Unary { expr, .. } => expr_uses_warp_op(expr),
         BlockExpr::Binary { lhs, rhs, .. } => expr_uses_warp_op(lhs) || expr_uses_warp_op(rhs),
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             expr_uses_warp_op(a) || expr_uses_warp_op(b) || expr_uses_warp_op(c)
         }
         BlockExpr::Select {
@@ -217,6 +217,9 @@ fn block_stmts_reference_shared(
             expr_references_buf(expr, name)
         }
         BlockStmt::Store {
+            buf, index, value, ..
+        }
+        | BlockStmt::AtomicRmw {
             buf, index, value, ..
         } => buf == name || expr_references_buf(index, name) || expr_references_buf(value, name),
         BlockStmt::BlockReduce {
@@ -270,6 +273,9 @@ fn lane_stmts_reference_buf(stmts: &[LaneStmt], name: &str) -> bool {
         }
         LaneStmt::Store {
             buf, index, value, ..
+        }
+        | LaneStmt::AtomicRmw {
+            buf, index, value, ..
         } => buf == name || expr_references_buf(index, name) || expr_references_buf(value, name),
         LaneStmt::If {
             cond,
@@ -297,7 +303,7 @@ fn expr_references_buf(expr: &BlockExpr, name: &str) -> bool {
             value: lhs,
             mask: rhs,
         } => expr_references_buf(lhs, name) || expr_references_buf(rhs, name),
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             expr_references_buf(a, name)
                 || expr_references_buf(b, name)
                 || expr_references_buf(c, name)
@@ -424,6 +430,12 @@ impl L0Printer {
                 self.emit_expr(b),
                 self.emit_expr(c)
             ),
+            BlockExpr::Dot4I8 { a, b, acc } => format!(
+                "l0_dot4_i8((int)({}), (int)({}), (int)({}))",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(acc)
+            ),
             BlockExpr::Select {
                 cond,
                 then_val,
@@ -449,6 +461,11 @@ impl L0Printer {
                     CodecConvertOp::E2m1NibbleToF32 => format!("l0_e2m1_decode((uint)({x}))"),
                     CodecConvertOp::Ue8m0ToF32 => format!("l0_ue8m0_to_f32((uchar)({x}))"),
                     CodecConvertOp::F32ToE2m1Nibble => format!("((uchar)({x}))"),
+                    CodecConvertOp::F32BitsToU32 => format!("as_uint((float)({x}))"),
+                    CodecConvertOp::U32BitsToF32 => format!("as_float((uint)({x}))"),
+                    CodecConvertOp::F32ToOrderedU32 => {
+                        format!("l0_float_to_ordered_u32((float)({x}))")
+                    }
                 }
             }
             BlockExpr::WarpReduce { op, value } => {
@@ -468,6 +485,10 @@ impl L0Printer {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every LaneStmt variant to OpenCL-C 2.0."
+    )]
     fn emit_lane_stmt(&self, out: &mut String, stmt: &LaneStmt, ind: &str) {
         match stmt {
             LaneStmt::Let { name, ty, expr } => {
@@ -507,6 +528,27 @@ impl L0Printer {
                     l0_safe_ident(buf),
                     self.emit_expr(index),
                     self.emit_expr(value)
+                );
+            }
+            LaneStmt::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => {
+                self.emit_atomic_rmw(
+                    out,
+                    dst.as_deref(),
+                    *space,
+                    buf,
+                    *elem_ty,
+                    index,
+                    value,
+                    *op,
+                    ind,
                 );
             }
             LaneStmt::If {
@@ -562,6 +604,58 @@ impl L0Printer {
     }
 
     #[expect(
+        clippy::too_many_arguments,
+        reason = "Emits OpenCL-C 2.0 atomic_add or CAS float atomicAdd for BlockStmt/LaneStmt."
+    )]
+    fn emit_atomic_rmw(
+        &self,
+        out: &mut String,
+        dst: Option<&str>,
+        space: MemSpace,
+        buf: &str,
+        elem_ty: ScalarType,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        op: AtomicOp,
+        ind: &str,
+    ) {
+        let sbuf = l0_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        let val = self.emit_expr(value);
+        let addr_space = match space {
+            MemSpace::Shared => "local",
+            _ => "global",
+        };
+        let call = match (op, elem_ty) {
+            (AtomicOp::Add, ScalarType::F32) => {
+                let helper = match space {
+                    MemSpace::Shared => "l0_atomic_add_f32_local",
+                    _ => "l0_atomic_add_f32_global",
+                };
+                format!(
+                    "{helper}((volatile {addr_space} uint*)&{sbuf}[(uint)({idx})], (float)({val}))"
+                )
+            }
+            (AtomicOp::Add, ScalarType::I32) => {
+                format!(
+                    "atomic_add((volatile {addr_space} int*)&{sbuf}[(uint)({idx})], (int)({val}))"
+                )
+            }
+            (AtomicOp::Add, _) => {
+                format!(
+                    "atomic_add((volatile {addr_space} uint*)&{sbuf}[(uint)({idx})], (uint)({val}))"
+                )
+            }
+        };
+        if let Some(d) = dst {
+            let sd = l0_safe_ident(d);
+            let _ = writeln!(out, "{ind}{sd} = {call};");
+        } else {
+            let _ = writeln!(out, "{ind}(void){call};");
+        }
+    }
+
+    #[expect(
         clippy::too_many_lines,
         reason = "Formats all CTA-level BlockIr statements including tree/subgroup reductions into OpenCL-C 2.0."
     )]
@@ -604,6 +698,27 @@ impl L0Printer {
                     l0_safe_ident(buf),
                     self.emit_expr(index),
                     self.emit_expr(value)
+                );
+            }
+            BlockStmt::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => {
+                self.emit_atomic_rmw(
+                    out,
+                    dst.as_deref(),
+                    *space,
+                    buf,
+                    *elem_ty,
+                    index,
+                    value,
+                    *op,
+                    ind,
                 );
             }
             BlockStmt::UniformEarlyReturn { cond } => {

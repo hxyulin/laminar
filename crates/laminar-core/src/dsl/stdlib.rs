@@ -737,6 +737,10 @@ impl KernelStdlib {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Classifies every KernelBody operator family into stdlib category and search tags."
+)]
 fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let category = match &program.body {
@@ -780,6 +784,10 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
             } else {
                 "elementwise"
             }
+        }
+        KernelBody::BlockKernel(_) => {
+            tags.push("block_kernel".to_owned());
+            "block"
         }
         KernelBody::Contract(c) => {
             tags.push("contract".to_owned());

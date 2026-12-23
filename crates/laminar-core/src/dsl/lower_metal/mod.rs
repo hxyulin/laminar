@@ -39,8 +39,7 @@ pub use parametric_gemm::{
 use attention::{emit_attention_decode, emit_attention_prefill, emit_attention_split_reduce};
 use gemm::{emit_quant_gemv, emit_tiled_gemm};
 use hint4xl::{
-    emit_h256_quant_b256f, emit_hint4xl_gemm, emit_hint4xl_moe, emit_hyper_connections_mix,
-    emit_ple_gather_add,
+    emit_hint4xl_gemm, emit_hint4xl_moe, emit_hyper_connections_mix, emit_ple_gather_add,
 };
 use mla_recurrent::{
     emit_causal_conv1d, emit_mla_decode, emit_recurrent_gdn, emit_recurrent_ssm,
@@ -119,12 +118,6 @@ fn emit_needed_metal_preludes(out: &mut String, programs: &[KernelProgram]) {
         )
     }) {
         super::lower_t16_metal::emit_t16_decode_helpers_metal(out);
-    }
-    if programs
-        .iter()
-        .any(|p| matches!(p.body, KernelBody::DflashDesc(_)))
-    {
-        super::lower_dflash_metal::emit_dflash_metal_prelude(out);
     }
     // Emit any `.lam`-defined `prelude metal <name>` blocks referenced via `uses <name>;` once per TU.
     let mut emitted_custom = std::collections::BTreeSet::new();
@@ -697,8 +690,8 @@ fn emit_metal_body(
             );
             [1, 1, 1]
         }
-        KernelBody::H256QuantB256f { cols, act_enc } => {
-            emit_h256_quant_b256f(src, entry_symbol, *cols, *act_enc, program)
+        KernelBody::H256QuantB256f { .. } => {
+            unreachable!("H256QuantB256f is lowered via universal BlockIr Horizon 2")
         }
         KernelBody::Hint4XlGemm {
             m,
@@ -723,8 +716,8 @@ fn emit_metal_body(
             *out_enc,
             program,
         ),
-        KernelBody::ScalarKernel(_) => {
-            unreachable!("ScalarKernel is always lowered via try_lower_to_block_ir")
+        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
+            unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }
         KernelBody::Contract(c) => {
             super::lower_contract_metal::emit_contract_metal(src, entry_symbol, c, program)
@@ -1128,6 +1121,37 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          inline uint float_to_ordered_u32(float f) {{\n\
              uint u = as_type<uint>(f);\n\
              return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);\n\
+         }}\n\
+         \n\
+         inline int dot4_i8(int a, int b, int acc) {{\n\
+             char4 va = as_type<char4>(a);\n\
+             char4 vb = as_type<char4>(b);\n\
+             return acc + int(va.x) * int(vb.x) + int(va.y) * int(vb.y)\n\
+                        + int(va.z) * int(vb.z) + int(va.w) * int(vb.w);\n\
+         }}\n\
+         \n\
+         inline float atomic_add_f32_tg(threadgroup atomic_uint* addr, float val) {{\n\
+             uint expected = atomic_load_explicit(addr, memory_order_relaxed);\n\
+             for (;;) {{\n\
+                 float old_f = as_type<float>(expected);\n\
+                 uint desired = as_type<uint>(old_f + val);\n\
+                 if (atomic_compare_exchange_weak_explicit(\n\
+                         addr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {{\n\
+                     return old_f;\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         \n\
+         inline float atomic_add_f32_dev(device atomic_uint* addr, float val) {{\n\
+             uint expected = atomic_load_explicit(addr, memory_order_relaxed);\n\
+             for (;;) {{\n\
+                 float old_f = as_type<float>(expected);\n\
+                 uint desired = as_type<uint>(old_f + val);\n\
+                 if (atomic_compare_exchange_weak_explicit(\n\
+                         addr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {{\n\
+                     return old_f;\n\
+                 }}\n\
+             }}\n\
          }}\n\
          \n\
          }} // namespace laminar_metal\n",

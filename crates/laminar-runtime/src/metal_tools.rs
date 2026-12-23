@@ -822,6 +822,100 @@ fn build_synthetic_metal_launch(
                 }))
             }
         }
+        KernelBody::BlockKernel(bk) => {
+            let width = bk.launch.block_dim[0].max(256) as usize;
+            let rows = ctx.batch.max(4);
+            let total_elems = (rows * width).max(4096);
+            let mut buffers = Vec::new();
+            let mut out_buf_idx = 0usize;
+            let mut out_bytes = 64usize;
+            let mut params = Vec::new();
+            let mut seed_idx = 0u32;
+
+            let push_aligned = |dst: &mut Vec<u8>, align: usize, bytes: &[u8]| {
+                while !dst.len().is_multiple_of(align) {
+                    dst.push(0);
+                }
+                dst.extend_from_slice(bytes);
+            };
+
+            for p in &bk.abi.params {
+                match p {
+                    laminar_core::dsl::abi::KernelAbiParam::Buffer(arg) => {
+                        let elem_bytes = arg.encoding.payload_bits().div_ceil(8).max(1);
+                        let buf_bytes = (total_elems * elem_bytes).max(256);
+                        let mut buf = rt.alloc_buffer(buf_bytes)?;
+                        if !arg.read_only {
+                            out_buf_idx = buffers.len();
+                            out_bytes = buf_bytes;
+                        }
+                        match arg.encoding {
+                            QuantEncoding::F32 => fill_f32_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 7) % 19) as f32 - 9.0) * 0.05
+                            }),
+                            QuantEncoding::F16 => fill_f16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 5) % 17) as f32 - 8.0) * 0.05
+                            }),
+                            QuantEncoding::Bf16 => fill_bf16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 11) % 23) as f32 - 11.0) * 0.04
+                            }),
+                            QuantEncoding::I32 | QuantEncoding::U32 => {
+                                fill_u32_buf(buf.as_bytes_mut(), |i| (i % 16) as u32);
+                            }
+                            _ => fill_deterministic_bytes(
+                                buf.as_bytes_mut(),
+                                0x700 + u64::from(seed_idx),
+                                0,
+                            ),
+                        }
+                        seed_idx += 1;
+                        buffers.push(buf);
+                    }
+                    laminar_core::dsl::abi::KernelAbiParam::Scalar(s) => {
+                        let lower = s.name.to_ascii_lowercase();
+                        let val_usize = match lower.as_str() {
+                            "n" | "k" | "cols" | "width" | "k_dim" | "k_words" => width,
+                            "rows" | "m" | "num_rows" => rows,
+                            "n_elems" | "count" | "total" => total_elems,
+                            _ => 1,
+                        };
+                        match s.encoding {
+                            QuantEncoding::F32 | QuantEncoding::F64 => {
+                                push_aligned(&mut params, 4, &1.0_f32.to_le_bytes());
+                            }
+                            QuantEncoding::I64 => {
+                                let v = i64::try_from(val_usize).unwrap_or(i64::MAX);
+                                push_aligned(&mut params, 8, &v.to_le_bytes());
+                            }
+                            QuantEncoding::U64 => {
+                                push_aligned(&mut params, 8, &(val_usize as u64).to_le_bytes());
+                            }
+                            QuantEncoding::I32 => {
+                                let v = i32::try_from(val_usize).unwrap_or(i32::MAX);
+                                push_aligned(&mut params, 4, &v.to_le_bytes());
+                            }
+                            _ => {
+                                let v = u32::try_from(val_usize).unwrap_or(u32::MAX);
+                                push_aligned(&mut params, 4, &v.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            let grid = [
+                bk.launch.default_grid[0].max(1),
+                bk.launch.default_grid[1].max(1),
+                bk.launch.default_grid[2].max(1),
+            ];
+            Ok(Some(MetalSyntheticLaunch {
+                buffers,
+                params,
+                grid,
+                block,
+                out_buf_idx,
+                check_bytes: out_bytes.min(64 * 1024),
+            }))
+        }
         KernelBody::ScalarKernel(sk) => {
             let width = sk.static_width().unwrap_or(2048);
             let rows = ctx.batch.max(4);
@@ -1496,7 +1590,7 @@ fn metal_autotune_candidates(
                 }
             }
         }
-        KernelBody::ScalarKernel(_) => {
+        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             for &threads in &[64u32, 128, 256] {
                 for &vb in &[8u32, 16] {
                     if out.len() >= cfg.top_k {
@@ -1907,6 +2001,12 @@ fn metal_output_is_f32(prog: &KernelProgram) -> bool {
         KernelBody::DflashDesc(d) => d.output_encoding() == QuantEncoding::F32,
         KernelBody::UtilityDesc(u) => u.output_encoding() == QuantEncoding::F32,
         KernelBody::MoeDesc(m) => m.output_encoding() == QuantEncoding::F32,
+        KernelBody::BlockKernel(bk) => bk
+            .abi
+            .buffers()
+            .filter(|arg| !arg.read_only)
+            .last()
+            .is_some_and(|arg| arg.encoding == QuantEncoding::F32),
         KernelBody::ScalarKernel(sk) => sk
             .params
             .iter()

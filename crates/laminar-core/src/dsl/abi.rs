@@ -460,6 +460,7 @@ impl KernelProgram {
 
         match &self.body {
             KernelBody::ScalarKernel(s) => Some(KernelAbi::from_tile_params(&s.params)),
+            KernelBody::BlockKernel(bk) => Some(bk.abi.clone()),
             KernelBody::Contract(c) => Some(KernelAbi::from_tile_params(&c.full_cuda_params())),
             KernelBody::TiledGemmDesc(g) => {
                 Some(KernelAbi::from_tile_params(&g.full_cuda_params()))
@@ -610,6 +611,18 @@ impl KernelProgram {
                     ScalarParam::new("rows", QuantEncoding::I32),
                     ScalarParam::new("count", QuantEncoding::I32),
                     ScalarParam::new("stride", QuantEncoding::I32),
+                ],
+                &[],
+            )),
+            KernelBody::H256QuantB256f { act_enc, .. } => Some(KernelAbi::from_parts(
+                &[
+                    mk_arg("x_in", ArgRole::ActivationIn, *act_enc, true),
+                    mk_arg("x_i8", ArgRole::Output, QuantEncoding::Int8, false),
+                    mk_arg("x_scales", ArgRole::Output, QuantEncoding::F32, false),
+                ],
+                &[
+                    ScalarParam::new("rows", QuantEncoding::U32),
+                    ScalarParam::new("K", QuantEncoding::U32),
                 ],
                 &[],
             )),

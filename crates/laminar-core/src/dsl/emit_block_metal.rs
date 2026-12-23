@@ -13,10 +13,10 @@ use std::{
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncOp, SyncScope,
-        TileMmaCompute, VecLoadStore,
+        AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
+        BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
+        ForStep, LaneStmt, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, ScalarType,
+        SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
     },
     memory_model::MetalMemFlags,
     spec::QuantEncoding,
@@ -30,6 +30,10 @@ use crate::dsl::{
     reason = "Emits Metal parameter struct, buffer bindings, threadgroup LUT init, and kernel body."
 )]
 pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 3] {
+    let mut atomic_int_bufs = BTreeSet::new();
+    let mut atomic_float_bufs = BTreeSet::new();
+    scan_metal_atomic_block_stmts(&kernel.body, &mut atomic_int_bufs, &mut atomic_float_bufs);
+
     let mut scalar_names = BTreeSet::new();
     let mut var_types = BTreeMap::new();
     let mut scalar_fields = Vec::new();
@@ -39,12 +43,21 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
     for param in &kernel.abi.params {
         match param {
             KernelAbiParam::Buffer(arg) => {
-                let const_q = if arg.read_only { "const " } else { "" };
-                let mty = arg.encoding.metal_storage_type();
-                sig_parts.push(format!(
-                    "device {const_q}{mty}* {} [[buffer({buf_idx})]]",
-                    metal_safe_ident(&arg.name)
-                ));
+                let is_atomic =
+                    atomic_int_bufs.contains(&arg.name) || atomic_float_bufs.contains(&arg.name);
+                if is_atomic {
+                    sig_parts.push(format!(
+                        "device atomic_uint* {} [[buffer({buf_idx})]]",
+                        metal_safe_ident(&arg.name)
+                    ));
+                } else {
+                    let const_q = if arg.read_only { "const " } else { "" };
+                    let mty = arg.encoding.metal_storage_type();
+                    sig_parts.push(format!(
+                        "device {const_q}{mty}* {} [[buffer({buf_idx})]]",
+                        metal_safe_ident(&arg.name)
+                    ));
+                }
                 buf_idx += 1;
             }
             KernelAbiParam::Scalar(s) => {
@@ -96,9 +109,13 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
 
     let mut has_shared_inits = false;
     for alloc in &kernel.shared_allocs {
-        let mty = metal_scalar_type(alloc.elem_ty);
         let sname = metal_safe_ident(&alloc.name);
-        let _ = writeln!(out, "    threadgroup {mty} {sname}[{}];", alloc.count);
+        if atomic_int_bufs.contains(&alloc.name) || atomic_float_bufs.contains(&alloc.name) {
+            let _ = writeln!(out, "    threadgroup atomic_uint {sname}[{}];", alloc.count);
+        } else {
+            let mty = metal_scalar_type(alloc.elem_ty);
+            let _ = writeln!(out, "    threadgroup {mty} {sname}[{}];", alloc.count);
+        }
         if alloc.init_values.is_some() {
             has_shared_inits = true;
         }
@@ -137,6 +154,8 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
     let mut ctx = MetalPrinter {
         scalar_names,
         var_types,
+        atomic_u32_bufs: atomic_int_bufs,
+        atomic_f32_bufs: atomic_float_bufs,
         reduce_id: 0,
         launch_threads: kernel.launch.block_dim[0]
             * kernel.launch.block_dim[1]
@@ -148,9 +167,98 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
     kernel.launch.default_grid
 }
 
+fn scan_metal_atomic_block_stmts(
+    stmts: &[BlockStmt],
+    u32_bufs: &mut BTreeSet<String>,
+    f32_bufs: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::AtomicRmw { buf, elem_ty, .. } => {
+                if *elem_ty == ScalarType::F32 {
+                    f32_bufs.insert(buf.clone());
+                } else {
+                    u32_bufs.insert(buf.clone());
+                }
+            }
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            }
+            | BlockStmt::ComptimeIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_metal_atomic_block_stmts(then_body, u32_bufs, f32_bufs);
+                scan_metal_atomic_block_stmts(else_body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::UniformFor { body, .. } | BlockStmt::ComptimeFor { body, .. } => {
+                scan_metal_atomic_block_stmts(body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::LanePredicated { body, .. } | BlockStmt::LaneFor { body, .. } => {
+                scan_metal_atomic_lane_stmts(body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::LaneIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_metal_atomic_lane_stmts(then_body, u32_bufs, f32_bufs);
+                scan_metal_atomic_lane_stmts(else_body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::MmaTile(mma) => {
+                scan_metal_atomic_block_stmts(&mma.fast_body, u32_bufs, f32_bufs);
+                if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
+                    scan_metal_atomic_block_stmts(tail_fallback, u32_bufs, f32_bufs);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_metal_atomic_lane_stmts(
+    stmts: &[LaneStmt],
+    u32_bufs: &mut BTreeSet<String>,
+    f32_bufs: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            LaneStmt::AtomicRmw { buf, elem_ty, .. } => {
+                if *elem_ty == ScalarType::F32 {
+                    f32_bufs.insert(buf.clone());
+                } else {
+                    u32_bufs.insert(buf.clone());
+                }
+            }
+            LaneStmt::If {
+                then_body,
+                else_body,
+                ..
+            }
+            | LaneStmt::ComptimeIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_metal_atomic_lane_stmts(then_body, u32_bufs, f32_bufs);
+                scan_metal_atomic_lane_stmts(else_body, u32_bufs, f32_bufs);
+            }
+            LaneStmt::For { body, .. } | LaneStmt::ComptimeFor { body, .. } => {
+                scan_metal_atomic_lane_stmts(body, u32_bufs, f32_bufs);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct MetalPrinter {
     scalar_names: BTreeSet<String>,
     var_types: BTreeMap<String, ScalarType>,
+    atomic_u32_bufs: BTreeSet<String>,
+    atomic_f32_bufs: BTreeSet<String>,
     reduce_id: usize,
     launch_threads: u32,
 }
@@ -186,10 +294,28 @@ impl MetalPrinter {
                 BlockStmt::Store {
                     buf, index, value, ..
                 } => {
-                    let sbuf = metal_safe_ident(buf);
-                    let idx = self.emit_expr(index);
-                    let val = self.emit_expr(value);
-                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+                    self.emit_scalar_store(out, buf, index, value, &pad);
+                }
+                BlockStmt::AtomicRmw {
+                    dst,
+                    space,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                } => {
+                    self.emit_atomic_rmw(
+                        out,
+                        dst.as_deref(),
+                        *space,
+                        buf,
+                        *elem_ty,
+                        index,
+                        value,
+                        *op,
+                        &pad,
+                    );
                 }
                 BlockStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -415,6 +541,10 @@ impl MetalPrinter {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every LaneStmt variant to Metal MSL."
+    )]
     fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
         let pad = "    ".repeat(indent);
         for stmt in stmts {
@@ -441,10 +571,28 @@ impl MetalPrinter {
                 LaneStmt::Store {
                     buf, index, value, ..
                 } => {
-                    let sbuf = metal_safe_ident(buf);
-                    let idx = self.emit_expr(index);
-                    let val = self.emit_expr(value);
-                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+                    self.emit_scalar_store(out, buf, index, value, &pad);
+                }
+                LaneStmt::AtomicRmw {
+                    dst,
+                    space,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                } => {
+                    self.emit_atomic_rmw(
+                        out,
+                        dst.as_deref(),
+                        *space,
+                        buf,
+                        *elem_ty,
+                        index,
+                        value,
+                        *op,
+                        &pad,
+                    );
                 }
                 LaneStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -801,6 +949,11 @@ impl MetalPrinter {
                     CodecConvertOp::Ue8m0ToF32 => format!(
                         "as_type<float>((uint({x}) == 0u) ? 0x00400000u : (uint({x}) << 23u))"
                     ),
+                    CodecConvertOp::F32BitsToU32 => format!("as_type<uint>(float({x}))"),
+                    CodecConvertOp::U32BitsToF32 => format!("as_type<float>(uint({x}))"),
+                    CodecConvertOp::F32ToOrderedU32 => {
+                        format!("laminar_metal::float_to_ordered_u32(float({x}))")
+                    }
                 }
             }
             BlockExpr::Unary { op, expr } => {
@@ -839,6 +992,12 @@ impl MetalPrinter {
                 self.emit_expr(b),
                 self.emit_expr(c)
             ),
+            BlockExpr::Dot4I8 { a, b, acc } => format!(
+                "laminar_metal::dot4_i8(int({}), int({}), int({}))",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(acc)
+            ),
             BlockExpr::Select {
                 cond,
                 then_val,
@@ -850,7 +1009,17 @@ impl MetalPrinter {
                 self.emit_expr(else_val)
             ),
             BlockExpr::Load { buf, index, .. } => {
-                format!("{}[{}]", metal_safe_ident(buf), self.emit_expr(index))
+                let sbuf = metal_safe_ident(buf);
+                let idx = self.emit_expr(index);
+                if self.atomic_f32_bufs.contains(buf) {
+                    format!(
+                        "as_type<float>(atomic_load_explicit(&{sbuf}[{idx}], memory_order_relaxed))"
+                    )
+                } else if self.atomic_u32_bufs.contains(buf) {
+                    format!("atomic_load_explicit(&{sbuf}[{idx}], memory_order_relaxed)")
+                } else {
+                    format!("{sbuf}[{idx}]")
+                }
             }
             BlockExpr::VecLoad(vl) => {
                 let vty = metal_vec_type(vl.elem_ty, vl.lanes);
@@ -884,6 +1053,73 @@ impl MetalPrinter {
                 };
                 format!("{f}({})", self.emit_expr(value))
             }
+        }
+    }
+
+    fn emit_scalar_store(
+        &self,
+        out: &mut String,
+        buf: &str,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        pad: &str,
+    ) {
+        let sbuf = metal_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        let val = self.emit_expr(value);
+        if self.atomic_f32_bufs.contains(buf) {
+            let _ = writeln!(
+                out,
+                "{pad}atomic_store_explicit(&{sbuf}[{idx}], as_type<uint>(float({val})), memory_order_relaxed);"
+            );
+        } else if self.atomic_u32_bufs.contains(buf) {
+            let _ = writeln!(
+                out,
+                "{pad}atomic_store_explicit(&{sbuf}[{idx}], uint({val}), memory_order_relaxed);"
+            );
+        } else {
+            let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Emits MSL atomic_fetch_add_explicit or CAS float atomicAdd for BlockStmt/LaneStmt."
+    )]
+    fn emit_atomic_rmw(
+        &self,
+        out: &mut String,
+        dst: Option<&str>,
+        space: MemSpace,
+        buf: &str,
+        elem_ty: ScalarType,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        op: AtomicOp,
+        pad: &str,
+    ) {
+        let sbuf = metal_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        let val = self.emit_expr(value);
+        let call = match (op, elem_ty) {
+            (AtomicOp::Add, ScalarType::F32) => {
+                let helper = match space {
+                    MemSpace::Shared => "laminar_metal::atomic_add_f32_tg",
+                    _ => "laminar_metal::atomic_add_f32_dev",
+                };
+                format!("{helper}(&{sbuf}[{idx}], float({val}))")
+            }
+            (AtomicOp::Add, _) => {
+                format!(
+                    "atomic_fetch_add_explicit(&{sbuf}[{idx}], uint({val}), memory_order_relaxed)"
+                )
+            }
+        };
+        if let Some(d) = dst {
+            let sd = metal_safe_ident(d);
+            let _ = writeln!(out, "{pad}{sd} = {call};");
+        } else {
+            let _ = writeln!(out, "{pad}(void){call};");
         }
     }
 

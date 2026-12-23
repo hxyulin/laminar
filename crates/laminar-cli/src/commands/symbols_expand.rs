@@ -176,6 +176,7 @@ fn collect_lam_dir(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
 fn kernel_body_kind(body: &KernelBody) -> &'static str {
     match body {
         KernelBody::ScalarKernel(_) => "scalar_kernel",
+        KernelBody::BlockKernel(_) => "block_kernel",
         KernelBody::MoeDesc(_) => "moe_desc",
         KernelBody::UtilityDesc(_) => "utility_desc",
         KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_) => "tiled_gemm",

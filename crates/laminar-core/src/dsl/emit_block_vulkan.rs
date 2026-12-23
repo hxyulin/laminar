@@ -13,9 +13,10 @@ use std::{
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncKind, SyncOp, TileMmaCompute, VecLoadStore,
+        AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
+        BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
+        ForStep, LaneStmt, MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SyncKind, SyncOp,
+        TileMmaCompute, VecLoadStore,
     },
     memory_model::VulkanMemoryBarrier,
     spec::QuantEncoding,
@@ -107,6 +108,20 @@ float sigmoid_f32(float x) {
 float silu_f32(float x) {
     return x * sigmoid_f32(x);
 }
+
+uint float_to_ordered_u32(float v) {
+    uint u = floatBitsToUint(v);
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+int dot4_i8(int a, int b, int acc) {
+    int s0 = bitfieldExtract(a, 0, 8) * bitfieldExtract(b, 0, 8);
+    int s1 = bitfieldExtract(a, 8, 8) * bitfieldExtract(b, 8, 8);
+    int s2 = bitfieldExtract(a, 16, 8) * bitfieldExtract(b, 16, 8);
+    int s3 = bitfieldExtract(a, 24, 8) * bitfieldExtract(b, 24, 8);
+    return acc + s0 + s1 + s2 + s3;
+}
 ";
 
 #[derive(Default)]
@@ -114,6 +129,7 @@ struct VulkanSubgroupNeeds {
     basic: bool,
     shuffle: bool,
     arithmetic: bool,
+    atomic_f32_bufs: BTreeSet<String>,
 }
 
 #[expect(
@@ -129,6 +145,19 @@ fn scan_vk_block_stmts(stmts: &[BlockStmt], needs: &mut VulkanSubgroupNeeds) {
             BlockStmt::BlockReduce { value, .. } => {
                 needs.basic = true;
                 needs.arithmetic = true;
+                scan_vk_expr(value, needs);
+            }
+            BlockStmt::AtomicRmw {
+                buf,
+                elem_ty,
+                index,
+                value,
+                ..
+            } => {
+                if *elem_ty == ScalarType::F32 {
+                    needs.atomic_f32_bufs.insert(buf.clone());
+                }
+                scan_vk_expr(index, needs);
                 scan_vk_expr(value, needs);
             }
             BlockStmt::Store { index, value, .. } => {
@@ -241,6 +270,19 @@ fn scan_vk_lane_stmts(stmts: &[LaneStmt], needs: &mut VulkanSubgroupNeeds) {
             LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => {
                 scan_vk_expr(expr, needs);
             }
+            LaneStmt::AtomicRmw {
+                buf,
+                elem_ty,
+                index,
+                value,
+                ..
+            } => {
+                if *elem_ty == ScalarType::F32 {
+                    needs.atomic_f32_bufs.insert(buf.clone());
+                }
+                scan_vk_expr(index, needs);
+                scan_vk_expr(value, needs);
+            }
             LaneStmt::Store { index, value, .. } => {
                 scan_vk_expr(index, needs);
                 scan_vk_expr(value, needs);
@@ -310,7 +352,7 @@ fn scan_vk_expr(expr: &BlockExpr, needs: &mut VulkanSubgroupNeeds) {
             scan_vk_expr(lhs, needs);
             scan_vk_expr(rhs, needs);
         }
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             scan_vk_expr(a, needs);
             scan_vk_expr(b, needs);
             scan_vk_expr(c, needs);
@@ -402,7 +444,11 @@ pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32;
         match param {
             KernelAbiParam::Buffer(arg) => {
                 let ro = if arg.read_only { "readonly " } else { "" };
-                let gty = glsl_buf_type(arg.encoding);
+                let gty = if sg_needs.atomic_f32_bufs.contains(&arg.name) {
+                    "uint"
+                } else {
+                    glsl_buf_type(arg.encoding)
+                };
                 let sname = glsl_safe_ident(&arg.name);
                 let _ = writeln!(
                     out,
@@ -436,7 +482,11 @@ pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32;
 
     let mut has_shared_inits = false;
     for alloc in &kernel.shared_allocs {
-        let gty = glsl_scalar_type(alloc.elem_ty);
+        let gty = if sg_needs.atomic_f32_bufs.contains(&alloc.name) {
+            "uint"
+        } else {
+            glsl_scalar_type(alloc.elem_ty)
+        };
         let sname = glsl_safe_ident(&alloc.name);
         let _ = writeln!(out, "shared {gty} {sname}[{}];", alloc.count);
         buf_elem_tys.insert(alloc.name.clone(), alloc.elem_ty);
@@ -480,6 +530,7 @@ pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32;
         scalar_names,
         buf_elem_tys,
         var_types,
+        atomic_f32_bufs: sg_needs.atomic_f32_bufs,
         reduce_id: 0,
         block_x: lx,
         use_subgroups: sg_needs.basic,
@@ -494,6 +545,7 @@ struct VulkanPrinter {
     scalar_names: BTreeSet<String>,
     buf_elem_tys: BTreeMap<String, ScalarType>,
     var_types: BTreeMap<String, ScalarType>,
+    atomic_f32_bufs: BTreeSet<String>,
     reduce_id: usize,
     block_x: u32,
     use_subgroups: bool,
@@ -536,10 +588,27 @@ impl VulkanPrinter {
                     value,
                     ..
                 } => {
-                    let sbuf = glsl_safe_ident(buf);
-                    let idx = self.emit_expr(index);
-                    let val = self.emit_store_value(buf, *elem_ty, value);
-                    let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+                    self.emit_scalar_store(out, buf, *elem_ty, index, value, &pad);
+                }
+                BlockStmt::AtomicRmw {
+                    dst,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                    ..
+                } => {
+                    self.emit_atomic_rmw(
+                        out,
+                        dst.as_deref(),
+                        buf,
+                        *elem_ty,
+                        index,
+                        value,
+                        *op,
+                        &pad,
+                    );
                 }
                 BlockStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -756,6 +825,10 @@ impl VulkanPrinter {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every LaneStmt variant to Vulkan GLSL 4.60."
+    )]
     fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
         let pad = "    ".repeat(indent);
         for stmt in stmts {
@@ -788,10 +861,27 @@ impl VulkanPrinter {
                     value,
                     ..
                 } => {
-                    let sbuf = glsl_safe_ident(buf);
-                    let idx = self.emit_expr(index);
-                    let val = self.emit_store_value(buf, *elem_ty, value);
-                    let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+                    self.emit_scalar_store(out, buf, *elem_ty, index, value, &pad);
+                }
+                LaneStmt::AtomicRmw {
+                    dst,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                    ..
+                } => {
+                    self.emit_atomic_rmw(
+                        out,
+                        dst.as_deref(),
+                        buf,
+                        *elem_ty,
+                        index,
+                        value,
+                        *op,
+                        &pad,
+                    );
                 }
                 LaneStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -976,6 +1066,94 @@ impl VulkanPrinter {
         }
     }
 
+    fn emit_scalar_store(
+        &self,
+        out: &mut String,
+        buf: &str,
+        elem_ty: ScalarType,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        pad: &str,
+    ) {
+        let sbuf = glsl_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        if self.atomic_f32_bufs.contains(buf) {
+            let val = self.emit_expr(value);
+            let _ = writeln!(
+                out,
+                "{pad}{sbuf}[uint({idx})] = floatBitsToUint(float({val}));"
+            );
+        } else {
+            let val = self.emit_store_value(buf, elem_ty, value);
+            let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Emits Vulkan GLSL 4.60 atomicAdd or atomicCompSwap CAS loop for BlockStmt/LaneStmt."
+    )]
+    fn emit_atomic_rmw(
+        &self,
+        out: &mut String,
+        dst: Option<&str>,
+        buf: &str,
+        elem_ty: ScalarType,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        op: AtomicOp,
+        pad: &str,
+    ) {
+        let sbuf = glsl_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        let val = self.emit_expr(value);
+        match (op, elem_ty) {
+            (AtomicOp::Add, ScalarType::F32) => {
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}    uint _lam_aidx = uint({idx});");
+                let _ = writeln!(out, "{pad}    float _lam_aval = float({val});");
+                let _ = writeln!(out, "{pad}    uint _lam_exp = {sbuf}[_lam_aidx];");
+                let _ = writeln!(out, "{pad}    while (true) {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}        uint _lam_des = floatBitsToUint(uintBitsToFloat(_lam_exp) + _lam_aval);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{pad}        uint _lam_prev = atomicCompSwap({sbuf}[_lam_aidx], _lam_exp, _lam_des);"
+                );
+                let _ = writeln!(out, "{pad}        if (_lam_prev == _lam_exp) {{");
+                if let Some(d) = dst {
+                    let sd = glsl_safe_ident(d);
+                    let _ = writeln!(out, "{pad}            {sd} = uintBitsToFloat(_lam_exp);");
+                }
+                let _ = writeln!(out, "{pad}            break;");
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}        _lam_exp = _lam_prev;");
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}");
+            }
+            (AtomicOp::Add, ScalarType::I32) => {
+                let call = format!("atomicAdd({sbuf}[uint({idx})], int({val}))");
+                if let Some(d) = dst {
+                    let sd = glsl_safe_ident(d);
+                    let _ = writeln!(out, "{pad}{sd} = {call};");
+                } else {
+                    let _ = writeln!(out, "{pad}{call};");
+                }
+            }
+            (AtomicOp::Add, _) => {
+                let call = format!("atomicAdd({sbuf}[uint({idx})], uint({val}))");
+                if let Some(d) = dst {
+                    let sd = glsl_safe_ident(d);
+                    let _ = writeln!(out, "{pad}{sd} = {call};");
+                } else {
+                    let _ = writeln!(out, "{pad}{call};");
+                }
+            }
+        }
+    }
+
     fn emit_expr_as(&self, expr: &BlockExpr, target: Option<ScalarType>) -> String {
         let raw = self.emit_expr(expr);
         match target {
@@ -1055,6 +1233,11 @@ impl VulkanPrinter {
                     CodecConvertOp::E2m1NibbleToF32 => format!("E2M1_LUT[uint({x}) & 0xFu]"),
                     CodecConvertOp::F32ToE2m1Nibble => format!("f32_to_e2m1({x})"),
                     CodecConvertOp::Ue8m0ToF32 => format!("ue8m0_to_f32(uint({x}))"),
+                    CodecConvertOp::F32BitsToU32 => format!("floatBitsToUint(float({x}))"),
+                    CodecConvertOp::U32BitsToF32 => format!("uintBitsToFloat(uint({x}))"),
+                    CodecConvertOp::F32ToOrderedU32 => {
+                        format!("float_to_ordered_u32(float({x}))")
+                    }
                 }
             }
             BlockExpr::Unary { op, expr } => {
@@ -1093,6 +1276,12 @@ impl VulkanPrinter {
                 self.emit_expr(b),
                 self.emit_expr(c)
             ),
+            BlockExpr::Dot4I8 { a, b, acc } => format!(
+                "dot4_i8(int({}), int({}), int({}))",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(acc)
+            ),
             BlockExpr::Select {
                 cond,
                 then_val,
@@ -1111,10 +1300,14 @@ impl VulkanPrinter {
             } => {
                 let sbuf = glsl_safe_ident(buf);
                 let idx = self.emit_expr(index);
-                match elem_ty {
-                    ScalarType::U8 => format!("uint({sbuf}[uint({idx})])"),
-                    ScalarType::I8 => format!("int({sbuf}[uint({idx})])"),
-                    _ => format!("{sbuf}[uint({idx})]"),
+                if self.atomic_f32_bufs.contains(buf) {
+                    format!("uintBitsToFloat({sbuf}[uint({idx})])")
+                } else {
+                    match elem_ty {
+                        ScalarType::U8 => format!("uint({sbuf}[uint({idx})])"),
+                        ScalarType::I8 => format!("int({sbuf}[uint({idx})])"),
+                        _ => format!("{sbuf}[uint({idx})]"),
+                    }
                 }
             }
             BlockExpr::VecLoad(vl) => {

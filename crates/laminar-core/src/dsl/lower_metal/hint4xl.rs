@@ -188,56 +188,6 @@ pub(super) fn emit_ple_gather_add(
     [grid_x, 1, 1]
 }
 
-pub(super) fn emit_h256_quant_b256f(
-    out: &mut String,
-    sym: &str,
-    cols: usize,
-    act_enc: QuantEncoding,
-    program: &KernelProgram,
-) -> [u32; 3] {
-    emit_metal_h256_helpers(out);
-    let threads = program.schedule.block_threads.max(32);
-    let sgs = (threads / 32).max(1);
-    let ty = act_enc.metal_storage_type();
-    let grid_x = ((cols / 256) as u32).div_ceil(sgs).max(1);
-    let _ = writeln!(
-        out,
-        "\nstruct {sym}_params {{ uint rows; uint K; }};\n\
-         kernel void {sym}(\n\
-             device const {ty}* x_in [[buffer(0)]],\n\
-             device char* x_i8 [[buffer(1)]],\n\
-             device float* x_scales [[buffer(2)]],\n\
-             constant {sym}_params& p [[buffer(3)]],\n\
-             uint3 tgid [[threadgroup_position_in_grid]],\n\
-             uint sg [[simdgroup_index_in_threadgroup]],\n\
-             uint lane [[thread_index_in_simdgroup]]\n\
-         ) {{\n\
-             uint num_hblks = p.K >> 8;\n\
-             uint total_blks = p.rows * num_hblks;\n\
-             uint gb = tgid.x * {sgs}u + sg;\n\
-             if (gb >= total_blks) return;\n\
-             uint row = gb / num_hblks;\n\
-             uint hb = gb - row * num_hblks;\n\
-             uint k_base = (hb << 8) + (lane << 3);\n\
-             device const {ty}* src = x_in + ulong(row) * ulong(p.K) + k_base;\n\
-             float4 a4 = float4(*((device const {ty}4*)(src + 0u)));\n\
-             float4 b4 = float4(*((device const {ty}4*)(src + 4u)));\n\
-             float v[8] = {{ a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w }};\n\
-             laminar_h256::simd_h256_fwht(v, k_base, lane);\n\
-             float amax = 0.0f;\n\
-             #pragma unroll\n\
-             for (uint i = 0u; i < 8u; ++i) amax = max(amax, abs(v[i]));\n\
-             amax = simd_max(amax);\n\
-             float inv_s = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;\n\
-             if (lane == 0u) x_scales[gb] = amax / 127.0f;\n\
-             device char* dst = x_i8 + ulong(row) * ulong(p.K) + k_base;\n\
-             *((device char4*)(dst + 0u)) = char4(int8_t(rint(v[0]*inv_s)), int8_t(rint(v[1]*inv_s)), int8_t(rint(v[2]*inv_s)), int8_t(rint(v[3]*inv_s)));\n\
-             *((device char4*)(dst + 4u)) = char4(int8_t(rint(v[4]*inv_s)), int8_t(rint(v[5]*inv_s)), int8_t(rint(v[6]*inv_s)), int8_t(rint(v[7]*inv_s)));\n\
-         }}"
-    );
-    [grid_x, 1, 1]
-}
-
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,

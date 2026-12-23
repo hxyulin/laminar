@@ -395,7 +395,7 @@ fn expr_uniformity(expr: &BlockExpr, env: &BTreeMap<String, Uniformity>) -> Unif
         BlockExpr::Binary { lhs, rhs, .. } => {
             expr_uniformity(lhs, env).join(expr_uniformity(rhs, env))
         }
-        BlockExpr::Fma { a, b, c } => expr_uniformity(a, env)
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => expr_uniformity(a, env)
             .join(expr_uniformity(b, env))
             .join(expr_uniformity(c, env)),
         BlockExpr::Select {
@@ -453,6 +453,11 @@ fn check_block_stmts_uniformity(
                 let prev = env.get(name).copied().unwrap_or(Uniformity::CtaUniform);
                 let u = prev.join(expr_uniformity(expr, env)).join(ctrl);
                 env.insert(name.clone(), u);
+            }
+            BlockStmt::AtomicRmw { dst, .. } => {
+                if let Some(var) = dst {
+                    env.insert(var.clone(), Uniformity::LaneVarying);
+                }
             }
             BlockStmt::Store { .. }
             | BlockStmt::VecStore(_)
@@ -648,6 +653,11 @@ fn check_lane_stmts_uniformity(
                 let u = prev.join(expr_uniformity(expr, env)).join(ctrl);
                 env.insert(name.clone(), u);
             }
+            LaneStmt::AtomicRmw { dst, .. } => {
+                if let Some(var) = dst {
+                    env.insert(var.clone(), Uniformity::LaneVarying);
+                }
+            }
             LaneStmt::Store { .. }
             | LaneStmt::VecStore(_)
             | LaneStmt::Comment(_)
@@ -827,6 +837,45 @@ fn synth_block_stmts(
             BlockStmt::LocalArray { .. }
             | BlockStmt::Comment(_)
             | BlockStmt::Pdl(PdlOp::Trigger) => {}
+            BlockStmt::AtomicRmw {
+                space,
+                buf,
+                index,
+                value,
+                ..
+            } => {
+                check_expr_mem_reads(index, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(value, state, pdl_enabled, pdl_ro)?;
+                if *space == MemSpace::Global
+                    && pdl_enabled
+                    && !state.pdl_waited
+                    && !pdl_ro.contains(buf)
+                {
+                    return Err(BlockPassError::PdlPreWaitMutableRead {
+                        buf: buf.clone(),
+                        detail: format!(
+                            "global AtomicRmw on mutable buffer `{buf}` occurs before Pdl(Wait)"
+                        ),
+                    });
+                }
+                if *space == MemSpace::Shared
+                    && (state.async_uncommitted
+                        || state.async_in_flight
+                        || state.async_waited_needs_sync)
+                {
+                    return Err(BlockPassError::UnwaitedAsyncCopy {
+                        label: buf.clone(),
+                        detail: format!(
+                            "shared AtomicRmw on `{buf}` observes cp.async write without wait_group(0) + CTA Sync"
+                        ),
+                    });
+                }
+                match space {
+                    MemSpace::Shared => state.dirty_shared = true,
+                    MemSpace::Global => state.dirty_global = true,
+                    MemSpace::Register | MemSpace::Constant => {}
+                }
+            }
             BlockStmt::Store {
                 space,
                 index,
@@ -1117,6 +1166,10 @@ fn synth_block_stmts(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tracks shared/global dirty bits and PDL wait ordering across all LaneStmt variants."
+)]
 fn synth_lane_stmts(
     stmts: &[LaneStmt],
     state: &mut MemFlowState,
@@ -1135,6 +1188,45 @@ fn synth_lane_stmts(
                         "LaneStmt ComptimeIf/ComptimeFor must be specialized by Pass 0 before Passes 2-4"
                             .to_owned(),
                 });
+            }
+            LaneStmt::AtomicRmw {
+                space,
+                buf,
+                index,
+                value,
+                ..
+            } => {
+                check_expr_mem_reads(index, state, pdl_enabled, pdl_ro)?;
+                check_expr_mem_reads(value, state, pdl_enabled, pdl_ro)?;
+                if *space == MemSpace::Global
+                    && pdl_enabled
+                    && !state.pdl_waited
+                    && !pdl_ro.contains(buf)
+                {
+                    return Err(BlockPassError::PdlPreWaitMutableRead {
+                        buf: buf.clone(),
+                        detail: format!(
+                            "lane global AtomicRmw on mutable buffer `{buf}` occurs before Pdl(Wait)"
+                        ),
+                    });
+                }
+                if *space == MemSpace::Shared
+                    && (state.async_uncommitted
+                        || state.async_in_flight
+                        || state.async_waited_needs_sync)
+                {
+                    return Err(BlockPassError::UnwaitedAsyncCopy {
+                        label: buf.clone(),
+                        detail: format!(
+                            "lane shared AtomicRmw on `{buf}` observes cp.async write without wait_group(0) + CTA Sync"
+                        ),
+                    });
+                }
+                match space {
+                    MemSpace::Shared => state.dirty_shared = true,
+                    MemSpace::Global => state.dirty_global = true,
+                    MemSpace::Register | MemSpace::Constant => {}
+                }
             }
             LaneStmt::Store {
                 space,
@@ -1226,7 +1318,7 @@ fn check_expr_mem_reads(
             check_expr_mem_reads(lhs, state, pdl_enabled, pdl_ro)?;
             check_expr_mem_reads(rhs, state, pdl_enabled, pdl_ro)
         }
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             check_expr_mem_reads(a, state, pdl_enabled, pdl_ro)?;
             check_expr_mem_reads(b, state, pdl_enabled, pdl_ro)?;
             check_expr_mem_reads(c, state, pdl_enabled, pdl_ro)
@@ -1452,6 +1544,15 @@ fn verify_block_stmts_pass3(
             | BlockStmt::Pdl(_)
             | BlockStmt::Comment(_)
             | BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. }) => {}
+            BlockStmt::AtomicRmw {
+                dst, index, value, ..
+            } => {
+                verify_expr_pass3(index, env, vec_count, quant_count)?;
+                verify_expr_pass3(value, env, vec_count, quant_count)?;
+                if let Some(var) = dst {
+                    env.known_factors.insert(var.clone(), 1);
+                }
+            }
             BlockStmt::Store {
                 elem_ty,
                 index,
@@ -1652,6 +1753,15 @@ fn verify_lane_stmts_pass3(
                             .to_owned(),
                 });
             }
+            LaneStmt::AtomicRmw {
+                dst, index, value, ..
+            } => {
+                verify_expr_pass3(index, env, vec_count, quant_count)?;
+                verify_expr_pass3(value, env, vec_count, quant_count)?;
+                if let Some(var) = dst {
+                    env.known_factors.insert(var.clone(), 1);
+                }
+            }
             LaneStmt::Store {
                 elem_ty,
                 index,
@@ -1757,6 +1867,11 @@ fn verify_expr_pass3(
             verify_expr_pass3(a, env, vec_count, quant_count)?;
             verify_expr_pass3(b, env, vec_count, quant_count)?;
             verify_expr_pass3(c, env, vec_count, quant_count)
+        }
+        BlockExpr::Dot4I8 { a, b, acc } => {
+            verify_expr_pass3(a, env, vec_count, quant_count)?;
+            verify_expr_pass3(b, env, vec_count, quant_count)?;
+            verify_expr_pass3(acc, env, vec_count, quant_count)
         }
         BlockExpr::Select {
             cond,
@@ -2338,6 +2453,38 @@ fn collect_backend_ops_block(
             BlockStmt::LocalArray { .. }
             | BlockStmt::Comment(_)
             | BlockStmt::Pdl(PdlOp::Trigger) => {}
+            BlockStmt::AtomicRmw {
+                space,
+                buf,
+                index,
+                value,
+                ..
+            } => {
+                collect_backend_ops_expr(backend, index, buf, regions, pdl_enabled, pdl_ro, out)?;
+                collect_backend_ops_expr(backend, value, buf, regions, pdl_enabled, pdl_ro, out)?;
+                if *space == MemSpace::Shared {
+                    let region =
+                        *regions
+                            .get(buf)
+                            .ok_or_else(|| BlockPassError::UndeclaredSharedAlloc {
+                                name: buf.clone(),
+                            })?;
+                    out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                        label: format!("atomic_rmw_{buf}"),
+                        region,
+                        kind: AccessKind::AtomicCommutative,
+                        scope: AccessScope::CrossWarp,
+                    }));
+                } else if *space == MemSpace::Global
+                    && backend == BackendMemoryModel::Cuda
+                    && pdl_enabled
+                {
+                    out.push(BackendSyncOp::CudaGlobalLoad {
+                        label: format!("global_atomic_{buf}"),
+                        is_read_only: pdl_ro.contains(buf),
+                    });
+                }
+            }
             BlockStmt::Store {
                 space,
                 buf,
@@ -2788,6 +2935,38 @@ fn collect_backend_ops_lane(
                             .to_owned(),
                 });
             }
+            LaneStmt::AtomicRmw {
+                space,
+                buf,
+                index,
+                value,
+                ..
+            } => {
+                collect_backend_ops_expr(backend, index, buf, regions, pdl_enabled, pdl_ro, out)?;
+                collect_backend_ops_expr(backend, value, buf, regions, pdl_enabled, pdl_ro, out)?;
+                if *space == MemSpace::Shared {
+                    let region =
+                        *regions
+                            .get(buf)
+                            .ok_or_else(|| BlockPassError::UndeclaredSharedAlloc {
+                                name: buf.clone(),
+                            })?;
+                    out.push(BackendSyncOp::GenericAccess(SharedAccess {
+                        label: format!("lane_atomic_rmw_{buf}"),
+                        region,
+                        kind: AccessKind::AtomicCommutative,
+                        scope: AccessScope::CrossWarp,
+                    }));
+                } else if *space == MemSpace::Global
+                    && backend == BackendMemoryModel::Cuda
+                    && pdl_enabled
+                {
+                    out.push(BackendSyncOp::CudaGlobalLoad {
+                        label: format!("lane_global_atomic_{buf}"),
+                        is_read_only: pdl_ro.contains(buf),
+                    });
+                }
+            }
             LaneStmt::Store {
                 space,
                 buf,
@@ -2933,7 +3112,7 @@ fn collect_backend_ops_expr(
             collect_backend_ops_expr(backend, lhs, ctx_label, regions, pdl_enabled, pdl_ro, out)?;
             collect_backend_ops_expr(backend, rhs, ctx_label, regions, pdl_enabled, pdl_ro, out)
         }
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             collect_backend_ops_expr(backend, a, ctx_label, regions, pdl_enabled, pdl_ro, out)?;
             collect_backend_ops_expr(backend, b, ctx_label, regions, pdl_enabled, pdl_ro, out)?;
             collect_backend_ops_expr(backend, c, ctx_label, regions, pdl_enabled, pdl_ro, out)

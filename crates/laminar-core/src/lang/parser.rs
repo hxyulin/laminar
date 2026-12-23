@@ -1023,6 +1023,12 @@ impl Parser {
 
         let mut op_body: Option<KernelBody> = None;
         let mut scalar_kernel_body: Option<(ScalarDomain, Vec<ScalarStmt>)> = None;
+        let mut block_kernel_body: Option<(
+            crate::dsl::KernelAbi,
+            Vec<crate::dsl::SharedAlloc>,
+            Vec<crate::dsl::BlockStmt>,
+        )> = None;
+        let mut block_schedule: Option<(crate::dsl::LaunchGeometry, PdlPolicy)> = None;
         let mut contract_body: Option<ContractSpec> = None;
         let mut tiled_gemm_body: Option<TiledGemmSpec> = None;
         let mut scan_body: Option<ScanSpec> = None;
@@ -1055,6 +1061,23 @@ impl Parser {
                         ));
                     }
                     op_body = Some(self.parse_op_decl()?);
+                }
+                "block" => {
+                    if block_kernel_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `block` section in kernel `{name}`"),
+                        ));
+                    }
+                    let tile_params =
+                        collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
+                    let abi = crate::dsl::KernelAbi::from_tile_params(&tile_params);
+                    let (shared_allocs, body) = super::block_parser::parse_block_body_from_tokens(
+                        &self.tokens,
+                        &mut self.pos,
+                        &abi,
+                    )?;
+                    block_kernel_body = Some((abi, shared_allocs, body));
                 }
                 "map" => {
                     if scalar_kernel_body.is_some() {
@@ -1210,17 +1233,32 @@ impl Parser {
                     smem = Some(bytes);
                 }
                 "schedule" => {
-                    if schedule_parsed.is_some() {
+                    if schedule_parsed.is_some() || block_schedule.is_some() {
                         return Err(ParseError::new(
                             kw_span,
                             format!("duplicate `schedule` block in kernel `{name}`"),
                         ));
                     }
-                    let (sched, has_tile, sched_span) = self.parse_schedule_block(
-                        attrs.pdl.unwrap_or_else(PdlPolicy::disabled),
-                        attrs.occupancy.unwrap_or_default(),
-                    )?;
-                    schedule_parsed = Some((sched, has_tile, sched_span));
+                    if block_kernel_body.is_some() {
+                        let mut launch = crate::dsl::LaunchGeometry::default();
+                        if let Some(occ) = attrs.occupancy {
+                            launch.min_blocks_per_sm = occ.min_blocks_per_sm;
+                        }
+                        let mut pdl = attrs.pdl.unwrap_or_else(PdlPolicy::disabled);
+                        super::block_parser::parse_block_schedule_from_tokens(
+                            &self.tokens,
+                            &mut self.pos,
+                            &mut launch,
+                            &mut pdl,
+                        )?;
+                        block_schedule = Some((launch, pdl));
+                    } else {
+                        let (sched, has_tile, sched_span) = self.parse_schedule_block(
+                            attrs.pdl.unwrap_or_else(PdlPolicy::disabled),
+                            attrs.occupancy.unwrap_or_default(),
+                        )?;
+                        schedule_parsed = Some((sched, has_tile, sched_span));
+                    }
                 }
                 "epilogue" => {
                     if epilogue.is_some() {
@@ -1520,6 +1558,67 @@ impl Parser {
                 name,
                 entry_symbol: attrs.entry,
                 body: KernelBody::Contract(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
+
+        if let Some((abi, shared_allocs, body)) = block_kernel_body {
+            if op_body.is_some()
+                || scalar_kernel_body.is_some()
+                || contract_body.is_some()
+                || tiled_gemm_body.is_some()
+                || scan_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `block` with `op`, `map`/`reduce_rows`, `contract`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            let (launch, pdl) = if let Some((l, p)) = block_schedule {
+                (l, p)
+            } else if let Some((sched, _, _)) = schedule_parsed {
+                let cluster_size = match sched.reduce_scope {
+                    ReduceScope::Cluster { size } => u32::from(size),
+                    _ => 0,
+                };
+                (
+                    crate::dsl::LaunchGeometry {
+                        block_dim: [sched.block_threads.max(32), 1, 1],
+                        default_grid: [1, 1, 1],
+                        min_blocks_per_sm: sched.occupancy.min_blocks_per_sm,
+                        cluster_size,
+                    },
+                    sched.pdl,
+                )
+            } else {
+                let mut l = crate::dsl::LaunchGeometry::default();
+                if let Some(occ) = attrs.occupancy {
+                    l.min_blocks_per_sm = occ.min_blocks_per_sm;
+                }
+                (l, attrs.pdl.unwrap_or_else(PdlPolicy::disabled))
+            };
+            let mut bk = crate::dsl::BlockKernel {
+                name: name.clone(),
+                abi,
+                pdl_readonly_buffers: BTreeSet::new(),
+                launch,
+                pdl,
+                shared_allocs,
+                body,
+            };
+            bk.populate_pdl_readonly_from_abi();
+            let schedule = super::block_parser::tile_schedule_from_block_kernel(&bk);
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::BlockKernel(Box::new(bk)),
                 schedule,
                 epilogue: epilogue.unwrap_or_default(),
                 tune_space,

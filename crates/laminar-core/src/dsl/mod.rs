@@ -102,8 +102,11 @@ mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_to_block_ir;
 mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_frontier_ext;
+pub mod lower_to_block_ir_horizon2;
 mod lower_to_block_ir_phase2b;
 mod lower_to_block_ir_phase3;
+mod lower_to_block_ir_phase4;
+mod lower_to_block_ir_phase4_sample;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_turboquant_cuda;
 #[cfg(feature = "backend-metal")]
@@ -160,11 +163,11 @@ pub use attention_ir::{
 };
 pub use block_comptime::{BlockComptimeValue, has_unspecialized_comptime, specialize_block_kernel};
 pub use block_ir::{
-    AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
-    BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-    LaunchGeometry, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, QuantDecodeMode,
-    ScalarType, SharedAlloc, SyncKind, SyncOp as BlockSyncOp, SyncScope, SynthesizedBarrier,
-    TileMmaCompute, TileMmaDirectDst, Uniformity, VecLoadStore,
+    AlignProof, AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
+    BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep,
+    LaneStmt, LaunchGeometry, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp,
+    QuantDecodeMode, ScalarType, SharedAlloc, SyncKind, SyncOp as BlockSyncOp, SyncScope,
+    SynthesizedBarrier, TileMmaCompute, TileMmaDirectDst, Uniformity, VecLoadStore,
 };
 pub use block_passes::{
     BlockPassError, BlockPassReport, run_block_passes, synthesize_memory_barriers,
@@ -239,8 +242,9 @@ pub use lower_t16_metal::{
 };
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
-    BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES,
-    apply_schedule_transforms, try_lower_to_block_ir,
+    BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, BLOCK_IR_PHASE3_KERNEL_NAMES,
+    BLOCK_IR_PHASE4_KERNEL_NAMES, BLOCK_IR_SPATIAL_KERNEL_NAMES, apply_schedule_transforms,
+    try_lower_to_block_ir,
 };
 pub use lowered_verifier::{
     LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,

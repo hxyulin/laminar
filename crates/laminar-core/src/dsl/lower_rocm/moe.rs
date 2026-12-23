@@ -30,13 +30,7 @@ pub(crate) fn emit_moe_desc_rocm(
         MoeOp::ExpertGateUp => emit_expert_gate_up_rocm(out, sym, spec, &sig),
         MoeOp::ExpertDownCombine => emit_expert_down_combine_rocm(out, sym, spec, &sig),
         MoeOp::ExpertGroup | MoeOp::ExpertCsrGroup => {
-            let _ = writeln!(
-                out,
-                "\n// ROCm MoE {:?}\n\
-                 extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{}}",
-                spec.op
-            );
-            ([1, 1, 1], [128, 1, 1])
+            unreachable!("MoeOp::{:?} is lowered via universal BlockIr", spec.op)
         }
     }
 }
@@ -175,42 +169,8 @@ fn emit_expert_gate_up_rocm(
     sig: &str,
 ) -> ([u32; 3], [u32; 3]) {
     let body = match spec.weight_enc {
-        MoeWeightEnc::Bf16 => {
-            "    const uint64_t base_r = static_cast<uint64_t>(exp_id) * hidden_dim + row;\n\
-             \x20   const uint16_t* wg_row = w_gate + base_r * latent_dim;\n\
-             \x20   const uint16_t* wu_row = w_up + base_r * latent_dim;\n\
-             \x20   float acc_g = 0.0f, acc_u = 0.0f;\n\
-             \x20   for (uint32_t k = lane; k < latent_dim; k += 32u) {\n\
-             \x20       float xv = laminar_rocm::bf16_to_f32(x_row[k]);\n\
-             \x20       acc_g = fmaf(laminar_rocm::bf16_to_f32(wg_row[k]), xv, acc_g);\n\
-             \x20       acc_u = fmaf(laminar_rocm::bf16_to_f32(wu_row[k]), xv, acc_u);\n\
-             \x20   }\n\
-             \x20   acc_g = laminar_rocm::warp_sum_f32(acc_g); acc_u = laminar_rocm::warp_sum_f32(acc_u);\n\
-             \x20   if (lane == 0u) expert_hidden[static_cast<uint64_t>(tk) * hidden_dim + row] = laminar_rocm::f32_to_bf16(laminar_rocm::fast_silu_f32(acc_g) * acc_u);"
-        }
-        MoeWeightEnc::Nvfp4 => {
-            "    const uint32_t n_blk16 = latent_dim >> 4u;\n\
-             \x20   const uint64_t base_r = static_cast<uint64_t>(exp_id) * hidden_dim + row;\n\
-             \x20   const uint64_t* wg_row = reinterpret_cast<const uint64_t*>(w_gate_q + base_r * (latent_dim >> 1u));\n\
-             \x20   const uint8_t* sg_row = w_gate_s + base_r * n_blk16;\n\
-             \x20   const uint64_t* wu_row = reinterpret_cast<const uint64_t*>(w_up_q + base_r * (latent_dim >> 1u));\n\
-             \x20   const uint8_t* su_row = w_up_s + base_r * n_blk16;\n\
-             \x20   float acc_g = 0.0f, acc_u = 0.0f;\n\
-             \x20   for (uint32_t b = lane; b < n_blk16; b += 32u) {\n\
-             \x20       uint64_t pg = wg_row[b], pu = wu_row[b];\n\
-             \x20       float scg = laminar_rocm::e4m3_to_f32(sg_row[b]), scu = laminar_rocm::e4m3_to_f32(su_row[b]);\n\
-             \x20       float sub_g = 0.0f, sub_u = 0.0f;\n\
-             \x20       #pragma unroll\n\
-             \x20       for (int j = 0; j < 8; ++j) {\n\
-             \x20           float a0 = laminar_rocm::bf16_to_f32(x_row[b*16u + 2u*j]), a1 = laminar_rocm::bf16_to_f32(x_row[b*16u + 2u*j + 1u]);\n\
-             \x20           uint32_t bg = static_cast<uint32_t>((pg >> (j * 8)) & 0xFFu), bu = static_cast<uint32_t>((pu >> (j * 8)) & 0xFFu);\n\
-             \x20           sub_g = fmaf(laminar_rocm::kE2M1F32[bg & 0xFu], a0, sub_g); sub_g = fmaf(laminar_rocm::kE2M1F32[(bg >> 4u) & 0xFu], a1, sub_g);\n\
-             \x20           sub_u = fmaf(laminar_rocm::kE2M1F32[bu & 0xFu], a0, sub_u); sub_u = fmaf(laminar_rocm::kE2M1F32[(bu >> 4u) & 0xFu], a1, sub_u);\n\
-             \x20       }\n\
-             \x20       acc_g = fmaf(sub_g, scg, acc_g); acc_u = fmaf(sub_u, scu, acc_u);\n\
-             \x20   }\n\
-             \x20   acc_g = laminar_rocm::warp_sum_f32(acc_g) * gs2_gate; acc_u = laminar_rocm::warp_sum_f32(acc_u) * gs2_up;\n\
-             \x20   if (lane == 0u) expert_hidden[static_cast<uint64_t>(tk) * hidden_dim + row] = laminar_rocm::f32_to_bf16(laminar_rocm::fast_silu_f32(acc_g) * acc_u);"
+        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
+            unreachable!("Dense ExpertGateUp (Bf16/Nvfp4/Nvfp4Pe) is lowered by BlockIr Horizon 2")
         }
         _ => "    (void)exp_id; (void)x_row;",
     };

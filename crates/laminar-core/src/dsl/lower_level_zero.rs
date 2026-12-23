@@ -420,6 +420,9 @@ pub fn emit_level_zero(
         KernelBody::ScalarKernel(spec) => {
             emit_l0_scalar_kernel(&mut src, &entry_symbol, spec, program, target)?
         }
+        KernelBody::BlockKernel(_) => {
+            emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+        }
         KernelBody::TiledGemmDesc(spec) => {
             emit_l0_tiled_gemm_desc(&mut src, &entry_symbol, spec, target)
         }
@@ -574,6 +577,41 @@ static inline uchar l0_f32_to_e4m3(float v) {
 
 static inline float l0_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float l0_silu(float x) { return x * l0_sigmoid(x); }
+
+static inline uint l0_float_to_ordered_u32(float f) {
+    uint u = as_uint(f);
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+static inline int l0_dot4_i8(int a, int b, int acc) {
+    char4 va = as_char4(a);
+    char4 vb = as_char4(b);
+    return acc + (int)va.x * (int)vb.x + (int)va.y * (int)vb.y
+               + (int)va.z * (int)vb.z + (int)va.w * (int)vb.w;
+}
+
+static inline float l0_atomic_add_f32_local(volatile local uint* addr, float val) {
+    uint expected = *addr;
+    for (;;) {
+        float old_f = as_float(expected);
+        uint desired = as_uint(old_f + val);
+        uint prev = atomic_cmpxchg(addr, expected, desired);
+        if (prev == expected) return old_f;
+        expected = prev;
+    }
+}
+
+static inline float l0_atomic_add_f32_global(volatile global uint* addr, float val) {
+    uint expected = *addr;
+    for (;;) {
+        float old_f = as_float(expected);
+        uint desired = as_uint(old_f + val);
+        uint prev = atomic_cmpxchg(addr, expected, desired);
+        if (prev == expected) return old_f;
+        expected = prev;
+    }
+}
 // END_L0_CANONICAL_HELPERS
 ";
 

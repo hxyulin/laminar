@@ -5,14 +5,14 @@
 //! core `f32`/`u32`/`i32` arithmetic, `unpack2x16float`/`pack2x16float`, `@group(0)` storage &
 //! uniform bindings, and portable `var<workgroup>` tree reductions.
 
-use std::fmt::Write as _;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
-        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MmaTailGuard, MmaTileOp, ScalarType,
-        SyncScope, TileMmaCompute,
+        AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
+        BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MmaTailGuard, MmaTileOp,
+        ScalarType, SyncScope, TileMmaCompute,
     },
     spec::QuantEncoding,
 };
@@ -121,6 +121,20 @@ fn wgsl_sigmoid(x: f32) -> f32 {
 fn wgsl_silu(x: f32) -> f32 {
     return x * wgsl_sigmoid(x);
 }
+
+fn wgsl_float_to_ordered_u32(v: f32) -> u32 {
+    let u: u32 = bitcast<u32>(v);
+    let mask: u32 = select(0x80000000u, 0xFFFFFFFFu, (u & 0x80000000u) != 0u);
+    return u ^ mask;
+}
+
+fn wgsl_dot4_i8(a: i32, b: i32, acc: i32) -> i32 {
+    let s0: i32 = extractBits(a, 0u, 8u) * extractBits(b, 0u, 8u);
+    let s1: i32 = extractBits(a, 8u, 8u) * extractBits(b, 8u, 8u);
+    let s2: i32 = extractBits(a, 16u, 8u) * extractBits(b, 16u, 8u);
+    let s3: i32 = extractBits(a, 24u, 8u) * extractBits(b, 24u, 8u);
+    return acc + s0 + s1 + s2 + s3;
+}
 // END_WGSL_CANONICAL_HELPERS
 ";
 
@@ -130,8 +144,15 @@ fn wgsl_silu(x: f32) -> f32 {
 /// into a 16-byte-aligned `@group(0) @binding(N) var<uniform> params: Params` struct.
 ///
 /// Returns `(launch_grid, launch_block)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits WGSL 1.0 bindings, workgroup arrays, static LUT init, and compute entry point."
+)]
 pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 3], [u32; 3]) {
     let threads = kernel.launch.block_dim[0].clamp(1, 256);
+    let mut atomic_int_bufs = BTreeSet::new();
+    let mut atomic_float_bufs = BTreeSet::new();
+    scan_wgsl_atomic_block_stmts(&kernel.body, &mut atomic_int_bufs, &mut atomic_float_bufs);
 
     let _ = writeln!(
         out,
@@ -145,9 +166,19 @@ pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 
     for param in &kernel.abi.params {
         match param {
             KernelAbiParam::Buffer(arg) => {
-                let access = if arg.read_only { "read" } else { "read_write" };
+                let is_atomic =
+                    atomic_int_bufs.contains(&arg.name) || atomic_float_bufs.contains(&arg.name);
+                let access = if arg.read_only && !is_atomic {
+                    "read"
+                } else {
+                    "read_write"
+                };
                 let sname = wgsl_safe_ident(&arg.name);
-                let ty = wgsl_storage_ty(arg.encoding);
+                let ty = if is_atomic {
+                    "atomic<u32>"
+                } else {
+                    wgsl_storage_ty(arg.encoding)
+                };
                 let _ = writeln!(
                     out,
                     "@group(0) @binding({binding_idx}) var<storage, {access}> {sname}: array<{ty}>;"
@@ -184,11 +215,15 @@ pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 
 
     let mut has_shared_inits = false;
     for sh in &kernel.shared_allocs {
+        let ty = if atomic_int_bufs.contains(&sh.name) || atomic_float_bufs.contains(&sh.name) {
+            "atomic<u32>"
+        } else {
+            wgsl_block_scalar_ty(sh.elem_ty)
+        };
         let _ = writeln!(
             out,
-            "var<workgroup> {}: array<{}, {}>;",
+            "var<workgroup> {}: array<{ty}, {}>;",
             wgsl_safe_ident(&sh.name),
-            wgsl_block_scalar_ty(sh.elem_ty),
             sh.count
         );
         if sh.init_values.is_some() {
@@ -234,6 +269,8 @@ pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 
     let ctx = WgslPrinter {
         threads,
         scalar_names,
+        atomic_u32_bufs: atomic_int_bufs,
+        atomic_f32_bufs: atomic_float_bufs,
     };
     for stmt in &kernel.body {
         ctx.emit_block_stmt(out, stmt, "    ");
@@ -243,9 +280,98 @@ pub fn emit_block_kernel_wgsl(out: &mut String, kernel: &BlockKernel) -> ([u32; 
     (kernel.launch.default_grid, [threads, 1, 1])
 }
 
+fn scan_wgsl_atomic_block_stmts(
+    stmts: &[BlockStmt],
+    u32_bufs: &mut BTreeSet<String>,
+    f32_bufs: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::AtomicRmw { buf, elem_ty, .. } => {
+                if *elem_ty == ScalarType::F32 {
+                    f32_bufs.insert(buf.clone());
+                } else {
+                    u32_bufs.insert(buf.clone());
+                }
+            }
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            }
+            | BlockStmt::ComptimeIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_wgsl_atomic_block_stmts(then_body, u32_bufs, f32_bufs);
+                scan_wgsl_atomic_block_stmts(else_body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::UniformFor { body, .. } | BlockStmt::ComptimeFor { body, .. } => {
+                scan_wgsl_atomic_block_stmts(body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::LanePredicated { body, .. } | BlockStmt::LaneFor { body, .. } => {
+                scan_wgsl_atomic_lane_stmts(body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::LaneIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_wgsl_atomic_lane_stmts(then_body, u32_bufs, f32_bufs);
+                scan_wgsl_atomic_lane_stmts(else_body, u32_bufs, f32_bufs);
+            }
+            BlockStmt::MmaTile(mma) => {
+                scan_wgsl_atomic_block_stmts(&mma.fast_body, u32_bufs, f32_bufs);
+                if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
+                    scan_wgsl_atomic_block_stmts(tail_fallback, u32_bufs, f32_bufs);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_wgsl_atomic_lane_stmts(
+    stmts: &[LaneStmt],
+    u32_bufs: &mut BTreeSet<String>,
+    f32_bufs: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            LaneStmt::AtomicRmw { buf, elem_ty, .. } => {
+                if *elem_ty == ScalarType::F32 {
+                    f32_bufs.insert(buf.clone());
+                } else {
+                    u32_bufs.insert(buf.clone());
+                }
+            }
+            LaneStmt::If {
+                then_body,
+                else_body,
+                ..
+            }
+            | LaneStmt::ComptimeIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_wgsl_atomic_lane_stmts(then_body, u32_bufs, f32_bufs);
+                scan_wgsl_atomic_lane_stmts(else_body, u32_bufs, f32_bufs);
+            }
+            LaneStmt::For { body, .. } | LaneStmt::ComptimeFor { body, .. } => {
+                scan_wgsl_atomic_lane_stmts(body, u32_bufs, f32_bufs);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct WgslPrinter {
     threads: u32,
     scalar_names: Vec<String>,
+    atomic_u32_bufs: BTreeSet<String>,
+    atomic_f32_bufs: BTreeSet<String>,
 }
 
 impl WgslPrinter {
@@ -285,7 +411,15 @@ impl WgslPrinter {
                 BlockBuiltin::LaneId => "(_lid.x & 31u)".to_owned(),
             },
             BlockExpr::Load { buf, index, .. } => {
-                format!("{}[u32({})]", wgsl_safe_ident(buf), self.emit_expr(index))
+                let sbuf = wgsl_safe_ident(buf);
+                let idx = self.emit_expr(index);
+                if self.atomic_f32_bufs.contains(buf) {
+                    format!("bitcast<f32>(atomicLoad(&{sbuf}[u32({idx})]))")
+                } else if self.atomic_u32_bufs.contains(buf) {
+                    format!("atomicLoad(&{sbuf}[u32({idx})])")
+                } else {
+                    format!("{sbuf}[u32({idx})]")
+                }
             }
             // Storage buffers hold one element per word, so a vector load is `lanes` reads.
             BlockExpr::VecLoad(vl) => {
@@ -361,6 +495,12 @@ impl WgslPrinter {
                 self.emit_expr(b),
                 self.emit_expr(c)
             ),
+            BlockExpr::Dot4I8 { a, b, acc } => format!(
+                "wgsl_dot4_i8(i32({}), i32({}), i32({}))",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(acc)
+            ),
             BlockExpr::Select {
                 cond,
                 then_val,
@@ -386,6 +526,11 @@ impl WgslPrinter {
                     CodecConvertOp::E2m1NibbleToF32 => format!("wgsl_e2m1_decode(u32({x}))"),
                     CodecConvertOp::F32ToE2m1Nibble => format!("wgsl_f32_to_e2m1(f32({x}))"),
                     CodecConvertOp::Ue8m0ToF32 => format!("wgsl_ue8m0_to_f32(u32({x}))"),
+                    CodecConvertOp::F32BitsToU32 => format!("bitcast<u32>(f32({x}))"),
+                    CodecConvertOp::U32BitsToF32 => format!("bitcast<f32>(u32({x}))"),
+                    CodecConvertOp::F32ToOrderedU32 => {
+                        format!("wgsl_float_to_ordered_u32(f32({x}))")
+                    }
                 }
             }
             _ => "0.0".to_owned(),
@@ -428,13 +573,18 @@ impl WgslPrinter {
             LaneStmt::Store {
                 buf, index, value, ..
             } => {
-                let _ = writeln!(
-                    out,
-                    "{ind}{}[u32({})] = {};",
-                    wgsl_safe_ident(buf),
-                    self.emit_expr(index),
-                    self.emit_expr(value)
-                );
+                self.emit_scalar_store(out, buf, index, value, ind);
+            }
+            LaneStmt::AtomicRmw {
+                dst,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+                ..
+            } => {
+                self.emit_atomic_rmw(out, dst.as_deref(), buf, *elem_ty, index, value, *op, ind);
             }
             LaneStmt::If {
                 cond,
@@ -488,6 +638,88 @@ impl WgslPrinter {
         }
     }
 
+    fn emit_scalar_store(
+        &self,
+        out: &mut String,
+        buf: &str,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        ind: &str,
+    ) {
+        let sbuf = wgsl_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        let val = self.emit_expr(value);
+        if self.atomic_f32_bufs.contains(buf) {
+            let _ = writeln!(
+                out,
+                "{ind}atomicStore(&{sbuf}[u32({idx})], bitcast<u32>(f32({val})));"
+            );
+        } else if self.atomic_u32_bufs.contains(buf) {
+            let _ = writeln!(out, "{ind}atomicStore(&{sbuf}[u32({idx})], u32({val}));");
+        } else {
+            let _ = writeln!(out, "{ind}{sbuf}[u32({idx})] = {val};");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Emits WGSL 1.0 atomicAdd or atomicCompareExchangeWeak CAS loop for BlockStmt/LaneStmt."
+    )]
+    fn emit_atomic_rmw(
+        &self,
+        out: &mut String,
+        dst: Option<&str>,
+        buf: &str,
+        elem_ty: ScalarType,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        op: AtomicOp,
+        ind: &str,
+    ) {
+        let sbuf = wgsl_safe_ident(buf);
+        let idx = self.emit_expr(index);
+        let val = self.emit_expr(value);
+        match (op, elem_ty) {
+            (AtomicOp::Add, ScalarType::F32) => {
+                let _ = writeln!(out, "{ind}{{");
+                let _ = writeln!(out, "{ind}    let _lam_aidx: u32 = u32({idx});");
+                let _ = writeln!(out, "{ind}    let _lam_aval: f32 = f32({val});");
+                let _ = writeln!(
+                    out,
+                    "{ind}    var _lam_exp: u32 = atomicLoad(&{sbuf}[_lam_aidx]);"
+                );
+                let _ = writeln!(out, "{ind}    loop {{");
+                let _ = writeln!(
+                    out,
+                    "{ind}        let _lam_des: u32 = bitcast<u32>(bitcast<f32>(_lam_exp) + _lam_aval);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{ind}        let _lam_res = atomicCompareExchangeWeak(&{sbuf}[_lam_aidx], _lam_exp, _lam_des);"
+                );
+                let _ = writeln!(out, "{ind}        if (_lam_res.exchanged) {{");
+                if let Some(d) = dst {
+                    let sd = wgsl_safe_ident(d);
+                    let _ = writeln!(out, "{ind}            {sd} = bitcast<f32>(_lam_exp);");
+                }
+                let _ = writeln!(out, "{ind}            break;");
+                let _ = writeln!(out, "{ind}        }}");
+                let _ = writeln!(out, "{ind}        _lam_exp = _lam_res.old_value;");
+                let _ = writeln!(out, "{ind}    }}");
+                let _ = writeln!(out, "{ind}}}");
+            }
+            (AtomicOp::Add, _) => {
+                let call = format!("atomicAdd(&{sbuf}[u32({idx})], u32({val}))");
+                if let Some(d) = dst {
+                    let sd = wgsl_safe_ident(d);
+                    let _ = writeln!(out, "{ind}{sd} = {call};");
+                } else {
+                    let _ = writeln!(out, "{ind}_ = {call};");
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Formats all CTA-level BlockIr statements including workgroup reductions into WGSL 1.0."
@@ -528,13 +760,18 @@ impl WgslPrinter {
             BlockStmt::Store {
                 buf, index, value, ..
             } => {
-                let _ = writeln!(
-                    out,
-                    "{ind}{}[u32({})] = {};",
-                    wgsl_safe_ident(buf),
-                    self.emit_expr(index),
-                    self.emit_expr(value)
-                );
+                self.emit_scalar_store(out, buf, index, value, ind);
+            }
+            BlockStmt::AtomicRmw {
+                dst,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+                ..
+            } => {
+                self.emit_atomic_rmw(out, dst.as_deref(), buf, *elem_ty, index, value, *op, ind);
             }
             BlockStmt::UniformEarlyReturn { cond } => {
                 let _ = writeln!(out, "{ind}if ({}) {{ return; }}", self.emit_expr(cond));

@@ -1624,6 +1624,36 @@ fn workload_for_body(
                 extra_reduce_us: if s.has_reduction() { 0.4 } else { 0.0 },
             }
         }
+        KernelBody::BlockKernel(bk) => {
+            let grid = bk.launch.default_grid;
+            let ctas = u64::from(grid[0].max(1))
+                .saturating_mul(u64::from(grid[1].max(1)))
+                .saturating_mul(u64::from(grid[2].max(1)));
+            let threads = u64::from(bk.launch.block_dim[0].max(32));
+            let mut bytes_read = 0u64;
+            let mut bytes_written = 0u64;
+            for arg in bk.abi.buffers() {
+                let elem_bytes = (arg.encoding.payload_bits() as u64).div_ceil(8);
+                let slice = threads.saturating_mul(elem_bytes);
+                if arg.read_only {
+                    bytes_read = bytes_read.saturating_add(slice);
+                } else {
+                    bytes_written = bytes_written.saturating_add(slice);
+                }
+            }
+            BodyWorkload {
+                grid_dims: grid,
+                bytes_read: ctas.saturating_mul(bytes_read.max(threads * 8)),
+                bytes_written: ctas.saturating_mul(bytes_written.max(threads * 4)),
+                flops: ctas.saturating_mul(threads).saturating_mul(8),
+                est_regs: schedule.occupancy.max_registers.unwrap_or(40),
+                extra_reduce_us: if bk.shared_allocs.is_empty() {
+                    0.0
+                } else {
+                    0.4
+                },
+            }
+        }
         KernelBody::Contract(c) => {
             #[expect(
                 clippy::cast_sign_loss,
@@ -2356,7 +2386,7 @@ fn generate_default_points(
                 }
             }
         }
-        KernelBody::ScalarKernel(_) => {
+        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             let tile_threads: Vec<i64> = if target.arch == TargetArch::Metal {
                 vec![64, 128, 256]
             } else {

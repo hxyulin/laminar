@@ -316,19 +316,7 @@ pub fn emit_moe_desc_metal(out: &mut String, sym: &str, spec: &MoeSpec) -> [u32;
                 emit_expert_w2_combine_metal(out, sym, spec, &sig)
             }
         }
-        MoeOp::ExpertGroup => {
-            let _ = writeln!(
-                out,
-                "// Composable MoE IR (expert group Metal ABI stub)\n\
-                 kernel void {sym}(\n\
-                     {sig}\n\
-                 ) {{\n\
-                     (void)tgid; (void)tid; (void)sg; (void)lane; (void)p;\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
-        MoeOp::ExpertCsrGroup => emit_expert_csr_group_metal(out, sym, &sig),
+        MoeOp::ExpertGroup | MoeOp::ExpertCsrGroup => unreachable!("lowered by BlockIr Phase 4"),
     }
 }
 
@@ -522,49 +510,8 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
 )]
 fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) -> [u32; 3] {
     let body = match spec.weight_enc {
-        MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
-            let (gs_g, gs_u) = if spec.weight_enc == MoeWeightEnc::Nvfp4Pe {
-                ("w_gate_gs2[expert_id]", "w_up_gs2[expert_id]")
-            } else {
-                ("p.gs2_gate", "p.gs2_up")
-            };
-            format!(
-                "    uint n_blocks16 = p.hidden_dim >> 4u;\n\
-                 uint row_q_bytes = p.hidden_dim >> 1u;\n\
-                 ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);\n\
-                 device const uchar* gq = w_gate_q + expert_row * ulong(row_q_bytes);\n\
-                 device const uchar* gs = w_gate_s + expert_row * ulong(n_blocks16);\n\
-                 device const uchar* uq = w_up_q + expert_row * ulong(row_q_bytes);\n\
-                 device const uchar* us = w_up_s + expert_row * ulong(n_blocks16);\n\
-                 device const bfloat* x_ptr = x + ulong(row) * ulong(p.hidden_dim);\n\
-                 uint lane_blk = lane >> 2u;\n\
-                 uint lane_sub = (lane & 3u) * 2u;\n\
-                 uint lane_x = (lane & 3u) * 4u;\n\
-                 float acc_g = 0.0f;\n\
-                 float acc_u = 0.0f;\n\
-                 for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {{\n\
-                     uint b = b0 + lane_blk;\n\
-                     if (b < n_blocks16) {{\n\
-                         bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 16u + lane_x);\n\
-                         uchar g0 = gq[b * 8u + lane_sub], g1 = gq[b * 8u + lane_sub + 1u];\n\
-                         float sg_v = ::e4m3_to_f32(gs[b]);\n\
-                         float dg = fma(laminar_metal::E2M1_LUT[g0 & 0xFu], float(xv.x),\n\
-                                    fma(laminar_metal::E2M1_LUT[g0 >> 4u],  float(xv.y),\n\
-                                    fma(laminar_metal::E2M1_LUT[g1 & 0xFu], float(xv.z),\n\
-                                        laminar_metal::E2M1_LUT[g1 >> 4u] * float(xv.w))));\n\
-                         acc_g = fma(dg, sg_v, acc_g);\n\
-                         uchar u0 = uq[b * 8u + lane_sub], u1 = uq[b * 8u + lane_sub + 1u];\n\
-                         float su_v = ::e4m3_to_f32(us[b]);\n\
-                         float du = fma(laminar_metal::E2M1_LUT[u0 & 0xFu], float(xv.x),\n\
-                                    fma(laminar_metal::E2M1_LUT[u0 >> 4u],  float(xv.y),\n\
-                                    fma(laminar_metal::E2M1_LUT[u1 & 0xFu], float(xv.z),\n\
-                                        laminar_metal::E2M1_LUT[u1 >> 4u] * float(xv.w))));\n\
-                         acc_u = fma(du, su_v, acc_u);\n\
-                     }}\n\
-                 }}\n\
-                 acc_g = simd_sum(acc_g) * {gs_g};\n\
-                 acc_u = simd_sum(acc_u) * {gs_u};"
-            )
+        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
+            unreachable!("Dense ExpertGateUp (Bf16/Nvfp4/Nvfp4Pe) is lowered by BlockIr Horizon 2")
         }
         MoeWeightEnc::Mxfp4 => r"    uint n_blocks = p.hidden_dim >> 5u;
     uint row_q_bytes = p.hidden_dim >> 1u;
@@ -648,20 +595,9 @@ fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &
                  acc_u = simd_sum(acc_u);"
             )
         }
-        _ => r"    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
-    device const bfloat* wg = w_gate + expert_row * ulong(p.hidden_dim);
-    device const bfloat* wu = w_up + expert_row * ulong(p.hidden_dim);
-    device const bfloat* x_ptr = x + ulong(row) * ulong(p.hidden_dim);
-    float acc_g = 0.0f;
-    float acc_u = 0.0f;
-    for (uint c = lane; c < p.hidden_dim; c += 32u) {
-        float xv = float(x_ptr[c]);
-        acc_g = fma(float(wg[c]), xv, acc_g);
-        acc_u = fma(float(wu[c]), xv, acc_u);
-    }
-    acc_g = simd_sum(acc_g);
-    acc_u = simd_sum(acc_u);"
-            .to_owned(),
+        _ => unreachable!(
+            "Dense ExpertGateUp non-MXFP4/AbsVQ encodings are lowered by BlockIr Horizon 2"
+        ),
     };
     let act_store = if spec.activation == MoeActivation::ClampedSwiGlu {
         "if (p.swiglu_limit > 0.0f) { acc_g = min(acc_g, p.swiglu_limit); acc_u = clamp(acc_u, -p.swiglu_limit, p.swiglu_limit); }\n\
@@ -742,12 +678,11 @@ fn emit_expert_w2_combine_metal(
     }"
                 .to_owned()
         }
-        MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
-            let gs_mul = if spec.weight_enc == MoeWeightEnc::Nvfp4Pe {
-                "w_gs2[expert_id]"
-            } else {
-                "p.global_scale"
-            };
+        MoeWeightEnc::Nvfp4Pe => {
+            unreachable!("Dense ExpertDownCombine (Nvfp4Pe) is lowered by BlockIr Horizon 2")
+        }
+        MoeWeightEnc::Nvfp4 => {
+            let gs_mul = "p.global_scale";
             format!(
                 "    uint n_blocks16 = p.hidden_dim >> 4u;\n\
                  uint row_q_bytes = p.hidden_dim >> 1u;\n\
@@ -870,85 +805,6 @@ fn emit_expert_w2_combine_metal(
         1,
         1,
     ]
-}
-
-fn emit_expert_csr_group_metal(out: &mut String, sym: &str, sig: &str) -> [u32; 3] {
-    let _ = writeln!(
-        out,
-        "// Composable MoE IR (single-TG deterministic GPU unique-expert CSR grouping, <=512 experts)\n\
-         kernel void {sym}(\n\
-             {sig}\n\
-         ) {{\n\
-             (void)tgid; (void)sg; (void)lane;\n\
-             threadgroup atomic_uint s_counts[512];\n\
-             threadgroup atomic_uint s_offsets[512];\n\
-             threadgroup uint s_num_unique;\n\
-             uint n_exp = min(p.num_experts, 512u);\n\
-             atomic_store_explicit(&s_counts[tid], 0u, memory_order_relaxed);\n\
-             atomic_store_explicit(&s_counts[tid + 256u], 0u, memory_order_relaxed);\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             for (uint i = tid; i < p.total_slots; i += 256u) {{\n\
-                 uint e = topk_ids[i];\n\
-                 if (e < n_exp) atomic_fetch_add_explicit(&s_counts[e], 1u, memory_order_relaxed);\n\
-             }}\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             if (tid == 0u) {{\n\
-                 uint u = 0u;\n\
-                 uint off = 0u;\n\
-                 for (uint e = 0u; e < n_exp; ++e) {{\n\
-                     uint c = atomic_load_explicit(&s_counts[e], memory_order_relaxed);\n\
-                     if (c > 0u) {{\n\
-                         unique_expert_ids[u] = e;\n\
-                         csr_offsets[u] = off;\n\
-                         atomic_store_explicit(&s_offsets[e], off, memory_order_relaxed);\n\
-                         u += 1u;\n\
-                         off += c;\n\
-                     }}\n\
-                 }}\n\
-                 csr_offsets[u] = off;\n\
-                 num_unique_out[0] = u;\n\
-                 s_num_unique = u;\n\
-             }}\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             if (p.total_slots <= 1024u) {{\n\
-                 if (tid == 0u) {{\n\
-                     for (uint i = 0u; i < p.total_slots; ++i) {{\n\
-                         uint e = topk_ids[i];\n\
-                         if (e < n_exp) {{\n\
-                             uint pos = atomic_fetch_add_explicit(&s_offsets[e], 1u, memory_order_relaxed);\n\
-                             sorted_tok_slot[pos] = i;\n\
-                         }}\n\
-                     }}\n\
-                 }}\n\
-             }} else {{\n\
-                 for (uint i = tid; i < p.total_slots; i += 256u) {{\n\
-                     uint e = topk_ids[i];\n\
-                     if (e < n_exp) {{\n\
-                         uint pos = atomic_fetch_add_explicit(&s_offsets[e], 1u, memory_order_relaxed);\n\
-                         sorted_tok_slot[pos] = i;\n\
-                     }}\n\
-                 }}\n\
-             }}\n\
-             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n\
-             if (p.total_slots > 1024u) {{\n\
-                 uint nu = s_num_unique;\n\
-                 for (uint u = tid; u < nu; u += 256u) {{\n\
-                     uint lo = csr_offsets[u];\n\
-                     uint hi = csr_offsets[u + 1u];\n\
-                     for (uint a = lo + 1u; a < hi; ++a) {{\n\
-                         uint key = sorted_tok_slot[a];\n\
-                         uint b = a;\n\
-                         while (b > lo && sorted_tok_slot[b - 1u] > key) {{\n\
-                             sorted_tok_slot[b] = sorted_tok_slot[b - 1u];\n\
-                             b -= 1u;\n\
-                         }}\n\
-                         sorted_tok_slot[b] = key;\n\
-                     }}\n\
-                 }}\n\
-             }}\n\
-         }}"
-    );
-    [1, 1, 1]
 }
 
 #[expect(

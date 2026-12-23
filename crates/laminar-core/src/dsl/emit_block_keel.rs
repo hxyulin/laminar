@@ -25,9 +25,9 @@ use anyhow::bail;
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MemSpace, MmaTailGuard, ScalarType, Uniformity,
+        AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
+        BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
+        ForStep, LaneStmt, MemSpace, MmaTailGuard, ScalarType, Uniformity,
     },
     block_passes::BlockPassReport,
     lower_to_block_ir::try_lower_to_block_ir,
@@ -858,6 +858,17 @@ impl<'a> KeelFuncEmitter<'a> {
                 self.precompute_warp_ops_in_expr(index);
                 self.precompute_warp_ops_in_expr(value);
             }
+            BlockStmt::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => {
+                self.emit_atomic_rmw(dst.as_deref(), *space, buf, *elem_ty, index, value, *op);
+            }
             BlockStmt::VecStore(vs) => {
                 self.precompute_warp_ops_in_expr(&vs.index);
                 if let Some(v) = &vs.value {
@@ -1096,7 +1107,7 @@ impl<'a> KeelFuncEmitter<'a> {
                 self.precompute_warp_ops_in_expr(lhs);
                 self.precompute_warp_ops_in_expr(rhs);
             }
-            BlockExpr::Fma { a, b, c } => {
+            BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
                 self.precompute_warp_ops_in_expr(a);
                 self.precompute_warp_ops_in_expr(b);
                 self.precompute_warp_ops_in_expr(c);
@@ -1146,6 +1157,17 @@ impl<'a> KeelFuncEmitter<'a> {
                 ..
             } => {
                 self.emit_mem_store(*space, buf, *elem_ty, index, value);
+            }
+            BlockStmt::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => {
+                self.emit_atomic_rmw(dst.as_deref(), *space, buf, *elem_ty, index, value, *op);
             }
             BlockStmt::VecStore(vs) => {
                 if let Some(val) = &vs.value {
@@ -1218,6 +1240,17 @@ impl<'a> KeelFuncEmitter<'a> {
                     ..
                 } => {
                     self.emit_mem_store(*space, buf, *elem_ty, index, value);
+                }
+                LaneStmt::AtomicRmw {
+                    dst,
+                    space,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                } => {
+                    self.emit_atomic_rmw(dst.as_deref(), *space, buf, *elem_ty, index, value, *op);
                 }
                 LaneStmt::VecStore(vs) => {
                     if let Some(val) = &vs.value {
@@ -1414,6 +1447,35 @@ impl<'a> KeelFuncEmitter<'a> {
         self.push_inst(format!("store v{val_c}, v{addr}"));
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Emits sequential read-modify-write in Keel SSA IR for AtomicRmw."
+    )]
+    fn emit_atomic_rmw(
+        &mut self,
+        dst: Option<&str>,
+        space: MemSpace,
+        buf: &str,
+        elem_ty: ScalarType,
+        index: &BlockExpr,
+        value: &BlockExpr,
+        op: AtomicOp,
+    ) {
+        let (addr, mem_ty, st) = self.emit_mem_addr(space, buf, index);
+        let old = self.fresh_val();
+        self.push_inst(format!("v{old} = load.{} v{addr}", mem_ty.name()));
+        let (val_v, val_t) = self.emit_expr(value);
+        let val_c = self.coerce_val(val_v, val_t, mem_ty, st.is_unsigned_int());
+        let updated = match (op, elem_ty) {
+            (AtomicOp::Add, ScalarType::F32 | ScalarType::F64) => self.emit_bin("fadd", old, val_c),
+            (AtomicOp::Add, _) => self.emit_bin("iadd", old, val_c),
+        };
+        self.push_inst(format!("store v{updated}, v{addr}"));
+        if let Some(d) = dst {
+            self.store_var(d, old, mem_ty);
+        }
+    }
+
     fn var_slot_addr(&mut self, name: &str) -> (usize, KTy, ScalarType) {
         let info = self.slots.get(name).cloned().unwrap_or_else(|| {
             self.ensure_var_slot(name, ScalarType::F32);
@@ -1590,6 +1652,35 @@ impl<'a> KeelFuncEmitter<'a> {
                         self.push_inst(format!("v{r} = bitcast.f32 v{sel}"));
                         (r, KTy::F32)
                     }
+                    CodecConvertOp::F32BitsToU32 => {
+                        let f = self.coerce_val(v, vt, KTy::F32, false);
+                        let r = self.fresh_val();
+                        self.push_inst(format!("v{r} = bitcast.i32 v{f}"));
+                        (r, KTy::I32)
+                    }
+                    CodecConvertOp::U32BitsToF32 => {
+                        let u = self.coerce_val(v, vt, KTy::I32, true);
+                        let r = self.fresh_val();
+                        self.push_inst(format!("v{r} = bitcast.f32 v{u}"));
+                        (r, KTy::F32)
+                    }
+                    CodecConvertOp::F32ToOrderedU32 => {
+                        let f = self.coerce_val(v, vt, KTy::F32, false);
+                        let u = self.fresh_val();
+                        self.push_inst(format!("v{u} = bitcast.i32 v{f}"));
+                        let sign_bit =
+                            self.emit_iconst(KTy::I32, i64::from(0x8000_0000u32.cast_signed()));
+                        let zero = self.emit_iconst(KTy::I32, 0);
+                        let masked = self.emit_bin("and", u, sign_bit);
+                        let is_neg = self.emit_icmp("ne", masked, zero);
+                        let all_ones = self.emit_iconst(KTy::I32, -1);
+                        let mask = self.fresh_val();
+                        self.push_inst(format!(
+                            "v{mask} = select v{is_neg}, v{all_ones}, v{sign_bit}"
+                        ));
+                        let r = self.emit_bin("xor", u, mask);
+                        (r, KTy::I32)
+                    }
                 }
             }
             BlockExpr::Unary { op, expr } => {
@@ -1711,6 +1802,34 @@ impl<'a> KeelFuncEmitter<'a> {
                 let r = self.fresh_val();
                 self.push_inst(format!("v{r} = fma v{af}, v{bf}, v{cf}"));
                 (r, KTy::F32)
+            }
+            BlockExpr::Dot4I8 { a, b, acc } => {
+                let (av, at) = self.emit_expr(a);
+                let (bv, bt) = self.emit_expr(b);
+                let (cv, ct) = self.emit_expr(acc);
+                let a32 = self.coerce_val(av, at, KTy::I32, false);
+                let b32 = self.coerce_val(bv, bt, KTy::I32, false);
+                let mut sum = self.coerce_val(cv, ct, KTy::I32, false);
+                let c24 = self.emit_iconst(KTy::I32, 24);
+                for sh in [24i64, 16, 8, 0] {
+                    let ash = if sh > 0 {
+                        let s = self.emit_iconst(KTy::I32, sh);
+                        self.emit_bin("shl", a32, s)
+                    } else {
+                        a32
+                    };
+                    let bsh = if sh > 0 {
+                        let s = self.emit_iconst(KTy::I32, sh);
+                        self.emit_bin("shl", b32, s)
+                    } else {
+                        b32
+                    };
+                    let ae = self.emit_bin("sshr", ash, c24);
+                    let be = self.emit_bin("sshr", bsh, c24);
+                    let prod = self.emit_bin("imul", ae, be);
+                    sum = self.emit_bin("iadd", sum, prod);
+                }
+                (sum, KTy::I32)
             }
             BlockExpr::Select {
                 cond,
@@ -2020,6 +2139,15 @@ impl<'a> KeelFuncEmitter<'a> {
                     .is_some_and(|s| s.scalar_ty.is_unsigned_int())
             }
             BlockExpr::Cast { to, .. } => to.is_unsigned_int(),
+            BlockExpr::CodecConvert { op, .. } => matches!(
+                op,
+                CodecConvertOp::F32BitsToU32
+                    | CodecConvertOp::F32ToOrderedU32
+                    | CodecConvertOp::F32ToBf16
+                    | CodecConvertOp::F32ToF16
+                    | CodecConvertOp::F32ToE4m3
+                    | CodecConvertOp::F32ToE2m1Nibble
+            ),
             BlockExpr::Load { elem_ty, .. } => elem_ty.is_unsigned_int(),
             BlockExpr::Binary { lhs, rhs, .. } => {
                 self.expr_is_unsigned(lhs) || self.expr_is_unsigned(rhs)
@@ -2129,7 +2257,9 @@ impl<'a> KeelFuncEmitter<'a> {
 fn block_stmt_has_warp_op(stmt: &BlockStmt) -> bool {
     match stmt {
         BlockStmt::Let { expr, .. } | BlockStmt::Assign { expr, .. } => expr_has_warp_op(expr),
-        BlockStmt::Store { index, value, .. } => expr_has_warp_op(index) || expr_has_warp_op(value),
+        BlockStmt::Store { index, value, .. } | BlockStmt::AtomicRmw { index, value, .. } => {
+            expr_has_warp_op(index) || expr_has_warp_op(value)
+        }
         BlockStmt::VecStore(vs) => {
             expr_has_warp_op(&vs.index) || vs.value.as_ref().is_some_and(expr_has_warp_op)
         }
@@ -2144,7 +2274,7 @@ fn expr_has_warp_op(expr: &BlockExpr) -> bool {
         | BlockExpr::CodecConvert { expr, .. }
         | BlockExpr::Unary { expr, .. } => expr_has_warp_op(expr),
         BlockExpr::Binary { lhs, rhs, .. } => expr_has_warp_op(lhs) || expr_has_warp_op(rhs),
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             expr_has_warp_op(a) || expr_has_warp_op(b) || expr_has_warp_op(c)
         }
         BlockExpr::Select {
@@ -2187,6 +2317,7 @@ fn is_cta_level_stmt(stmt: &BlockStmt, report: &BlockPassReport) -> bool {
         }
         BlockStmt::LocalArray { .. }
         | BlockStmt::Store { .. }
+        | BlockStmt::AtomicRmw { .. }
         | BlockStmt::VecStore(_)
         | BlockStmt::LanePredicated { .. }
         | BlockStmt::LaneIf { .. }
@@ -2225,7 +2356,7 @@ fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
             | BlockStmt::Assign { expr, .. }
             | BlockStmt::UniformEarlyReturn { cond: expr }
             | BlockStmt::BlockReduce { value: expr, .. } => scan_expr_helpers(expr, needs),
-            BlockStmt::Store { index, value, .. } => {
+            BlockStmt::Store { index, value, .. } | BlockStmt::AtomicRmw { index, value, .. } => {
                 scan_expr_helpers(index, needs);
                 scan_expr_helpers(value, needs);
             }
@@ -2307,7 +2438,7 @@ fn scan_lane_helpers(stmts: &[LaneStmt], needs: &mut HelperNeeds) {
             LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => {
                 scan_expr_helpers(expr, needs);
             }
-            LaneStmt::Store { index, value, .. } => {
+            LaneStmt::Store { index, value, .. } | LaneStmt::AtomicRmw { index, value, .. } => {
                 scan_expr_helpers(index, needs);
                 scan_expr_helpers(value, needs);
             }
@@ -2390,7 +2521,7 @@ fn scan_expr_helpers(expr: &BlockExpr, needs: &mut HelperNeeds) {
             scan_expr_helpers(lhs, needs);
             scan_expr_helpers(rhs, needs);
         }
-        BlockExpr::Fma { a, b, c } => {
+        BlockExpr::Fma { a, b, c } | BlockExpr::Dot4I8 { a, b, acc: c } => {
             scan_expr_helpers(a, needs);
             scan_expr_helpers(b, needs);
             scan_expr_helpers(c, needs);

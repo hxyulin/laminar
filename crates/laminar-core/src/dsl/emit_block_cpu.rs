@@ -13,9 +13,9 @@ use std::{
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
-        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, MmaTailGuard, MmaTileOp,
-        ScalarType, TileMmaCompute,
+        AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
+        BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, MmaTailGuard,
+        MmaTileOp, ScalarType, TileMmaCompute,
     },
     scalar_ir::{
         ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarKernelSpec, ScalarUnaryOp,
@@ -310,6 +310,43 @@ impl CpuPrinter {
                         let _ = writeln!(out, "{pad}    {sbuf}[_tid][{idx}] = {val};");
                     } else {
                         let _ = writeln!(out, "{pad}    {sbuf}[{idx}] = {val};");
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::AtomicRmw {
+                    dst,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                    ..
+                } => {
+                    let sbuf = cpp_safe_ident(buf);
+                    let idx = self.emit_expr(index, true);
+                    let val = self.emit_expr(value, true);
+                    let cty = cpu_scalar_type(*elem_ty);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {{"
+                    );
+                    let _ = writeln!(out, "{pad}    const auto _aidx = ({idx});");
+                    let _ = writeln!(out, "{pad}    const {cty} _aold = {sbuf}[_aidx];");
+                    match op {
+                        AtomicOp::Add => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}    {sbuf}[_aidx] = _aold + static_cast<{cty}>({val});"
+                            );
+                        }
+                    }
+                    if let Some(d) = dst {
+                        let sd = cpp_safe_ident(d);
+                        if self.scalar_vars.contains(d) {
+                            let _ = writeln!(out, "{pad}    {sd} = _aold;");
+                        } else {
+                            let _ = writeln!(out, "{pad}    {sd}[_tid] = _aold;");
+                        }
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
@@ -618,6 +655,40 @@ impl CpuPrinter {
                         let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
                     }
                 }
+                LaneStmt::AtomicRmw {
+                    dst,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                    ..
+                } => {
+                    let sbuf = cpp_safe_ident(buf);
+                    let idx = self.emit_expr(index, true);
+                    let val = self.emit_expr(value, true);
+                    let cty = cpu_scalar_type(*elem_ty);
+                    let _ = writeln!(out, "{pad}{{");
+                    let _ = writeln!(out, "{pad}    const auto _aidx = ({idx});");
+                    let _ = writeln!(out, "{pad}    const {cty} _aold = {sbuf}[_aidx];");
+                    match op {
+                        AtomicOp::Add => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}    {sbuf}[_aidx] = _aold + static_cast<{cty}>({val});"
+                            );
+                        }
+                    }
+                    if let Some(d) = dst {
+                        let sd = cpp_safe_ident(d);
+                        if self.scalar_vars.contains(d) {
+                            let _ = writeln!(out, "{pad}    {sd} = _aold;");
+                        } else {
+                            let _ = writeln!(out, "{pad}    {sd}[_tid] = _aold;");
+                        }
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
                 LaneStmt::If {
                     cond,
                     then_body,
@@ -853,6 +924,15 @@ impl CpuPrinter {
                     CodecConvertOp::Ue8m0ToF32 => {
                         format!("ue8m0_to_f32(static_cast<uint8_t>({x}))")
                     }
+                    CodecConvertOp::F32BitsToU32 => format!(
+                        "([](float _v) -> uint32_t {{ uint32_t _u; std::memcpy(&_u, &_v, 4); return _u; }}(static_cast<float>({x})))"
+                    ),
+                    CodecConvertOp::U32BitsToF32 => format!(
+                        "([](uint32_t _u) -> float {{ float _f; std::memcpy(&_f, &_u, 4); return _f; }}(static_cast<uint32_t>({x})))"
+                    ),
+                    CodecConvertOp::F32ToOrderedU32 => format!(
+                        "([](float _v) -> uint32_t {{ uint32_t _u; std::memcpy(&_u, &_v, 4); return _u ^ ((_u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u); }}(static_cast<float>({x})))"
+                    ),
                 }
             }
             BlockExpr::Unary { op, expr } => {
@@ -923,6 +1003,18 @@ impl CpuPrinter {
                 self.emit_expr(a, in_lane),
                 self.emit_expr(b, in_lane),
                 self.emit_expr(c, in_lane)
+            ),
+            BlockExpr::Dot4I8 { a, b, acc } => format!(
+                "([](uint32_t _a, uint32_t _b, int32_t _acc) -> int32_t {{ \
+                 return _acc \
+                 + static_cast<int32_t>(static_cast<int8_t>(_a & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>(_b & 0xFFu)) \
+                 + static_cast<int32_t>(static_cast<int8_t>((_a >> 8) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((_b >> 8) & 0xFFu)) \
+                 + static_cast<int32_t>(static_cast<int8_t>((_a >> 16) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((_b >> 16) & 0xFFu)) \
+                 + static_cast<int32_t>(static_cast<int8_t>((_a >> 24) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((_b >> 24) & 0xFFu)); \
+                 }}(static_cast<uint32_t>({}), static_cast<uint32_t>({}), static_cast<int32_t>({})))",
+                self.emit_expr(a, in_lane),
+                self.emit_expr(b, in_lane),
+                self.emit_expr(acc, in_lane)
             ),
             BlockExpr::Select {
                 cond,

@@ -171,10 +171,27 @@ fn write_program(out: &mut String, program: &KernelProgram) {
         let _ = writeln!(out, "#[entry({})]", format_quoted_string(entry));
     }
 
-    write_pdl_attr(out, program.schedule.pdl);
-    write_occupancy_attr(out, program.schedule.occupancy);
+    if !matches!(program.body, KernelBody::BlockKernel(_)) {
+        write_pdl_attr(out, program.schedule.pdl);
+        write_occupancy_attr(out, program.schedule.occupancy);
+    }
 
     match &program.body {
+        KernelBody::BlockKernel(bk) => {
+            super::block_printer::write_block_kernel_into(out, &program.name, bk, |dst| {
+                if !program.epilogue.is_empty() {
+                    dst.push('\n');
+                    write_epilogue(dst, &program.epilogue);
+                }
+                if let Some(tune) = &program.tune_space
+                    && !tune.is_empty()
+                {
+                    dst.push('\n');
+                    write_tune_space(dst, tune);
+                }
+            });
+            return;
+        }
         KernelBody::ScalarKernel(sk) => {
             write_scalar_kernel_header(out, &program.name, sk);
             write_scalar_kernel_body(out, sk);
@@ -1345,6 +1362,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             out.push_str("    );\n");
         }
         KernelBody::ScalarKernel(_) => unreachable!("ScalarKernel body handled separately"),
+        KernelBody::BlockKernel(_) => unreachable!("BlockKernel body handled separately"),
         KernelBody::Contract(_) => unreachable!("Contract body handled separately"),
         KernelBody::TiledGemmDesc(_) => unreachable!("TiledGemmDesc body handled separately"),
         KernelBody::Scan(_) => unreachable!("Scan body handled separately"),

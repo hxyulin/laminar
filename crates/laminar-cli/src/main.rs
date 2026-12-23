@@ -1833,4 +1833,158 @@ kernel demo_base(
         run_fmt(std::slice::from_ref(&ops_path), false, true)
             .expect("fmt --check on split file must pass");
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end CLI integration test covering check, fmt, 8-backend emit, and FP64 eval on .lam block { ... }."
+    )]
+    fn block_kernel_lam_file_passes_check_fmt_multi_backend_emit_and_fp64_eval() {
+        use laminar_core::dsl::{EvalPrecision, EvalScalar, KernelBody, TargetArch};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lam_path = dir.path().join("block_dot4_gemv.lam");
+        let src = r#"#[doc("Direct .lam block kernel: packed int8 dot4_i8 GEMV with warp reduction")]
+kernel cli_block_dot4_gemv(
+    weight w_q: u32,
+    act x_q: u32,
+    weight w_scale: f32,
+    out y: f32,
+    param rows: u32,
+    param k_words: u32,
+) {
+    block {
+        let row: u32 = bid_x();
+        let lane: u32 = lane_id();
+
+        if_uniform (row >= rows) { return; }
+
+        let mut acc: i32 = 0i;
+        lane_for k in lane..k_words step 32u {
+            let a_u32: u32 = w_q[row * k_words + k];
+            let b_u32: u32 = x_q[k];
+            acc = dot4_i8(a_u32, b_u32, acc);
+        }
+        let ws: f32 = warp_reduce_sum(f32(acc));
+        lane_if (lane == 0u) {
+            y[row] = ws * w_scale[row];
+        }
+    }
+    schedule {
+        threads: 32,
+        min_blocks: 4,
+    }
+}
+"#;
+        fs::write(&lam_path, src).expect("write block_dot4_gemv.lam");
+
+        // 1. `laminar check` (full structural + 4-pass BlockIr verification)
+        let stdlib = KernelStdlib::with_builtins();
+        run_check(&stdlib, &[lam_path.display().to_string()], None)
+            .expect("laminar check must pass on block kernel");
+
+        // 2. `laminar fmt --write` & `laminar fmt --check` (lossless round-trip)
+        run_fmt(std::slice::from_ref(&lam_path), true, false)
+            .expect("laminar fmt --write must pass");
+        run_fmt(std::slice::from_ref(&lam_path), false, true)
+            .expect("laminar fmt --check must pass after write");
+
+        let formatted = fs::read_to_string(&lam_path).expect("read formatted .lam");
+        let programs = laminar_core::lang::parse_lam(&formatted).expect("parse formatted .lam");
+        assert_eq!(programs.len(), 1);
+        let prog = &programs[0];
+        assert!(matches!(prog.body, KernelBody::BlockKernel(_)));
+        assert_eq!(
+            laminar_core::lang::format_lam(prog),
+            formatted,
+            "format_lam must match formatted file"
+        );
+
+        // 3. Emit across all 8 backend families
+        for arch in [
+            TargetArch::CudaSm120a,
+            TargetArch::CudaSm89,
+            TargetArch::RocmGfx1201,
+            TargetArch::Metal,
+            TargetArch::VulkanCoopMat,
+            TargetArch::LevelZero,
+            TargetArch::WebGpu,
+            TargetArch::CpuAvx2,
+        ] {
+            let emitted = prog
+                .adapted_for(arch)
+                .emit(arch)
+                .unwrap_or_else(|e| panic!("emit({arch:?}) failed for block kernel: {e}"));
+            assert!(
+                !emitted.source.trim().is_empty(),
+                "empty emitted source for {arch:?}"
+            );
+        }
+
+        // 4. Execute numerically in FP64 via RustCpuRuntime::eval_program
+        let rows = 4usize;
+        let k_words = 36usize;
+        let mut w_i8 = vec![0i8; rows * k_words * 4];
+        let mut x_i8 = vec![0i8; k_words * 4];
+        for (i, v) in w_i8.iter_mut().enumerate() {
+            *v = ((i * 7 + 3) % 15) as i8 - 7;
+        }
+        for (i, v) in x_i8.iter_mut().enumerate() {
+            *v = ((i * 11 + 1) % 13) as i8 - 6;
+        }
+        let scales: Vec<f32> = (0..rows).map(|r| 0.05 * (r as f32 + 1.0)).collect();
+
+        let pack_u32 = |vals: &[i8]| -> Vec<u8> {
+            vals.as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|c| {
+                    u32::from_le_bytes([
+                        c[0].cast_unsigned(),
+                        c[1].cast_unsigned(),
+                        c[2].cast_unsigned(),
+                        c[3].cast_unsigned(),
+                    ])
+                    .to_le_bytes()
+                })
+                .collect()
+        };
+
+        let mut w_bytes = pack_u32(&w_i8);
+        let mut x_bytes = pack_u32(&x_i8);
+        let mut scale_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut y_bytes = vec![0u8; rows * 4];
+
+        laminar_runtime::cpu_rust::RustCpuRuntime::eval_program(
+            prog,
+            &mut [&mut w_bytes, &mut x_bytes, &mut scale_bytes, &mut y_bytes],
+            &[
+                EvalScalar::U32(rows as u32),
+                EvalScalar::U32(k_words as u32),
+            ],
+            Some([rows as u32, 1, 1]),
+            Some([32, 1, 1]),
+            EvalPrecision::F64,
+        )
+        .expect("RustCpuRuntime FP64 eval_program must pass");
+
+        let got: Vec<f32> = y_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        for r in 0..rows {
+            let mut dot = 0i64;
+            for j in 0..(k_words * 4) {
+                dot += i64::from(w_i8[r * k_words * 4 + j]) * i64::from(x_i8[j]);
+            }
+            let expected = (dot as f64) * f64::from(scales[r]);
+            assert!(
+                (f64::from(got[r]) - expected).abs() < 1e-4,
+                "row {r} mismatch: got={} expected={expected}",
+                got[r]
+            );
+        }
+    }
 }

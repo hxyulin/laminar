@@ -401,8 +401,8 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             );
             [1, 1, 1]
         }
-        KernelBody::ScalarKernel(_) => {
-            unreachable!("ScalarKernel is always lowered via try_lower_to_block_ir")
+        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
+            unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }
         KernelBody::Contract(c) => emit_contract_vulkan(&mut src, c, program),
         KernelBody::TiledGemmDesc(g) => {

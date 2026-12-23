@@ -6,6 +6,8 @@
 //! hardware tile/PDL/occupancy schedules, and extensible custom kernels with typed
 //! pointer roles and per-backend raw-string inline PTX/MSL/GLSL/C++ intrinsics.
 
+pub mod block_parser;
+pub mod block_printer;
 pub mod generics;
 pub mod graph_ast;
 pub mod lexer;
@@ -18,6 +20,8 @@ pub mod types;
 use std::{fmt, path::Path};
 
 use crate::dsl::KernelProgram;
+pub use block_parser::parse_block_kernel_source;
+pub use block_printer::print_block_kernel_source;
 pub use generics::{
     ComptimeBinOp, ComptimeBinding, ComptimeExpr, ComptimeIterable, ComptimeUnaryOp, ComptimeValue,
     ExportItem, KernelExportSpec, KernelGenericParam, KernelGenericParamKind, KernelTemplateDef,

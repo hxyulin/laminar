@@ -696,6 +696,21 @@ pub enum CodecConvertOp {
     F32ToE2m1Nibble,
     /// UE8M0 exponent byte (`u8`) -> F32 power-of-two scale.
     Ue8m0ToF32,
+    /// Bitwise reinterpret `f32` -> `u32`.
+    F32BitsToU32,
+    /// Bitwise reinterpret `u32` -> `f32`.
+    U32BitsToF32,
+    /// Order-preserving monotone `f32` -> `u32` key:
+    /// `u = bits(x); u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u)`.
+    F32ToOrderedU32,
+}
+
+/// Atomic read-modify-write operator for [`BlockStmt::AtomicRmw`] and [`LaneStmt::AtomicRmw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtomicOp {
+    /// Atomic fetch-add (`old = *ptr; *ptr += value`).
+    Add,
 }
 
 /// Unary scalar arithmetic / math operators.
@@ -898,6 +913,18 @@ pub enum BlockExpr {
         /// Per-lane input value.
         value: Box<BlockExpr>,
     },
+    /// Packed 4-way signed 8-bit integer dot-product accumulate:
+    /// `acc + sum_{i=0..4} s8(a[i]) * s8(b[i])`.
+    /// All three operands are `I32`/`U32` (4 packed `i8` lanes in `a` & `b`, `i32` in `acc`);
+    /// returns `I32`.
+    Dot4I8 {
+        /// Packed 4xi8 operand A (`I32`/`U32`).
+        a: Box<BlockExpr>,
+        /// Packed 4xi8 operand B (`I32`/`U32`).
+        b: Box<BlockExpr>,
+        /// Accumulator (`I32`).
+        acc: Box<BlockExpr>,
+    },
 }
 
 /// Strictly lane-local statement allowed inside [`BlockStmt::LanePredicated`],
@@ -953,6 +980,24 @@ pub enum LaneStmt {
     },
     /// Vectorized store with explicit [`AlignProof`].
     VecStore(VecLoadStore),
+    /// Atomic read-modify-write on `MemSpace::Shared` or `MemSpace::Global` (`U32` or `F32`).
+    /// If `dst` is `Some(var)`, assigns the pre-operation old value to existing local `var`.
+    AtomicRmw {
+        /// Optional existing local variable receiving the pre-operation value.
+        dst: Option<String>,
+        /// Target address space (`MemSpace::Shared` or `MemSpace::Global`).
+        space: MemSpace,
+        /// Target shared allocation or global buffer name.
+        buf: String,
+        /// Element scalar type (`ScalarType::U32` or `ScalarType::F32`).
+        elem_ty: ScalarType,
+        /// Element index expression.
+        index: BlockExpr,
+        /// Operand value expression.
+        value: BlockExpr,
+        /// Atomic operation kind.
+        op: AtomicOp,
+    },
     /// Lane-divergent conditional (strictly contains [`LaneStmt`]).
     If {
         /// Boolean condition (may be `LaneVarying`).
@@ -1053,6 +1098,24 @@ pub enum BlockStmt {
     },
     /// Vectorized store with explicit [`AlignProof`].
     VecStore(VecLoadStore),
+    /// Atomic read-modify-write on `MemSpace::Shared` or `MemSpace::Global` (`U32` or `F32`).
+    /// If `dst` is `Some(var)`, assigns the pre-operation old value to existing local `var`.
+    AtomicRmw {
+        /// Optional existing local variable receiving the pre-operation value.
+        dst: Option<String>,
+        /// Target address space (`MemSpace::Shared` or `MemSpace::Global`).
+        space: MemSpace,
+        /// Target shared allocation or global buffer name.
+        buf: String,
+        /// Element scalar type (`ScalarType::U32` or `ScalarType::F32`).
+        elem_ty: ScalarType,
+        /// Element index expression.
+        index: BlockExpr,
+        /// Operand value expression.
+        value: BlockExpr,
+        /// Atomic operation kind.
+        op: AtomicOp,
+    },
     /// CTA-uniform conditional (Pass 1 enforces `cond` is [`Uniformity::CtaUniform`]).
     UniformIf {
         /// CTA-uniform boolean condition.

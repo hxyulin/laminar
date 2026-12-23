@@ -49,9 +49,10 @@ typedef unsigned long long uint64_t;
 
 namespace laminar_rocm {
 
-using int16x8_t = short __attribute__((ext_vector_type(8)));
-using int32x2_t = int __attribute__((ext_vector_type(2)));
-using float8_t  = float __attribute__((ext_vector_type(8)));
+using int16x8_t   = short __attribute__((ext_vector_type(8)));
+using float16x8_t = _Float16 __attribute__((ext_vector_type(8)));
+using int32x2_t   = int __attribute__((ext_vector_type(2)));
+using float8_t    = float __attribute__((ext_vector_type(8)));
 
 __device__ __constant__ float kE2M1F32[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -248,11 +249,24 @@ __device__ __forceinline__ float warp_min_f32(float v) {
     return v;
 }
 
+__device__ __forceinline__ _Float16 u16_to_f16_bits(uint16_t u) {
+    union { uint16_t bits; _Float16 f; } conv = { u };
+    return conv.f;
+}
+
 __device__ __forceinline__ float8_t wmma_bf16_16x16x16(int16x8_t a, int16x8_t b, float8_t c) {
 #if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx12__)
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 #else
     #error laminar_rocm::wmma_bf16_16x16x16 requires RDNA 4 (gfx1200/gfx1201)
+#endif
+}
+
+__device__ __forceinline__ float8_t wmma_f16_16x16x16(float16x8_t a, float16x8_t b, float8_t c) {
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    #error laminar_rocm::wmma_f16_16x16x16 requires RDNA 4 (gfx1200/gfx1201)
 #endif
 }
 
@@ -455,15 +469,30 @@ fn emit_utility_desc_rocm(
     out: &mut String,
     sym: &str,
     spec: &crate::dsl::utility_ir::UtilitySpec,
-    _program: &KernelProgram,
+    program: &KernelProgram,
 ) -> anyhow::Result<([u32; 3], [u32; 3])> {
-    use crate::dsl::utility_ir::UtilityOp;
+    use crate::dsl::{
+        block_passes::run_block_passes, lower_to_block_ir::launch_from_program,
+        lower_to_block_ir_horizon2::build_gemv_int8_rowwise_f32, utility_ir::UtilityOp,
+    };
     match spec.op {
         UtilityOp::GemmFp8B32Ue8m0
         | UtilityOp::Mamba2Conv1dSilu
         | UtilityOp::Mamba2SsdScan
         | UtilityOp::MambaRmsnormGated => {
             unreachable!("UtilityOp::{:?} is lowered by BlockIr", spec.op)
+        }
+        UtilityOp::GemvInt8RowwiseF32 => {
+            let abi = program
+                .kernel_abi()
+                .ok_or_else(|| anyhow::anyhow!("missing KernelAbi for `{sym}`"))?;
+            let mut launch = launch_from_program(program);
+            launch.block_dim = [128, 1, 1];
+            let mut kernel = build_gemv_int8_rowwise_f32(sym, abi, launch);
+            kernel.populate_pdl_readonly_from_abi();
+            run_block_passes(&mut kernel).map_err(anyhow::Error::new)?;
+            let grid = emit_block_kernel_rocm(out, &kernel);
+            Ok((grid, kernel.launch.block_dim))
         }
         other => {
             let _ = out;

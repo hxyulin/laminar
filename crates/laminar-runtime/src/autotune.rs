@@ -547,6 +547,12 @@ impl GpuParityOracle {
                     _ => None,
                 })
                 .collect(),
+            KernelBody::BlockKernel(bk) => bk
+                .abi
+                .buffers()
+                .filter(|arg| !arg.read_only)
+                .map(|arg| arg.name.clone())
+                .collect(),
             KernelBody::Contract(c) => c
                 .full_cuda_params()
                 .into_iter()
@@ -969,6 +975,15 @@ pub(crate) fn resolve_scalar_usize(
                 "inter" | "intermediate" => find_dim(&["I"]).unwrap_or(1152),
                 "top_k" => find_dim(&["E", "K"]).unwrap_or(8),
                 "nb" => 4,
+                _ => 1,
+            }
+        }
+        KernelBody::BlockKernel(bk) => {
+            let w = bk.launch.block_dim[0].max(256) as usize;
+            match lower.as_str() {
+                "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" | "k_dim" | "k_words" => w,
+                "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(1),
+                "n_elems" | "num_elems" | "count" | "total" => (ctx.batch.max(4) * w).max(4096),
                 _ => 1,
             }
         }

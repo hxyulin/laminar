@@ -20,9 +20,9 @@ use anyhow::{Context as _, bail, ensure};
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        MemSpace, MmaSourceKind, MmaTailGuard, ScalarType, VecLoadStore,
+        AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
+        BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
+        ForStep, LaneStmt, MemSpace, MmaSourceKind, MmaTailGuard, ScalarType, VecLoadStore,
     },
     canonical::canonical_core_programs,
     lower_to_block_ir::try_lower_to_block_ir,
@@ -346,6 +346,11 @@ enum CExpr {
         b: Box<CExpr>,
         c: Box<CExpr>,
     },
+    Dot4I8 {
+        a: Box<CExpr>,
+        b: Box<CExpr>,
+        acc: Box<CExpr>,
+    },
     Select {
         cond: Box<CExpr>,
         then_val: Box<CExpr>,
@@ -417,6 +422,23 @@ enum CLaneStmt {
         index: CExpr,
         value: CExpr,
     },
+    AtomicRmwGlobal {
+        dst: Option<(usize, ScalarType)>,
+        buf_id: usize,
+        elem_ty: ScalarType,
+        index: CExpr,
+        value: CExpr,
+        op: AtomicOp,
+    },
+    AtomicRmwShared {
+        dst: Option<(usize, ScalarType)>,
+        base: usize,
+        count: usize,
+        elem_ty: ScalarType,
+        index: CExpr,
+        value: CExpr,
+        op: AtomicOp,
+    },
     If {
         cond: CExpr,
         then_body: Vec<CLaneStmt>,
@@ -469,6 +491,23 @@ enum CBlockStmt {
         elem_ty: ScalarType,
         index: CExpr,
         value: CExpr,
+    },
+    AtomicRmwGlobal {
+        dst: Option<(usize, ScalarType)>,
+        buf_id: usize,
+        elem_ty: ScalarType,
+        index: CExpr,
+        value: CExpr,
+        op: AtomicOp,
+    },
+    AtomicRmwShared {
+        dst: Option<(usize, ScalarType)>,
+        base: usize,
+        count: usize,
+        elem_ty: ScalarType,
+        index: CExpr,
+        value: CExpr,
+        op: AtomicOp,
     },
     UniformIf {
         cond: CExpr,
@@ -753,6 +792,11 @@ impl Compiler {
                 b: Box::new(self.compile_expr(b)?),
                 c: Box::new(self.compile_expr(c)?),
             }),
+            BlockExpr::Dot4I8 { a, b, acc } => Ok(CExpr::Dot4I8 {
+                a: Box::new(self.compile_expr(a)?),
+                b: Box::new(self.compile_expr(b)?),
+                acc: Box::new(self.compile_expr(acc)?),
+            }),
             BlockExpr::Select {
                 cond,
                 then_val,
@@ -932,6 +976,46 @@ impl Compiler {
                         }
                     }
                 }
+                LaneStmt::AtomicRmw {
+                    dst,
+                    space,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                } => {
+                    let dst_slot = dst.as_ref().map(|n| self.lookup_var(n)).transpose()?;
+                    let idx = self.compile_expr(index)?;
+                    let val = self.compile_expr(value)?;
+                    match space {
+                        MemSpace::Global => out.push(CLaneStmt::AtomicRmwGlobal {
+                            dst: dst_slot,
+                            buf_id: self.lookup_buf(buf)?,
+                            elem_ty: *elem_ty,
+                            index: idx,
+                            value: val,
+                            op: *op,
+                        }),
+                        MemSpace::Shared => {
+                            self.has_cta_collective = true;
+                            let (base, count, _) = self.lookup_shared(buf)?;
+                            out.push(CLaneStmt::AtomicRmwShared {
+                                dst: dst_slot,
+                                base,
+                                count,
+                                elem_ty: *elem_ty,
+                                index: idx,
+                                value: val,
+                                op: *op,
+                            });
+                        }
+                        other => bail!(
+                            "eval_block_ir(`{}`): unsupported AtomicRmw space {other:?}",
+                            self.kernel_name
+                        ),
+                    }
+                }
                 LaneStmt::VecStore(_) => bail!(
                     "eval_block_ir(`{}`): LaneStmt::VecStore not supported yet",
                     self.kernel_name
@@ -1078,6 +1162,46 @@ impl Compiler {
                                 value: val,
                             });
                         }
+                    }
+                }
+                BlockStmt::AtomicRmw {
+                    dst,
+                    space,
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                } => {
+                    let dst_slot = dst.as_ref().map(|n| self.lookup_var(n)).transpose()?;
+                    let idx = self.compile_expr(index)?;
+                    let val = self.compile_expr(value)?;
+                    match space {
+                        MemSpace::Global => out.push(CBlockStmt::AtomicRmwGlobal {
+                            dst: dst_slot,
+                            buf_id: self.lookup_buf(buf)?,
+                            elem_ty: *elem_ty,
+                            index: idx,
+                            value: val,
+                            op: *op,
+                        }),
+                        MemSpace::Shared => {
+                            self.has_cta_collective = true;
+                            let (base, count, _) = self.lookup_shared(buf)?;
+                            out.push(CBlockStmt::AtomicRmwShared {
+                                dst: dst_slot,
+                                base,
+                                count,
+                                elem_ty: *elem_ty,
+                                index: idx,
+                                value: val,
+                                op: *op,
+                            });
+                        }
+                        other => bail!(
+                            "eval_block_ir(`{}`): unsupported AtomicRmw space {other:?}",
+                            self.kernel_name
+                        ),
                     }
                 }
                 BlockStmt::VecStore(_) => bail!(
@@ -1351,6 +1475,7 @@ fn expr_has_warp_op(expr: &CExpr) -> bool {
         | CExpr::LoadLocal { index: expr, .. } => expr_has_warp_op(expr),
         CExpr::Binary { lhs, rhs, .. } => expr_has_warp_op(lhs) || expr_has_warp_op(rhs),
         CExpr::Fma { a, b, c }
+        | CExpr::Dot4I8 { a, b, acc: c }
         | CExpr::Select {
             cond: a,
             then_val: b,
@@ -1590,6 +1715,38 @@ fn eval_codec(op: CodecConvertOp, v: Val, prec: EvalPrecision) -> Val {
         }
         CodecConvertOp::F32ToE2m1Nibble => Val::U32(u32::from(f64_to_fp4_e2m1(v.as_f64()))),
         CodecConvertOp::Ue8m0ToF32 => Val::float_val(ue8m0_to_f64(v.as_u32() as u8), prec),
+        CodecConvertOp::F32BitsToU32 => Val::U32(v.as_f32().to_bits()),
+        CodecConvertOp::U32BitsToF32 => Val::float_val(f64::from(f32::from_bits(v.as_u32())), prec),
+        CodecConvertOp::F32ToOrderedU32 => {
+            let u = v.as_f32().to_bits();
+            let mask = if (u & 0x8000_0000) != 0 {
+                0xFFFF_FFFF
+            } else {
+                0x8000_0000
+            };
+            Val::U32(u ^ mask)
+        }
+    }
+}
+
+#[inline]
+fn eval_atomic_rmw_val(
+    op: AtomicOp,
+    old: Val,
+    delta: Val,
+    elem_ty: ScalarType,
+    prec: EvalPrecision,
+) -> Val {
+    match op {
+        AtomicOp::Add => match elem_ty {
+            ScalarType::U32 => Val::U32(old.as_u32().wrapping_add(delta.as_u32())),
+            ScalarType::I32 => Val::I32(old.as_i32().wrapping_add(delta.as_i32())),
+            ScalarType::F32 => match prec {
+                EvalPrecision::F32 => Val::F32(old.as_f32() + delta.as_f32()),
+                EvalPrecision::F64 => Val::F64(old.as_f64() + delta.as_f64()),
+            },
+            other => eval_binary(BlockBinaryOp::Add, old, delta, prec).coerce_to(other, prec),
+        },
     }
 }
 
@@ -1925,6 +2082,17 @@ impl LaneCtx<'_, '_> {
                     EvalPrecision::F64 => Val::F64(va.as_f64().mul_add(vb.as_f64(), vc.as_f64())),
                 })
             }
+            CExpr::Dot4I8 { a, b, acc } => {
+                let au = self.eval_expr(a, regs, vec_regs, local, tc)?.as_u32();
+                let bu = self.eval_expr(b, regs, vec_regs, local, tc)?.as_u32();
+                let mut sum = self.eval_expr(acc, regs, vec_regs, local, tc)?.as_i32();
+                for sh in [0u32, 8, 16, 24] {
+                    let ab = i32::from((((au >> sh) & 0xFF) as u8).cast_signed());
+                    let bb = i32::from((((bu >> sh) & 0xFF) as u8).cast_signed());
+                    sum = sum.wrapping_add(ab * bb);
+                }
+                Ok(Val::I32(sum))
+            }
             CExpr::Select {
                 cond,
                 then_val,
@@ -2137,6 +2305,60 @@ impl LaneCtx<'_, '_> {
                         .coerce_to(*elem_ty, self.prec);
                     local[*base + idx] = val;
                 }
+                CLaneStmt::AtomicRmwGlobal {
+                    dst,
+                    buf_id,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                } => {
+                    let idx = self.eval_expr(index, regs, vec_regs, local, tc)?.as_usize();
+                    let delta = self.eval_expr(value, regs, vec_regs, local, tc)?;
+                    let old = read_global_elem(
+                        &self.kernel.name,
+                        &self.kernel.buffer_names[*buf_id],
+                        self.bufs[*buf_id],
+                        *elem_ty,
+                        idx,
+                        self.prec,
+                    )?;
+                    let updated = eval_atomic_rmw_val(*op, old, delta, *elem_ty, self.prec);
+                    write_global_elem(
+                        &self.kernel.name,
+                        &self.kernel.buffer_names[*buf_id],
+                        self.bufs[*buf_id],
+                        *elem_ty,
+                        idx,
+                        updated,
+                    )?;
+                    if let Some((slot, ty)) = dst {
+                        regs[*slot] = old.coerce_to(*ty, self.prec);
+                    }
+                }
+                CLaneStmt::AtomicRmwShared {
+                    dst,
+                    base,
+                    count,
+                    elem_ty,
+                    index,
+                    value,
+                    op,
+                } => {
+                    let idx = self.eval_expr(index, regs, vec_regs, local, tc)?.as_usize();
+                    ensure!(
+                        idx < *count,
+                        "eval_block_ir(`{}`): OOB shared atomic idx={idx} count={count}",
+                        self.kernel.name
+                    );
+                    let delta = self.eval_expr(value, regs, vec_regs, local, tc)?;
+                    let old = self.shared[*base + idx];
+                    self.shared[*base + idx] =
+                        eval_atomic_rmw_val(*op, old, delta, *elem_ty, self.prec);
+                    if let Some((slot, ty)) = dst {
+                        regs[*slot] = old.coerce_to(*ty, self.prec);
+                    }
+                }
                 CLaneStmt::If {
                     cond,
                     then_body,
@@ -2312,6 +2534,70 @@ fn exec_cta_stmts(
                         .eval_expr(value, r, vr, lc, tc)?
                         .coerce_to(*elem_ty, ctx.prec);
                     lc[*base + idx] = val;
+                }
+            }
+            CBlockStmt::AtomicRmwGlobal {
+                dst,
+                buf_id,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => {
+                for (t, &tc) in coords.iter().enumerate() {
+                    let r = &mut regs_all[t * nv..(t + 1) * nv];
+                    let vr = &vec_all[t * nvv..(t + 1) * nvv];
+                    let lc = &local_all[t * nl..(t + 1) * nl];
+                    let idx = ctx.eval_expr(index, r, vr, lc, tc)?.as_usize();
+                    let delta = ctx.eval_expr(value, r, vr, lc, tc)?;
+                    let old = read_global_elem(
+                        &ctx.kernel.name,
+                        &ctx.kernel.buffer_names[*buf_id],
+                        ctx.bufs[*buf_id],
+                        *elem_ty,
+                        idx,
+                        ctx.prec,
+                    )?;
+                    let updated = eval_atomic_rmw_val(*op, old, delta, *elem_ty, ctx.prec);
+                    write_global_elem(
+                        &ctx.kernel.name,
+                        &ctx.kernel.buffer_names[*buf_id],
+                        ctx.bufs[*buf_id],
+                        *elem_ty,
+                        idx,
+                        updated,
+                    )?;
+                    if let Some((slot, ty)) = dst {
+                        r[*slot] = old.coerce_to(*ty, ctx.prec);
+                    }
+                }
+            }
+            CBlockStmt::AtomicRmwShared {
+                dst,
+                base,
+                count,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => {
+                for (t, &tc) in coords.iter().enumerate() {
+                    let r = &mut regs_all[t * nv..(t + 1) * nv];
+                    let vr = &vec_all[t * nvv..(t + 1) * nvv];
+                    let lc = &local_all[t * nl..(t + 1) * nl];
+                    let idx = ctx.eval_expr(index, r, vr, lc, tc)?.as_usize();
+                    ensure!(
+                        idx < *count,
+                        "eval_block_ir(`{}`): OOB shared atomic idx={idx} count={count}",
+                        ctx.kernel.name
+                    );
+                    let delta = ctx.eval_expr(value, r, vr, lc, tc)?;
+                    let old = ctx.shared[*base + idx];
+                    ctx.shared[*base + idx] =
+                        eval_atomic_rmw_val(*op, old, delta, *elem_ty, ctx.prec);
+                    if let Some((slot, ty)) = dst {
+                        r[*slot] = old.coerce_to(*ty, ctx.prec);
+                    }
                 }
             }
             CBlockStmt::UniformEarlyReturn { cond } => {
@@ -3151,7 +3437,39 @@ fn exec_lane_independent_stmts(
                     }
                 }
             }
+            CBlockStmt::AtomicRmwGlobal {
+                dst,
+                buf_id,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => {
+                let idx = ctx.eval_expr(index, regs, vec_regs, local, tc)?.as_usize();
+                let delta = ctx.eval_expr(value, regs, vec_regs, local, tc)?;
+                let old = read_global_elem(
+                    &ctx.kernel.name,
+                    &ctx.kernel.buffer_names[*buf_id],
+                    ctx.bufs[*buf_id],
+                    *elem_ty,
+                    idx,
+                    ctx.prec,
+                )?;
+                let updated = eval_atomic_rmw_val(*op, old, delta, *elem_ty, ctx.prec);
+                write_global_elem(
+                    &ctx.kernel.name,
+                    &ctx.kernel.buffer_names[*buf_id],
+                    ctx.bufs[*buf_id],
+                    *elem_ty,
+                    idx,
+                    updated,
+                )?;
+                if let Some((slot, ty)) = dst {
+                    regs[*slot] = old.coerce_to(*ty, ctx.prec);
+                }
+            }
             CBlockStmt::StoreShared { .. }
+            | CBlockStmt::AtomicRmwShared { .. }
             | CBlockStmt::Sync
             | CBlockStmt::BlockReduce { .. }
             | CBlockStmt::AsyncCopy { .. }
@@ -3418,9 +3736,11 @@ pub fn canonical_block_launch(
         "laminar_add_bias_bf16" | "laminar_delta_rule_step_bf16" => {
             Some(([u(1)?, 1, 1], [256, 1, 1]))
         }
-        // Row/token-per-CTA 256-thread (scalars[0] = n_tokens / rows / m / n_rows)
+        // Row/token-per-CTA 256-thread (scalars[0] = n_tokens / rows / m / n_rows / blk_size)
         "laminar_attn_res_mix_bf16"
         | "laminar_argmax_f32"
+        | "laminar_topk_f32_i32"
+        | "laminar_sample_topkp_dflash_f32"
         | "laminar_quant_act_nvfp4"
         | "laminar_quant_act_fp8_e4m3"
         | "laminar_dflash_topk_vocab"
@@ -3428,6 +3748,16 @@ pub fn canonical_block_launch(
         | "laminar_moe_router_group_topk"
         | "laminar_softmax2d_spatial_f32"
         | "laminar_mhc_pre_rmsnorm_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
+        // Single-CTA 256-thread deterministic unique-expert CSR grouping
+        "laminar_moe_csr_group_u32" => Some(([1, 1, 1], [256, 1, 1])),
+        // Routed expert dense Gate+Up+SwiGLU: scalars = [num_tokens, topk, hidden_dim, inter_dim, ...]
+        "laminar_moe_bf16_gate_up_swiglu"
+        | "laminar_moe_nvfp4_gate_up_swiglu"
+        | "laminar_moe_nvfp4_pe_gate_up_swiglu" => {
+            Some(([u(3)?.div_ceil(4), u(1)?, u(0)?], [128, 1, 1]))
+        }
+        // Routed expert dense Down+Combine: scalars = [num_tokens, topk, latent_dim, hidden_dim, ...]
+        "laminar_moe_nvfp4_pe_w2_combine" => Some(([u(2)?.div_ceil(4), u(0)?, 1], [128, 1, 1])),
         // 32-thread warp-per-(row, expert) router GEMM: scalars = [m, n, k], grid = [n, m, 1]
         "laminar_moe_router_gemm_bf16_f32" => Some(([u(1)?, u(0)?, 1], [32, 1, 1])),
         // 32-thread 2D FWHT256: scalars = [rows, k], grid = [k / 256, rows, 1]
