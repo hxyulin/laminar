@@ -100,6 +100,10 @@ mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_frontier_ext;
 mod lower_to_block_ir_phase2b;
 #[cfg(feature = "backend-cuda")]
+pub mod lower_turboquant_cuda;
+#[cfg(feature = "backend-metal")]
+pub mod lower_turboquant_metal;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_utility_cuda;
 #[cfg(feature = "backend-cuda")]
 mod lower_utility_ldlq_cuda;
@@ -407,6 +411,49 @@ pub fn emit_dosa_indexer_metal_source() -> anyhow::Result<String> {
     #[cfg(feature = "backend-metal")]
     {
         Ok(lower_dosa_metal::emit_dosa_indexer_metal_source_inner())
+    }
+    #[cfg(not(feature = "backend-metal"))]
+    {
+        anyhow::bail!("laminar-core was built without the `backend-metal` feature")
+    }
+}
+
+/// Canonical symbol names emitted by [`emit_turboquant_cuda_source`] and
+/// [`emit_turboquant_metal_source`].
+pub const TURBOQUANT_KERNEL_NAMES: &[&str] = &[
+    "laminar_turboquant_encode_tq2qjl_hd512_bf16",
+    "laminar_turboquant_encode_tq3_hd512_bf16",
+    "laminar_turboquant_sparse_attn_tq2qjl_hd512_bf16",
+    "laminar_turboquant_sparse_attn_tq3_hd512_bf16",
+];
+
+/// Emits the canonical `TurboQuant` (`PolarQuant`/FWHT + 2/3-bit Lloyd-Max + 1-bit QJL) CUDA C++
+/// kernel bundle for `arch`.
+///
+/// # Errors
+/// Returns an error if `laminar-core` was built without the `backend-cuda` feature.
+pub fn emit_turboquant_cuda_source(arch: TargetArch) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-cuda")]
+    {
+        Ok(lower_turboquant_cuda::emit_turboquant_cuda_source_inner(
+            arch,
+        ))
+    }
+    #[cfg(not(feature = "backend-cuda"))]
+    {
+        let _ = arch;
+        anyhow::bail!("laminar-core was built without the `backend-cuda` feature")
+    }
+}
+
+/// Emits the canonical `TurboQuant` Apple Silicon Metal (MSL 3.1) kernel bundle.
+///
+/// # Errors
+/// Returns an error if `laminar-core` was built without the `backend-metal` feature.
+pub fn emit_turboquant_metal_source() -> anyhow::Result<String> {
+    #[cfg(feature = "backend-metal")]
+    {
+        Ok(lower_turboquant_metal::emit_turboquant_metal_source_inner())
     }
     #[cfg(not(feature = "backend-metal"))]
     {
