@@ -21,8 +21,6 @@
 //!    vs `FP64` oracle parity.
 //! 6. On Linux/CUDA: compile ALL 60 kernels in ONE CUDA module & verify live RTX 5090 CUDA vs
 //!    `FP64` oracle parity, plus validate all 60 Vulkan GLSL shaders via `glslc` + `spirv-val`.
-//! 7. Under `--features keel`: compile & execute ALL 60 kernels via live `KeelJitRuntime` vs
-//!    `FP64` oracle parity.
 
 use std::time::Instant;
 
@@ -1187,53 +1185,6 @@ fn block_ir_differential_codegen_fuzzer_60_kernels() {
                 t_vk.elapsed().as_secs_f64() * 1000.0
             );
         }
-    }
-
-    // Stage 7 (optional `--features keel`): Live Keel JIT parity across all 60 fuzz kernels!
-    #[cfg(feature = "keel")]
-    {
-        use laminar_runtime::{KeelJitRuntime, KeelScalar};
-
-        let t_keel = Instant::now();
-        let mut jit = KeelJitRuntime::new().expect("init KeelJitRuntime");
-        for ((case, prog), oracle) in cases.iter().zip(&programs).zip(&f64_oracles) {
-            jit.compile_and_load(prog)
-                .unwrap_or_else(|e| panic!("[{}] Keel JIT compile failed: {e:#}", case.name));
-            let mut bufs: Vec<Vec<u8>> =
-                case.bufs.iter().map(|b| b.initial_bytes.clone()).collect();
-            let mut slices: Vec<&mut [u8]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
-            let kscalars: Vec<KeelScalar> = case
-                .scalars
-                .iter()
-                .map(|&s| match s {
-                    EvalScalar::U32(v) => KeelScalar::U32(v),
-                    EvalScalar::I32(v) => KeelScalar::I32(v),
-                    EvalScalar::F32(v) => KeelScalar::F32(v),
-                    EvalScalar::U64(v) => KeelScalar::U64(v),
-                    EvalScalar::I64(v) => KeelScalar::I64(v),
-                    EvalScalar::F64(v) => KeelScalar::F64(v),
-                })
-                .collect();
-            jit.launch(&prog.name, &mut slices, &kscalars, case.grid)
-                .unwrap_or_else(|e| panic!("[{}] Keel JIT launch failed: {e:#}", case.name));
-            for (bi, bspec) in case.bufs.iter().enumerate() {
-                if bspec.is_output {
-                    assert_output_parity(
-                        &case.name,
-                        "keel-jit",
-                        bspec.kind,
-                        &bufs[bi],
-                        &oracle[bi],
-                        case.abs_tol,
-                        case.rel_tol,
-                    );
-                }
-            }
-        }
-        eprintln!(
-            "[codegen_fuzzer] 60/60 live Keel JIT parity PASSED in {:.1} ms",
-            t_keel.elapsed().as_secs_f64() * 1000.0
-        );
     }
 
     let _ = (static_cpu_ms, vulkan_sources.len());

@@ -2,9 +2,8 @@
 //! for ALL `BlockIr`-lowered canonical kernels from `stdlib/core/mod.lam` (including spatial ops
 //! Mistral 5 SIMT kernels + generalized F16/FP8 Attention kernels).
 //!
-//! Runs natively on Apple Silicon arm64 (macOS) and Linux x86-64 via `--features keel`.
-
-#![cfg(feature = "keel")]
+//! Runs natively on Apple Silicon arm64 (macOS) and Linux x86-64 via:
+//! `cargo test --manifest-path crates/laminar-keel/Cargo.toml`.
 
 use laminar_core::dsl::{
     AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec,
@@ -23,7 +22,7 @@ use laminar_core::dsl::{
     stdlib::mistral5_suite_programs,
     try_lower_to_block_ir,
 };
-use laminar_runtime::{KeelJitRuntime, KeelScalar};
+use laminar_keel::{KeelJitRuntime, KeelScalar};
 
 fn synth_bf16(len: usize, seed: u64) -> Vec<u16> {
     let mut s = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);

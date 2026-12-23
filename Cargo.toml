@@ -5,6 +5,9 @@ members = [
     "crates/laminar-runtime",
     "crates/laminar-cli",
 ]
+exclude = [
+    "crates/laminar-keel",
+]
 
 [workspace.package]
 version = "0.3.0"

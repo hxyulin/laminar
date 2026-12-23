@@ -18,8 +18,6 @@ pub mod cuda;
 pub mod dlpack;
 pub mod dynlib;
 pub mod ffi;
-#[cfg(feature = "keel")]
-pub mod keel;
 #[cfg(feature = "level-zero")]
 pub mod level_zero;
 pub mod metal;
@@ -84,8 +82,6 @@ pub use dlpack::{
     DLDataType, DLDevice, DLDeviceType, DLManagedTensor, DLTensor, consume_dlpack_cpu,
     into_dlpack_cpu,
 };
-#[cfg(feature = "keel")]
-pub use keel::{KeelCompileStats, KeelCompiledKernel, KeelJitRuntime, KeelScalar, KeelThunk};
 #[cfg(feature = "level-zero")]
 pub use level_zero::{
     LevelZeroArg, LevelZeroBuffer, LevelZeroDeviceInfo, LevelZeroExternalMemory,
