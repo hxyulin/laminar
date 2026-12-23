@@ -60,6 +60,10 @@ pub mod lower_cuda;
 pub mod lower_dflash_cuda;
 #[cfg(feature = "backend-metal")]
 pub mod lower_dflash_metal;
+#[cfg(feature = "backend-cuda")]
+pub mod lower_dosa_cuda;
+#[cfg(feature = "backend-metal")]
+pub mod lower_dosa_metal;
 #[cfg(feature = "backend-level-zero")]
 pub mod lower_level_zero;
 #[cfg(feature = "backend-metal")]
@@ -359,6 +363,56 @@ pub use vision_l0_cnn::{
     reference_bgr_letterbox_stem_f64, reference_c2psa_attn_pe_f64, reference_conv2d_dp4a_i8_f64,
     reference_conv2d_l0_f64, reference_dwconv3x3_f64, reference_sppf_maxpool5x5_f64,
 };
+
+/// Canonical symbol names emitted by [`emit_dosa_indexer_cuda_source`] and
+/// [`emit_dosa_indexer_metal_source`].
+pub const DOSA_INDEXER_KERNEL_NAMES: &[&str] = &[
+    "laminar_dosa_fold_q_f32w",
+    "laminar_dosa_fold_q_bf16w",
+    "laminar_dosa_screen_keys_bf16",
+    "laminar_dosa_screen_keys_i8",
+    "laminar_dosa_screen_keys_fp8",
+    "laminar_dosa_screen_keys_int4",
+    "laminar_dosa_select_candidates_i32",
+    "laminar_dosa_rerank_bf16",
+    "laminar_dosa_rerank_i8",
+    "laminar_dosa_rerank_bf16w_bf16",
+    "laminar_dosa_rerank_bf16w_fp8",
+    "laminar_dosa_rerank_bf16w_int4",
+    "laminar_dosa_topk_remap_i32",
+    "laminar_dosa_topk_remap_u32",
+];
+
+/// Emits the canonical DoSA++ (`flash-indexer`) CUDA C++ kernel bundle for `arch`.
+///
+/// # Errors
+/// Returns an error if `laminar-core` was built without the `backend-cuda` feature.
+pub fn emit_dosa_indexer_cuda_source(arch: TargetArch) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-cuda")]
+    {
+        Ok(lower_dosa_cuda::emit_dosa_indexer_cuda_source_inner(arch))
+    }
+    #[cfg(not(feature = "backend-cuda"))]
+    {
+        let _ = arch;
+        anyhow::bail!("laminar-core was built without the `backend-cuda` feature")
+    }
+}
+
+/// Emits the canonical DoSA++ (`flash-indexer`) Apple Silicon Metal (MSL 3.1) kernel bundle.
+///
+/// # Errors
+/// Returns an error if `laminar-core` was built without the `backend-metal` feature.
+pub fn emit_dosa_indexer_metal_source() -> anyhow::Result<String> {
+    #[cfg(feature = "backend-metal")]
+    {
+        Ok(lower_dosa_metal::emit_dosa_indexer_metal_source_inner())
+    }
+    #[cfg(not(feature = "backend-metal"))]
+    {
+        anyhow::bail!("laminar-core was built without the `backend-metal` feature")
+    }
+}
 
 /// Validates and lowers `program` into target backend source code for `arch`.
 ///
