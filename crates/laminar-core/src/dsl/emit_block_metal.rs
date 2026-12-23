@@ -985,6 +985,7 @@ const fn metal_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
         (ScalarType::F16, 4) => "half4",
         (ScalarType::U32, 2) => "uint2",
         (ScalarType::U8, 4) => "uchar4",
+        (ScalarType::I8, 4) => "char4",
         _ => "uint4",
     }
 }

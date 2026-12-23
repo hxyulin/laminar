@@ -287,6 +287,19 @@ impl WgslPrinter {
             BlockExpr::Load { buf, index, .. } => {
                 format!("{}[u32({})]", wgsl_safe_ident(buf), self.emit_expr(index))
             }
+            // Storage buffers hold one element per word, so a vector load is `lanes` reads.
+            BlockExpr::VecLoad(vl) => {
+                let ty = wgsl_block_scalar_ty(vl.elem_ty);
+                let buf = wgsl_safe_ident(&vl.buf);
+                let index = self.emit_expr(&vl.index);
+                let lanes: Vec<String> = (0..vl.lanes)
+                    .map(|i| format!("{ty}({buf}[u32({index}) + {i}u])"))
+                    .collect();
+                format!("vec{}<{ty}>({})", vl.lanes, lanes.join(", "))
+            }
+            BlockExpr::VecExtract { vec, lane, .. } => {
+                format!("({})[{lane}]", self.emit_expr(vec))
+            }
             BlockExpr::Unary { op, expr } => {
                 let x = self.emit_expr(expr);
                 match op {
@@ -383,8 +396,11 @@ impl WgslPrinter {
         match stmt {
             LaneStmt::Let { name, ty, expr } => {
                 let ty_s = match ty {
-                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s),
-                    _ => "f32",
+                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s).to_owned(),
+                    BlockType::Vector { elem, lanes } => {
+                        format!("vec{lanes}<{}>", wgsl_block_scalar_ty(*elem))
+                    }
+                    BlockType::Array { .. } => "f32".to_owned(),
                 };
                 let _ = writeln!(
                     out,
@@ -480,8 +496,11 @@ impl WgslPrinter {
         match stmt {
             BlockStmt::Let { name, ty, expr } => {
                 let ty_s = match ty {
-                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s),
-                    _ => "f32",
+                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s).to_owned(),
+                    BlockType::Vector { elem, lanes } => {
+                        format!("vec{lanes}<{}>", wgsl_block_scalar_ty(*elem))
+                    }
+                    BlockType::Array { .. } => "f32".to_owned(),
                 };
                 let _ = writeln!(
                     out,

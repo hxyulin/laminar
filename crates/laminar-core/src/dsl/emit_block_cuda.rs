@@ -1017,6 +1017,7 @@ const fn cuda_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
         (ScalarType::I32, 2) => "int2",
         (ScalarType::I32, 4) => "int4",
         (ScalarType::U8, 4) => "uchar4",
+        (ScalarType::I8, 4) => "char4",
         _ => "uint4",
     }
 }

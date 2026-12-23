@@ -21,17 +21,17 @@ use crate::dsl::{
     attention_ir::{AttentionBatchMode, AttentionSpec, OutputGateKind, PosEncKind, QkNormKind},
     block_dsl::{
         assign, bdim_x, bid_x, bid_y, bid_z, block_reduce_sum, early_return_if, f32_lit, fma,
-        grid_stride_for, l_assign, l_fma_assign, l_for_u32, l_for_u32_unroll, l_let_bf16,
-        l_let_f32, l_let_u32, l_let_u64, l_store_bf16, l_store_bf16_raw, l_store_f32,
-        l_store_global, l_store_local, l_store_u8, l_when, lane_id, lane_pred, let_bool, let_f16,
-        let_f32, let_u32, let_u64, load_bf16, load_bf16_raw, load_e4m3, load_f32, load_global,
-        load_local_f32, load_u32, load_ue8m0, local_array, mk_kernel, select, tid_x, u32_lit,
-        u64_lit, uniform_for_u32, uniform_if, var, warp_id, warp_reduce_max, warp_reduce_sum,
-        warp_shfl_xor,
+        grid_stride_for, l_add_assign, l_assign, l_fma_assign, l_for_u32, l_for_u32_unroll,
+        l_let_bf16, l_let_f32, l_let_u32, l_let_u64, l_let_vec, l_store_bf16, l_store_bf16_raw,
+        l_store_f32, l_store_global, l_store_local, l_store_u8, l_when, lane_id, lane_pred,
+        let_bool, let_f16, let_f32, let_u32, let_u64, load_bf16, load_bf16_raw, load_e4m3,
+        load_f32, load_global, load_local_f32, load_u32, load_ue8m0, local_array, mk_kernel,
+        select, tid_x, u32_lit, u64_lit, uniform_for_u32, uniform_if, var, warp_id,
+        warp_reduce_max, warp_reduce_sum, warp_shfl_xor,
     },
     block_ir::{
-        BlockExpr, BlockKernel, BlockStmt, ForStep, LaneStmt, LaunchGeometry, ScalarType,
-        SharedAlloc,
+        AlignProof, BlockExpr, BlockKernel, BlockStmt, ForStep, LaneStmt, LaunchGeometry, MemSpace,
+        ScalarType, SharedAlloc, VecLoadStore,
     },
     spec::QuantEncoding,
     tiled_gemm_ir::TiledGemmSpec,
@@ -1434,6 +1434,193 @@ fn strided_io_gemv_accum_stmts(weight_enc: QuantEncoding) -> Vec<LaneStmt> {
     }
 }
 
+/// Decodes four consecutive weights of the current output row into `q0..q3` (plus the MXFP8
+/// block scale `sc`), starting at column `elem`.
+fn strided_io_gemv_load_w4(weight_enc: QuantEncoding) -> Vec<LaneStmt> {
+    let (buf, elem_ty) = match weight_enc {
+        QuantEncoding::Mxfp8 => ("w_q", ScalarType::U8),
+        QuantEncoding::Int8 => ("w_q", ScalarType::I8),
+        _ => ("w", ScalarType::Bf16),
+    };
+    let mut stmts = vec![l_let_vec(
+        "wv",
+        elem_ty,
+        4,
+        guarded_vec4_load(buf, elem_ty, var("w_base") + var("elem"), "k"),
+    )];
+    for i in 0u8..4 {
+        let raw = var("wv").vec_extract(elem_ty, i);
+        stmts.push(l_let_f32(
+            format!("q{i}"),
+            match weight_enc {
+                QuantEncoding::Mxfp8 => raw.e4m3_to_f32(),
+                QuantEncoding::Int8 => raw.to_f32(),
+                _ => raw.bf16_to_f32(),
+            },
+        ));
+    }
+    if weight_enc == QuantEncoding::Mxfp8 {
+        stmts.push(l_let_f32(
+            "sc",
+            load_ue8m0("w_s", var("ws_base") + (var("elem") >> u32_lit(5))),
+        ));
+    }
+    stmts
+}
+
+/// Four-element load whose alignment follows from the caller's `vec_ok` guard on `guard_var`.
+fn guarded_vec4_load(
+    buf: &str,
+    elem_ty: ScalarType,
+    index: BlockExpr,
+    guard_var: &str,
+) -> BlockExpr {
+    BlockExpr::VecLoad(Box::new(VecLoadStore {
+        label: format!("{buf}_x4"),
+        space: MemSpace::Global,
+        buf: buf.to_owned(),
+        elem_ty,
+        lanes: 4,
+        index,
+        value: None,
+        align: AlignProof::RuntimeGuarded {
+            alignment: 4 * elem_ty.byte_size(),
+            guard_expr: guard_var.to_owned(),
+        },
+    }))
+}
+
+/// Columns past the last full 128-wide step, one per lane.
+fn strided_io_gemv_tail_body(weight_enc: QuantEncoding, max_rows: u32) -> Vec<LaneStmt> {
+    let mut tail_body = vec![l_let_u64("elem", var("c").to_u64())];
+    let w = match weight_enc {
+        QuantEncoding::Mxfp8 => {
+            load_e4m3("w_q", var("w_base") + var("elem"))
+                * load_ue8m0("w_s", var("ws_base") + (var("elem") >> u32_lit(5)))
+        }
+        QuantEncoding::Int8 => {
+            load_global("w_q", ScalarType::I8, var("w_base") + var("elem")).to_f32()
+        }
+        _ => load_bf16("w", var("w_base") + var("elem")),
+    };
+    tail_body.push(l_let_f32("q", w));
+    for r in 0..max_rows {
+        tail_body.push(l_fma_assign(
+            &format!("a{r}"),
+            var("q"),
+            load_bf16("x", var(format!("xb{r}")) + var("elem")),
+        ));
+    }
+    tail_body
+}
+
+/// Multi-row GEMV body that streams each weight row once and applies it to `max_rows` inputs.
+///
+/// `rows` must lie in `min_rows..=max_rows`. Rows past `rows` re-read row 0 and are not stored,
+/// which keeps the column loop free of branches.
+fn strided_io_gemv_rows_branch(
+    spec: &TiledGemmSpec,
+    min_rows: u32,
+    max_rows: u32,
+    store: impl Fn(BlockExpr, BlockExpr) -> LaneStmt,
+) -> Vec<BlockStmt> {
+    let mxfp8 = spec.weight_enc == QuantEncoding::Mxfp8;
+    let mut stmts = Vec::new();
+    for r in 0..max_rows {
+        let row = var("row0") + u32_lit(r);
+        let row = if r < min_rows {
+            row
+        } else {
+            select(var("rows").gt(u32_lit(r)), row, var("row0"))
+        };
+        stmts.push(let_u64(
+            format!("xb{r}"),
+            row.to_u64() * var("x_stride").to_u64() + var("x_col_offset").to_u64(),
+        ));
+    }
+    for r in 0..max_rows {
+        stmts.push(let_f32(format!("a{r}"), f32_lit(0.0)));
+    }
+
+    // 32 lanes x 4 elements cover 128 columns (four MXFP8 blocks) per step.
+    let mut vec_body = vec![l_let_u64(
+        "elem",
+        (var("c") + (lane_id() << u32_lit(2))).to_u64(),
+    )];
+    vec_body.extend(strided_io_gemv_load_w4(spec.weight_enc));
+    for r in 0..max_rows {
+        let xv = format!("xv{r}");
+        vec_body.push(l_let_vec(
+            xv.as_str(),
+            ScalarType::Bf16,
+            4,
+            guarded_vec4_load(
+                "x",
+                ScalarType::Bf16,
+                var(format!("xb{r}")) + var("elem"),
+                "x_stride",
+            ),
+        ));
+        let x = |i: u8| {
+            var(xv.as_str())
+                .vec_extract(ScalarType::Bf16, i)
+                .bf16_to_f32()
+        };
+        let dot = fma(
+            var("q0"),
+            x(0),
+            fma(var("q1"), x(1), fma(var("q2"), x(2), var("q3") * x(3))),
+        );
+        let acc = format!("a{r}");
+        vec_body.push(if mxfp8 {
+            l_fma_assign(&acc, dot, var("sc"))
+        } else {
+            l_add_assign(&acc, dot)
+        });
+    }
+
+    let mut accum = Vec::new();
+    if mxfp8 {
+        accum.push(l_let_u64(
+            "ws_base",
+            var("safe_n").to_u64() * (var("k") >> u32_lit(5)).to_u64(),
+        ));
+    }
+    accum.push(l_for_u32(
+        "c",
+        u32_lit(0),
+        var("k_vec"),
+        u32_lit(128),
+        vec_body,
+    ));
+    accum.push(l_for_u32(
+        "c",
+        var("k_vec") + lane_id(),
+        var("k"),
+        u32_lit(32),
+        strided_io_gemv_tail_body(spec.weight_enc, max_rows),
+    ));
+    stmts.push(let_u32("k_vec", (var("k") >> u32_lit(7)) << u32_lit(7)));
+    stmts.push(lane_pred(var("n_ok"), accum));
+
+    let mut writes = Vec::new();
+    for r in 0..max_rows {
+        let sum = format!("s{r}");
+        stmts.push(let_f32(sum.as_str(), warp_reduce_sum(var(format!("a{r}")))));
+        let write = store(u32_lit(r), var(sum));
+        writes.push(if r < min_rows {
+            write
+        } else {
+            l_when(var("rows").gt(u32_lit(r)), vec![write])
+        });
+    }
+    stmts.push(lane_pred(
+        var("n_ok").and(lane_id().eq_val(u32_lit(0))),
+        writes,
+    ));
+    stmts
+}
+
 /// Builds `BlockKernel` for strided-slice multi-row SIMT GEMV (`is_strided_io() && bm <= 8`).
 pub(crate) fn build_strided_io_gemv(
     name: &str,
@@ -1454,16 +1641,55 @@ pub(crate) fn build_strided_io_gemv(
     };
     let accum_stmts = strided_io_gemv_accum_stmts(spec.weight_enc);
 
-    let scaled_s = if spec.weight_enc == QuantEncoding::Int8 {
-        var("s_raw") * load_f32("w_s", var("safe_n").to_u64())
-    } else {
-        var("s_raw")
+    let store = |r: BlockExpr, sum: BlockExpr| {
+        let sum = if spec.weight_enc == QuantEncoding::Int8 {
+            sum * load_f32("w_s", var("safe_n").to_u64())
+        } else {
+            sum
+        };
+        l_store_global(
+            "y",
+            out_scalar,
+            (var("row0") + r).to_u64() * var("y_stride").to_u64()
+                + var("y_col_offset").to_u64()
+                + var("safe_n").to_u64(),
+            if out_f32 { sum } else { sum.f32_to_bf16() },
+        )
     };
-    let store_val = if out_f32 {
-        scaled_s
-    } else {
-        scaled_s.f32_to_bf16()
-    };
+
+    // Unaligned slices: one element per lane, one pass over the weights per row.
+    let scalar_branch = vec![uniform_for_u32(
+        "r",
+        u32_lit(0),
+        var("rows"),
+        u32_lit(1),
+        vec![
+            let_u64(
+                "x_base",
+                (var("row0") + var("r")).to_u64() * var("x_stride").to_u64()
+                    + var("x_col_offset").to_u64(),
+            ),
+            let_f32("acc", f32_lit(0.0)),
+            lane_pred(var("n_ok"), accum_stmts),
+            let_f32("s_raw", warp_reduce_sum(var("acc"))),
+            lane_pred(
+                var("n_ok").and(lane_id().eq_val(u32_lit(0))),
+                vec![store(var("r"), var("s_raw"))],
+            ),
+        ],
+    )];
+
+    // Aligned slices: one pass over the weights, shared by every row.
+    let vec_ok =
+        ((var("k") | var("x_stride") | var("x_col_offset")) & u32_lit(7)).eq_val(u32_lit(0));
+    let mut rows_branch = strided_io_gemv_rows_branch(spec, 5, 8, store);
+    for r in (1u32..=4).rev() {
+        rows_branch = vec![uniform_if(
+            var("rows").eq_val(u32_lit(r)),
+            strided_io_gemv_rows_branch(spec, r, r, store),
+            rows_branch,
+        )];
+    }
 
     let body = vec![
         let_u32("n_base", bid_x() * u32_lit(4)),
@@ -1474,33 +1700,7 @@ pub(crate) fn build_strided_io_gemv(
         let_bool("n_ok", var("out_n").lt(var("n"))),
         let_u32("safe_n", select(var("n_ok"), var("out_n"), u32_lit(0))),
         let_u64("w_base", var("safe_n").to_u64() * var("k").to_u64()),
-        uniform_for_u32(
-            "r",
-            u32_lit(0),
-            var("rows"),
-            u32_lit(1),
-            vec![
-                let_u64(
-                    "x_base",
-                    (var("row0") + var("r")).to_u64() * var("x_stride").to_u64()
-                        + var("x_col_offset").to_u64(),
-                ),
-                let_f32("acc", f32_lit(0.0)),
-                lane_pred(var("n_ok"), accum_stmts),
-                let_f32("s_raw", warp_reduce_sum(var("acc"))),
-                lane_pred(
-                    var("n_ok").and(lane_id().eq_val(u32_lit(0))),
-                    vec![l_store_global(
-                        "y",
-                        out_scalar,
-                        (var("row0") + var("r")).to_u64() * var("y_stride").to_u64()
-                            + var("y_col_offset").to_u64()
-                            + var("safe_n").to_u64(),
-                        store_val,
-                    )],
-                ),
-            ],
-        ),
+        uniform_if(vec_ok, rows_branch, scalar_branch),
     ];
 
     mk_kernel(name, abi, launch, Vec::new(), body)
