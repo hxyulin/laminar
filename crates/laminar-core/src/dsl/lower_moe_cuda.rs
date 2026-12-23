@@ -1628,7 +1628,7 @@ fn emit_expert_group_cuda(out: &mut String, sym: &str, sig: &str, attrs: &str) -
          ) {{\n\
              constexpr int kMaxExperts = 1024;\n\
              constexpr int kGroupThreads = 1024;\n\
-             constexpr int kTileT = 16;\n\
+             constexpr int kTileT = 64;\n\
              int4* tiles4 = reinterpret_cast<int4*>(tiles);\n\
              __shared__ int counts[kMaxExperts];\n\
              __shared__ int write_off[kMaxExperts];\n\
