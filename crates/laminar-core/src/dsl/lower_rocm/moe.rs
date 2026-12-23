@@ -317,7 +317,7 @@ fn emit_expert_down_combine_rocm(
              \x20       for (uint32_t k = lane; k < hidden_dim; k += 32u) acc = fmaf(laminar_rocm::bf16_to_f32(w_row[k]), laminar_rocm::bf16_to_f32(h_row[k]), acc);\n\
              \x20       tot = fmaf(laminar_rocm::warp_sum_f32(acc), rw, tot);\n\
              \x20   }\n\
-             \x20   if (lane == 0u) out_y[static_cast<uint64_t>(tok) * latent_dim + row] = laminar_rocm::f32_to_bf16(tot);"
+             \x20   if (lane == 0u) latent_out[static_cast<uint64_t>(tok) * latent_dim + row] = laminar_rocm::f32_to_bf16(tot);"
         }
         MoeWeightEnc::Nvfp4 => {
             "    const uint32_t n_blk16 = hidden_dim >> 4u;\n\
@@ -345,7 +345,7 @@ fn emit_expert_down_combine_rocm(
              \x20       }\n\
              \x20       tot = fmaf(laminar_rocm::warp_sum_f32(acc), rw, tot);\n\
              \x20   }\n\
-             \x20   if (lane == 0u) out_y[static_cast<uint64_t>(tok) * latent_dim + row] = laminar_rocm::f32_to_bf16(tot);"
+             \x20   if (lane == 0u) latent_out[static_cast<uint64_t>(tok) * latent_dim + row] = laminar_rocm::f32_to_bf16(tot);"
         }
         _ => "    (void)tok; (void)row;",
     };

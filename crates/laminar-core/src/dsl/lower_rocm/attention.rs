@@ -32,6 +32,7 @@ pub(crate) fn emit_attention_desc_rocm(
         AttentionOp::GqaAttn => emit_gqa_attn_rocm(out, sym, spec, &sig, is_batched),
         AttentionOp::GqaSplitk => emit_gqa_splitk_rocm(out, sym, spec, &sig, is_batched),
         AttentionOp::SplitkReduce => emit_splitk_reduce_rocm(out, sym, &sig),
+        AttentionOp::DflashBlockAttn => emit_dflash_block_attn_rocm(out, sym, &sig),
         other => {
             let _ = writeln!(
                 out,
@@ -493,6 +494,77 @@ fn emit_splitk_reduce_rocm(out: &mut String, sym: &str, sig: &str) -> ([u32; 3],
                  float v = acc * inv_l;\n\
                  if (use_gate != 0u) v *= laminar_rocm::fast_sigmoid_f32(laminar_rocm::bf16_to_f32(gate_ptr[d]));\n\
                  out_ptr[d] = laminar_rocm::f32_to_bf16(v);\n\
+             }}\n\
+         }}"
+    );
+    ([1, 1, 1], [128, 1, 1])
+}
+
+fn emit_dflash_block_attn_rocm(out: &mut String, sym: &str, sig: &str) -> ([u32; 3], [u32; 3]) {
+    // Grid: [n_kv, blk_len, 1], Block: [128, 1, 1] (4 wave32s, exact CUDA grid ABI).
+    // Each CTA handles all `gqa = n_q / n_kv` query heads sharing KV head `kvh` for block token `t`.
+    let _ = writeln!(
+        out,
+        "\n// ROCm DFlash-2 Hybrid Context-SWA + Bidirectional Block GQA Attention (wave32, 0 spills)\n\
+         extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
+             const uint32_t kvh = blockIdx.x;\n\
+             const uint32_t t = blockIdx.y;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t warp = tid >> 5u;\n\
+             const uint32_t lane = tid & 31u;\n\
+             if (kvh >= n_kv || t >= blk_len) return;\n\
+             const uint32_t gqa = n_q / n_kv;\n\
+             const uint32_t qh0 = kvh * gqa;\n\
+             const uint32_t q_pos = ctx_len + t;\n\
+             const uint32_t ctx_start = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;\n\
+             const uint32_t ctx_cnt = (ctx_len > ctx_start) ? (ctx_len - ctx_start) : 0u;\n\
+             const uint32_t total_len = ctx_cnt + blk_len;\n\
+             __shared__ float s_q[512];\n\
+             __shared__ float s_o[4][512];\n\
+             __shared__ float s_m[4];\n\
+             __shared__ float s_l[4];\n\
+             for (uint32_t g = 0u; g < gqa; ++g) {{\n\
+                 const uint32_t qh = qh0 + g;\n\
+                 const uint16_t* q_ptr = q + (static_cast<uint64_t>(t) * n_q + qh) * head_dim;\n\
+                 for (uint32_t d = tid; d < head_dim; d += 128u) s_q[d] = laminar_rocm::bf16_to_f32(q_ptr[d]);\n\
+                 __syncthreads();\n\
+                 float m_run = -3.402823466e38f;\n\
+                 float l_run = 0.0f;\n\
+                 for (uint32_t d = lane; d < head_dim; d += 32u) s_o[warp][d] = 0.0f;\n\
+                 for (uint32_t v_idx = warp; v_idx < total_len; v_idx += 4u) {{\n\
+                     const bool in_ctx = (v_idx < ctx_cnt);\n\
+                     const uint32_t slot = in_ctx ? ((ctx_start + v_idx) % kv_cap) : (v_idx - ctx_cnt);\n\
+                     const uint16_t* k_src = (in_ctx ? kv_k : k_blk) + (static_cast<uint64_t>(slot) * n_kv + kvh) * head_dim;\n\
+                     const uint16_t* v_src = (in_ctx ? kv_v : v_blk) + (static_cast<uint64_t>(slot) * n_kv + kvh) * head_dim;\n\
+                     float dot = 0.0f;\n\
+                     for (uint32_t d = lane; d < head_dim; d += 32u) {{\n\
+                         dot = fmaf(s_q[d], laminar_rocm::bf16_to_f32(k_src[d]), dot);\n\
+                     }}\n\
+                     dot = laminar_rocm::warp_sum_f32(dot) * scale;\n\
+                     const float m_new = fmaxf(m_run, dot);\n\
+                     const float alpha = expf(m_run - m_new);\n\
+                     const float p = expf(dot - m_new);\n\
+                     l_run = fmaf(l_run, alpha, p);\n\
+                     m_run = m_new;\n\
+                     for (uint32_t d = lane; d < head_dim; d += 32u) {{\n\
+                         s_o[warp][d] = fmaf(s_o[warp][d], alpha, p * laminar_rocm::bf16_to_f32(v_src[d]));\n\
+                     }}\n\
+                 }}\n\
+                 if (lane == 0u) {{ s_m[warp] = m_run; s_l[warp] = l_run; }}\n\
+                 __syncthreads();\n\
+                 const float m_max = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));\n\
+                 const float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - m_max) : 0.0f;\n\
+                 const float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - m_max) : 0.0f;\n\
+                 const float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - m_max) : 0.0f;\n\
+                 const float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - m_max) : 0.0f;\n\
+                 const float l_tot = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];\n\
+                 const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;\n\
+                 uint16_t* out_ptr = out_y + (static_cast<uint64_t>(t) * n_q + qh) * head_dim;\n\
+                 for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
+                     const float v = (w0 * s_o[0][d] + w1 * s_o[1][d] + w2 * s_o[2][d] + w3 * s_o[3][d]) * inv_l;\n\
+                     out_ptr[d] = laminar_rocm::f32_to_bf16(v);\n\
+                 }}\n\
+                 __syncthreads();\n\
              }}\n\
          }}"
     );

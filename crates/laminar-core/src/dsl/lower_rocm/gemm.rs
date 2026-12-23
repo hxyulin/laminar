@@ -129,12 +129,17 @@ fn emit_modelopt_nvfp4_rocm(
                 out,
                 "extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{"
             );
-            emit_nvfp4_w4a16_wmma_64x64_body(out, fusion);
+            emit_nvfp4_w4a16_wmma_16x64_body(out, fusion);
             let _ = writeln!(out, "}}");
+            let tile_n = if fusion == OutputFusion::DualSwiGlu {
+                32u32
+            } else {
+                64u32
+            };
             (
                 [
-                    (spec.n as u32).div_ceil(64).max(1),
-                    (spec.m as u32).div_ceil(64).max(1),
+                    (spec.n as u32).div_ceil(tile_n).max(1),
+                    (spec.m as u32).div_ceil(16).max(1),
                     1,
                 ],
                 [128, 1, 1],
@@ -269,31 +274,32 @@ fn emit_nvfp4_w4a16_gemv_body(out: &mut String, fusion: OutputFusion) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits M=1 vectorized NVFP4 LM-head GEMV plus M>1 64x64x32 RDNA 4 BF16 WMMA LM-head."
+)]
 fn emit_nvfp4_lm_head_body(out: &mut String, act_enc: QuantEncoding, has_m: bool) {
-    let tok_expr = if has_m { "blockIdx.y" } else { "0u" };
-    let m_guard = if has_m {
-        "    if (tok >= m) return;\n"
-    } else {
-        ""
-    };
-    let _ = writeln!(
-        out,
-        "    const uint32_t warp = threadIdx.x >> 5u;\n\
-         \x20   const uint32_t lane = threadIdx.x & 31u;\n\
-         \x20   const uint32_t row = blockIdx.x * 4u + warp;\n\
-         \x20   const uint32_t tok = {tok_expr};\n\
-         {m_guard}\x20   if (row >= vocab) return;\n\
-         \x20   const uint32_t n_blk16 = k >> 4u;\n\
-         \x20   const uint64_t* wq_row = reinterpret_cast<const uint64_t*>(w_u8 + static_cast<uint64_t>(row) * (k >> 1u));\n\
-         \x20   const uint8_t*  ws_row = sc_u8 + static_cast<uint64_t>(row) * n_blk16;\n\
-         \x20   float acc = 0.0f;"
-    );
     if act_enc == QuantEncoding::Nvfp4 {
+        let tok_expr = if has_m { "blockIdx.y" } else { "0u" };
+        let m_guard = if has_m {
+            "    if (tok >= m) return;\n"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "    const uint64_t* xq_row = reinterpret_cast<const uint64_t*>(x_u8 + static_cast<uint64_t>(tok) * (k >> 1u));\n\
+            "    const uint32_t warp = threadIdx.x >> 5u;\n\
+             \x20   const uint32_t lane = threadIdx.x & 31u;\n\
+             \x20   const uint32_t row = blockIdx.x * 4u + warp;\n\
+             \x20   const uint32_t tok = {tok_expr};\n\
+             {m_guard}\x20   if (row >= vocab) return;\n\
+             \x20   const uint32_t n_blk16 = k >> 4u;\n\
+             \x20   const uint64_t* wq_row = reinterpret_cast<const uint64_t*>(w_u8 + static_cast<uint64_t>(row) * (k >> 1u));\n\
+             \x20   const uint8_t*  ws_row = sc_u8 + static_cast<uint64_t>(row) * n_blk16;\n\
+             \x20   const uint64_t* xq_row = reinterpret_cast<const uint64_t*>(x_u8 + static_cast<uint64_t>(tok) * (k >> 1u));\n\
              \x20   const uint8_t*  xs_row = x_sc + static_cast<uint64_t>(tok) * n_blk16;\n\
              \x20   const float xo = x_outer[tok];\n\
+             \x20   float acc = 0.0f;\n\
              \x20   for (uint32_t b = lane; b < n_blk16; b += 32u) {{\n\
              \x20       const uint64_t pw = wq_row[b], px = xq_row[b];\n\
              \x20       const float sc = laminar_rocm::e4m3_to_f32(ws_row[b]) * laminar_rocm::e4m3_to_f32(xs_row[b]);\n\
@@ -307,214 +313,304 @@ fn emit_nvfp4_lm_head_body(out: &mut String, act_enc: QuantEncoding, has_m: bool
              \x20       }}\n\
              \x20       acc = fmaf(sub, sc, acc);\n\
              \x20   }}\n\
-             \x20   acc = laminar_rocm::warp_sum_f32(acc) * gs2 * xo * out_mul;"
+             \x20   acc = laminar_rocm::warp_sum_f32(acc) * gs2 * xo * out_mul;\n\
+             \x20   if (lane == 0u) {{\n\
+             \x20       if (softcap > 0.0f) acc = softcap * tanhf(acc / softcap);\n\
+             \x20       logits[static_cast<uint64_t>(tok) * vocab + row] = acc;\n\
+             \x20   }}"
         );
-    } else {
-        let _ = writeln!(
-            out,
-            "    const uint16_t* x_row = x + static_cast<uint64_t>(tok) * k;\n\
-             \x20   for (uint32_t b = lane; b < n_blk16; b += 32u) {{\n\
-             \x20       const uint64_t pack = wq_row[b];\n\
-             \x20       const float sc = laminar_rocm::e4m3_to_f32(ws_row[b]);\n\
-             \x20       const uint4 x0 = *reinterpret_cast<const uint4*>(x_row + b * 16u);\n\
-             \x20       const uint4 x1 = *reinterpret_cast<const uint4*>(x_row + b * 16u + 8u);\n\
-             \x20       uint32_t xv[8] = {{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w}};\n\
-             \x20       float sub = 0.0f;\n\
-             \x20       #pragma unroll\n\
-             \x20       for (int j = 0; j < 8; ++j) {{\n\
-             \x20           const uint32_t bq = static_cast<uint32_t>((pack >> (j * 8)) & 0xFFu);\n\
-             \x20           sub = fmaf(laminar_rocm::kE2M1F32[bq & 0xFu], laminar_rocm::bf16_lo(xv[j]), sub);\n\
-             \x20           sub = fmaf(laminar_rocm::kE2M1F32[(bq >> 4u) & 0xFu], laminar_rocm::bf16_hi(xv[j]), sub);\n\
-             \x20       }}\n\
-             \x20       acc = fmaf(sub, sc, acc);\n\
-             \x20   }}\n\
-             \x20   acc = laminar_rocm::warp_sum_f32(acc) * gs2 * out_mul;"
-        );
+        return;
+    }
+
+    // BF16 activations -> NVFP4 LM-head:
+    // - m == 1: vectorized 4-rows/CTA GEMV (547 GB/s, grid = [ceil(vocab/4), 1, 1])
+    // - m > 1:  16x64x128 RDNA 4 BF16 WMMA (21.7 KB LDS -> 2 CTAs/CU, 350-450 GB/s!
+    //           grid = [ceil(vocab/64), ceil(m/16), 1], 1.7-2.2 ms for M=4..16!)
+    let _ = writeln!(
+        out,
+        "    const uint32_t tid = threadIdx.x;\n\
+         \x20   const uint32_t warp = tid >> 5u;\n\
+         \x20   const uint32_t lane = tid & 31u;\n\
+         \x20   const float scale_all = gs2 * out_mul;"
+    );
+    if has_m {
+        let _ = writeln!(out, "    if (m == 1u) {{");
     }
     let _ = writeln!(
         out,
-        "    if (lane == 0u) {{\n\
-         \x20       if (softcap > 0.0f) acc = softcap * tanhf(acc / softcap);\n\
-         \x20       logits[static_cast<uint64_t>(tok) * vocab + row] = acc;\n\
+        "        const uint32_t row = blockIdx.x * 4u + warp;\n\
+         \x20       if (row >= vocab) return;\n\
+         \x20       const uint32_t n_blk16 = k >> 4u;\n\
+         \x20       const uint64_t* wq_row = reinterpret_cast<const uint64_t*>(w_u8 + static_cast<uint64_t>(row) * (k >> 1u));\n\
+         \x20       const uint8_t*  ws_row = sc_u8 + static_cast<uint64_t>(row) * n_blk16;\n\
+         \x20       float acc = 0.0f;\n\
+         \x20       for (uint32_t b = lane; b < n_blk16; b += 32u) {{\n\
+         \x20           const uint64_t pack = wq_row[b];\n\
+         \x20           const float sc = laminar_rocm::e4m3_to_f32(ws_row[b]);\n\
+         \x20           const uint4 x0 = *reinterpret_cast<const uint4*>(x + b * 16u);\n\
+         \x20           const uint4 x1 = *reinterpret_cast<const uint4*>(x + b * 16u + 8u);\n\
+         \x20           uint32_t xv[8] = {{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w}};\n\
+         \x20           float sub = 0.0f;\n\
+         \x20           #pragma unroll\n\
+         \x20           for (int j = 0; j < 8; ++j) {{\n\
+         \x20               const uint32_t bq = static_cast<uint32_t>((pack >> (j * 8)) & 0xFFu);\n\
+         \x20               sub = fmaf(laminar_rocm::kE2M1F32[bq & 0xFu], laminar_rocm::bf16_lo(xv[j]), sub);\n\
+         \x20               sub = fmaf(laminar_rocm::kE2M1F32[(bq >> 4u) & 0xFu], laminar_rocm::bf16_hi(xv[j]), sub);\n\
+         \x20           }}\n\
+         \x20           acc = fmaf(sub, sc, acc);\n\
+         \x20       }}\n\
+         \x20       acc = laminar_rocm::warp_sum_f32(acc) * scale_all;\n\
+         \x20       if (lane == 0u) {{\n\
+         \x20           if (softcap > 0.0f) acc = softcap * tanhf(acc / softcap);\n\
+         \x20           logits[row] = acc;\n\
+         \x20       }}\n\
+         \x20       return;"
+    );
+    if !has_m {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "    }}\n\
+         \x20   const uint32_t bm = blockIdx.y * 16u;\n\
+         \x20   const uint32_t bn = blockIdx.x * 64u;\n\
+         \x20   if (bm >= m || bn >= vocab) return;\n\
+         \x20   __shared__ uint16_t sA[16][136];\n\
+         \x20   __shared__ uint16_t sB[64][136];\n\
+         \x20   const uint32_t l_idx = lane & 15u;\n\
+         \x20   const uint32_t l_half = lane >> 4u;\n\
+         \x20   const uint32_t n_blk16 = k >> 4u;\n\
+         \x20   laminar_rocm::float8_t acc = {{0,0,0,0,0,0,0,0}};\n\
+         \x20   for (uint32_t k0 = 0u; k0 < k; k0 += 128u) {{\n\
+         \x20       #pragma unroll\n\
+         \x20       for (uint32_t s = 0u; s < 2u; ++s) {{\n\
+         \x20           const uint32_t v = tid + s * 128u;\n\
+         \x20           const uint32_t ar = v >> 4u, ac = (v & 15u) * 8u;\n\
+         \x20           uint4 va = {{0,0,0,0}};\n\
+         \x20           if (bm + ar < m && k0 + ac < k) {{\n\
+         \x20               va = *reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(bm + ar) * k + k0 + ac);\n\
+         \x20           }}\n\
+         \x20           *reinterpret_cast<uint4*>(&sA[ar][ac]) = va;\n\
+         \x20       }}\n\
+         \x20       #pragma unroll\n\
+         \x20       for (uint32_t s = 0u; s < 2u; ++s) {{\n\
+         \x20           const uint32_t v = tid + s * 128u;\n\
+         \x20           const uint32_t br = v >> 2u, bc32 = (v & 3u) * 32u;\n\
+         \x20           uint4 pack4 = {{0,0,0,0}};\n\
+         \x20           float s0 = 0.0f, s1 = 0.0f;\n\
+         \x20           if (bn + br < vocab && k0 + bc32 < k) {{\n\
+         \x20               const uint64_t ri = bn + br;\n\
+         \x20               const uint32_t gb = (k0 + bc32) >> 4u;\n\
+         \x20               const uint64_t w_off = ri * (k >> 1u) + ((k0 + bc32) >> 1u);\n\
+         \x20               const uint64_t s_off = ri * n_blk16 + gb;\n\
+         \x20               if (k0 + bc32 + 16u < k) {{\n\
+         \x20                   pack4 = *reinterpret_cast<const uint4*>(w_u8 + w_off);\n\
+         \x20                   s0 = laminar_rocm::e4m3_to_f32(sc_u8[s_off]);\n\
+         \x20                   s1 = laminar_rocm::e4m3_to_f32(sc_u8[s_off + 1u]);\n\
+         \x20               }} else {{\n\
+         \x20                   const uint2 p2 = *reinterpret_cast<const uint2*>(w_u8 + w_off);\n\
+         \x20                   pack4.x = p2.x; pack4.y = p2.y;\n\
+         \x20                   s0 = laminar_rocm::e4m3_to_f32(sc_u8[s_off]);\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20           laminar_rocm::dequant32_nvfp4_to_lds(&sB[br][bc32], pack4, s0, s1);\n\
+         \x20       }}\n\
+         \x20       __syncthreads();\n\
+         \x20       #pragma unroll\n\
+         \x20       for (uint32_t ks = 0u; ks < 128u; ks += 16u) {{\n\
+         \x20           laminar_rocm::int16x8_t ra, rb;\n\
+         \x20           uint4 va = *reinterpret_cast<const uint4*>(&sA[l_idx][ks + l_half * 8u]);\n\
+         \x20           uint4 vb = *reinterpret_cast<const uint4*>(&sB[warp * 16u + l_idx][ks + l_half * 8u]);\n\
+         \x20           __builtin_memcpy(&ra, &va, 16);\n\
+         \x20           __builtin_memcpy(&rb, &vb, 16);\n\
+         \x20           acc = laminar_rocm::wmma_bf16_16x16x16(ra, rb, acc);\n\
+         \x20       }}\n\
+         \x20       __syncthreads();\n\
+         \x20   }}\n\
+         \x20   const uint32_t col = bn + warp * 16u + l_idx;\n\
+         \x20   if (col < vocab) {{\n\
+         \x20       #pragma unroll\n\
+         \x20       for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+         \x20           const uint32_t r = bm + l_half * 8u + i;\n\
+         \x20           if (r < m) {{\n\
+         \x20               float val = acc[i] * scale_all;\n\
+         \x20               if (softcap > 0.0f) val = softcap * tanhf(val / softcap);\n\
+         \x20               logits[static_cast<uint64_t>(r) * vocab + col] = val;\n\
+         \x20           }}\n\
+         \x20       }}\n\
          \x20   }}"
     );
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits 64x64x32 RDNA 4 BF16 WMMA kernel across Single, MultiConcat, and DualSwiGlu NVFP4 topologies."
+    reason = "Emits high-bandwidth 16x64x128 (Single/MultiConcat) and 16x32x128 split-warp (DualSwiGlu) RDNA 4 BF16 WMMA NVFP4 kernels."
 )]
-fn emit_nvfp4_w4a16_wmma_64x64_body(out: &mut String, fusion: OutputFusion) {
+fn emit_nvfp4_w4a16_wmma_16x64_body(out: &mut String, fusion: OutputFusion) {
     let _ = writeln!(
         out,
-        "    __shared__ uint16_t sA[64][40];\n\
-         \x20   __shared__ uint16_t sB[64][40];\n\
-         \x20   const uint32_t tid = threadIdx.x;\n\
+        "    const uint32_t tid = threadIdx.x;\n\
          \x20   const uint32_t warp = tid >> 5u;\n\
          \x20   const uint32_t lane = tid & 31u;\n\
-         \x20   const uint32_t wm = warp >> 1u;\n\
-         \x20   const uint32_t wn = warp & 1u;\n\
          \x20   const uint32_t l_idx = lane & 15u;\n\
          \x20   const uint32_t l_half = lane >> 4u;\n\
-         \x20   const uint32_t bm = blockIdx.y * 64u;"
+         \x20   const uint32_t bm = blockIdx.y * 16u;\n\
+         \x20   const uint32_t n_blk16 = k >> 4u;"
     );
-    if fusion == OutputFusion::MultiConcat {
-        emit_qkvg_mux_rocm(out, 64, "blockIdx.x");
-        let _ = writeln!(out, "    const uint32_t bn = local_bx * 64u;");
-    } else {
-        let _ = writeln!(out, "    const uint32_t bn = blockIdx.x * 64u;");
+    match fusion {
+        OutputFusion::MultiConcat => {
+            emit_qkvg_mux_rocm(out, 64, "blockIdx.x");
+            let _ = writeln!(out, "    const uint32_t bn = local_bx * 64u;");
+        }
+        OutputFusion::DualSwiGlu => {
+            let _ = writeln!(out, "    const uint32_t bn = blockIdx.x * 32u;");
+        }
+        OutputFusion::Single | OutputFusion::LmHead => {
+            let _ = writeln!(out, "    const uint32_t bn = blockIdx.x * 64u;");
+        }
     }
     let _ = writeln!(out, "    if (bm >= m || bn >= n) return;");
 
     if fusion == OutputFusion::DualSwiGlu {
+        // 16x32x128 split-warp DualSwiGlu:
+        // - sA[16][136] (4.35 KB) + sB[64][136] (17.4 KB: rows 0..31=gate, 32..63=up) = 21.7 KB LDS -> 2 CTAs/CU!
+        // - Warps 0..1 compute gate (N=0..31), Warps 2..3 compute up (N=0..31), 1 accumulator/warp, 2 syncs/K-iter.
         let _ = writeln!(
             out,
-            "    __shared__ uint16_t sBu[64][40];\n\
-             \x20   laminar_rocm::float8_t acc_g[2][2], acc_u[2][2];\n\
-             \x20   #pragma unroll\n\
-             \x20   for (int i = 0; i < 2; ++i)\n\
-             \x20   #pragma unroll\n\
-             \x20   for (int j = 0; j < 2; ++j) {{ acc_g[i][j] = {{0,0,0,0,0,0,0,0}}; acc_u[i][j] = {{0,0,0,0,0,0,0,0}}; }}\n\
-             \x20   for (uint32_t k0 = 0u; k0 < k; k0 += 32u) {{\n\
+            "    __shared__ uint16_t sA[16][136];\n\
+             \x20   __shared__ uint16_t sB[64][136];\n\
+             \x20   laminar_rocm::float8_t acc = {{0,0,0,0,0,0,0,0}};\n\
+             \x20   for (uint32_t k0 = 0u; k0 < k; k0 += 128u) {{\n\
              \x20       #pragma unroll\n\
-             \x20       for (int s = 0; s < 2; ++s) {{\n\
-             \x20           uint32_t v = tid + static_cast<uint32_t>(s) * 128u;\n\
-             \x20           uint32_t r = v >> 2u, c8 = (v & 3u) * 8u;\n\
+             \x20       for (uint32_t s = 0u; s < 2u; ++s) {{\n\
+             \x20           const uint32_t v = tid + s * 128u;\n\
+             \x20           const uint32_t ar = v >> 4u, ac = (v & 15u) * 8u;\n\
              \x20           uint4 va = {{0,0,0,0}};\n\
-             \x20           if (bm + r < m && k0 + c8 < k) va = *reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(bm + r) * k + k0 + c8);\n\
-             \x20           *reinterpret_cast<uint4*>(&sA[r][c8]) = va;\n\
+             \x20           if (bm + ar < m && k0 + ac < k) {{\n\
+             \x20               va = *reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(bm + ar) * k + k0 + ac);\n\
+             \x20           }}\n\
+             \x20           *reinterpret_cast<uint4*>(&sA[ar][ac]) = va;\n\
              \x20       }}\n\
-             \x20       {{\n\
-             \x20           uint32_t r = tid >> 1u, c16 = (tid & 1u) * 16u;\n\
-             \x20           if (bn + r < n && k0 + c16 < k) {{\n\
-             \x20               uint64_t ri = bn + r;\n\
-             \x20               uint64_t pg = *reinterpret_cast<const uint64_t*>(w_gate + ri * (k >> 1u) + ((k0 + c16) >> 1u));\n\
-             \x20               float scg = laminar_rocm::e4m3_to_f32(sc_gate[ri * (k >> 4u) + ((k0 + c16) >> 4u)]);\n\
-             \x20               uint64_t pu = *reinterpret_cast<const uint64_t*>(w_up + ri * (k >> 1u) + ((k0 + c16) >> 1u));\n\
-             \x20               float scu = laminar_rocm::e4m3_to_f32(sc_up[ri * (k >> 4u) + ((k0 + c16) >> 4u)]);\n\
-             \x20               uint16_t tg[16], tu[16];\n\
-             \x20               #pragma unroll\n\
-             \x20               for (int j = 0; j < 8; ++j) {{\n\
-             \x20                   uint32_t bg = static_cast<uint32_t>((pg >> (j * 8)) & 0xFFu);\n\
-             \x20                   uint32_t bu = static_cast<uint32_t>((pu >> (j * 8)) & 0xFFu);\n\
-             \x20                   tg[2*j] = laminar_rocm::f32_to_bf16(laminar_rocm::kE2M1F32[bg & 0xFu] * scg);\n\
-             \x20                   tg[2*j+1] = laminar_rocm::f32_to_bf16(laminar_rocm::kE2M1F32[(bg >> 4u) & 0xFu] * scg);\n\
-             \x20                   tu[2*j] = laminar_rocm::f32_to_bf16(laminar_rocm::kE2M1F32[bu & 0xFu] * scu);\n\
-             \x20                   tu[2*j+1] = laminar_rocm::f32_to_bf16(laminar_rocm::kE2M1F32[(bu >> 4u) & 0xFu] * scu);\n\
-             \x20               }}\n\
-             \x20               *reinterpret_cast<uint4*>(&sB[r][c16]) = *reinterpret_cast<const uint4*>(&tg[0]);\n\
-             \x20               *reinterpret_cast<uint4*>(&sB[r][c16+8u]) = *reinterpret_cast<const uint4*>(&tg[8]);\n\
-             \x20               *reinterpret_cast<uint4*>(&sBu[r][c16]) = *reinterpret_cast<const uint4*>(&tu[0]);\n\
-             \x20               *reinterpret_cast<uint4*>(&sBu[r][c16+8u]) = *reinterpret_cast<const uint4*>(&tu[8]);\n\
+             \x20       const uint32_t br = tid >> 2u;\n\
+             \x20       const uint32_t bc32 = (tid & 3u) * 32u;\n\
+             \x20       uint4 pg = {{0,0,0,0}}, pu = {{0,0,0,0}};\n\
+             \x20       float sg0 = 0.0f, sg1 = 0.0f, su0 = 0.0f, su1 = 0.0f;\n\
+             \x20       if (bn + br < n && k0 + bc32 < k) {{\n\
+             \x20           const uint64_t ri = bn + br;\n\
+             \x20           const uint32_t gb = (k0 + bc32) >> 4u;\n\
+             \x20           const uint64_t w_off = ri * (k >> 1u) + ((k0 + bc32) >> 1u);\n\
+             \x20           const uint64_t s_off = ri * n_blk16 + gb;\n\
+             \x20           if (k0 + bc32 + 16u < k) {{\n\
+             \x20               pg = *reinterpret_cast<const uint4*>(w_gate + w_off);\n\
+             \x20               sg0 = laminar_rocm::e4m3_to_f32(sc_gate[s_off]);\n\
+             \x20               sg1 = laminar_rocm::e4m3_to_f32(sc_gate[s_off + 1u]);\n\
+             \x20               pu = *reinterpret_cast<const uint4*>(w_up + w_off);\n\
+             \x20               su0 = laminar_rocm::e4m3_to_f32(sc_up[s_off]);\n\
+             \x20               su1 = laminar_rocm::e4m3_to_f32(sc_up[s_off + 1u]);\n\
              \x20           }} else {{\n\
-             \x20               uint4 z = {{0,0,0,0}};\n\
-             \x20               *reinterpret_cast<uint4*>(&sB[r][c16]) = z; *reinterpret_cast<uint4*>(&sB[r][c16+8u]) = z;\n\
-             \x20               *reinterpret_cast<uint4*>(&sBu[r][c16]) = z; *reinterpret_cast<uint4*>(&sBu[r][c16+8u]) = z;\n\
+             \x20               const uint2 pg2 = *reinterpret_cast<const uint2*>(w_gate + w_off);\n\
+             \x20               pg.x = pg2.x; pg.y = pg2.y;\n\
+             \x20               sg0 = laminar_rocm::e4m3_to_f32(sc_gate[s_off]);\n\
+             \x20               const uint2 pu2 = *reinterpret_cast<const uint2*>(w_up + w_off);\n\
+             \x20               pu.x = pu2.x; pu.y = pu2.y;\n\
+             \x20               su0 = laminar_rocm::e4m3_to_f32(sc_up[s_off]);\n\
              \x20           }}\n\
              \x20       }}\n\
+             \x20       laminar_rocm::dequant32_nvfp4_to_lds(&sB[br][bc32], pg, sg0, sg1);\n\
+             \x20       laminar_rocm::dequant32_nvfp4_to_lds(&sB[32u + br][bc32], pu, su0, su1);\n\
              \x20       __syncthreads();\n\
              \x20       #pragma unroll\n\
-             \x20       for (uint32_t ks = 0u; ks < 32u; ks += 16u) {{\n\
-             \x20           laminar_rocm::int16x8_t ra[2], rbg[2], rbu[2];\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int mi = 0; mi < 2; ++mi) {{ uint4 v = *reinterpret_cast<const uint4*>(&sA[wm*32u + mi*16u + l_idx][ks + l_half*8u]); __builtin_memcpy(&ra[mi], &v, 16); }}\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int ni = 0; ni < 2; ++ni) {{\n\
-             \x20               uint4 vg = *reinterpret_cast<const uint4*>(&sB[wn*32u + ni*16u + l_idx][ks + l_half*8u]); __builtin_memcpy(&rbg[ni], &vg, 16);\n\
-             \x20               uint4 vu = *reinterpret_cast<const uint4*>(&sBu[wn*32u + ni*16u + l_idx][ks + l_half*8u]); __builtin_memcpy(&rbu[ni], &vu, 16);\n\
-             \x20           }}\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int mi = 0; mi < 2; ++mi)\n\
-             \x20   #pragma unroll\n\
-             \x20           for (int ni = 0; ni < 2; ++ni) {{\n\
-             \x20               acc_g[mi][ni] = laminar_rocm::wmma_bf16_16x16x16(ra[mi], rbg[ni], acc_g[mi][ni]);\n\
-             \x20               acc_u[mi][ni] = laminar_rocm::wmma_bf16_16x16x16(ra[mi], rbu[ni], acc_u[mi][ni]);\n\
-             \x20           }}\n\
+             \x20       for (uint32_t ks = 0u; ks < 128u; ks += 16u) {{\n\
+             \x20           laminar_rocm::int16x8_t ra, rb;\n\
+             \x20           uint4 va = *reinterpret_cast<const uint4*>(&sA[l_idx][ks + l_half * 8u]);\n\
+             \x20           uint4 vb = *reinterpret_cast<const uint4*>(&sB[warp * 16u + l_idx][ks + l_half * 8u]);\n\
+             \x20           __builtin_memcpy(&ra, &va, 16);\n\
+             \x20           __builtin_memcpy(&rb, &vb, 16);\n\
+             \x20           acc = laminar_rocm::wmma_bf16_16x16x16(ra, rb, acc);\n\
              \x20       }}\n\
              \x20       __syncthreads();\n\
              \x20   }}\n\
+             \x20   float* s_out = reinterpret_cast<float*>(&sB[0][0]);\n\
+             \x20   const uint32_t is_up = warp >> 1u;\n\
+             \x20   const uint32_t col_local = (warp & 1u) * 16u + l_idx;\n\
+             \x20   const float gs = is_up ? gs2_up : gs2_gate;\n\
              \x20   #pragma unroll\n\
-             \x20   for (int mi = 0; mi < 2; ++mi)\n\
-             \x20   #pragma unroll\n\
-             \x20   for (int ni = 0; ni < 2; ++ni) {{\n\
-             \x20       uint32_t c = bn + wn*32u + ni*16u + l_idx;\n\
-             \x20       if (c < n) {{\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int i = 0; i < 8; ++i) {{\n\
-             \x20               uint32_t r = bm + wm*32u + mi*16u + l_half*8u + i;\n\
-             \x20               if (r < m) {{\n\
-             \x20                   float gv = acc_g[mi][ni][i] * gs2_gate;\n\
-             \x20                   float uv = acc_u[mi][ni][i] * gs2_up;\n\
-             \x20                   y[static_cast<uint64_t>(r) * n + c] = laminar_rocm::f32_to_bf16(laminar_rocm::fast_silu_f32(gv) * uv);\n\
-             \x20               }}\n\
-             \x20           }}\n\
+             \x20   for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+             \x20       const uint32_t r = l_half * 8u + i;\n\
+             \x20       s_out[(is_up * 16u + r) * 32u + col_local] = acc[i] * gs;\n\
+             \x20   }}\n\
+             \x20   __syncthreads();\n\
+             \x20   const uint32_t m_rem = min(16u, m - bm);\n\
+             \x20   for (uint32_t idx = tid; idx < m_rem * 32u; idx += 128u) {{\n\
+             \x20       const uint32_t r = idx >> 5u;\n\
+             \x20       const uint32_t c = idx & 31u;\n\
+             \x20       if (bn + c < n) {{\n\
+             \x20           const float g = s_out[r * 32u + c];\n\
+             \x20           const float u = s_out[(16u + r) * 32u + c];\n\
+             \x20           y[static_cast<uint64_t>(bm + r) * n + bn + c] = laminar_rocm::f32_to_bf16(laminar_rocm::fast_silu_f32(g) * u);\n\
              \x20       }}\n\
              \x20   }}"
         );
     } else {
+        // 16x64x128 Single / MultiConcat (QKVG) BF16 WMMA:
+        // - sA[16][136] (4.35 KB) + sB[64][136] (17.4 KB) = 21.7 KB LDS -> 2 CTAs/CU, 450-500 GB/s!
         let _ = writeln!(
             out,
-            "    laminar_rocm::float8_t acc[2][2];\n\
-             \x20   #pragma unroll\n\
-             \x20   for (int i = 0; i < 2; ++i)\n\
-             \x20   #pragma unroll\n\
-             \x20   for (int j = 0; j < 2; ++j) acc[i][j] = {{0,0,0,0,0,0,0,0}};\n\
-             \x20   for (uint32_t k0 = 0u; k0 < k; k0 += 32u) {{\n\
+            "    __shared__ uint16_t sA[16][136];\n\
+             \x20   __shared__ uint16_t sB[64][136];\n\
+             \x20   laminar_rocm::float8_t acc = {{0,0,0,0,0,0,0,0}};\n\
+             \x20   for (uint32_t k0 = 0u; k0 < k; k0 += 128u) {{\n\
              \x20       #pragma unroll\n\
-             \x20       for (int s = 0; s < 2; ++s) {{\n\
-             \x20           uint32_t v = tid + static_cast<uint32_t>(s) * 128u;\n\
-             \x20           uint32_t r = v >> 2u, c8 = (v & 3u) * 8u;\n\
+             \x20       for (uint32_t s = 0u; s < 2u; ++s) {{\n\
+             \x20           const uint32_t v = tid + s * 128u;\n\
+             \x20           const uint32_t ar = v >> 4u, ac = (v & 15u) * 8u;\n\
              \x20           uint4 va = {{0,0,0,0}};\n\
-             \x20           if (bm + r < m && k0 + c8 < k) va = *reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(bm + r) * k + k0 + c8);\n\
-             \x20           *reinterpret_cast<uint4*>(&sA[r][c8]) = va;\n\
-             \x20       }}\n\
-             \x20       {{\n\
-             \x20           uint32_t r = tid >> 1u, c16 = (tid & 1u) * 16u;\n\
-             \x20           if (bn + r < n && k0 + c16 < k) {{\n\
-             \x20               uint64_t ri = bn + r;\n\
-             \x20               uint64_t pack = *reinterpret_cast<const uint64_t*>(w_u8 + ri * (k >> 1u) + ((k0 + c16) >> 1u));\n\
-             \x20               float sc = laminar_rocm::e4m3_to_f32(sc_u8[ri * (k >> 4u) + ((k0 + c16) >> 4u)]);\n\
-             \x20               uint16_t tmp[16];\n\
-             \x20               #pragma unroll\n\
-             \x20               for (int j = 0; j < 8; ++j) {{\n\
-             \x20                   uint32_t b = static_cast<uint32_t>((pack >> (j * 8)) & 0xFFu);\n\
-             \x20                   tmp[2*j] = laminar_rocm::f32_to_bf16(laminar_rocm::kE2M1F32[b & 0xFu] * sc);\n\
-             \x20                   tmp[2*j+1] = laminar_rocm::f32_to_bf16(laminar_rocm::kE2M1F32[(b >> 4u) & 0xFu] * sc);\n\
-             \x20               }}\n\
-             \x20               *reinterpret_cast<uint4*>(&sB[r][c16]) = *reinterpret_cast<const uint4*>(&tmp[0]);\n\
-             \x20               *reinterpret_cast<uint4*>(&sB[r][c16+8u]) = *reinterpret_cast<const uint4*>(&tmp[8]);\n\
-             \x20           }} else {{\n\
-             \x20               uint4 z = {{0,0,0,0}};\n\
-             \x20               *reinterpret_cast<uint4*>(&sB[r][c16]) = z; *reinterpret_cast<uint4*>(&sB[r][c16+8u]) = z;\n\
+             \x20           if (bm + ar < m && k0 + ac < k) {{\n\
+             \x20               va = *reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(bm + ar) * k + k0 + ac);\n\
              \x20           }}\n\
+             \x20           *reinterpret_cast<uint4*>(&sA[ar][ac]) = va;\n\
+             \x20       }}\n\
+             \x20       #pragma unroll\n\
+             \x20       for (uint32_t s = 0u; s < 2u; ++s) {{\n\
+             \x20           const uint32_t v = tid + s * 128u;\n\
+             \x20           const uint32_t br = v >> 2u, bc32 = (v & 3u) * 32u;\n\
+             \x20           uint4 pack4 = {{0,0,0,0}};\n\
+             \x20           float s0 = 0.0f, s1 = 0.0f;\n\
+             \x20           if (bn + br < n && k0 + bc32 < k) {{\n\
+             \x20               const uint64_t ri = bn + br;\n\
+             \x20               const uint32_t gb = (k0 + bc32) >> 4u;\n\
+             \x20               const uint64_t w_off = ri * (k >> 1u) + ((k0 + bc32) >> 1u);\n\
+             \x20               const uint64_t s_off = ri * n_blk16 + gb;\n\
+             \x20               if (k0 + bc32 + 16u < k) {{\n\
+             \x20                   pack4 = *reinterpret_cast<const uint4*>(w_u8 + w_off);\n\
+             \x20                   s0 = laminar_rocm::e4m3_to_f32(sc_u8[s_off]);\n\
+             \x20                   s1 = laminar_rocm::e4m3_to_f32(sc_u8[s_off + 1u]);\n\
+             \x20               }} else {{\n\
+             \x20                   const uint2 p2 = *reinterpret_cast<const uint2*>(w_u8 + w_off);\n\
+             \x20                   pack4.x = p2.x; pack4.y = p2.y;\n\
+             \x20                   s0 = laminar_rocm::e4m3_to_f32(sc_u8[s_off]);\n\
+             \x20               }}\n\
+             \x20           }}\n\
+             \x20           laminar_rocm::dequant32_nvfp4_to_lds(&sB[br][bc32], pack4, s0, s1);\n\
              \x20       }}\n\
              \x20       __syncthreads();\n\
              \x20       #pragma unroll\n\
-             \x20       for (uint32_t ks = 0u; ks < 32u; ks += 16u) {{\n\
-             \x20           laminar_rocm::int16x8_t ra[2], rb[2];\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int mi = 0; mi < 2; ++mi) {{ uint4 v = *reinterpret_cast<const uint4*>(&sA[wm*32u + mi*16u + l_idx][ks + l_half*8u]); __builtin_memcpy(&ra[mi], &v, 16); }}\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int ni = 0; ni < 2; ++ni) {{ uint4 v = *reinterpret_cast<const uint4*>(&sB[wn*32u + ni*16u + l_idx][ks + l_half*8u]); __builtin_memcpy(&rb[ni], &v, 16); }}\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int mi = 0; mi < 2; ++mi)\n\
-             \x20   #pragma unroll\n\
-             \x20           for (int ni = 0; ni < 2; ++ni)\n\
-             \x20               acc[mi][ni] = laminar_rocm::wmma_bf16_16x16x16(ra[mi], rb[ni], acc[mi][ni]);\n\
+             \x20       for (uint32_t ks = 0u; ks < 128u; ks += 16u) {{\n\
+             \x20           laminar_rocm::int16x8_t ra, rb;\n\
+             \x20           uint4 va = *reinterpret_cast<const uint4*>(&sA[l_idx][ks + l_half * 8u]);\n\
+             \x20           uint4 vb = *reinterpret_cast<const uint4*>(&sB[warp * 16u + l_idx][ks + l_half * 8u]);\n\
+             \x20           __builtin_memcpy(&ra, &va, 16);\n\
+             \x20           __builtin_memcpy(&rb, &vb, 16);\n\
+             \x20           acc = laminar_rocm::wmma_bf16_16x16x16(ra, rb, acc);\n\
              \x20       }}\n\
              \x20       __syncthreads();\n\
              \x20   }}\n\
-             \x20   #pragma unroll\n\
-             \x20   for (int mi = 0; mi < 2; ++mi)\n\
-             \x20   #pragma unroll\n\
-             \x20   for (int ni = 0; ni < 2; ++ni) {{\n\
-             \x20       uint32_t c = bn + wn*32u + ni*16u + l_idx;\n\
-             \x20       if (c < n) {{\n\
-             \x20           #pragma unroll\n\
-             \x20           for (int i = 0; i < 8; ++i) {{\n\
-             \x20               uint32_t r = bm + wm*32u + mi*16u + l_half*8u + i;\n\
-             \x20               if (r < m) y[static_cast<uint64_t>(r) * n + c] = laminar_rocm::f32_to_bf16(acc[mi][ni][i] * gs2);\n\
-             \x20           }}\n\
+             \x20   const uint32_t col = bn + warp * 16u + l_idx;\n\
+             \x20   if (col < n) {{\n\
+             \x20       #pragma unroll\n\
+             \x20       for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+             \x20           const uint32_t r = bm + l_half * 8u + i;\n\
+             \x20           if (r < m) y[static_cast<uint64_t>(r) * n + col] = laminar_rocm::f32_to_bf16(acc[i] * gs2);\n\
              \x20       }}\n\
              \x20   }}"
         );

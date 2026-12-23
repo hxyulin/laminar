@@ -82,6 +82,12 @@ struct HipRuntimeApi {
     hip_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
     hip_malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
     hip_free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    hip_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
+    hip_malloc_managed: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int,
+    hip_host_malloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int,
+    hip_host_free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    hip_host_get_device_pointer:
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int,
     hip_memset: unsafe extern "C" fn(*mut c_void, c_int, usize) -> c_int,
     hip_memset_async: unsafe extern "C" fn(*mut c_void, c_int, usize, HipStream) -> c_int,
     hip_memcpy_htod: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int,
@@ -92,6 +98,16 @@ struct HipRuntimeApi {
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, HipStream) -> c_int,
     hip_memcpy_dtod_async:
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, HipStream) -> c_int,
+    hip_memcpy_2d_async: unsafe extern "C" fn(
+        *mut c_void,
+        usize,
+        *const c_void,
+        usize,
+        usize,
+        usize,
+        c_int,
+        HipStream,
+    ) -> c_int,
     hip_module_load_data: unsafe extern "C" fn(*mut HipModule, *const c_void) -> c_int,
     hip_module_unload: unsafe extern "C" fn(HipModule) -> c_int,
     hip_module_get_function:
@@ -156,6 +172,11 @@ impl HipRuntimeApi {
             hip_device_get_attribute: load_hip_sym!(lib, "hipDeviceGetAttribute"),
             hip_malloc: load_hip_sym!(lib, "hipMalloc"),
             hip_free: load_hip_sym!(lib, "hipFree"),
+            hip_mem_get_info: load_hip_sym!(lib, "hipMemGetInfo"),
+            hip_malloc_managed: load_hip_sym!(lib, "hipMallocManaged"),
+            hip_host_malloc: load_hip_sym!(lib, "hipHostMalloc"),
+            hip_host_free: load_hip_sym!(lib, "hipHostFree"),
+            hip_host_get_device_pointer: load_hip_sym!(lib, "hipHostGetDevicePointer"),
             hip_memset: load_hip_sym!(lib, "hipMemset"),
             hip_memset_async: load_hip_sym!(lib, "hipMemsetAsync"),
             hip_memcpy_htod: load_hip_sym!(lib, "hipMemcpyHtoD"),
@@ -163,6 +184,7 @@ impl HipRuntimeApi {
             hip_memcpy_htod_async: load_hip_sym!(lib, "hipMemcpyHtoDAsync"),
             hip_memcpy_dtoh_async: load_hip_sym!(lib, "hipMemcpyDtoHAsync"),
             hip_memcpy_dtod_async: load_hip_sym!(lib, "hipMemcpyDtoDAsync"),
+            hip_memcpy_2d_async: load_hip_sym!(lib, "hipMemcpy2DAsync"),
             hip_module_load_data: load_hip_sym!(lib, "hipModuleLoadData"),
             hip_module_unload: load_hip_sym!(lib, "hipModuleUnload"),
             hip_module_get_function: load_hip_sym!(lib, "hipModuleGetFunction"),
@@ -570,6 +592,34 @@ impl RocmRuntime {
         &self.cache
     }
 
+    /// Returns `(free_bytes, total_bytes)` of VRAM on the active HIP device.
+    pub fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        // SAFETY: Both pointers are valid out-parameters.
+        unsafe {
+            self.api.check(
+                (self.api.hip_mem_get_info)(&raw mut free, &raw mut total),
+                "hipMemGetInfo",
+            )?;
+        }
+        Ok((free, total))
+    }
+
+    /// Allocates `bytes` of unified managed memory (`hipMallocManaged`, `hipMemAttachGlobal`).
+    pub fn alloc_managed(&self, bytes: usize) -> anyhow::Result<HipDevicePtr> {
+        const HIP_MEM_ATTACH_GLOBAL: c_uint = 0x01;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `ptr` is a valid out-parameter.
+        unsafe {
+            self.api.check(
+                (self.api.hip_malloc_managed)(&raw mut ptr, bytes.max(1), HIP_MEM_ATTACH_GLOBAL),
+                "hipMallocManaged",
+            )?;
+        }
+        Ok(ptr as usize as HipDevicePtr)
+    }
+
     /// Allocates `bytes` of device VRAM.
     pub fn alloc(&self, bytes: usize) -> anyhow::Result<HipDevicePtr> {
         let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -581,6 +631,27 @@ impl RocmRuntime {
             )?;
         }
         Ok(ptr as usize as HipDevicePtr)
+    }
+
+    /// Allocates `bytes` of zero-copy pinned host memory mapped into the GPU's address space
+    /// (`hipHostMallocMapped`, PCIe GTT). Returns `(host_ptr, device_ptr)`.
+    pub fn alloc_host_mapped(&self, bytes: usize) -> anyhow::Result<(usize, HipDevicePtr)> {
+        const HIP_HOST_MALLOC_MAPPED: c_uint = 0x02;
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Both pointers are valid out-parameters.
+        unsafe {
+            self.api.check(
+                (self.api.hip_host_malloc)(&raw mut host_ptr, bytes.max(1), HIP_HOST_MALLOC_MAPPED),
+                "hipHostMalloc",
+            )?;
+            let rc = (self.api.hip_host_get_device_pointer)(&raw mut dev_ptr, host_ptr, 0);
+            if rc != 0 {
+                let _ = (self.api.hip_host_free)(host_ptr);
+                self.api.check(rc, "hipHostGetDevicePointer")?;
+            }
+        }
+        Ok((host_ptr as usize, dev_ptr as usize as HipDevicePtr))
     }
 
     /// Frees a device allocation created by [`Self::alloc`].
@@ -595,6 +666,23 @@ impl RocmRuntime {
         unsafe {
             self.api
                 .check((self.api.hip_free)(ptr as usize as *mut c_void), "hipFree")
+        }
+    }
+
+    /// Frees a zero-copy host-mapped allocation created by [`Self::alloc_host_mapped`].
+    ///
+    /// # Safety
+    /// `host_ptr` must be a live pointer returned by [`Self::alloc_host_mapped`] and idle on the GPU.
+    pub unsafe fn free_host(&self, host_ptr: usize) -> anyhow::Result<()> {
+        if host_ptr == 0 {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `host_ptr` is live and idle.
+        unsafe {
+            self.api.check(
+                (self.api.hip_host_free)(host_ptr as *mut c_void),
+                "hipHostFree",
+            )
         }
     }
 
@@ -720,6 +808,39 @@ impl RocmRuntime {
                     self.stream,
                 ),
                 "hipMemcpyDtoDAsync",
+            )
+        }
+    }
+
+    /// Copies a 2D pitched device/UVA region asynchronously on `self.stream`
+    /// (`hipMemcpyDefault = 4`, compatible with VRAM, GTT, and HIP Graph capture).
+    pub fn copy_dtod_2d_async(
+        &self,
+        dst: HipDevicePtr,
+        dst_pitch: usize,
+        src: HipDevicePtr,
+        src_pitch: usize,
+        width_bytes: usize,
+        height: usize,
+    ) -> anyhow::Result<()> {
+        const HIP_MEMCPY_DEFAULT: c_int = 4;
+        if width_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees valid pitched device/UVA allocations for `height` rows of `width_bytes`.
+        unsafe {
+            self.api.check(
+                (self.api.hip_memcpy_2d_async)(
+                    dst as usize as *mut c_void,
+                    dst_pitch,
+                    src as usize as *const c_void,
+                    src_pitch,
+                    width_bytes,
+                    height,
+                    HIP_MEMCPY_DEFAULT,
+                    self.stream,
+                ),
+                "hipMemcpy2DAsync",
             )
         }
     }
