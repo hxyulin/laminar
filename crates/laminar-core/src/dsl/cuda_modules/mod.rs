@@ -182,6 +182,7 @@ kernel rms_norm_bf16_2304(
 ) {
     schedule {
         threads: 576,
+        reduce: block,
     }
 
     reduce_rows r in 0..grid_rows, c in 0..2304 {
@@ -200,6 +201,7 @@ kernel unweighted_rms_norm_bf16_f32_2304(
 ) {
     schedule {
         threads: 576,
+        reduce: block,
     }
 
     reduce_rows r in 0..grid_rows, c in 0..2304 {
@@ -218,6 +220,7 @@ kernel unweighted_rms_norm_bf16_bf16_2304(
 ) {
     schedule {
         threads: 576,
+        reduce: block,
     }
 
     reduce_rows r in 0..grid_rows, c in 0..2304 {

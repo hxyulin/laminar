@@ -1169,6 +1169,12 @@ fn lower_reduce_rows(
 ) -> anyhow::Result<BlockKernel> {
     let threads = launch.block_dim[0];
     let warp_mode = schedule.reduce_scope == ReduceScope::Warp;
+    // `grid_rows` is the number of blocks, so one row per warp would run `threads / 32` times
+    // too many rows, and no argument bounds them.
+    ensure!(
+        !(warp_mode && matches!(rows_bound, ScalarBound::GridX)),
+        "kernel `{name}`: `grid_rows` runs one row per block, add `reduce: block` to its schedule"
+    );
     let total_reductions = count_reductions_stmts(&spec.stmts);
     let shared_allocs = if !warp_mode && total_reductions > 0 {
         vec![SharedAlloc::new(
@@ -3826,6 +3832,18 @@ kernel bad_ro_write(act x: bf16, param n: u32) {
 ";
         let prog = parse_lam_single(bad_ro).unwrap();
         assert!(try_lower_to_block_ir(&prog).unwrap().is_err());
+
+        // `grid_rows` with a warp per row would run rows past the grid.
+        let grid_rows = |reduce: &str| {
+            let src = format!(
+                "kernel k(act x: bf16, out y: bf16) {{ schedule {{ threads: 64{reduce} }} \
+                 reduce_rows r in 0..grid_rows, c in 0..64 {{ y[r, c] = x[r, c]; }} }}"
+            );
+            try_lower_to_block_ir(&parse_lam_single(&src).unwrap()).unwrap()
+        };
+        assert!(grid_rows("").is_err());
+        assert!(grid_rows(", reduce: warp").is_err());
+        assert!(grid_rows(", reduce: block").is_ok());
 
         // 2D indexing inside `map` is illegal.
         let bad_2d = r"
