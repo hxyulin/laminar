@@ -451,10 +451,6 @@ fn emit_rocm_body(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits FP8-B32 GEMM and Mamba-2 Conv1D/SSD/GatedRMSNorm ROCm HIP kernels."
-)]
 fn emit_utility_desc_rocm(
     out: &mut String,
     sym: &str,
@@ -462,204 +458,19 @@ fn emit_utility_desc_rocm(
     _program: &KernelProgram,
 ) -> anyhow::Result<([u32; 3], [u32; 3])> {
     use crate::dsl::utility_ir::UtilityOp;
-    let params = spec.full_cuda_params();
-    let sig = format_rocm_tile_signature(&params);
     match spec.op {
-        UtilityOp::GemmFp8B32Ue8m0 => {
-            let _ = writeln!(
-                out,
-                "\n// ROCm Block-32x32 FP8 E4M3 + UE8M0 W8A16 GEMV/GEMM\n\
-                 extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-                     const uint32_t warp = threadIdx.x >> 5u;\n\
-                     const uint32_t lane = threadIdx.x & 31u;\n\
-                     const uint32_t row = blockIdx.x * 4u + warp;\n\
-                     const uint32_t tok = blockIdx.y;\n\
-                     if (row >= n || tok >= m) return;\n\
-                     const uint16_t* x_row = x + static_cast<uint64_t>(tok) * k;\n\
-                     const uint8_t* w_row = w_fp8 + static_cast<uint64_t>(row) * k;\n\
-                     const uint32_t n_blk_k = k >> 5u;\n\
-                     const uint8_t* s_row = w_sc + static_cast<uint64_t>(row >> 5u) * n_blk_k;\n\
-                     float acc = 0.0f;\n\
-                     for (uint32_t b = 0u; b < n_blk_k; ++b) {{\n\
-                         float sc = laminar_rocm::ue8m0_to_f32(s_row[b]);\n\
-                         uint32_t col = (b << 5u) + lane;\n\
-                         float wv = laminar_rocm::e4m3_to_f32(w_row[col]) * sc;\n\
-                         float xv = laminar_rocm::bf16_to_f32(x_row[col]);\n\
-                         acc = fmaf(wv, xv, acc);\n\
-                     }}\n\
-                     acc = laminar_rocm::warp_sum_f32(acc);\n\
-                     if (lane == 0u) {{\n\
-                         y[static_cast<uint64_t>(tok) * n + row] = laminar_rocm::f32_to_bf16(acc);\n\
-                     }}\n\
-                 }}"
-            );
-            Ok(([1, 1, 1], [128, 1, 1]))
+        UtilityOp::GemmFp8B32Ue8m0
+        | UtilityOp::Mamba2Conv1dSilu
+        | UtilityOp::Mamba2SsdScan
+        | UtilityOp::MambaRmsnormGated => {
+            unreachable!("UtilityOp::{:?} is lowered by BlockIr", spec.op)
         }
-        UtilityOp::Mamba2Conv1dSilu => {
-            let _ = writeln!(
-                out,
-                "\n// ROCm Mamba-2 multi-token strided causal depthwise Conv1D + SiLU\n\
-                 extern \"C\" __global__ __launch_bounds__(256) void {sym}(\n    {sig}\n) {{\n\
-                     const uint32_t c = blockIdx.x * 256u + threadIdx.x;\n\
-                     if (c >= channels || n_toks == 0u || kernel_size == 0u) return;\n\
-                     const float bias = (has_bias != 0u) ? conv_b[c] : 0.0f;\n\
-                     if (kernel_size == 4u) {{\n\
-                         const uint64_t st_base = static_cast<uint64_t>(c) * 3ull;\n\
-                         const uint64_t w_base = static_cast<uint64_t>(c) * 4ull;\n\
-                         float s0 = conv_state[st_base + 0ull];\n\
-                         float s1 = conv_state[st_base + 1ull];\n\
-                         float s2 = conv_state[st_base + 2ull];\n\
-                         const float w0 = conv_w[w_base + 0ull];\n\
-                         const float w1 = conv_w[w_base + 1ull];\n\
-                         const float w2 = conv_w[w_base + 2ull];\n\
-                         const float w3 = conv_w[w_base + 3ull];\n\
-                         for (uint32_t t = 0u; t < n_toks; ++t) {{\n\
-                             const float x_t = laminar_rocm::bf16_to_f32(x_in[static_cast<uint64_t>(t) * in_stride + in_offset + c]);\n\
-                             float acc = fmaf(x_t, w3, bias);\n\
-                             acc = fmaf(s2, w2, acc);\n\
-                             acc = fmaf(s1, w1, acc);\n\
-                             acc = fmaf(s0, w0, acc);\n\
-                             s0 = s1; s1 = s2; s2 = x_t;\n\
-                             out_y[static_cast<uint64_t>(t) * channels + c] = laminar_rocm::f32_to_bf16(laminar_rocm::fast_silu_f32(acc));\n\
-                         }}\n\
-                         conv_state[st_base + 0ull] = s0;\n\
-                         conv_state[st_base + 1ull] = s1;\n\
-                         conv_state[st_base + 2ull] = s2;\n\
-                     }} else {{\n\
-                         const uint32_t state_len = kernel_size - 1u;\n\
-                         const uint64_t st_base = static_cast<uint64_t>(c) * state_len;\n\
-                         const uint64_t w_base = static_cast<uint64_t>(c) * kernel_size;\n\
-                         for (uint32_t t = 0u; t < n_toks; ++t) {{\n\
-                             const float x_t = laminar_rocm::bf16_to_f32(x_in[static_cast<uint64_t>(t) * in_stride + in_offset + c]);\n\
-                             float acc = bias;\n\
-                             for (uint32_t k = 0u; k < state_len; ++k) acc = fmaf(conv_state[st_base + k], conv_w[w_base + k], acc);\n\
-                             acc = fmaf(x_t, conv_w[w_base + state_len], acc);\n\
-                             if (state_len > 0u) {{\n\
-                                 for (uint32_t k = 0u; k + 1u < state_len; ++k) conv_state[st_base + k] = conv_state[st_base + k + 1u];\n\
-                                 conv_state[st_base + state_len - 1u] = x_t;\n\
-                             }}\n\
-                             out_y[static_cast<uint64_t>(t) * channels + c] = laminar_rocm::f32_to_bf16(laminar_rocm::fast_silu_f32(acc));\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
-            Ok(([24, 1, 1], [256, 1, 1]))
+        other => {
+            let _ = out;
+            anyhow::bail!(
+                "ROCm/HIP lowering does not yet implement UtilityOp::{other:?} for `{sym}`"
+            )
         }
-        UtilityOp::Mamba2SsdScan => {
-            let _ = writeln!(
-                out,
-                "\n// ROCm Mamba-2 multi-token grouped SSD state-space scan (wave32, 0 spills)\n\
-                 extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-                     const uint32_t warp = threadIdx.x >> 5u;\n\
-                     const uint32_t lane = threadIdx.x & 31u;\n\
-                     const uint32_t p = blockIdx.x * 4u + warp;\n\
-                     const uint32_t h = blockIdx.y;\n\
-                     if (h >= n_heads || p >= head_dim || n_toks == 0u || d_state == 0u || n_groups == 0u) return;\n\
-                     const uint32_t heads_per_group = n_heads / n_groups;\n\
-                     const uint32_t g = h / heads_per_group;\n\
-                     const uint32_t d_inner = n_heads * head_dim;\n\
-                     const uint32_t ng_ds = n_groups * d_state;\n\
-                     const uint32_t x_bc_stride = d_inner + 2u * ng_ds;\n\
-                     const float bias_h = dt_bias[h];\n\
-                     const float aneg_h = a_neg[h];\n\
-                     const float dskip_h = d_skip[h];\n\
-                     const uint64_t st_base = (static_cast<uint64_t>(h) * head_dim + p) * d_state;\n\
-                     if (d_state == 128u) {{\n\
-                         float st0 = ssm_state[st_base + lane];\n\
-                         float st1 = ssm_state[st_base + lane + 32u];\n\
-                         float st2 = ssm_state[st_base + lane + 64u];\n\
-                         float st3 = ssm_state[st_base + lane + 96u];\n\
-                         for (uint32_t t = 0u; t < n_toks; ++t) {{\n\
-                             const float raw = laminar_rocm::bf16_to_f32(dt_in[static_cast<uint64_t>(t) * dt_stride + dt_offset + h]) + bias_h;\n\
-                             const float sp = (raw > 20.0f) ? raw : ((raw < -20.0f) ? expf(raw) : logf(1.0f + expf(raw)));\n\
-                             const float dt = fminf(fmaxf(sp, dt_min), dt_max);\n\
-                             const float dA = expf(dt * aneg_h);\n\
-                             const uint64_t xbc_row = static_cast<uint64_t>(t) * x_bc_stride;\n\
-                             const float x_val = laminar_rocm::bf16_to_f32(x_bc[xbc_row + static_cast<uint64_t>(h) * head_dim + p]);\n\
-                             const float dtx = dt * x_val;\n\
-                             const uint64_t b_base = xbc_row + d_inner + static_cast<uint64_t>(g) * 128ull;\n\
-                             const uint64_t c_base = b_base + ng_ds;\n\
-                             st0 = fmaf(st0, dA, dtx * laminar_rocm::bf16_to_f32(x_bc[b_base + lane]));\n\
-                             st1 = fmaf(st1, dA, dtx * laminar_rocm::bf16_to_f32(x_bc[b_base + lane + 32u]));\n\
-                             st2 = fmaf(st2, dA, dtx * laminar_rocm::bf16_to_f32(x_bc[b_base + lane + 64u]));\n\
-                             st3 = fmaf(st3, dA, dtx * laminar_rocm::bf16_to_f32(x_bc[b_base + lane + 96u]));\n\
-                             float dot_p = st0 * laminar_rocm::bf16_to_f32(x_bc[c_base + lane]);\n\
-                             dot_p = fmaf(st1, laminar_rocm::bf16_to_f32(x_bc[c_base + lane + 32u]), dot_p);\n\
-                             dot_p = fmaf(st2, laminar_rocm::bf16_to_f32(x_bc[c_base + lane + 64u]), dot_p);\n\
-                             dot_p = fmaf(st3, laminar_rocm::bf16_to_f32(x_bc[c_base + lane + 96u]), dot_p);\n\
-                             const float sum_y = laminar_rocm::warp_sum_f32(dot_p);\n\
-                             if (lane == 0u) {{\n\
-                                 y_out[static_cast<uint64_t>(t) * d_inner + static_cast<uint64_t>(h) * head_dim + p] = laminar_rocm::f32_to_bf16(fmaf(dskip_h, x_val, sum_y));\n\
-                             }}\n\
-                         }}\n\
-                         ssm_state[st_base + lane] = st0;\n\
-                         ssm_state[st_base + lane + 32u] = st1;\n\
-                         ssm_state[st_base + lane + 64u] = st2;\n\
-                         ssm_state[st_base + lane + 96u] = st3;\n\
-                     }} else {{\n\
-                         for (uint32_t t = 0u; t < n_toks; ++t) {{\n\
-                             const float raw = laminar_rocm::bf16_to_f32(dt_in[static_cast<uint64_t>(t) * dt_stride + dt_offset + h]) + bias_h;\n\
-                             const float sp = (raw > 20.0f) ? raw : ((raw < -20.0f) ? expf(raw) : logf(1.0f + expf(raw)));\n\
-                             const float dt = fminf(fmaxf(sp, dt_min), dt_max);\n\
-                             const float dA = expf(dt * aneg_h);\n\
-                             const uint64_t xbc_row = static_cast<uint64_t>(t) * x_bc_stride;\n\
-                             const float x_val = laminar_rocm::bf16_to_f32(x_bc[xbc_row + static_cast<uint64_t>(h) * head_dim + p]);\n\
-                             const float dtx = dt * x_val;\n\
-                             const uint64_t b_base = xbc_row + d_inner + static_cast<uint64_t>(g) * d_state;\n\
-                             const uint64_t c_base = b_base + ng_ds;\n\
-                             float dot_p = 0.0f;\n\
-                             for (uint32_t s = lane; s < d_state; s += 32u) {{\n\
-                                 const float ns = fmaf(ssm_state[st_base + s], dA, dtx * laminar_rocm::bf16_to_f32(x_bc[b_base + s]));\n\
-                                 ssm_state[st_base + s] = ns;\n\
-                                 dot_p = fmaf(ns, laminar_rocm::bf16_to_f32(x_bc[c_base + s]), dot_p);\n\
-                             }}\n\
-                             const float sum_y = laminar_rocm::warp_sum_f32(dot_p);\n\
-                             if (lane == 0u) {{\n\
-                                 y_out[static_cast<uint64_t>(t) * d_inner + static_cast<uint64_t>(h) * head_dim + p] = laminar_rocm::f32_to_bf16(fmaf(dskip_h, x_val, sum_y));\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
-            Ok(([16, 64, 1], [128, 1, 1]))
-        }
-        UtilityOp::MambaRmsnormGated => {
-            let _ = writeln!(
-                out,
-                "\n// ROCm Mamba-2 gated per-group RMSNorm (norm_before_gate = false, wave32)\n\
-                 extern \"C\" __global__ __launch_bounds__(256) void {sym}(\n    {sig}\n) {{\n\
-                     const uint32_t g = blockIdx.x;\n\
-                     const uint32_t t = blockIdx.y;\n\
-                     const uint32_t tid = threadIdx.x;\n\
-                     if (g >= n_groups || t >= n_toks || group_size == 0u) return;\n\
-                     __shared__ float s_red[8];\n\
-                     const uint32_t d_inner = n_groups * group_size;\n\
-                     const uint64_t y_base = static_cast<uint64_t>(t) * d_inner + static_cast<uint64_t>(g) * group_size;\n\
-                     const uint64_t z_base = static_cast<uint64_t>(t) * gate_stride + gate_offset + static_cast<uint64_t>(g) * group_size;\n\
-                     const uint64_t w_base = static_cast<uint64_t>(g) * group_size;\n\
-                     float ss = 0.0f;\n\
-                     for (uint32_t i = tid; i < group_size; i += 256u) {{\n\
-                         const float gv = laminar_rocm::bf16_to_f32(y[y_base + i]) * laminar_rocm::fast_silu_f32(laminar_rocm::bf16_to_f32(z_in[z_base + i]));\n\
-                         ss = fmaf(gv, gv, ss);\n\
-                     }}\n\
-                     ss = laminar_rocm::warp_sum_f32(ss);\n\
-                     if ((tid & 31u) == 0u) s_red[tid >> 5u] = ss;\n\
-                     __syncthreads();\n\
-                     float total_ss = 0.0f;\n\
-                     #pragma unroll\n\
-                     for (uint32_t w_i = 0u; w_i < 8u; ++w_i) total_ss += s_red[w_i];\n\
-                     const float inv_rms = rsqrtf(total_ss / static_cast<float>(group_size) + eps);\n\
-                     for (uint32_t i = tid; i < group_size; i += 256u) {{\n\
-                         const float gv = laminar_rocm::bf16_to_f32(y[y_base + i]) * laminar_rocm::fast_silu_f32(laminar_rocm::bf16_to_f32(z_in[z_base + i]));\n\
-                         out_y[y_base + i] = laminar_rocm::f32_to_bf16(gv * inv_rms * w[w_base + i]);\n\
-                     }}\n\
-                 }}"
-            );
-            Ok(([8, 1, 1], [256, 1, 1]))
-        }
-        other => anyhow::bail!(
-            "ROCm/HIP lowering does not yet implement UtilityOp::{other:?} for `{sym}`"
-        ),
     }
 }
 

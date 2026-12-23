@@ -2911,6 +2911,7 @@ pub fn audit_cache_key(
     let policy_json = serde_json::to_string(policy).unwrap_or_default();
     let ver = match compiler_version_tag {
         Some(v) => v,
+        None if target_arch.is_rocm() => crate::rocm::rocm_compiler_version_tag(),
         None => cuda_compiler_version_tag(),
     };
     let mut payload = String::with_capacity(emitted_source.len() + policy_json.len() + 256);

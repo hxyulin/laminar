@@ -133,9 +133,13 @@ pub fn emit_block_kernel_rocm(out: &mut String, kernel: &BlockKernel) -> [u32; 3
         let _ = writeln!(out, "    __shared__ float _laminar_br_out;");
     }
 
+    let block_threads = kernel.launch.block_dim[0]
+        .saturating_mul(kernel.launch.block_dim[1])
+        .saturating_mul(kernel.launch.block_dim[2]);
     let mut ctx = RocmPrinter {
         var_types,
         reduce_id: 0,
+        block_threads,
     };
     ctx.emit_block_stmts(out, &kernel.body, 1);
 
@@ -146,6 +150,7 @@ pub fn emit_block_kernel_rocm(out: &mut String, kernel: &BlockKernel) -> [u32; 3
 struct RocmPrinter {
     var_types: BTreeMap<String, ScalarType>,
     reduce_id: usize,
+    block_threads: u32,
 }
 
 fn block_stmts_has_block_reduce(stmts: &[BlockStmt]) -> bool {
@@ -618,6 +623,132 @@ impl RocmPrinter {
         } else {
             (init_acc, format!("{c_buf}[_mn] = _acc;"), oob_else)
         };
+        let can_wmma_bf16 = comp.a_ty == ScalarType::Bf16
+            && comp.b_ty == ScalarType::Bf16
+            && m > 0
+            && n > 0
+            && k > 0
+            && m.is_multiple_of(16)
+            && n.is_multiple_of(16)
+            && k.is_multiple_of(16)
+            && self.block_threads >= 32
+            && self.block_threads.is_multiple_of(32);
+
+        if can_wmma_bf16 {
+            let tiles_m = m / 16;
+            let tiles_n = n / 16;
+            let total_tiles = tiles_m * tiles_n;
+            let b_wmma_idx = if comp.transpose_b {
+                "_b_off + static_cast<size_t>(_bc) * static_cast<size_t>(_ldb) + static_cast<size_t>(_kk)"
+            } else {
+                "_b_off + static_cast<size_t>(_kk) * static_cast<size_t>(_ldb) + static_cast<size_t>(_bc)"
+            };
+            let (wmma_load_c, wmma_store_c, wmma_oob_else) = if let Some(d) = &comp.direct_dst {
+                let d_buf = rocm_safe_ident(&d.dst_buf);
+                let di = "_c_off + static_cast<size_t>(_r) * static_cast<size_t>(_ldc) + static_cast<size_t>(_c)";
+                let load_c = if d.add_inplace {
+                    let read_expr = match d.dst_ty {
+                        ScalarType::F16 => format!("laminar_rocm::f16_to_f32({d_buf}[{di}])"),
+                        ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({d_buf}[{di}])"),
+                        _ => format!("static_cast<float>({d_buf}[{di}])"),
+                    };
+                    format!(
+                        "{pad1}        #pragma unroll\n\
+                         {pad1}        for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                         {pad1}            const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                         {pad1}            if (_r < _mv && _c < _nv) _acc[_i] = {read_expr};\n\
+                         {pad1}        }}\n"
+                    )
+                } else {
+                    String::new()
+                };
+                let store_c = match d.dst_ty {
+                    ScalarType::F16 => {
+                        format!("{d_buf}[{di}] = laminar_rocm::f32_to_f16(_acc[_i]);")
+                    }
+                    ScalarType::Bf16 => {
+                        format!("{d_buf}[{di}] = laminar_rocm::f32_to_bf16(_acc[_i]);")
+                    }
+                    _ => format!("{d_buf}[{di}] = _acc[_i];"),
+                };
+                (load_c, store_c, String::new())
+            } else {
+                let load_c = if comp.zero_init_c {
+                    String::new()
+                } else {
+                    format!(
+                        "{pad1}        #pragma unroll\n\
+                         {pad1}        for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                         {pad1}            const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                         {pad1}            if (_r < _mv && _c < _nv) _acc[_i] = {c_buf}[_r * {n}u + _c];\n\
+                         {pad1}        }}\n"
+                    )
+                };
+                let oob = if comp.zero_init_c {
+                    format!(" else {{ {c_buf}[_r * {n}u + _c] = 0.0f; }}")
+                } else {
+                    String::new()
+                };
+                (load_c, format!("{c_buf}[_r * {n}u + _c] = _acc[_i];"), oob)
+            };
+            let _ = writeln!(
+                out,
+                "#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx12__)\n\
+                 {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+                 {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+                 {pad1}const uint32_t _warp = _tid >> 5u;\n\
+                 {pad1}const uint32_t _lane = _tid & 31u;\n\
+                 {pad1}const uint32_t _nw = _nt >> 5u;\n\
+                 {pad1}const uint32_t _l_idx = _lane & 15u;\n\
+                 {pad1}const uint32_t _l_half = _lane >> 4u;\n\
+                 {pad1}for (uint32_t _tile = _warp; _tile < {total_tiles}u; _tile += _nw) {{\n\
+                 {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                 {pad1}    const uint32_t _c = _tn + _l_idx;\n\
+                 {pad1}    laminar_rocm::float8_t _acc = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
+                 {wmma_load_c}\
+                 {pad1}    #pragma unroll\n\
+                 {pad1}    for (uint32_t _ks = 0u; _ks < {k}u; _ks += 16u) {{\n\
+                 {pad1}        laminar_rocm::int16x8_t _ra, _rb;\n\
+                 {pad1}        const uint32_t _ar = _tm + _l_idx;\n\
+                 {pad1}        const uint32_t _bc = _tn + _l_idx;\n\
+                 {pad1}        #pragma unroll\n\
+                 {pad1}        for (uint32_t _j = 0u; _j < 8u; ++_j) {{\n\
+                 {pad1}            const uint32_t _kk = _ks + _l_half * 8u + _j;\n\
+                 {pad1}            const uint16_t _av = (_ar < _mv) ? {a_buf}[_a_off + static_cast<size_t>(_ar) * static_cast<size_t>(_lda) + static_cast<size_t>(_kk)] : 0u;\n\
+                 {pad1}            const uint16_t _bv = (_bc < _nv) ? {b_buf}[{b_wmma_idx}] : 0u;\n\
+                 {pad1}            _ra[_j] = static_cast<short>(_av);\n\
+                 {pad1}            _rb[_j] = static_cast<short>(_bv);\n\
+                 {pad1}        }}\n\
+                 {pad1}        _acc = laminar_rocm::wmma_bf16_16x16x16(_ra, _rb, _acc);\n\
+                 {pad1}    }}\n\
+                 {pad1}    #pragma unroll\n\
+                 {pad1}    for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                 {pad1}        const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                 {pad1}        if (_r < _mv && _c < _nv) {{\n\
+                 {pad1}            {wmma_store_c}\n\
+                 {pad1}        }}{wmma_oob_else}\n\
+                 {pad1}    }}\n\
+                 {pad1}}}\n\
+                 #else\n\
+                 {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+                 {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+                 {pad1}for (uint32_t _mn = _tid; _mn < {mn_total}u; _mn += _nt) {{\n\
+                 {pad1}    uint32_t _r = _mn / {n}u;\n\
+                 {pad1}    uint32_t _c = _mn % {n}u;\n\
+                 {pad1}    if (_r < _mv && _c < _nv) {{\n\
+                 {pad1}        float _acc = {init_acc};\n\
+                 {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                 {pad1}            _acc = fmaf({a_elem}, {b_elem}, _acc);\n\
+                 {pad1}        }}\n\
+                 {pad1}        {store_stmt}\n\
+                 {pad1}    }}{oob_else}\n\
+                 {pad1}}}\n\
+                 #endif\n\
+                 {pad}}}"
+            );
+            return;
+        }
         let _ = writeln!(
             out,
             "{pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
@@ -1020,5 +1151,139 @@ fn format_f64_lit(v: f64) -> String {
         s
     } else {
         format!("{s}.0")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::dsl::{
+        ArgRole, BlockKernel, KernelArgSpec, LaunchGeometry, MemLayout, MmaSourceKind,
+        MmaTailGuard, MmaTileOp, PdlPolicy, QuantEncoding, ScalarType, SharedAlloc, TileMmaCompute,
+        TileMmaDirectDst,
+        abi::{KernelAbi, KernelAbiParam, ScalarParam},
+    };
+
+    fn make_mma_kernel(m: u32, n: u32, k: u32, a_ty: ScalarType, b_ty: ScalarType) -> BlockKernel {
+        BlockKernel {
+            name: "test_rocm_mma".to_owned(),
+            abi: KernelAbi {
+                params: vec![
+                    KernelAbiParam::Buffer(KernelArgSpec {
+                        name: "a".to_owned(),
+                        role: ArgRole::ActivationIn,
+                        encoding: QuantEncoding::Bf16,
+                        read_only: true,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    }),
+                    KernelAbiParam::Buffer(KernelArgSpec {
+                        name: "b".to_owned(),
+                        role: ArgRole::ReadOnlyWeight,
+                        encoding: QuantEncoding::Bf16,
+                        read_only: true,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    }),
+                    KernelAbiParam::Buffer(KernelArgSpec {
+                        name: "c".to_owned(),
+                        role: ArgRole::Output,
+                        encoding: QuantEncoding::Bf16,
+                        read_only: false,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    }),
+                    KernelAbiParam::Scalar(ScalarParam {
+                        name: "m_dim".to_owned(),
+                        encoding: QuantEncoding::U32,
+                    }),
+                    KernelAbiParam::Scalar(ScalarParam {
+                        name: "n_dim".to_owned(),
+                        encoding: QuantEncoding::U32,
+                    }),
+                    KernelAbiParam::Scalar(ScalarParam {
+                        name: "k_dim".to_owned(),
+                        encoding: QuantEncoding::U32,
+                    }),
+                ],
+            },
+            launch: LaunchGeometry {
+                block_dim: [128, 1, 1],
+                default_grid: [1, 1, 1],
+                min_blocks_per_sm: 2,
+                cluster_size: 0,
+            },
+            pdl: PdlPolicy::default(),
+            pdl_readonly_buffers: BTreeSet::new(),
+            shared_allocs: vec![SharedAlloc::new(
+                "s_c",
+                ScalarType::F32,
+                (m * n) as usize,
+                0,
+            )],
+            body: vec![BlockStmt::MmaTile(MmaTileOp {
+                label: "mma0".to_owned(),
+                m,
+                n,
+                k,
+                a_src: MmaSourceKind::DeviceTensor,
+                b_src: MmaSourceKind::DeviceTensor,
+                a_buf: "a".to_owned(),
+                b_buf: "b".to_owned(),
+                in_dynamic_loop: false,
+                compute: Some(Box::new(TileMmaCompute {
+                    c_shared: "s_c".to_owned(),
+                    a_ty,
+                    b_ty,
+                    transpose_b: true,
+                    lda: BlockExpr::Var("k_dim".to_owned()),
+                    ldb: BlockExpr::Var("k_dim".to_owned()),
+                    a_offset: BlockExpr::u32_lit(0),
+                    b_offset: BlockExpr::u32_lit(0),
+                    m_valid: BlockExpr::Var("m_dim".to_owned()),
+                    n_valid: BlockExpr::Var("n_dim".to_owned()),
+                    zero_init_c: true,
+                    direct_dst: Some(TileMmaDirectDst {
+                        dst_buf: "c".to_owned(),
+                        dst_ty: ScalarType::Bf16,
+                        ldc: BlockExpr::Var("n_dim".to_owned()),
+                        c_offset: BlockExpr::u32_lit(0),
+                        add_inplace: false,
+                    }),
+                })),
+                fast_body: Vec::new(),
+                tail_guard: MmaTailGuard::StaticallyFull,
+            })],
+        }
+    }
+
+    #[test]
+    fn tile_mma_compute_emits_gfx12_bf16_wmma_and_keeps_scalar_fallback() {
+        // 32x32x32 BF16 tile -> emits native RDNA 4 WMMA with #else scalar fallback.
+        let k_bf16 = make_mma_kernel(32, 32, 32, ScalarType::Bf16, ScalarType::Bf16);
+        let mut src_bf16 = String::new();
+        emit_block_kernel_rocm(&mut src_bf16, &k_bf16);
+        assert!(
+            src_bf16.contains("laminar_rocm::wmma_bf16_16x16x16(_ra, _rb, _acc)"),
+            "expected native gfx12 bf16 WMMA call in emitted ROCm source"
+        );
+        assert!(src_bf16.contains("#if defined(__gfx1201__)"));
+        assert!(src_bf16.contains("#else"));
+
+        // Non-multiple-of-16 tile (8x8x8 BF16) -> keeps scalar FMA path only.
+        let k_small = make_mma_kernel(8, 8, 8, ScalarType::Bf16, ScalarType::Bf16);
+        let mut src_small = String::new();
+        emit_block_kernel_rocm(&mut src_small, &k_small);
+        assert!(!src_small.contains("wmma_bf16_16x16x16"));
+        assert!(src_small.contains("fmaf("));
+
+        // F32 16x16x16 tile -> keeps scalar FMA path only.
+        let k_f32 = make_mma_kernel(16, 16, 16, ScalarType::F32, ScalarType::F32);
+        let mut src_f32 = String::new();
+        emit_block_kernel_rocm(&mut src_f32, &k_f32);
+        assert!(!src_f32.contains("wmma_bf16_16x16x16"));
+        assert!(src_f32.contains("fmaf("));
     }
 }

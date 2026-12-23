@@ -4,8 +4,11 @@
 
 pub mod allocator;
 pub mod audit;
+pub mod audit_rocm;
 #[cfg(feature = "autotune")]
 pub mod autotune;
+#[cfg(feature = "autotune")]
+pub mod autotune_rocm;
 pub mod cache;
 pub mod comm;
 pub mod cpu;
@@ -46,12 +49,19 @@ pub use audit::{
     audit_sass_text, audit_sass_text_with_resources, discover_cuda_sources,
     parse_cuda_kernel_signatures,
 };
+pub use audit_rocm::{
+    RocmAuditOutput, RocmDisasmKernel, RocmKernelMetadata, audit_hsaco_bytes, audit_hsaco_file,
+    audit_rocm_hip_source, audit_rocm_metadata, discover_rocm_sources, parse_amdgpu_objdump_disasm,
+    parse_hsaco_metadata, parse_llvm_readelf_notes,
+};
 #[cfg(feature = "autotune")]
 pub use autotune::{
     AutotuneCandidateResult, AutotuneConfig, AutotuneReport, TacticCandidateResult,
     TacticTuneReport, audit_cuda_candidates, autotune_contract, autotune_cuda_kernel,
     contract_from_program, schedule_override_from_program,
 };
+#[cfg(feature = "autotune")]
+pub use autotune_rocm::{audit_rocm_candidates, autotune_rocm_contract, autotune_rocm_kernel};
 pub use cache::KernelCache;
 pub use comm::{CommBackend, CommOp, InProcessRingComm, NcclLoader};
 pub use cpu::{CompiledCpuKernel, CpuSimdRuntime};
@@ -98,9 +108,11 @@ pub use parity::{
     TestInputSuite, compare_buffers, synthesize_buffer, synthesize_buffer_for_role,
 };
 pub use rocm::{
-    CapturedHipGraph, HipCompilerKind, HipDevicePtr, HipEvent, HipFunction, HipGraph, HipGraphExec,
-    HipModule, HipStream, RocmDeviceInfo, RocmRuntime, compile_hsaco_cached, compile_hsaco_hiprtc,
-    find_hipcc, rocm_is_available,
+    CapturedHipGraph, CompiledRocmArtifacts, HipCompilerKind, HipDevicePtr, HipEvent, HipFunction,
+    HipGraph, HipGraphExec, HipModule, HipStream, RocmDeviceInfo, RocmRuntime, ScopedHipEvent,
+    compile_hsaco_cached, compile_hsaco_hipcc, compile_hsaco_hiprtc, compile_rocm_jit_pipeline,
+    find_hipcc, find_llvm_objdump, find_llvm_readelf, find_rocm_tool, rocm_compiler_version_tag,
+    rocm_is_available,
 };
 #[cfg(feature = "verify")]
 pub use verify::{

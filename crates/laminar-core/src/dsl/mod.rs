@@ -103,6 +103,7 @@ pub mod lower_to_block_ir;
 mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_frontier_ext;
 mod lower_to_block_ir_phase2b;
+mod lower_to_block_ir_phase3;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_turboquant_cuda;
 #[cfg(feature = "backend-metal")]

@@ -41,10 +41,6 @@ pub(crate) fn emit_moe_desc_rocm(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits SigmoidBias, Softmax, Softmax256, and GroupTopk MoE routers for ROCm."
-)]
 fn emit_router_rocm(
     out: &mut String,
     sym: &str,
@@ -52,54 +48,20 @@ fn emit_router_rocm(
     sig: &str,
 ) -> ([u32; 3], [u32; 3]) {
     match spec.router_mode {
-        MoeRouterMode::SigmoidBias => {
-            let _ = writeln!(
-                out,
-                "\n// ROCm MoE SigmoidBias TopK Router\n\
-                 extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-                     const uint32_t tok = blockIdx.x;\n\
-                     if (tok >= num_tokens || threadIdx.x != 0u) return;\n\
-                     const float* row = logits + static_cast<uint64_t>(tok) * num_experts;\n\
-                     uint32_t* out_ids = topk_ids + static_cast<uint64_t>(tok) * topk;\n\
-                     float* out_w = topk_weights + static_cast<uint64_t>(tok) * topk;\n\
-                     float sel_scores[32];\n\
-                     uint32_t sel_ids[32];\n\
-                     float sel_probs[32];\n\
-                     uint32_t k_clamped = min(topk, 32u);\n\
-                     for (uint32_t i = 0u; i < k_clamped; ++i) {{ sel_scores[i] = -3.402823466e38f; sel_ids[i] = 0u; sel_probs[i] = 0.0f; }}\n\
-                     for (uint32_t e = 0u; e < num_experts; ++e) {{\n\
-                         float lg = row[e];\n\
-                         float p = (bias_on_logits != 0u) ? laminar_rocm::fast_sigmoid_f32(lg + biases[e]) : laminar_rocm::fast_sigmoid_f32(lg);\n\
-                         float sc = (bias_on_logits != 0u) ? p : (p + biases[e]);\n\
-                         if (sc > sel_scores[k_clamped - 1u]) {{\n\
-                             uint32_t pos = k_clamped - 1u;\n\
-                             while (pos > 0u && sc > sel_scores[pos - 1u]) {{\n\
-                                 sel_scores[pos] = sel_scores[pos - 1u]; sel_ids[pos] = sel_ids[pos - 1u]; sel_probs[pos] = sel_probs[pos - 1u];\n\
-                                 --pos;\n\
-                             }}\n\
-                             sel_scores[pos] = sc; sel_ids[pos] = e; sel_probs[pos] = p;\n\
-                         }}\n\
-                     }}\n\
-                     float sum_p = 0.0f;\n\
-                     for (uint32_t i = 0u; i < k_clamped; ++i) sum_p += sel_probs[i];\n\
-                     float inv_sum = (sum_p > 0.0f) ? (routed_scale / sum_p) : 0.0f;\n\
-                     for (uint32_t i = 0u; i < k_clamped; ++i) {{ out_ids[i] = sel_ids[i]; out_w[i] = sel_probs[i] * inv_sum; }}\n\
-                 }}"
-            );
+        MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax | MoeRouterMode::GroupTopk => {
+            unreachable!(
+                "MoeRouterMode::{:?} is lowered by BlockIr",
+                spec.router_mode
+            )
         }
-        MoeRouterMode::Softmax | MoeRouterMode::Softmax256 => {
-            let n_exp_expr = if spec.router_mode == MoeRouterMode::Softmax256 {
-                "256"
-            } else {
-                "num_experts"
-            };
+        MoeRouterMode::Softmax256 => {
             let _ = writeln!(
                 out,
-                "\n// ROCm MoE Softmax TopK Router\n\
+                "\n// ROCm MoE Softmax256 TopK Router\n\
                  extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
                      const int tok = static_cast<int>(blockIdx.x);\n\
                      if (tok >= rows || threadIdx.x != 0u) return;\n\
-                     const int ne = {n_exp_expr};\n\
+                     const int ne = 256;\n\
                      const uint16_t* row = logits + static_cast<uint64_t>(tok) * static_cast<uint64_t>(ne);\n\
                      int* out_ids = topk_ids + static_cast<uint64_t>(tok) * static_cast<uint64_t>(top_k);\n\
                      float* out_w = topk_weights + static_cast<uint64_t>(tok) * static_cast<uint64_t>(top_k);\n\
@@ -124,37 +86,9 @@ fn emit_router_rocm(
                      for (int i = 0; i < kc; ++i) {{ out_ids[i] = sel_id[i]; out_w[i] = sel_p[i] * renorm; }}\n\
                  }}"
             );
-        }
-        MoeRouterMode::GroupTopk => {
-            let _ = writeln!(
-                out,
-                "\n// ROCm MoE GroupTopK Router\n\
-                 extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-                     const uint32_t tok = blockIdx.x;\n\
-                     if (tok >= n_tokens || threadIdx.x != 0u) return;\n\
-                     const float* row = logits + static_cast<uint64_t>(tok) * num_experts;\n\
-                     uint32_t* out_ids = topk_ids + static_cast<uint64_t>(tok) * top_k;\n\
-                     float* out_w = topk_weights + static_cast<uint64_t>(tok) * top_k;\n\
-                     float sel_sc[32], sel_p[32]; uint32_t sel_id[32];\n\
-                     uint32_t kc = min(top_k, 32u);\n\
-                     for (uint32_t i = 0u; i < kc; ++i) {{ sel_sc[i] = -3.402823466e38f; sel_p[i] = 0.0f; sel_id[i] = 0u; }}\n\
-                     for (uint32_t e = 0u; e < num_experts; ++e) {{\n\
-                         float p = (scoring_mode != 0u) ? laminar_rocm::fast_sigmoid_f32(row[e]) : row[e];\n\
-                         float sc = (has_bias != 0u) ? (p + bias[e]) : p;\n\
-                         if (sc > sel_sc[kc - 1u]) {{\n\
-                             uint32_t pos = kc - 1u;\n\
-                             while (pos > 0u && sc > sel_sc[pos - 1u]) {{ sel_sc[pos] = sel_sc[pos-1u]; sel_p[pos] = sel_p[pos-1u]; sel_id[pos] = sel_id[pos-1u]; --pos; }}\n\
-                             sel_sc[pos] = sc; sel_p[pos] = p; sel_id[pos] = e;\n\
-                         }}\n\
-                     }}\n\
-                     float s = 0.0f; for (uint32_t i = 0u; i < kc; ++i) s += sel_p[i];\n\
-                     float mul = (renorm != 0u && s > 0.0f) ? (routed_scaling_factor / s) : routed_scaling_factor;\n\
-                     for (uint32_t i = 0u; i < kc; ++i) {{ out_ids[i] = sel_id[i]; out_w[i] = sel_p[i] * mul; }}\n\
-                 }}"
-            );
+            ([1, 1, 1], [128, 1, 1])
         }
     }
-    ([1, 1, 1], [128, 1, 1])
 }
 
 fn emit_expert_w1_act_rocm(

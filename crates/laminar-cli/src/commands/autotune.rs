@@ -16,7 +16,7 @@ use super::{load_programs_for_inspect, stdlib_arg};
 
 pub(crate) fn autotune_command() -> Command {
     Command::new("autotune")
-        .about("Empirically compile, PTXAS-audit, and GPU-benchmark top-K schedules for .lam kernel(s), optionally emitting a JSON RecipeSet")
+        .about("Empirically compile, spill-audit, and GPU-benchmark top-K schedules for .lam kernel(s) on CUDA, ROCm, or Metal, optionally emitting a JSON RecipeSet")
         .arg(
             Arg::new("spec")
                 .value_name("FILE_OR_NAME")
@@ -29,7 +29,7 @@ pub(crate) fn autotune_command() -> Command {
                 .value_name("PRESET")
                 .default_value("rtx4090")
                 .value_parser(value_parser!(TargetSpec))
-                .help("TargetSpec hardware preset (e.g. rtx4090, rtx3090, rtx5090, h100-sxm)"),
+                .help("TargetSpec hardware preset (e.g. rtx4090, rtx3090, rtx5090, h100-sxm, rocm-rx9070xt, metal-m5-max)"),
         )
         .arg(
             Arg::new("kernel")
@@ -67,13 +67,13 @@ pub(crate) fn autotune_command() -> Command {
                 .value_name("ORDINAL")
                 .default_value("0")
                 .value_parser(value_parser!(i32))
-                .help("CUDA GPU device ordinal"),
+                .help("CUDA or ROCm GPU device ordinal"),
         )
         .arg(
             Arg::new("compile_only")
                 .long("compile-only")
                 .action(ArgAction::SetTrue)
-                .help("Audit nvcc/PTXAS registers, SMEM, and spills without launching on a live GPU"),
+                .help("Audit compiler registers, SMEM/LDS, and spills without launching on a live GPU"),
         )
         .arg(
             Arg::new("allow_spills")
@@ -145,6 +145,23 @@ pub(crate) fn run_autotune(
                 )?);
             }
         }
+    } else if target.arch.is_rocm() {
+        if compile_only {
+            for prog in &programs {
+                reports.push(laminar_runtime::audit_rocm_candidates(
+                    &cache, prog, target, cfg,
+                )?);
+            }
+        } else {
+            let dev_opt = (device >= 0).then_some(device);
+            let mut rt = laminar_runtime::RocmRuntime::new(dev_opt)
+                .context("failed to initialize ROCm runtime for empirical autotuning (pass --compile-only for HSACO/spill audit)")?;
+            for prog in &programs {
+                reports.push(laminar_runtime::autotune_rocm_kernel(
+                    &mut rt, prog, target, cfg,
+                )?);
+            }
+        }
     } else if compile_only {
         for prog in &programs {
             reports.push(laminar_runtime::audit_cuda_candidates(
@@ -198,4 +215,31 @@ pub(crate) fn run_autotune(
         print!("{}", rep.format_summary());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autotune_command_accepts_rocm_rx9070xt_target() {
+        let m = autotune_command()
+            .try_get_matches_from([
+                "autotune",
+                "siphon_rmsnorm_f32",
+                "--target",
+                "rocm-rx9070xt",
+                "--compile-only",
+                "--top-k",
+                "4",
+                "--json",
+            ])
+            .expect("autotune rocm-rx9070xt should parse");
+        let target = m
+            .get_one::<TargetSpec>("target")
+            .expect("parsed TargetSpec");
+        assert!(target.arch.is_rocm());
+        assert_eq!(target.id, "rocm-rx9070xt");
+        assert!(m.get_flag("compile_only"));
+    }
 }

@@ -311,7 +311,7 @@ pub(crate) fn format_params(params: &BTreeMap<String, TuneValue>) -> String {
 /// `deadband_pct` of each cluster's fastest latency using a strict tie-break key
 /// (`(registers, smem_bytes, canonical_label)`). Preserves transitivity and eliminates
 /// run-to-run rank flips caused by sub-noise GPU clock wobble.
-fn apply_deadband_tiebreak<T, K: Ord>(
+pub(crate) fn apply_deadband_tiebreak<T, K: Ord>(
     items: &mut [T],
     deadband_pct: f64,
     get_us: impl Fn(&T) -> Option<f64>,
@@ -371,7 +371,7 @@ pub fn schedule_override_from_program(prog: &KernelProgram) -> ScheduleOverride 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ParsedParamKind {
+pub(crate) enum ParsedParamKind {
     Pointer,
     Int32,
     Uint32,
@@ -380,15 +380,15 @@ enum ParsedParamKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedKernelParam {
-    name: String,
-    kind: ParsedParamKind,
-    raw_decl: String,
-    is_const: bool,
+pub(crate) struct ParsedKernelParam {
+    pub(crate) name: String,
+    pub(crate) kind: ParsedParamKind,
+    pub(crate) raw_decl: String,
+    pub(crate) is_const: bool,
 }
 
-/// Parses the parameter list of `void <entry_symbol>(...)` from emitted CUDA C++ source.
-fn parse_cuda_kernel_params(
+/// Parses the parameter list of `void <entry_symbol>(...)` from emitted CUDA/HIP C++ source.
+pub(crate) fn parse_cuda_kernel_params(
     source: &str,
     entry_symbol: &str,
 ) -> anyhow::Result<Vec<ParsedKernelParam>> {
@@ -438,7 +438,7 @@ fn parse_cuda_kernel_params(
 /// (`out += f(inputs)`), so parity verification must zero-initialize `out` rather than poisoning
 /// it with `0xA5`. Standard overwrite kernels (including `QuantGemv` with `split_k > 1`) return
 /// `false` and are strictly verified on `0xA5`-poisoned output buffers.
-fn program_accumulates_into_output(prog: &KernelProgram) -> bool {
+pub(crate) fn program_accumulates_into_output(prog: &KernelProgram) -> bool {
     let req = EpilogueRequirements::analyze(&prog.epilogue);
     if req.split_k_atomic_add || req.weighted_scatter_add {
         return true;
@@ -810,11 +810,23 @@ impl GpuParityOracle {
     }
 }
 
+pub(crate) fn infer_ptr_specs(
+    parsed: &[ParsedKernelParam],
+    prog: &KernelProgram,
+    cfg: &AutotuneConfig,
+) -> (TensorFormat, Vec<(String, NumberFormat, bool, QuantRole)>) {
+    GpuParityOracle::infer_ptr_specs(parsed, prog, cfg)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Resolves scalar ABI arguments across all structured KernelBody and Custom dim_params variants."
 )]
-fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &str) -> usize {
+pub(crate) fn resolve_scalar_usize(
+    program: &KernelProgram,
+    ctx: CostContext,
+    param_name: &str,
+) -> usize {
     let lower = param_name.to_ascii_lowercase();
     if lower == "pdl_active" {
         return 0;
@@ -1055,7 +1067,7 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
     }
 }
 
-fn resolve_scalar_f32(program: &KernelProgram, param_name: &str) -> f32 {
+pub(crate) fn resolve_scalar_f32(program: &KernelProgram, param_name: &str) -> f32 {
     let lower = param_name.to_ascii_lowercase();
     if lower.contains("eps") {
         if let KernelBody::RmsNorm { eps, .. } = program.body {
@@ -1141,7 +1153,7 @@ pub fn contract_from_program(
 
 /// Projects a unified [`TacticTuneReport`] back into an [`AutotuneReport`] for single-kernel
 /// CLI reporting and [`RecipeSet`] export.
-fn autotune_report_from_tactic(
+pub(crate) fn autotune_report_from_tactic(
     program: &KernelProgram,
     report: TacticTuneReport,
 ) -> AutotuneReport {
@@ -1466,7 +1478,7 @@ pub(crate) fn select_and_order_candidates(
     *expanded = selected;
 }
 
-fn estimate_scratch_buf_bytes(
+pub(crate) fn estimate_scratch_buf_bytes(
     baseline: &KernelProgram,
     base_est: &laminar_core::cost_model::CostEstimate,
 ) -> usize {

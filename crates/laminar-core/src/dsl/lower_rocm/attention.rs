@@ -1,13 +1,15 @@
 //! AMD ROCm / HIP (`gfx1201`) lowering for [`crate::dsl::attention_ir::AttentionSpec`].
 //!
-//! Lowers canonical `QkNormKvAppend`, `GqaAttn`, `GqaSplitk`, and `SplitkReduce` across
-//! `SingleSlot` and `BatchedIndirect` modes and `{Bf16, Nvfp4}` KV caches with `wave32` reductions
-//! and zero register spills (`0 B`).
+//! `QkNormKvAppend`, `SplitkReduce`, `DflashQkNormKvAppend`, `DsaKvAppend`, `DsaIdxKNormAppend`,
+//! `GqaAttnSink`, `RopeInterleavedPartial`, `SparseKvAttnSink`, `IndexerScore`, and F16/FP8
+//! `GqaAttn`/`GqaSplitk` are lowered automatically via `BlockIr` -> `emit_block_rocm.rs`.
+//! This module emits the remaining hardware-scheduled BF16/NVFP4 `GqaAttn`, `GqaSplitk`, and
+//! `DflashBlockAttn` kernels with `wave32` reductions and zero register spills (`0 B`).
 
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec, QkNormKind},
+    attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec},
     lower_rocm::format_rocm_tile_signature,
     spec::{KernelProgram, QuantEncoding},
 };
@@ -26,12 +28,19 @@ pub(crate) fn emit_attention_desc_rocm(
     let is_batched = spec.batch_mode == AttentionBatchMode::BatchedIndirect;
 
     match spec.op {
-        AttentionOp::QkNormKvAppend => {
-            emit_qk_norm_kv_append_rocm(out, sym, spec, &sig, is_batched)
+        AttentionOp::QkNormKvAppend
+        | AttentionOp::SplitkReduce
+        | AttentionOp::DflashQkNormKvAppend
+        | AttentionOp::DsaKvAppend
+        | AttentionOp::DsaIdxKNormAppend
+        | AttentionOp::GqaAttnSink
+        | AttentionOp::RopeInterleavedPartial
+        | AttentionOp::SparseKvAttnSink
+        | AttentionOp::IndexerScore => {
+            unreachable!("AttentionOp::{:?} is lowered by BlockIr", spec.op)
         }
         AttentionOp::GqaAttn => emit_gqa_attn_rocm(out, sym, spec, &sig, is_batched),
         AttentionOp::GqaSplitk => emit_gqa_splitk_rocm(out, sym, spec, &sig, is_batched),
-        AttentionOp::SplitkReduce => emit_splitk_reduce_rocm(out, sym, &sig),
         AttentionOp::DflashBlockAttn => emit_dflash_block_attn_rocm(out, sym, &sig),
         other => {
             let _ = writeln!(
@@ -42,194 +51,6 @@ pub(crate) fn emit_attention_desc_rocm(
             ([1, 1, 1], [128, 1, 1])
         }
     }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits QK-norm + RoPE + BF16/NVFP4 KV append for both single-slot and batched modes."
-)]
-fn emit_qk_norm_kv_append_rocm(
-    out: &mut String,
-    sym: &str,
-    spec: &AttentionSpec,
-    sig: &str,
-    is_batched: bool,
-) -> ([u32; 3], [u32; 3]) {
-    let has_qk_weights = matches!(spec.qk_norm, QkNormKind::Standard | QkNormKind::OnePlusW);
-    let plus_one = spec.qk_norm == QkNormKind::OnePlusW;
-    let tok_limit = if is_batched { "batch" } else { "n_toks" };
-    let pos_expr = if is_batched {
-        "pos_ids[tok]"
-    } else {
-        "pos0 + tok"
-    };
-
-    let kv_enc = spec.kv_enc;
-    let _ = writeln!(
-        out,
-        "\n// ROCm QK-norm + RoPE + KV append (kv={kv_enc}, batched={is_batched})\n\
-         extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-             const uint32_t tid = threadIdx.x;\n\
-             const uint32_t head = blockIdx.x;\n\
-             const uint32_t tok = blockIdx.y;\n\
-             if (tok >= {tok_limit} || head >= n_q + n_kv) return;\n\
-             const uint32_t pos = {pos_expr};\n\
-             __shared__ float s_buf[512];\n\
-             __shared__ float s_red[4];"
-    );
-
-    if spec.kv_enc == QuantEncoding::Nvfp4 {
-        let slot_off_expr = if is_batched {
-            "static_cast<uint64_t>(slot_tok_offsets[tok]) + pos"
-        } else {
-            "static_cast<uint64_t>(pos)"
-        };
-        let norm_w_expr = if has_qk_weights {
-            if plus_one {
-                "(1.0f + laminar_rocm::bf16_to_f32(w_ptr[d]))"
-            } else {
-                "laminar_rocm::bf16_to_f32(w_ptr[d])"
-            }
-        } else {
-            "1.0f"
-        };
-        let norm_w_decl = if has_qk_weights {
-            "    const uint16_t* w_ptr = (head < n_q) ? q_norm_w : k_norm_w;\n"
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "{norm_w_decl}\x20   uint16_t* target_ptr = (head < n_q)\n\
-             \x20       ? (q + (static_cast<uint64_t>(tok) * n_q + head) * head_dim)\n\
-             \x20       : (k + (static_cast<uint64_t>(tok) * n_kv + (head - n_q)) * head_dim);\n\
-             \x20   float ss = 0.0f;\n\
-             \x20   for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
-             \x20       float val = laminar_rocm::bf16_to_f32(target_ptr[d]);\n\
-             \x20       s_buf[d] = val;\n\
-             \x20       ss = fmaf(val, val, ss);\n\
-             \x20   }}\n\
-             \x20   ss = laminar_rocm::warp_sum_f32(ss);\n\
-             \x20   if ((tid & 31u) == 0u) s_red[tid >> 5u] = ss;\n\
-             \x20   __syncthreads();\n\
-             \x20   float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];\n\
-             \x20   float inv = rsqrtf(tot / static_cast<float>(head_dim) + eps);\n\
-             \x20   for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
-             \x20       float nv = s_buf[d] * inv * {norm_w_expr};\n\
-             \x20       s_buf[d] = nv;\n\
-             \x20       target_ptr[d] = laminar_rocm::f32_to_bf16(nv);\n\
-             \x20   }}\n\
-             \x20   __syncthreads();\n\
-             \x20   if (head >= n_q) {{\n\
-             \x20       const uint32_t kv_h = head - n_q;\n\
-             \x20       const uint64_t kv_tok = {slot_off_expr};\n\
-             \x20       const uint32_t n_blk16 = head_dim >> 4u;\n\
-             \x20       const uint64_t base_q = (kv_tok * n_kv + kv_h) * (head_dim >> 1u);\n\
-             \x20       const uint64_t base_s = (kv_tok * n_kv + kv_h) * n_blk16;\n\
-             \x20       const uint16_t* v_ptr = v + (static_cast<uint64_t>(tok) * n_kv + kv_h) * head_dim;\n\
-             \x20       // Quantize K and V block-16 into NVFP4 unit-scale KV cache (1 thread per block-16)\n\
-             \x20       if (tid < n_blk16) {{\n\
-             \x20           const uint32_t b = tid;\n\
-             \x20           float kv_vals[16], vv_vals[16];\n\
-             \x20           float amax_k = 0.0f, amax_v = 0.0f;\n\
-             \x20           #pragma unroll\n\
-             \x20           for (uint32_t i = 0u; i < 16u; ++i) {{\n\
-             \x20               kv_vals[i] = s_buf[b * 16u + i];\n\
-             \x20               vv_vals[i] = laminar_rocm::bf16_to_f32(v_ptr[b * 16u + i]);\n\
-             \x20               amax_k = fmaxf(amax_k, fabsf(kv_vals[i]));\n\
-             \x20               amax_v = fmaxf(amax_v, fabsf(vv_vals[i]));\n\
-             \x20           }}\n\
-             \x20           uint8_t sk_u8 = laminar_rocm::f32_to_fp8_e4m3_bits(amax_k / 6.0f);\n\
-             \x20           uint8_t sv_u8 = laminar_rocm::f32_to_fp8_e4m3_bits(amax_v / 6.0f);\n\
-             \x20           float sk = laminar_rocm::e4m3_to_f32(sk_u8);\n\
-             \x20           float sv = laminar_rocm::e4m3_to_f32(sv_u8);\n\
-             \x20           float inv_sk = (sk > 0.0f) ? (1.0f / sk) : 0.0f;\n\
-             \x20           float inv_sv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;\n\
-             \x20           kv_k_sc[base_s + b] = sk_u8;\n\
-             \x20           kv_v_sc[base_s + b] = sv_u8;\n\
-             \x20           #pragma unroll\n\
-             \x20           for (uint32_t j = 0u; j < 8u; ++j) {{\n\
-             \x20               uint32_t k0 = laminar_rocm::f32_to_e2m1_nibble(kv_vals[2u*j] * inv_sk);\n\
-             \x20               uint32_t k1 = laminar_rocm::f32_to_e2m1_nibble(kv_vals[2u*j+1u] * inv_sk);\n\
-             \x20               kv_k_u8[base_q + b * 8u + j] = static_cast<uint8_t>(k0 | (k1 << 4u));\n\
-             \x20               uint32_t v0 = laminar_rocm::f32_to_e2m1_nibble(vv_vals[2u*j] * inv_sv);\n\
-             \x20               uint32_t v1 = laminar_rocm::f32_to_e2m1_nibble(vv_vals[2u*j+1u] * inv_sv);\n\
-             \x20               kv_v_u8[base_q + b * 8u + j] = static_cast<uint8_t>(v0 | (v1 << 4u));\n\
-             \x20           }}\n\
-             \x20       }}\n\
-             \x20   }}\n\
-             }}"
-        );
-    } else {
-        let norm_w_expr = if has_qk_weights {
-            if plus_one {
-                "(1.0f + laminar_rocm::bf16_to_f32(w_ptr[d]))"
-            } else {
-                "laminar_rocm::bf16_to_f32(w_ptr[d])"
-            }
-        } else {
-            "1.0f"
-        };
-        let norm_w_decl = if has_qk_weights {
-            "    const uint16_t* w_ptr = (head < n_q) ? q_norm_w : k_norm_w;\n"
-        } else {
-            ""
-        };
-        let slot_stride_expr = if is_batched {
-            "static_cast<uint64_t>(tok) * slot_kv_stride"
-        } else {
-            "0ULL"
-        };
-        let _ = writeln!(
-            out,
-            "{norm_w_decl}\x20   uint16_t* target_ptr = (head < n_q)\n\
-             \x20       ? (q + (static_cast<uint64_t>(tok) * n_q + head) * head_dim)\n\
-             \x20       : (k + (static_cast<uint64_t>(tok) * n_kv + (head - n_q)) * head_dim);\n\
-             \x20   float ss = 0.0f;\n\
-             \x20   for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
-             \x20       float val = laminar_rocm::bf16_to_f32(target_ptr[d]);\n\
-             \x20       s_buf[d] = val;\n\
-             \x20       ss = fmaf(val, val, ss);\n\
-             \x20   }}\n\
-             \x20   ss = laminar_rocm::warp_sum_f32(ss);\n\
-             \x20   if ((tid & 31u) == 0u) s_red[tid >> 5u] = ss;\n\
-             \x20   __syncthreads();\n\
-             \x20   float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];\n\
-             \x20   float inv = rsqrtf(tot / static_cast<float>(head_dim) + eps);\n\
-             \x20   for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
-             \x20       s_buf[d] = s_buf[d] * inv * {norm_w_expr};\n\
-             \x20   }}\n\
-             \x20   __syncthreads();\n\
-             \x20   const uint32_t half_d = head_dim >> 1u;\n\
-             \x20   if (use_rope != 0u) {{\n\
-             \x20       for (uint32_t d = tid; d < half_d; d += 128u) {{\n\
-             \x20           float freq = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));\n\
-             \x20           float ang = static_cast<float>(pos) * freq;\n\
-             \x20           float c = cosf(ang), s = sinf(ang);\n\
-             \x20           float x0 = s_buf[d], x1 = s_buf[d + half_d];\n\
-             \x20           target_ptr[d]          = laminar_rocm::f32_to_bf16(x0 * c - x1 * s);\n\
-             \x20           target_ptr[d + half_d] = laminar_rocm::f32_to_bf16(x1 * c + x0 * s);\n\
-             \x20       }}\n\
-             \x20   }} else {{\n\
-             \x20       for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
-             \x20           target_ptr[d] = laminar_rocm::f32_to_bf16(s_buf[d]);\n\
-             \x20       }}\n\
-             \x20   }}\n\
-             \x20   if (head >= n_q) {{\n\
-             \x20       __syncthreads();\n\
-             \x20       const uint32_t kv_h = head - n_q;\n\
-             \x20       const uint32_t kv_pos = (is_ring != 0u && kv_cap > 0u) ? (pos % kv_cap) : pos;\n\
-             \x20       const uint64_t kv_base = {slot_stride_expr} + (static_cast<uint64_t>(kv_pos) * n_kv + kv_h) * head_dim;\n\
-             \x20       const uint16_t* v_ptr = v + (static_cast<uint64_t>(tok) * n_kv + kv_h) * head_dim;\n\
-             \x20       for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
-             \x20           kv_k[kv_base + d] = target_ptr[d];\n\
-             \x20           kv_v[kv_base + d] = v_ptr[d];\n\
-             \x20       }}\n\
-             \x20   }}\n\
-             }}"
-        );
-    }
-    ([1, 1, 1], [128, 1, 1])
 }
 
 fn emit_gqa_attn_rocm(
@@ -457,46 +278,6 @@ fn emit_gqa_splitk_rocm(
              }}"
         );
     }
-    ([1, 1, 1], [128, 1, 1])
-}
-
-fn emit_splitk_reduce_rocm(out: &mut String, sym: &str, sig: &str) -> ([u32; 3], [u32; 3]) {
-    let _ = writeln!(
-        out,
-        "\n// ROCm Split-K FlashDecoding Reduce\n\
-         extern \"C\" __global__ __launch_bounds__(128) void {sym}(\n    {sig}\n) {{\n\
-             const uint32_t tid = threadIdx.x;\n\
-             const uint32_t qh = blockIdx.x, tok = blockIdx.y;\n\
-             if (qh >= n_q || tok >= n_toks) return;\n\
-             const uint64_t base_p = (static_cast<uint64_t>(tok) * n_q + qh) * n_splits;\n\
-             float m_max = -3.402823466e38f;\n\
-             for (uint32_t sp = 0u; sp < n_splits; ++sp) {{\n\
-                 float ls = part_ml[(base_p + sp) * 2ULL + 1ULL];\n\
-                 if (ls > 0.0f) m_max = fmaxf(m_max, part_ml[(base_p + sp) * 2ULL]);\n\
-             }}\n\
-             float l_tot = 0.0f;\n\
-             for (uint32_t sp = 0u; sp < n_splits; ++sp) {{\n\
-                 float ls = part_ml[(base_p + sp) * 2ULL + 1ULL];\n\
-                 if (ls > 0.0f) l_tot += expf(part_ml[(base_p + sp) * 2ULL] - m_max) * ls;\n\
-             }}\n\
-             const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;\n\
-             uint16_t* out_ptr = out_y + (static_cast<uint64_t>(tok) * n_q + qh) * head_dim;\n\
-             const uint16_t* gate_ptr = gate + (static_cast<uint64_t>(tok) * n_q + qh) * head_dim;\n\
-             for (uint32_t d = tid; d < head_dim; d += 128u) {{\n\
-                 float acc = 0.0f;\n\
-                 for (uint32_t sp = 0u; sp < n_splits; ++sp) {{\n\
-                     float ls = part_ml[(base_p + sp) * 2ULL + 1ULL];\n\
-                     if (ls > 0.0f) {{\n\
-                         float w = expf(part_ml[(base_p + sp) * 2ULL] - m_max);\n\
-                         acc = fmaf(w, part_o[(base_p + sp) * head_dim + d], acc);\n\
-                     }}\n\
-                 }}\n\
-                 float v = acc * inv_l;\n\
-                 if (use_gate != 0u) v *= laminar_rocm::fast_sigmoid_f32(laminar_rocm::bf16_to_f32(gate_ptr[d]));\n\
-                 out_ptr[d] = laminar_rocm::f32_to_bf16(v);\n\
-             }}\n\
-         }}"
-    );
     ([1, 1, 1], [128, 1, 1])
 }
 

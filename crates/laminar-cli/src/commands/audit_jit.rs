@@ -22,11 +22,11 @@ use super::{load_program, load_programs_for_inspect, load_recipe_context, stdlib
 )]
 pub(crate) fn audit_command() -> Command {
     Command::new("audit")
-        .about("Static PTX + SASS/ELF auditor for register spills, local-memory LDL/STL ops, register caps, and PDL dataflow safety (replaces pdl_audit.py)")
+        .about("Static PTX/SASS (CUDA) and AMDGPU ELF/ISA (ROCm) auditor for register spills, local-memory ops, register caps, and PDL dataflow safety")
         .arg(
             Arg::new("spec")
                 .value_name("PATH_OR_NAME")
-                .help("Path to a .lam, .cu, .ptx, .cubin file, a directory of .cu files (scanned recursively), or a KernelStdlib program name (optional with --verify-lowered to audit all canonical BlockIr kernels)")
+                .help("Path to a .lam, .cu, .ptx, .cubin, .hip, .hsaco file, a directory of source files (scanned recursively), or a KernelStdlib program name (optional with --verify-lowered to audit all canonical BlockIr kernels)")
                 .required_unless_present("verify_lowered"),
         )
         .arg(
@@ -43,7 +43,7 @@ pub(crate) fn audit_command() -> Command {
                 .value_name("PRESET")
                 .default_value("rtx5090")
                 .value_parser(value_parser!(TargetSpec))
-                .help("CUDA TargetSpec preset for compiling .lam / .cu sources (e.g. rtx5090, rtx4090, rtx3090)"),
+                .help("TargetSpec preset for compiling .lam / .cu / .hip sources (e.g. rtx5090, rtx4090, rtx3090, rocm-rx9070xt, metal-m5-max)"),
         )
         .arg(
             Arg::new("kernel")
@@ -166,7 +166,7 @@ pub(crate) fn audit_command() -> Command {
 )]
 pub(crate) fn jit_command() -> Command {
     Command::new("jit")
-        .about("Lower and compile a single .lam or stdlib kernel to .cubin (CUDA) or .metal (Apple Silicon Metal) and drop it into --out-dir for SIPHON_JIT_DIR / SIPHON_METAL_JIT_DIR hot-swapping")
+        .about("Lower and compile a single .lam or stdlib kernel to .cubin (CUDA), .hsaco (ROCm), or .metal (Apple Silicon Metal) and drop it into --out-dir for SIPHON_JIT_DIR / SIPHON_ROCM_JIT_DIR / SIPHON_METAL_JIT_DIR hot-swapping")
         .arg(
             Arg::new("spec")
                 .value_name("KERNEL_OR_LAM")
@@ -179,7 +179,7 @@ pub(crate) fn jit_command() -> Command {
                 .value_name("ARCH")
                 .default_value("cuda-sm120a")
                 .value_parser(value_parser!(TargetArch))
-                .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal)"),
+                .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, rocm-gfx1201, metal)"),
         )
         .arg(
             Arg::new("out_dir")
@@ -188,7 +188,7 @@ pub(crate) fn jit_command() -> Command {
                 .value_hint(ValueHint::DirPath)
                 .value_parser(value_parser!(PathBuf))
                 .required(true)
-                .help("Destination directory (e.g. $SIPHON_JIT_DIR or $SIPHON_METAL_JIT_DIR) where <entry_symbol>.cubin or <entry_symbol>.metal is written"),
+                .help("Destination directory (e.g. $SIPHON_JIT_DIR, $SIPHON_ROCM_JIT_DIR, or $SIPHON_METAL_JIT_DIR) where <entry_symbol>.cubin, .hsaco/.hip, or .metal is written"),
         )
         .arg(
             Arg::new("kernel")
@@ -370,8 +370,8 @@ pub(crate) fn run_jit(
     json: bool,
 ) -> anyhow::Result<()> {
     ensure!(
-        arch.is_cuda() || arch == TargetArch::Metal,
-        "`laminar jit` requires a CUDA or Metal target architecture, got `{arch}`"
+        arch.is_cuda() || arch == TargetArch::Metal || arch.is_rocm(),
+        "`laminar jit` requires a CUDA or Metal target (or ROCm `rocm-gfx1201`), got `{arch}`"
     );
     let started = std::time::Instant::now();
     let mut program = load_program(stdlib, spec, kernel_name)?;
@@ -384,6 +384,7 @@ pub(crate) fn run_jit(
     } else if adapt
         || (arch.is_cuda() && (!arch.has_hopper_isa() || arch == TargetArch::CudaSm121a))
         || arch == TargetArch::Metal
+        || arch.is_rocm()
     {
         program = program.adapted_for(arch);
     }
@@ -499,6 +500,127 @@ pub(crate) fn run_jit(
                 emitted.source.len(),
                 elapsed_ms,
             );
+        }
+        return Ok(());
+    }
+    if arch.is_rocm() {
+        let effective_max_regs = max_regs.or(program.schedule.occupancy.max_registers);
+        let extra_flags = audit_config
+            .map(|cfg| cfg.extra_nvcc_flags.clone())
+            .unwrap_or_default();
+
+        fs::create_dir_all(out_dir)
+            .with_context(|| format!("creating JIT output directory {}", out_dir.display()))?;
+        let pid = std::process::id();
+        let dst_hip = out_dir.join(format!("{}.hip", emitted.entry_symbol));
+        let tmp_hip = out_dir.join(format!(".{}.hip.tmp.{pid}", emitted.entry_symbol));
+        fs::write(&tmp_hip, &emitted.source)
+            .with_context(|| format!("writing temporary HIP source {}", tmp_hip.display()))?;
+        fs::rename(&tmp_hip, &dst_hip)
+            .with_context(|| format!("installing HIP source at {}", dst_hip.display()))?;
+
+        let artifacts = laminar_runtime::compile_rocm_jit_pipeline(
+            &cache,
+            &emitted.source,
+            arch,
+            includes,
+            &extra_flags,
+        )
+        .with_context(|| {
+            format!(
+                "emitted HIP source to {}, but failed to compile .hsaco for `{}` ({arch})",
+                dst_hip.display(),
+                emitted.entry_symbol
+            )
+        })?;
+
+        let mut policy = laminar_runtime::AuditPolicy::default();
+        if let Some(cfg) = audit_config {
+            cfg.apply_defaults_to_policy(&mut policy);
+            policy = cfg.policy_for_file(&policy, None);
+        }
+        policy.check_pdl = false;
+        policy.check_shared_races = false;
+        if let Some(r) = effective_max_regs {
+            policy.max_registers = Some(r);
+        }
+        policy
+            .read_only_params
+            .extend(program.read_only_param_names());
+
+        let audit_out = laminar_runtime::audit_hsaco_file(&artifacts.hsaco_path, &policy, verbose)?;
+        if do_audit && !audit_out.report.passed {
+            if json {
+                let payload = serde_json::json!({
+                    "entry_symbol": emitted.entry_symbol,
+                    "program_name": emitted.program_name,
+                    "arch": arch.as_str(),
+                    "hip_path": dst_hip,
+                    "compiler": artifacts.compiler,
+                    "ptxas": audit_out.ptxas,
+                    "rocm_kernels": audit_out.kernels,
+                    "audit": audit_out.report,
+                    "written": false,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                eprintln!(
+                    "ROCm JIT audit FAILED for `{}` ({arch}); refusing to write .hsaco to {}:",
+                    emitted.entry_symbol,
+                    out_dir.display()
+                );
+                eprint!("{}", audit_out.report.format_report(verbose));
+            }
+            bail!(
+                "laminar jit ROCm audit failed for `{}` ({} violation(s))",
+                emitted.entry_symbol,
+                audit_out.report.violations.len()
+            );
+        }
+
+        let dst_hsaco = out_dir.join(format!("{}.hsaco", emitted.entry_symbol));
+        let tmp_hsaco = out_dir.join(format!(".{}.hsaco.tmp.{pid}", emitted.entry_symbol));
+        fs::write(&tmp_hsaco, &artifacts.hsaco_bytes)
+            .with_context(|| format!("writing temporary hsaco {}", tmp_hsaco.display()))?;
+        fs::rename(&tmp_hsaco, &dst_hsaco)
+            .with_context(|| format!("installing hsaco at {}", dst_hsaco.display()))?;
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if json {
+            let payload = serde_json::json!({
+                "entry_symbol": emitted.entry_symbol,
+                "program_name": emitted.program_name,
+                "arch": arch.as_str(),
+                "hsaco_path": dst_hsaco,
+                "hip_path": dst_hip,
+                "cache_hsaco_path": artifacts.hsaco_path,
+                "compiler": artifacts.compiler,
+                "ptxas": audit_out.ptxas,
+                "rocm_kernels": audit_out.kernels,
+                "dynamic_smem_bytes": emitted.dynamic_smem_bytes,
+                "launch_block": emitted.launch_block,
+                "elapsed_ms": elapsed_ms,
+                "audit": audit_out.report,
+                "written": true,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "jit ok: {} ({arch}) -> {} [{} bytes, {:?}, vgprs={}, lds={}B, stack={}B, spills={}B, hip={}, {:.1} ms]",
+                emitted.entry_symbol,
+                dst_hsaco.display(),
+                artifacts.hsaco_bytes.len(),
+                artifacts.compiler,
+                audit_out.ptxas.registers,
+                audit_out.ptxas.smem_bytes,
+                audit_out.ptxas.stack_frame_bytes,
+                audit_out.ptxas.spill_stores_bytes + audit_out.ptxas.spill_loads_bytes,
+                dst_hip.display(),
+                elapsed_ms,
+            );
+            if do_audit || verbose {
+                print!("{}", audit_out.report.format_report(verbose));
+            }
         }
         return Ok(());
     }
@@ -833,7 +955,115 @@ pub(crate) fn run_audit(
         )
     };
 
-    if path.is_dir() {
+    if path.is_dir() && target.arch.is_rocm() {
+        let mut rocm_files = laminar_runtime::discover_rocm_sources(path, audit_config)?;
+        ensure!(
+            !rocm_files.is_empty(),
+            "no .hip or .hsaco files found under directory {}",
+            path.display()
+        );
+        let mut filter_by_kernel_name = kernel_filter;
+        if let Some(kf) = kernel_filter {
+            let file_matches: Vec<PathBuf> = rocm_files
+                .iter()
+                .filter(|p| {
+                    laminar_runtime::AuditConfig::matches_file(p, kf)
+                        || p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|stem| laminar_core::dsl::kernel_pattern_matches(stem, kf))
+                })
+                .cloned()
+                .collect();
+            if !file_matches.is_empty() {
+                rocm_files = file_matches;
+                filter_by_kernel_name = None;
+            }
+        }
+        let cache = laminar_runtime::KernelCache::default_dir()?;
+        let mut dir_includes = includes.to_vec();
+        dir_includes.push(path.to_path_buf());
+        let root_inc = path.join("include");
+        if root_inc.is_dir() {
+            dir_includes.push(root_inc);
+        }
+        let extra_flags = audit_config.map_or(&[][..], |cfg| cfg.extra_nvcc_flags.as_slice());
+
+        let n_files = rocm_files.len();
+        let workers = max_workers.min(n_files).max(1);
+        let next_idx = AtomicUsize::new(0);
+        let slot_results: Vec<AuditSlot> =
+            (0..n_files).map(|_| std::sync::Mutex::new(None)).collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n_files {
+                            break;
+                        }
+                        let file_path = &rocm_files[idx];
+                        let mut file_policy = policy_for(Some(file_path));
+                        file_policy.check_pdl = false;
+                        file_policy.check_shared_races = false;
+                        let label = file_path
+                            .strip_prefix(path)
+                            .unwrap_or(file_path)
+                            .to_string_lossy()
+                            .into_owned();
+                        let res = if file_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("hsaco"))
+                        {
+                            laminar_runtime::audit_hsaco_file(file_path, &file_policy, verbose)
+                                .map(|out| (label, out.report))
+                        } else {
+                            fs::read_to_string(file_path)
+                                .with_context(|| {
+                                    format!("failed to read HIP file {}", file_path.display())
+                                })
+                                .and_then(|hip_src| {
+                                    laminar_runtime::audit_rocm_hip_source(
+                                        &cache,
+                                        &hip_src,
+                                        target.arch,
+                                        &dir_includes,
+                                        extra_flags,
+                                        &file_policy,
+                                        verbose,
+                                    )
+                                    .map(|(_, out)| (label, out.report))
+                                })
+                        };
+                        cache_misses.fetch_add(1, Ordering::Relaxed);
+                        *slot_results[idx].lock().expect("slot lock") = Some(res);
+                    }
+                });
+            }
+        });
+
+        for slot in slot_results {
+            let (label, mut rep) = slot
+                .into_inner()
+                .expect("slot unlock")
+                .expect("slot filled")?;
+            if let Some(kf) = filter_by_kernel_name {
+                rep = rep.filter_kernel(kf);
+                if rep.kernel_count() == 0 {
+                    continue;
+                }
+            }
+            reports.push((label, rep));
+        }
+        if let Some(kf) = filter_by_kernel_name {
+            ensure!(
+                !reports.is_empty(),
+                "no audited kernel matched `--kernel {kf}` in {}",
+                path.display()
+            );
+        }
+    } else if path.is_dir() {
         let mut cu_files = laminar_runtime::discover_cuda_sources(path, audit_config)?;
         ensure!(
             !cu_files.is_empty(),
@@ -967,6 +1197,65 @@ pub(crate) fn run_audit(
                 }
                 reports.push((spec.to_owned(), rep));
             }
+            Some("hsaco") if path.is_file() => {
+                let mut file_policy = policy_for(Some(path));
+                file_policy.check_pdl = false;
+                file_policy.check_shared_races = false;
+                let mut rep =
+                    laminar_runtime::audit_hsaco_file(path, &file_policy, verbose)?.report;
+                if let Some(kf) = kernel_filter {
+                    rep = rep.filter_kernel(kf);
+                    ensure!(
+                        rep.kernel_count() > 0,
+                        "no kernel matching `{kf}` found in {}",
+                        path.display()
+                    );
+                }
+                reports.push((spec.to_owned(), rep));
+            }
+            Some("hip") if path.is_file() => {
+                let cache = laminar_runtime::KernelCache::default_dir()?;
+                let mut file_policy = policy_for(Some(path));
+                file_policy.check_pdl = false;
+                file_policy.check_shared_races = false;
+                let hip_src = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read HIP file {}", path.display()))?;
+                let rocm_arch = if target.arch.is_rocm() {
+                    target.arch
+                } else {
+                    TargetArch::RocmGfx1201
+                };
+                let mut inc_dirs = includes.to_vec();
+                if let Some(parent) = path.parent() {
+                    inc_dirs.push(parent.to_path_buf());
+                    let sibling_inc = parent.join("include");
+                    if sibling_inc.is_dir() {
+                        inc_dirs.push(sibling_inc);
+                    }
+                }
+                let extra_flags =
+                    audit_config.map_or(&[][..], |cfg| cfg.extra_nvcc_flags.as_slice());
+                let (_, out) = laminar_runtime::audit_rocm_hip_source(
+                    &cache,
+                    &hip_src,
+                    rocm_arch,
+                    &inc_dirs,
+                    extra_flags,
+                    &file_policy,
+                    verbose,
+                )?;
+                cache_misses.fetch_add(1, Ordering::Relaxed);
+                let mut rep = out.report;
+                if let Some(kf) = kernel_filter {
+                    rep = rep.filter_kernel(kf);
+                    ensure!(
+                        rep.kernel_count() > 0,
+                        "no kernel matching `{kf}` found in {}",
+                        path.display()
+                    );
+                }
+                reports.push((spec.to_owned(), rep));
+            }
             Some("cu") if path.is_file() => {
                 let cache = laminar_runtime::KernelCache::default_dir()?;
                 let file_policy = policy_for(Some(path));
@@ -1019,6 +1308,10 @@ pub(crate) fn run_audit(
                                     policy
                                         .read_only_params
                                         .extend(adapted.read_only_param_names());
+                                    if target.arch.is_rocm() {
+                                        policy.check_pdl = false;
+                                        policy.check_shared_races = false;
+                                    }
                                     let eff_max_regs = policy
                                         .max_registers
                                         .or(adapted.schedule.occupancy.max_registers);
@@ -1039,21 +1332,34 @@ pub(crate) fn run_audit(
                                         return Ok((adapted.name, hit));
                                     }
                                     cache_misses.fetch_add(1, Ordering::Relaxed);
-                                    let artifacts = laminar_runtime::compile_cuda_jit_pipeline_with_flags(
-                                        &cache,
-                                        &emitted.source,
-                                        target.arch,
-                                        eff_max_regs,
-                                        includes,
-                                        extra_nvcc_flags,
-                                    )?;
-                                    let rep = laminar_runtime::audit_compiled_kernel(
-                                        Some(&artifacts.ptx_source),
-                                        Some(&artifacts.cubin_path),
-                                        Some(&emitted.source),
-                                        Some(artifacts.ptxas),
-                                        &policy,
-                                    );
+                                    let rep = if target.arch.is_rocm() {
+                                        let (_, out) = laminar_runtime::audit_rocm_hip_source(
+                                            &cache,
+                                            &emitted.source,
+                                            target.arch,
+                                            includes,
+                                            extra_nvcc_flags,
+                                            &policy,
+                                            verbose,
+                                        )?;
+                                        out.report
+                                    } else {
+                                        let artifacts = laminar_runtime::compile_cuda_jit_pipeline_with_flags(
+                                            &cache,
+                                            &emitted.source,
+                                            target.arch,
+                                            eff_max_regs,
+                                            includes,
+                                            extra_nvcc_flags,
+                                        )?;
+                                        laminar_runtime::audit_compiled_kernel(
+                                            Some(&artifacts.ptx_source),
+                                            Some(&artifacts.cubin_path),
+                                            Some(&emitted.source),
+                                            Some(artifacts.ptxas),
+                                            &policy,
+                                        )
+                                    };
                                     if let (Some(ac), Some(key)) = (&audit_cache, &cache_key) {
                                         let _ = ac.put(key, &rep);
                                     }
@@ -1110,4 +1416,191 @@ pub(crate) fn run_audit(
         bail!("audit failed: one or more kernels violated spill, register, or PDL safety policy");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_hsaco(
+        kernel_name: &str,
+        vgprs: u32,
+        scratch: u32,
+        vgpr_spills: u32,
+    ) -> Vec<u8> {
+        let mut mp = Vec::new();
+        // map(1): "amdhsa.kernels" -> array(1) -> map(7)
+        mp.push(0x81);
+        let k = b"amdhsa.kernels";
+        mp.push(0xa0 | (k.len() as u8));
+        mp.extend_from_slice(k);
+        mp.push(0x91);
+        mp.push(0x87);
+        for (field, val) in [
+            (".name", None),
+            (".vgpr_count", Some(vgprs)),
+            (".sgpr_count", Some(32)),
+            (".group_segment_fixed_size", Some(4096)),
+            (".private_segment_fixed_size", Some(scratch)),
+            (".vgpr_spill_count", Some(vgpr_spills)),
+            (".wavefront_size", Some(32)),
+        ] {
+            let fb = field.as_bytes();
+            mp.push(0xa0 | (fb.len() as u8));
+            mp.extend_from_slice(fb);
+            if let Some(v) = val {
+                if v <= 127 {
+                    mp.push(v as u8);
+                } else {
+                    mp.push(0xcd);
+                    mp.extend_from_slice(&(v as u16).to_be_bytes());
+                }
+            } else {
+                let nb = kernel_name.as_bytes();
+                mp.push(0xa0 | (nb.len() as u8));
+                mp.extend_from_slice(nb);
+            }
+        }
+
+        let name = b"AMDGPU\0";
+        let mut note = Vec::new();
+        note.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        note.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        note.extend_from_slice(&32u32.to_le_bytes());
+        note.extend_from_slice(name);
+        while !note.len().is_multiple_of(4) {
+            note.push(0);
+        }
+        note.extend_from_slice(&mp);
+        while !note.len().is_multiple_of(4) {
+            note.push(0);
+        }
+
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[18..20].copy_from_slice(&224u16.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        let note_off = 64u64;
+        elf.extend_from_slice(&note);
+        let sh_off = elf.len() as u64;
+        elf[40..48].copy_from_slice(&sh_off.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&1u16.to_le_bytes());
+        let mut shdr = vec![0u8; 64];
+        shdr[4..8].copy_from_slice(&7u32.to_le_bytes());
+        shdr[24..32].copy_from_slice(&note_off.to_le_bytes());
+        shdr[32..40].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        elf.extend_from_slice(&shdr);
+        elf
+    }
+
+    #[test]
+    fn run_audit_handles_hsaco_files_clean_and_spilled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clean_path = dir.path().join("clean.hsaco");
+        let spilled_path = dir.path().join("spilled.hsaco");
+        fs::write(&clean_path, build_minimal_hsaco("rocm_clean_k", 48, 0, 0)).expect("write clean");
+        fs::write(
+            &spilled_path,
+            build_minimal_hsaco("rocm_spill_k", 160, 32, 4),
+        )
+        .expect("write spilled");
+
+        let stdlib = KernelStdlib::with_builtins();
+        let target = TargetSpec::from_preset("rocm-rx9070xt").expect("rocm-rx9070xt");
+        let policy = laminar_runtime::AuditPolicy::default();
+
+        run_audit(
+            &stdlib,
+            clean_path.to_str().expect("utf8"),
+            &target,
+            Some("rocm_clean_k"),
+            &[],
+            &policy,
+            None,
+            true,
+            None,
+            false,
+            true,
+        )
+        .expect("clean hsaco audit must pass");
+
+        let err = run_audit(
+            &stdlib,
+            spilled_path.to_str().expect("utf8"),
+            &target,
+            Some("rocm_spill_k"),
+            &[],
+            &policy,
+            None,
+            true,
+            None,
+            false,
+            true,
+        )
+        .expect_err("spilled hsaco audit must fail");
+        assert!(err.to_string().contains("audit failed"));
+    }
+
+    #[test]
+    fn run_jit_rocm_emits_hip_source_even_without_rocm_toolchain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let m = jit_command()
+            .try_get_matches_from([
+                "jit",
+                "siphon_rmsnorm_f32",
+                "--arch",
+                "rocm-gfx1201",
+                "--out-dir",
+                dir.path().to_str().expect("utf8"),
+            ])
+            .expect("rocm jit flags should parse");
+        assert_eq!(
+            m.get_one::<TargetArch>("arch"),
+            Some(&TargetArch::RocmGfx1201)
+        );
+
+        let stdlib = KernelStdlib::with_builtins();
+        let res = run_jit(
+            &stdlib,
+            "siphon_rmsnorm_f32",
+            TargetArch::RocmGfx1201,
+            dir.path(),
+            None,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            None,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        // `.hip` source must always be emitted into `--out-dir` regardless of whether hiprtc/hipcc is installed.
+        let hip_path = dir.path().join("siphon_rmsnorm_f32.hip");
+        assert!(
+            hip_path.is_file(),
+            "expected {} to exist",
+            hip_path.display()
+        );
+        let hip_src = fs::read_to_string(&hip_path).expect("read emitted .hip");
+        assert!(hip_src.contains("siphon_rmsnorm_f32"));
+
+        if let Err(err) = res {
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("emitted HIP source") && msg.contains("hip"),
+                "expected clear ROCm toolchain error, got: {msg}"
+            );
+        } else {
+            assert!(dir.path().join("siphon_rmsnorm_f32.hsaco").is_file());
+        }
+    }
 }

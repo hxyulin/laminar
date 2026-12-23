@@ -103,8 +103,15 @@ pub const BLOCK_IR_SPATIAL_KERNEL_NAMES: &[&str] = &[
     "laminar_softmax2d_spatial_f32",
 ];
 
+/// Canonical Mamba-2 SSM kernel names added to `BlockIr` in Phase 3 (3 kernels).
+pub const BLOCK_IR_PHASE3_KERNEL_NAMES: [&str; 3] = [
+    "laminar_mamba2_conv1d_silu",
+    "laminar_mamba2_ssd_scan",
+    "laminar_mamba_rmsnorm_gated_bf16",
+];
+
 /// All canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Frontier Ops + FWHT256 Ops + Spatial Ops).
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Phase 3 + Frontier Ops + FWHT256 Ops + Spatial Ops).
 pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
@@ -140,6 +147,9 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
+    "laminar_mamba2_conv1d_silu",
+    "laminar_mamba2_ssd_scan",
+    "laminar_mamba_rmsnorm_gated_bf16",
     "laminar_conv1d_short_bf16",
     "laminar_delta_rule_step_bf16",
     "laminar_gqa_attn_splitk_reduce",
@@ -242,6 +252,15 @@ pub fn try_lower_to_block_ir(
                     sym, abi, launch,
                 )
             }
+            UtilityOp::Mamba2Conv1dSilu if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_phase3::build_mamba2_conv1d_silu(sym, abi, launch)
+            }
+            UtilityOp::Mamba2SsdScan if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_phase3::build_mamba2_ssd_scan(sym, abi, launch)
+            }
+            UtilityOp::MambaRmsnormGated if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_phase3::build_mamba_rmsnorm_gated(sym, abi, launch)
+            }
             UtilityOp::QuantPackNvfp4B16 if u.in_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier_ext::build_quant_pack_nvfp4_b16_bf16(
                     sym, abi, launch,
@@ -277,18 +296,20 @@ pub fn try_lower_to_block_ir(
             }
         }
         KernelBody::AttentionDesc(a) if a.params.is_empty() => match a.op {
-            AttentionOp::SplitkReduce if a.kv_enc == QuantEncoding::Bf16 => {
-                build_gqa_attn_splitk_reduce(sym, abi, launch)
-            }
-            AttentionOp::QkNormKvAppend
-                if a.kv_enc == QuantEncoding::Nvfp4 && a.qk_norm == QkNormKind::Weightless =>
-            {
-                build_qk_norm_kv_append_nvfp4(
-                    sym,
-                    abi,
-                    launch,
-                    a.batch_mode == AttentionBatchMode::BatchedIndirect,
-                )
+            AttentionOp::SplitkReduce => build_gqa_attn_splitk_reduce(sym, abi, launch),
+            AttentionOp::QkNormKvAppend if a.kv_enc == QuantEncoding::Nvfp4 => {
+                if a.qk_norm == QkNormKind::Weightless {
+                    build_qk_norm_kv_append_nvfp4(
+                        sym,
+                        abi,
+                        launch,
+                        a.batch_mode == AttentionBatchMode::BatchedIndirect,
+                    )
+                } else {
+                    super::lower_to_block_ir_phase3::build_qk_norm_kv_append_nvfp4_general(
+                        sym, abi, launch, a,
+                    )
+                }
             }
             AttentionOp::QkNormKvAppend
                 if matches!(
@@ -1108,6 +1129,18 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
             op: UtilityOp::EmbedWideInit,
             ..
         }) => [12, 1, 1],
+        KernelBody::UtilityDesc(UtilitySpec {
+            op: UtilityOp::Mamba2Conv1dSilu,
+            ..
+        }) => [24, 1, 1],
+        KernelBody::UtilityDesc(UtilitySpec {
+            op: UtilityOp::Mamba2SsdScan,
+            ..
+        }) => [16, 64, 1],
+        KernelBody::UtilityDesc(UtilitySpec {
+            op: UtilityOp::MambaRmsnormGated,
+            ..
+        }) => [8, 1, 1],
         KernelBody::AttentionDesc(a) if a.op == AttentionOp::SplitkReduce => {
             [a.num_q_heads as u32, 1, 1]
         }

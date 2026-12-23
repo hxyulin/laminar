@@ -6,13 +6,17 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, bail, ensure};
 use laminar_core::dsl::{KernelProgram, TargetArch};
+use serde::{Deserialize, Serialize};
 
 use crate::{cache::KernelCache, dynlib::DynLib};
 
@@ -32,7 +36,8 @@ pub type HipGraph = *mut c_void;
 pub type HipGraphExec = *mut c_void;
 
 /// Compiler used to produce an AMD GPU `.hsaco` code object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HipCompilerKind {
     /// Loaded from persistent on-disk [`KernelCache`].
     CacheHit,
@@ -42,34 +47,103 @@ pub enum HipCompilerKind {
     Hipcc,
 }
 
+/// Artifacts returned by [`compile_rocm_jit_pipeline`].
+#[derive(Clone, Debug)]
+pub struct CompiledRocmArtifacts {
+    /// Path to the cached `.hsaco` ELF code object on disk.
+    pub hsaco_path: PathBuf,
+    /// Raw `.hsaco` ELF bytes.
+    pub hsaco_bytes: Vec<u8>,
+    /// Compiler backend that produced the `.hsaco` binary.
+    pub compiler: HipCompilerKind,
+}
+
 static ROCM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn next_rocm_tmp_seq() -> u64 {
     ROCM_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Locates `hipcc` on the host (`LAMINAR_HIPCC`, `/opt/rocm/bin/hipcc`, or `PATH`).
+/// Locates a ROCm / AMDGPU LLVM tool by searching:
+/// 1. Optional explicit environment override `env_var`
+/// 2. `$ROCM_PATH/llvm/bin/<tool>` and `$ROCM_PATH/bin/<tool>`
+/// 3. `/opt/rocm/llvm/bin/<tool>` and `/opt/rocm/bin/<tool>`
+/// 4. `PATH`
 #[must_use]
-pub fn find_hipcc() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("LAMINAR_HIPCC") {
+pub fn find_rocm_tool(tool_name: &str, env_var: Option<&str>) -> Option<PathBuf> {
+    if let Some(var) = env_var
+        && let Ok(p) = std::env::var(var)
+    {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
         }
     }
-    let default_rocm = PathBuf::from("/opt/rocm/bin/hipcc");
-    if default_rocm.is_file() {
-        return Some(default_rocm);
+    if let Ok(rocm_path) = std::env::var("ROCM_PATH") {
+        let root = PathBuf::from(rocm_path);
+        for sub in ["llvm/bin", "bin"] {
+            let cand = root.join(sub).join(tool_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in ["/opt/rocm/llvm/bin", "/opt/rocm/bin"] {
+        let cand = Path::new(dir).join(tool_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("hipcc");
+            let cand = dir.join(tool_name);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
     None
+}
+
+/// Locates `hipcc` on the host (`LAMINAR_HIPCC`, `$ROCM_PATH/bin`, `/opt/rocm/bin`, or `PATH`).
+#[must_use]
+pub fn find_hipcc() -> Option<PathBuf> {
+    find_rocm_tool("hipcc", Some("LAMINAR_HIPCC"))
+}
+
+/// Locates `llvm-readelf` on the host (`LAMINAR_LLVM_READELF`, `/opt/rocm/llvm/bin`, `/opt/rocm/bin`, or `PATH`).
+#[must_use]
+pub fn find_llvm_readelf() -> Option<PathBuf> {
+    find_rocm_tool("llvm-readelf", Some("LAMINAR_LLVM_READELF"))
+        .or_else(|| find_rocm_tool("amd-llvm-readelf", None))
+}
+
+/// Locates `llvm-objdump` on the host (`LAMINAR_LLVM_OBJDUMP`, `/opt/rocm/llvm/bin`, `/opt/rocm/bin`, or `PATH`).
+#[must_use]
+pub fn find_llvm_objdump() -> Option<PathBuf> {
+    find_rocm_tool("llvm-objdump", Some("LAMINAR_LLVM_OBJDUMP"))
+        .or_else(|| find_rocm_tool("amd-llvm-objdump", None))
+}
+
+/// Returns a process-cached ROCm compiler version tag for persistent audit/tactic cache keying.
+#[must_use]
+pub fn rocm_compiler_version_tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        if let Some(hipcc) = find_hipcc()
+            && let Ok(out) = Command::new(&hipcc).arg("--version").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return line.to_owned();
+            }
+        }
+        if HiprtcApi::load().is_ok() {
+            return "hiprtc".to_owned();
+        }
+        "rocm-offline".to_owned()
+    })
 }
 
 struct HipRuntimeApi {
@@ -327,8 +401,49 @@ pub fn compile_hsaco_hiprtc(
     }
 }
 
+/// Compiles HIP C++ `source` into an AMD GPU `.hsaco` code object via external
+/// `hipcc --genco --offload-arch=<arch>` (usable offline/headless without a live GPU context).
+pub fn compile_hsaco_hipcc(
+    source: &str,
+    arch: TargetArch,
+    extra_flags: &[String],
+) -> anyhow::Result<Vec<u8>> {
+    let Some(arch_flag) = arch.rocm_arch_flag() else {
+        bail!("compile_hsaco_hipcc requires a ROCm arch, got {arch:?}");
+    };
+    let hipcc = find_hipcc().context(
+        "hipcc not found; install ROCm HIP SDK (/opt/rocm/bin/hipcc) or set LAMINAR_HIPCC",
+    )?;
+    let pid = std::process::id();
+    let seq = next_rocm_tmp_seq();
+    let tmp_dir = std::env::temp_dir();
+    let hip_tmp = tmp_dir.join(format!("laminar_{arch_flag}_{pid}_{seq}.hip"));
+    let out_tmp = tmp_dir.join(format!("laminar_{arch_flag}_{pid}_{seq}.hsaco"));
+    fs::write(&hip_tmp, source)?;
+    let mut cmd = Command::new(&hipcc);
+    cmd.args(["--genco", "-O3", &format!("--offload-arch={arch_flag}")]);
+    for flag in extra_flags {
+        cmd.arg(flag);
+    }
+    let output = cmd
+        .arg("-o")
+        .arg(&out_tmp)
+        .arg(&hip_tmp)
+        .output()
+        .with_context(|| format!("failed to invoke hipcc --genco at {}", hipcc.display()))?;
+    let _ = fs::remove_file(&hip_tmp);
+    if !output.status.success() {
+        let _ = fs::remove_file(&out_tmp);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("hipcc --genco failed ({}): {stderr}", output.status);
+    }
+    let bytes = fs::read(&out_tmp)?;
+    let _ = fs::remove_file(&out_tmp);
+    Ok(bytes)
+}
+
 /// Compiles HIP C++ `source` into a cached `.hsaco` binary, preferring in-process `libhiprtc.so`
-/// with automatic fallback to `hipcc --genco`.
+/// with automatic fallback to `hipcc --genco` (works headless/offline whenever `hipcc` is installed).
 pub fn compile_hsaco_cached(
     cache: &KernelCache,
     source: &str,
@@ -354,14 +469,19 @@ pub fn compile_hsaco_cached(
         return Ok((hsaco_path, bytes, HipCompilerKind::CacheHit));
     }
 
-    if let Ok(bytes) = compile_hsaco_hiprtc(source, arch, extra_flags) {
-        cache.put_bytes(&hsaco_path, &bytes)?;
-        return Ok((hsaco_path, bytes, HipCompilerKind::Hiprtc));
-    }
+    let hiprtc_err = match compile_hsaco_hiprtc(source, arch, extra_flags) {
+        Ok(bytes) => {
+            cache.put_bytes(&hsaco_path, &bytes)?;
+            return Ok((hsaco_path, bytes, HipCompilerKind::Hiprtc));
+        }
+        Err(err) => err,
+    };
 
-    let hipcc = find_hipcc().context(
-        "neither libhiprtc.so nor hipcc found; install ROCm HIP SDK or set LAMINAR_HIPCC",
-    )?;
+    let Some(hipcc) = find_hipcc() else {
+        bail!(
+            "failed to compile ROCm .hsaco for {arch_flag}: {hiprtc_err:#}; and `hipcc` was not found (install ROCm HIP SDK or set LAMINAR_HIPCC)"
+        );
+    };
     let pid = std::process::id();
     let seq = next_rocm_tmp_seq();
     let hip_tmp = hsaco_path.with_extension(format!("tmp.{pid}.{seq}.hip"));
@@ -389,6 +509,27 @@ pub fn compile_hsaco_cached(
     Ok((hsaco_path, bytes, HipCompilerKind::Hipcc))
 }
 
+/// Compiles HIP C++ `source` into a cached `.hsaco` binary with include directories and extra flags.
+pub fn compile_rocm_jit_pipeline(
+    cache: &KernelCache,
+    source: &str,
+    arch: TargetArch,
+    include_dirs: &[PathBuf],
+    extra_flags: &[String],
+) -> anyhow::Result<CompiledRocmArtifacts> {
+    let mut flags = Vec::with_capacity(include_dirs.len() + extra_flags.len());
+    for dir in include_dirs {
+        flags.push(format!("-I{}", dir.display()));
+    }
+    flags.extend(extra_flags.iter().cloned());
+    let (hsaco_path, hsaco_bytes, compiler) = compile_hsaco_cached(cache, source, arch, &flags)?;
+    Ok(CompiledRocmArtifacts {
+        hsaco_path,
+        hsaco_bytes,
+        compiler,
+    })
+}
+
 /// Basic metadata for an enumerated ROCm HIP GPU device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RocmDeviceInfo {
@@ -398,6 +539,49 @@ pub struct RocmDeviceInfo {
     pub name: String,
     /// Total global device memory in bytes.
     pub total_vram_bytes: usize,
+}
+
+/// RAII wrapper around a HIP event handle (`hipEvent_t`) that destroys the event on drop.
+pub struct ScopedHipEvent<'a> {
+    rt: &'a RocmRuntime,
+    handle: HipEvent,
+}
+
+impl ScopedHipEvent<'_> {
+    /// Returns the raw `hipEvent_t` handle.
+    #[must_use]
+    pub const fn handle(&self) -> HipEvent {
+        self.handle
+    }
+
+    /// Records this event on the runtime's primary HIP stream.
+    pub fn record(&self) -> anyhow::Result<()> {
+        // SAFETY: `self.handle` is owned and live until drop.
+        unsafe { self.rt.record_event(self.handle) }
+    }
+
+    /// Blocks the host until this recorded event completes.
+    pub fn synchronize(&self) -> anyhow::Result<()> {
+        // SAFETY: `self.handle` is owned and live until drop.
+        unsafe { self.rt.synchronize_event(self.handle) }
+    }
+
+    /// Returns elapsed GPU time in milliseconds between `start` and `self`.
+    pub fn elapsed_ms_since(&self, start: &Self) -> anyhow::Result<f32> {
+        // SAFETY: Both handles are owned and live until drop.
+        unsafe { self.rt.event_elapsed_ms(start.handle, self.handle) }
+    }
+}
+
+impl Drop for ScopedHipEvent<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: Destroys the owned HIP event handle once on drop.
+            unsafe {
+                self.rt.destroy_event(self.handle);
+            }
+        }
+    }
 }
 
 /// Captured and instantiated HIP Graph for low-overhead decode/verify replay.
@@ -1032,6 +1216,97 @@ impl RocmRuntime {
         }
     }
 
+    /// Loads a `.hsaco` file from disk (keyed by path) and resolves kernel symbol `symbol`.
+    pub fn load_hsaco_symbol(
+        &mut self,
+        hsaco_path: &Path,
+        symbol: &str,
+    ) -> anyhow::Result<HipFunction> {
+        let key = hsaco_path.to_string_lossy().into_owned();
+        let module = if let Some(&m) = self.modules.get(&key) {
+            m
+        } else {
+            let bytes = fs::read(hsaco_path)
+                .with_context(|| format!("failed to read .hsaco at {}", hsaco_path.display()))?;
+            self.load_hsaco(&key, &bytes)?
+        };
+        self.get_function(module, symbol)
+    }
+
+    /// Creates a raw HIP event handle (`hipEventCreate`).
+    pub fn create_event(&self) -> anyhow::Result<HipEvent> {
+        let mut ev: HipEvent = std::ptr::null_mut();
+        // SAFETY: `ev` is a valid out-parameter.
+        unsafe {
+            self.api
+                .check((self.api.hip_event_create)(&raw mut ev), "hipEventCreate")?;
+        }
+        Ok(ev)
+    }
+
+    /// Creates an RAII [`ScopedHipEvent`] that destroys itself on drop.
+    pub fn scoped_event(&self) -> anyhow::Result<ScopedHipEvent<'_>> {
+        let handle = self.create_event()?;
+        Ok(ScopedHipEvent { rt: self, handle })
+    }
+
+    /// Destroys a HIP event handle (`hipEventDestroy`).
+    ///
+    /// # Safety
+    /// `event` must be a live handle created by [`Self::create_event`] and not destroyed again.
+    pub unsafe fn destroy_event(&self, event: HipEvent) {
+        if !event.is_null() {
+            // SAFETY: Caller guarantees `event` is live and uniquely destroyed here.
+            unsafe {
+                let _ = (self.api.hip_event_destroy)(event);
+            }
+        }
+    }
+
+    /// Records `event` on `self.stream` (`hipEventRecord`).
+    ///
+    /// # Safety
+    /// `event` must be a live `hipEvent_t`.
+    pub unsafe fn record_event(&self, event: HipEvent) -> anyhow::Result<()> {
+        // SAFETY: Caller guarantees `event` is live.
+        unsafe {
+            self.api.check(
+                (self.api.hip_event_record)(event, self.stream),
+                "hipEventRecord",
+            )
+        }
+    }
+
+    /// Synchronizes the host on `event` (`hipEventSynchronize`).
+    ///
+    /// # Safety
+    /// `event` must be a live recorded `hipEvent_t`.
+    pub unsafe fn synchronize_event(&self, event: HipEvent) -> anyhow::Result<()> {
+        // SAFETY: Caller guarantees `event` is live.
+        unsafe {
+            self.api.check(
+                (self.api.hip_event_synchronize)(event),
+                "hipEventSynchronize",
+            )
+        }
+    }
+
+    /// Computes elapsed milliseconds between `start` and `end` (`hipEventElapsedTime`).
+    ///
+    /// # Safety
+    /// Both `start` and `end` must be live synchronized `hipEvent_t` handles.
+    pub unsafe fn event_elapsed_ms(&self, start: HipEvent, end: HipEvent) -> anyhow::Result<f32> {
+        let mut elapsed_ms: f32 = 0.0;
+        // SAFETY: Caller guarantees both events are live and completed.
+        unsafe {
+            self.api.check(
+                (self.api.hip_event_elapsed_time)(&raw mut elapsed_ms, start, end),
+                "hipEventElapsedTime",
+            )?;
+        }
+        Ok(elapsed_ms)
+    }
+
     /// Benchmarks `func` with HIP events and returns mean latency per launch in microseconds.
     ///
     /// # Safety
@@ -1059,48 +1334,66 @@ impl RocmRuntime {
         }
         self.sync()?;
 
-        let mut ev_start: HipEvent = std::ptr::null_mut();
-        let mut ev_end: HipEvent = std::ptr::null_mut();
-        // SAFETY: Creating, recording, and destroying HIP events on `self.stream`.
-        unsafe {
-            self.api.check(
-                (self.api.hip_event_create)(&raw mut ev_start),
-                "hipEventCreate",
-            )?;
-            if let Err(e) = self.api.check(
-                (self.api.hip_event_create)(&raw mut ev_end),
-                "hipEventCreate",
-            ) {
-                let _ = (self.api.hip_event_destroy)(ev_start);
-                return Err(e);
+        let ev_start = self.scoped_event()?;
+        let ev_end = self.scoped_event()?;
+        ev_start.record()?;
+        for _ in 0..iters {
+            // SAFETY: Forwarded from caller.
+            unsafe {
+                self.launch_raw(func, grid, block, smem_bytes, kernel_params)?;
             }
-            let res = (|| -> anyhow::Result<f64> {
-                self.api.check(
-                    (self.api.hip_event_record)(ev_start, self.stream),
-                    "hipEventRecord(start)",
-                )?;
-                for _ in 0..iters {
-                    self.launch_raw(func, grid, block, smem_bytes, kernel_params)?;
-                }
-                self.api.check(
-                    (self.api.hip_event_record)(ev_end, self.stream),
-                    "hipEventRecord(end)",
-                )?;
-                self.api.check(
-                    (self.api.hip_event_synchronize)(ev_end),
-                    "hipEventSynchronize",
-                )?;
-                let mut elapsed_ms: f32 = 0.0;
-                self.api.check(
-                    (self.api.hip_event_elapsed_time)(&raw mut elapsed_ms, ev_start, ev_end),
-                    "hipEventElapsedTime",
-                )?;
-                Ok((f64::from(elapsed_ms) * 1000.0) / (iters as f64))
-            })();
-            let _ = (self.api.hip_event_destroy)(ev_start);
-            let _ = (self.api.hip_event_destroy)(ev_end);
-            res
         }
+        ev_end.record()?;
+        ev_end.synchronize()?;
+        let elapsed_ms = ev_end.elapsed_ms_since(&ev_start)?;
+        Ok((f64::from(elapsed_ms) * 1000.0) / (iters as f64))
+    }
+
+    /// Benchmarks `func` over `rounds` independent HIP-event rounds with optional L2-cache flush
+    /// between rounds, returning the **median** per-launch latency in microseconds.
+    ///
+    /// # Safety
+    /// `func`, `kernel_params`, and `l2_flush_ptr` (if non-zero) must be valid live GPU handles.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors CudaRuntime::time_kernel_median_us with multi-round median and optional L2 flush buffer."
+    )]
+    pub unsafe fn time_kernel_median_us(
+        &self,
+        func: HipFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        smem_bytes: u32,
+        kernel_params: &mut [*mut c_void],
+        warmup: usize,
+        iters: usize,
+        rounds: usize,
+        l2_flush_ptr: HipDevicePtr,
+        l2_flush_bytes: usize,
+    ) -> anyhow::Result<f64> {
+        let rounds = rounds.clamp(1, 9);
+        let per_round = (iters / rounds).max(1);
+        for _ in 0..warmup {
+            // SAFETY: Forwarded from caller's ABI guarantee.
+            unsafe {
+                self.launch_raw(func, grid, block, smem_bytes, kernel_params)?;
+            }
+        }
+        self.sync()?;
+
+        let mut samples = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            if l2_flush_ptr != 0 && l2_flush_bytes > 0 {
+                self.memset_zero(l2_flush_ptr, l2_flush_bytes)?;
+            }
+            // SAFETY: Forwarded from caller's ABI guarantee.
+            let sample = unsafe {
+                self.time_kernel_us(func, grid, block, smem_bytes, kernel_params, 0, per_round)?
+            };
+            samples.push(sample);
+        }
+        samples.sort_by(f64::total_cmp);
+        Ok(samples[samples.len() / 2])
     }
 
     /// Resolves a loaded module by key (if present).

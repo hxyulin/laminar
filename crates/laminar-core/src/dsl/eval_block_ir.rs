@@ -3446,8 +3446,12 @@ pub fn canonical_block_launch(
         }
         "laminar_mhc_pre_bf16" => Some(([u(2)?.div_ceil(256), u(0)?, 1], [256, 1, 1])),
         "laminar_mhc_post_bf16" => Some(([u(2)?.div_ceil(256), u(1)?, u(0)?], [256, 1, 1])),
-        // Conv1d
-        "laminar_conv1d_short_bf16" => Some(([u(1)?.div_ceil(256), 1, 1], [256, 1, 1])),
+        // Conv1d & Mamba-2 SSM
+        "laminar_conv1d_short_bf16" | "laminar_mamba2_conv1d_silu" => {
+            Some(([u(1)?.div_ceil(256), 1, 1], [256, 1, 1]))
+        }
+        "laminar_mamba2_ssd_scan" => Some(([u(2)?.div_ceil(4), u(1)?, 1], [128, 1, 1])),
+        "laminar_mamba_rmsnorm_gated_bf16" => Some(([u(1)?, u(0)?, 1], [256, 1, 1])),
         // GEMMs
         "laminar_gemm_bf16_small_n" => {
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(2), 1], [256, 1, 1]))
