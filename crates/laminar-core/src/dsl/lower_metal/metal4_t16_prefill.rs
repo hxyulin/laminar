@@ -55,8 +55,10 @@ struct LaminarT16SlotCombineParams {
 namespace laminar_m4_t16 {
 
 constant float kT16PrefillInvRms = 0.0192275058f;
+constant float kT16PrefillGaussInvRms = 0.022765245f;
 constant uint kT16PairLutMagic = 0x54313650u;
 constant uint kT16Pair12LutMagic = 0x54313250u;
+constant uint kT16Pair12I8LutMagic = 0x54313243u;
 
 static inline float silu_f32(float x) {
     return x / (1.0f + exp(-x));
@@ -82,17 +84,19 @@ static inline bfloat swiglu_bf16(float gv, float uv, float limit) {
     return bfloat(silu_f32(gv) * uv);
 }
 
-static inline device const half2* resolve_plut(
+static inline device const uchar* resolve_plut(
     device const uchar* cb_u8,
     uint group_shift,
-    thread uint& pmask
+    thread uint& pmask,
+    thread bool& is_i8
 ) {
     uint magic = *(device const uint*)cb_u8;
-    bool is_s12 = (magic == kT16Pair12LutMagic) || ((group_shift & 0x20000000u) != 0u);
+    is_i8 = (magic == kT16Pair12I8LutMagic);
+    bool is_s12 = is_i8 || (magic == kT16Pair12LutMagic) || ((group_shift & 0x20000000u) != 0u);
     pmask = is_s12 ? 0x1FFFu : 0x7FFu;
-    return (magic == kT16PairLutMagic || magic == kT16Pair12LutMagic)
-        ? (device const half2*)(cb_u8 + 16u)
-        : (device const half2*)cb_u8;
+    return (is_i8 || magic == kT16PairLutMagic || magic == kT16Pair12LutMagic)
+        ? (cb_u8 + 16u)
+        : cb_u8;
 }
 
 template <uint K_TOTAL>
@@ -117,13 +121,21 @@ template <uint K_TOTAL>
 static inline void decode8_plut(
     uint win0,
     uint win1,
-    device const half2* plut,
+    device const uchar* plut_raw,
     uint pmask,
+    bool is_i8,
     thread half4& v0,
     thread half4& v1
 ) {
-    v0 = half4(plut[win0 & pmask], plut[(win0 >> K_TOTAL) & pmask]);
-    v1 = half4(plut[win1 & pmask], plut[(win1 >> K_TOTAL) & pmask]);
+    if (is_i8) {
+        device const char2* plut = (device const char2*)plut_raw;
+        v0 = half4(half2(plut[win0 & pmask]), half2(plut[(win0 >> K_TOTAL) & pmask]));
+        v1 = half4(half2(plut[win1 & pmask]), half2(plut[(win1 >> K_TOTAL) & pmask]));
+    } else {
+        device const half2* plut = (device const half2*)plut_raw;
+        v0 = half4(plut[win0 & pmask], plut[(win0 >> K_TOTAL) & pmask]);
+        v1 = half4(plut[win1 & pmask], plut[(win1 >> K_TOTAL) & pmask]);
+    }
 }
 
 template <uint K_TOTAL, uint R, uint BC>
@@ -133,8 +145,9 @@ static inline void gu_run_bc(
     device const uchar* gs0,
     device const uchar* uq0,
     device const uchar* us0,
-    device const half2* plut,
+    device const uchar* plut,
     uint pmask,
+    bool is_i8,
     device bfloat* eh_sorted,
     uint pos,
     uint hidden_dim,
@@ -178,10 +191,10 @@ static inline void gu_run_bc(
             uint w0, w1;
             half4 wg0, wg1, wu0, wu1;
             extract_pair<K_TOTAL>((device const uint*)(gq0 + ulong(row_ok) * rb + ch_off), lane, w0, w1);
-            decode8_plut<K_TOTAL>(w0, w1, plut, pmask, wg0, wg1);
+            decode8_plut<K_TOTAL>(w0, w1, plut, pmask, is_i8, wg0, wg1);
             float sgv = t16_load_scale_f32(gs0, ulong(row_ok) * rs + ulong(s_idx), is_ue4m4);
             extract_pair<K_TOTAL>((device const uint*)(uq0 + ulong(row_ok) * rb + ch_off), lane, w0, w1);
-            decode8_plut<K_TOTAL>(w0, w1, plut, pmask, wu0, wu1);
+            decode8_plut<K_TOTAL>(w0, w1, plut, pmask, is_i8, wu0, wu1);
             float suv = t16_load_scale_f32(us0, ulong(row_ok) * rs + ulong(s_idx), is_ue4m4);
             #pragma unroll
             for (uint t = 0u; t < BC; ++t) {
@@ -190,12 +203,13 @@ static inline void gu_run_bc(
             }
         }
     }
+    const float inv_rms = is_i8 ? kT16PrefillGaussInvRms : kT16PrefillInvRms;
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
         #pragma unroll
         for (uint r = 0u; r < R; ++r) {
-            float gv = simd_sum(ag[r][t]) * kT16PrefillInvRms;
-            float uv = simd_sum(au[r][t]) * kT16PrefillInvRms;
+            float gv = simd_sum(ag[r][t]) * inv_rms;
+            float uv = simd_sum(au[r][t]) * inv_rms;
             if (lane == 0u && (out_n0 + r) < inter_dim) {
                 eh_sorted[ulong(pos + t) * ulong(inter_dim) + ulong(out_n0 + r)] =
                     swiglu_bf16(gv, uv, swiglu_limit);
@@ -211,8 +225,9 @@ static inline void w2_run_bc(
     device const uint* sorted_tok_slot,
     device const uchar* q0,
     device const uchar* s0,
-    device const half2* plut,
+    device const uchar* plut,
     uint pmask,
+    bool is_i8,
     device bfloat* slot_out,
     uint pos,
     uint latent_dim,
@@ -253,7 +268,7 @@ static inline void w2_run_bc(
             uint w0, w1;
             half4 wv0, wv1;
             extract_pair<K_TOTAL>((device const uint*)(q0 + ulong(row_ok) * rb + ch_off), lane, w0, w1);
-            decode8_plut<K_TOTAL>(w0, w1, plut, pmask, wv0, wv1);
+            decode8_plut<K_TOTAL>(w0, w1, plut, pmask, is_i8, wv0, wv1);
             float sc = t16_load_scale_f32(s0, ulong(row_ok) * rs + ulong(s_idx), is_ue4m4);
             #pragma unroll
             for (uint t = 0u; t < BC; ++t) {
@@ -261,9 +276,10 @@ static inline void w2_run_bc(
             }
         }
     }
+    const float inv_rms = is_i8 ? kT16PrefillGaussInvRms : kT16PrefillInvRms;
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
-        float tw = tw_buf[tsv[t]] * kT16PrefillInvRms;
+        float tw = tw_buf[tsv[t]] * inv_rms;
         #pragma unroll
         for (uint r = 0u; r < R; ++r) {
             float v = simd_sum(acc[r][t]) * tw;
@@ -316,12 +332,13 @@ static inline void gu_prefill_sc_r2_run(
     device const uchar* uq0 = w_up_q + erow * rb;
     device const uchar* us0 = (device const uchar*)w_up_s + erow * rs_bytes;
     uint pmask;
-    device const half2* plut = resolve_plut(cb_u8, p.group_shift, pmask);
+    bool is_i8;
+    device const uchar* plut = resolve_plut(cb_u8, p.group_shift, pmask, is_i8);
 
     uint pos = start;
     while (pos + 4u <= end) {
         gu_run_bc<K_TOTAL, 2u, 4u>(
-            x_sorted, gq0, gs0, uq0, us0, plut, pmask, eh_sorted,
+            x_sorted, gq0, gs0, uq0, us0, plut, pmask, is_i8, eh_sorted,
             pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
         pos += 4u;
@@ -329,17 +346,17 @@ static inline void gu_prefill_sc_r2_run(
     uint rem = end - pos;
     if (rem == 3u) {
         gu_run_bc<K_TOTAL, 2u, 3u>(
-            x_sorted, gq0, gs0, uq0, us0, plut, pmask, eh_sorted,
+            x_sorted, gq0, gs0, uq0, us0, plut, pmask, is_i8, eh_sorted,
             pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 2u) {
         gu_run_bc<K_TOTAL, 2u, 2u>(
-            x_sorted, gq0, gs0, uq0, us0, plut, pmask, eh_sorted,
+            x_sorted, gq0, gs0, uq0, us0, plut, pmask, is_i8, eh_sorted,
             pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 1u) {
         gu_run_bc<K_TOTAL, 2u, 1u>(
-            x_sorted, gq0, gs0, uq0, us0, plut, pmask, eh_sorted,
+            x_sorted, gq0, gs0, uq0, us0, plut, pmask, is_i8, eh_sorted,
             pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     }
@@ -383,12 +400,13 @@ static inline void w2_prefill_ep_r4_run(
     device const uchar* q0 = w2_q + base_row * rb;
     device const uchar* s0 = (device const uchar*)w2_s + base_row * rs_bytes;
     uint pmask;
-    device const half2* plut = resolve_plut(cb_u8, p.group_shift, pmask);
+    bool is_i8;
+    device const uchar* plut = resolve_plut(cb_u8, p.group_shift, pmask, is_i8);
 
     uint pos = start;
     while (pos + 4u <= end) {
         w2_run_bc<K_TOTAL, 4u, 4u>(
-            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, slot_out,
+            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, is_i8, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rb, rs, n_chunks, p.group_shift, lane
         );
         pos += 4u;
@@ -396,17 +414,17 @@ static inline void w2_prefill_ep_r4_run(
     uint rem = end - pos;
     if (rem == 3u) {
         w2_run_bc<K_TOTAL, 4u, 3u>(
-            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, slot_out,
+            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, is_i8, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 2u) {
         w2_run_bc<K_TOTAL, 4u, 2u>(
-            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, slot_out,
+            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, is_i8, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 1u) {
         w2_run_bc<K_TOTAL, 4u, 1u>(
-            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, slot_out,
+            eh, tw_buf, sorted_tok_slot, q0, s0, plut, pmask, is_i8, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rb, rs, n_chunks, p.group_shift, lane
         );
     }
@@ -455,7 +473,8 @@ static inline void gu_prefill_m4_run(
     device const uchar* w_gate_s_b = (device const uchar*)w_gate_s;
     device const uchar* w_up_s_b = (device const uchar*)w_up_s;
     uint pmask;
-    device const half2* plut = resolve_plut(cb_u8, p.group_shift, pmask);
+    bool is_i8;
+    device const uchar* plut = resolve_plut(cb_u8, p.group_shift, pmask, is_i8);
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, 32, 64, false, true, false,
@@ -503,7 +522,7 @@ static inline void gu_prefill_m4_run(
                     uint w0, w1;
                     half4 v0, v1;
                     extract_pair<K_TOTAL>((device const uint*)(w_gate_q + erow * rb + ch_off), t16_lane, w0, w1);
-                    decode8_plut<K_TOTAL>(w0, w1, plut, pmask, v0, v1);
+                    decode8_plut<K_TOTAL>(w0, w1, plut, pmask, is_i8, v0, v1);
                     half sgv = t16_load_scale_half(w_gate_s_b, erow * rs + ulong(s_idx), is_ue4m4);
                     dw[0] = v0 * sgv;
                     dw[1] = v1 * sgv;
@@ -524,7 +543,7 @@ static inline void gu_prefill_m4_run(
                     uint w0, w1;
                     half4 v0, v1;
                     extract_pair<K_TOTAL>((device const uint*)(w_up_q + erow * rb + ch_off), t16_lane, w0, w1);
-                    decode8_plut<K_TOTAL>(w0, w1, plut, pmask, v0, v1);
+                    decode8_plut<K_TOTAL>(w0, w1, plut, pmask, is_i8, v0, v1);
                     half suv = t16_load_scale_half(w_up_s_b, erow * rs + ulong(s_idx), is_ue4m4);
                     dw[0] = v0 * suv;
                     dw[1] = v1 * suv;
@@ -543,8 +562,9 @@ static inline void gu_prefill_m4_run(
                 uint lm = uint(idx[1]);
                 uint gn = n0 + uint(idx[0]);
                 if (lm < bc && gn < p.inter_dim) {
-                    float gv = cg[i] * kT16PrefillInvRms;
-                    float uv = cu[i] * kT16PrefillInvRms;
+                    float inv_rms = is_i8 ? kT16PrefillGaussInvRms : kT16PrefillInvRms;
+                    float gv = cg[i] * inv_rms;
+                    float uv = cu[i] * inv_rms;
                     eh_sorted[ulong(pos + lm) * ulong(p.inter_dim) + ulong(gn)] =
                         swiglu_bf16(gv, uv, p.swiglu_limit);
                 }
@@ -591,7 +611,8 @@ static inline void w2_prefill_m4_run(
     ulong base_row = ulong(expert_id) * ulong(p.latent_dim);
     device const uchar* w2_s_b = (device const uchar*)w2_s;
     uint pmask;
-    device const half2* plut = resolve_plut(cb_u8, p.group_shift, pmask);
+    bool is_i8;
+    device const uchar* plut = resolve_plut(cb_u8, p.group_shift, pmask, is_i8);
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, 32, 64, false, true, false,
@@ -637,7 +658,7 @@ static inline void w2_prefill_m4_run(
                     uint w0, w1;
                     half4 v0, v1;
                     extract_pair<K_TOTAL>((device const uint*)(w2_q + row * rb + ch_off), t16_lane, w0, w1);
-                    decode8_plut<K_TOTAL>(w0, w1, plut, pmask, v0, v1);
+                    decode8_plut<K_TOTAL>(w0, w1, plut, pmask, is_i8, v0, v1);
                     half sc = t16_load_scale_half(w2_s_b, row * rs + ulong(s_idx), is_ue4m4);
                     dw[0] = v0 * sc;
                     dw[1] = v1 * sc;
@@ -660,7 +681,7 @@ static inline void w2_prefill_m4_run(
                 uint gd = d0 + uint(idx[0]);
                 if (lm < bc && gd < p.latent_dim) {
                     uint ts = sorted_tok_slot[pos + lm];
-                    float tw = tw_buf[ts] * kT16PrefillInvRms;
+                    float tw = tw_buf[ts] * (is_i8 ? kT16PrefillGaussInvRms : kT16PrefillInvRms);
                     slot_out[ulong(ts) * ulong(p.latent_dim) + ulong(gd)] = bfloat(cc[i] * tw);
                 }
             }

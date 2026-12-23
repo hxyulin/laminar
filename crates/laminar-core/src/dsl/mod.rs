@@ -216,9 +216,10 @@ pub use lower_t16_cuda::{
     t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32,
 };
 pub use lower_t16_metal::{
-    T16_METAL_PAIR_LUT_MAGIC, T16_METAL_PAIR12_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC,
+    T16_METAL_PAIR_LUT_MAGIC, T16_METAL_PAIR12_I8_LUT_MAGIC, T16_METAL_PAIR12_LUT_MAGIC,
+    T16_METAL_QUAD_LUT_MAGIC, build_t12_metal_pair_lut_16k_i8_raw_bytes,
     build_t12_metal_pair_lut_32k_raw_bytes, build_t12_metal_pair_lut_bytes,
-    build_t16_metal_lut_bytes, build_t16_metal_lut_bytes_gauss,
+    build_t12_metal_pair_lut_i8_bytes, build_t16_metal_lut_bytes, build_t16_metal_lut_bytes_gauss,
     build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_8k_raw_bytes_gauss,
     build_t16_metal_pair_lut_bytes, build_t16_metal_pair_lut_bytes_gauss,
 };

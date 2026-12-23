@@ -40,6 +40,12 @@ pub const T16_METAL_PAIR_LUT_MAGIC: u32 = 0x5431_3650;
 /// `K in {2, 3}`, `64 KiB` for `K in {4, 5}`, `128 KiB` for `K in {6, 7}`, `256 KiB` for `K = 8`).
 pub const T16_METAL_PAIR12_LUT_MAGIC: u32 = 0x5431_3250;
 
+/// Magic header word (`"T12C"`, `0x5431_3243`) for Apple Silicon Metal `S=12` (4,096-state)
+/// Pair exact `char2` (`i8x2`) LUT at `cb_u8 + 16` (`2^(12 + floor(K/2))` entries of `[i8; 2]`,
+/// **`16 KiB`** for `K in {2, 3}`, **`32 KiB`** for `K in {4, 5}`, `64 KiB` for `K in {6, 7}`,
+/// `128 KiB` for `K = 8` — 2× smaller L1 footprint & bit-exact `INT8` values using `kT16GaussInvRms`).
+pub const T16_METAL_PAIR12_I8_LUT_MAGIC: u32 = 0x5431_3243;
+
 /// Scales an `INT8` Gaussian codebook value so multiplying by Metal's shared `kT16InvRms`
 /// (`T16_INV_RMS_F32`) reproduces `t16_gauss_decode_i8(state, s_bits) * T16_GAUSS_INV_RMS_F64`.
 #[inline]
@@ -302,6 +308,51 @@ pub fn build_t12_metal_pair_lut_32k_raw_bytes() -> Vec<u8> {
     out
 }
 
+/// Builds the L1-optimal Apple Silicon Metal `S=12` (4,096-state) Gaussian Pair exact `char2`
+/// (`i8x2`) LUT buffer ([`T16_METAL_PAIR12_I8_LUT_MAGIC`], `"T12C"`) for any `k_bits in 2..=8`.
+///
+/// Layout: 16-byte header `[T16_METAL_PAIR12_I8_LUT_MAGIC, k_bits, 0, 0]` followed by
+/// `2^(12 + floor(k_bits / 2))` entries of `[i8; 2]` (**`16 KiB`** for `K=2, 3`, **`32 KiB`**
+/// for `K=4, 5`, `64 KiB` for `K=6, 7`, `128 KiB` for `K=8`).
+///
+/// # Panics
+///
+/// Panics if `k_bits` is not in `2..=8`.
+#[must_use]
+pub fn build_t12_metal_pair_lut_i8_bytes(k_bits: u32) -> Vec<u8> {
+    assert!(
+        matches!(k_bits, 2..=8),
+        "T16 only supports k_bits in 2..=8, got {k_bits}"
+    );
+    let k_lo = k_bits / 2;
+    let n_entries = 1usize << (T16_S12_STATE_BITS + k_lo);
+    let mut out = Vec::with_capacity(16 + n_entries * 2);
+    out.extend_from_slice(&T16_METAL_PAIR12_I8_LUT_MAGIC.to_le_bytes());
+    out.extend_from_slice(&k_bits.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for idx in 0..n_entries {
+        let u = idx as u32;
+        out.push(t16_gauss_decode_i8(u, T16_S12_STATE_BITS).cast_unsigned());
+        out.push(t16_gauss_decode_i8(u >> k_lo, T16_S12_STATE_BITS).cast_unsigned());
+    }
+    out
+}
+
+/// Builds the L1-optimal raw headerless `16 KiB` `S=12` Gaussian Pair `char2` (`i8x2`) LUT
+/// (`8192 * [i8; 2]`) for `K=2, 3` Metal verify/prefill kernels.
+#[must_use]
+pub fn build_t12_metal_pair_lut_16k_i8_raw_bytes() -> Vec<u8> {
+    let n_entries = 1usize << (T16_S12_STATE_BITS + 1);
+    let mut out = Vec::with_capacity(n_entries * 2);
+    for idx in 0..n_entries {
+        let u = idx as u32;
+        out.push(t16_gauss_decode_i8(u, T16_S12_STATE_BITS).cast_unsigned());
+        out.push(t16_gauss_decode_i8(u >> 1, T16_S12_STATE_BITS).cast_unsigned());
+    }
+    out
+}
+
 /// Emits self-contained `laminar_t16_metal` helpers for `T16` (`S=10`, `MUL=0x9597`,
 /// `K in 2..=8`) O(1)-parallel decode on Apple Silicon (Quad `half4` LUT, Pair `half2` LUT,
 /// and vectorized `ushort4` 0 B LUT ALU fallback).
@@ -317,9 +368,15 @@ pub(crate) fn emit_t16_decode_helpers_metal(out: &mut String) {
 namespace laminar_t16_metal {
 constant uint kT16Mul = 0x9597u;
 constant float kT16InvRms = 0.0192275058f;
+constant float kT16GaussInvRms = 0.022765245f;
 constant uint kT16QuadLutMagic = 0x54313651u;
 constant uint kT16PairLutMagic = 0x54313650u;
 constant uint kT16Pair12LutMagic = 0x54313250u;
+constant uint kT16Pair12I8LutMagic = 0x54313243u;
+
+inline float t16_inv_rms_for_mode(uint lut_mode) {
+    return (lut_mode == 4u) ? kT16GaussInvRms : kT16InvRms;
+}
 
 inline float t16_load_scale_f32(device const uchar* base, ulong elem_idx, bool is_ue4m4) {
     if (is_ue4m4) {
@@ -333,7 +390,10 @@ template <uint K_TOTAL>
 inline uint t16_detect_lut_mode(device const uchar* cb_u8) {
     if (cb_u8 == nullptr) return 0u;
     uint magic = *(device const uint*)cb_u8;
-    if (magic == kT16Pair12LutMagic) {
+    if (magic == kT16Pair12I8LutMagic) {
+        uint lut_k = ((device const uint*)cb_u8)[1];
+        if (lut_k == 0u || (lut_k >> 1u) == (K_TOTAL >> 1u)) return 4u;
+    } else if (magic == kT16Pair12LutMagic) {
         uint lut_k = ((device const uint*)cb_u8)[1];
         if (lut_k == 0u || (lut_k >> 1u) == (K_TOTAL >> 1u)) return 3u;
     } else if (K_TOTAL <= 3u && magic == kT16QuadLutMagic) {
@@ -403,7 +463,12 @@ inline void t16_decode8_half4(
     thread half4& w1
 ) {
     constexpr uint kLo = K_TOTAL / 2u;
-    if (LUT_MODE == 3u) {
+    if (LUT_MODE == 4u) {
+        constexpr uint kPair12Mask = (1u << (12u + kLo)) - 1u;
+        device const char2* plut = (device const char2*)(cb_u8 + 16u);
+        w0 = half4(half2(plut[win0 & kPair12Mask]), half2(plut[(win0 >> K_TOTAL) & kPair12Mask]));
+        w1 = half4(half2(plut[win1 & kPair12Mask]), half2(plut[(win1 >> K_TOTAL) & kPair12Mask]));
+    } else if (LUT_MODE == 3u) {
         constexpr uint kPair12Mask = (1u << (12u + kLo)) - 1u;
         device const half2* plut = (device const half2*)(cb_u8 + 16u);
         w0 = half4(plut[win0 & kPair12Mask], plut[(win0 >> K_TOTAL) & kPair12Mask]);
@@ -498,6 +563,7 @@ inline void t16_gate_up_single_acc(
     au_out = au;
 }
 
+template <uint LUT_MODE>
 inline void t16_emit_swiglu_row(
     device bfloat* expert_hidden,
     uint ts_v,
@@ -508,8 +574,9 @@ inline void t16_emit_swiglu_row(
     float au_v,
     uint lane
 ) {
-    float gv = simd_sum(ag_v) * kT16InvRms;
-    float uv = simd_sum(au_v) * kT16InvRms;
+    constexpr float inv_rms = (LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms;
+    float gv = simd_sum(ag_v) * inv_rms;
+    float uv = simd_sum(au_v) * inv_rms;
     if (lane == 0u) {
         if (swiglu_limit > 0.0f) { gv = min(gv, swiglu_limit); uv = clamp(uv, -swiglu_limit, swiglu_limit); }
         expert_hidden[ulong(ts_v) * ulong(inter_dim) + ulong(out_n)] = bfloat(::silu_f32(gv) * uv);
@@ -571,7 +638,7 @@ inline void t16_gate_up_multi_prerot(
                 t16_decode8_half4<K_TOTAL, LUT_MODE>(uw0, uw1, cb_u8, wu0, wu1);
                 au = fma(float(dot(wu0, a0) + dot(wu1, a1)), t16_load_scale_f32(us_ptr, ulong(s_idx), is_ue4m4), au);
             }
-            t16_emit_swiglu_row(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag, au, lane);
+            t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag, au, lane);
         } else if (bc == 2u) {
             uint ts0 = sorted_tok_slot[idx];
             uint ts1 = sorted_tok_slot[idx + 1u];
@@ -598,8 +665,8 @@ inline void t16_gate_up_multi_prerot(
                 au0 = fma(float(dot(wu0, a0) + dot(wu1, a1)), usc, au0);
                 au1 = fma(float(dot(wu0, b0) + dot(wu1, b1)), usc, au1);
             }
-            t16_emit_swiglu_row(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag0, au0, lane);
-            t16_emit_swiglu_row(expert_hidden, ts1, inter_dim, out_n, swiglu_limit, ag1, au1, lane);
+            t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag0, au0, lane);
+            t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts1, inter_dim, out_n, swiglu_limit, ag1, au1, lane);
         } else {
             uint ts0 = sorted_tok_slot[idx];
             uint ts1 = sorted_tok_slot[idx + 1u];
@@ -648,10 +715,10 @@ inline void t16_gate_up_multi_prerot(
                     au3 = fma(float(dot(wu0, a0) + dot(wu1, a1)), usc, au3);
                 }
             }
-            t16_emit_swiglu_row(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag0, au0, lane);
-            t16_emit_swiglu_row(expert_hidden, ts1, inter_dim, out_n, swiglu_limit, ag1, au1, lane);
-            t16_emit_swiglu_row(expert_hidden, ts2, inter_dim, out_n, swiglu_limit, ag2, au2, lane);
-            if (bc >= 4u) t16_emit_swiglu_row(expert_hidden, ts3, inter_dim, out_n, swiglu_limit, ag3, au3, lane);
+            t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag0, au0, lane);
+            t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts1, inter_dim, out_n, swiglu_limit, ag1, au1, lane);
+            t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts2, inter_dim, out_n, swiglu_limit, ag2, au2, lane);
+            if (bc >= 4u) t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts3, inter_dim, out_n, swiglu_limit, ag3, au3, lane);
         }
         idx += bc;
     }
@@ -733,10 +800,10 @@ template <uint K_TOTAL, uint LUT_MODE>
                 au3 = fma(dot(fwu0, a0) + dot(fwu1, a1), usc, au3);
             }
         }
-        t16_emit_swiglu_row(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag0, au0, lane);
-        if (bc >= 2u) t16_emit_swiglu_row(expert_hidden, ts1, inter_dim, out_n, swiglu_limit, ag1, au1, lane);
-        if (bc >= 3u) t16_emit_swiglu_row(expert_hidden, ts2, inter_dim, out_n, swiglu_limit, ag2, au2, lane);
-        if (bc >= 4u) t16_emit_swiglu_row(expert_hidden, ts3, inter_dim, out_n, swiglu_limit, ag3, au3, lane);
+        t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts0, inter_dim, out_n, swiglu_limit, ag0, au0, lane);
+        if (bc >= 2u) t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts1, inter_dim, out_n, swiglu_limit, ag1, au1, lane);
+        if (bc >= 3u) t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts2, inter_dim, out_n, swiglu_limit, ag2, au2, lane);
+        if (bc >= 4u) t16_emit_swiglu_row<LUT_MODE>(expert_hidden, ts3, inter_dim, out_n, swiglu_limit, ag3, au3, lane);
         idx += bc;
     }
 }
@@ -841,11 +908,12 @@ template <uint K_TOTAL, uint LUT_MODE>
             tot3 = fma(a3, tw, tot3);
         }
     }
+    constexpr float inv_rms = (LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms;
     return float4(
-        simd_sum(tot0) * kT16InvRms,
-        simd_sum(tot1) * kT16InvRms,
-        simd_sum(tot2) * kT16InvRms,
-        simd_sum(tot3) * kT16InvRms
+        simd_sum(tot0) * inv_rms,
+        simd_sum(tot1) * inv_rms,
+        simd_sum(tot2) * inv_rms,
+        simd_sum(tot3) * inv_rms
     );
 }
 
@@ -920,11 +988,12 @@ template <uint K_TOTAL, uint LUT_MODE>
             tot3 = fma(a3, tw, tot3);
         }
     }
+    constexpr float inv_rms = (LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms;
     return float4(
-        simd_sum(tot0) * kT16InvRms,
-        simd_sum(tot1) * kT16InvRms,
-        simd_sum(tot2) * kT16InvRms,
-        simd_sum(tot3) * kT16InvRms
+        simd_sum(tot0) * inv_rms,
+        simd_sum(tot1) * inv_rms,
+        simd_sum(tot2) * inv_rms,
+        simd_sum(tot3) * inv_rms
     );
 }
 
@@ -1295,26 +1364,26 @@ template <uint K_TOTAL, uint LUT_MODE>
             }
             if (bc == 0u) break;
             device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(hidden_dim) + lane * 8u;
-            float tw0 = topk_weights[ts0] * kT16InvRms;
+            float tw0 = topk_weights[ts0] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
             if (bc == 1u) {
                 t16_w2_4rows_1tok_prerot<K_TOTAL, LUT_MODE>(h0, q0, s0, cb_u8, s_sg, lt0, tw0, r1, r2, r3, rb, rs, n_chunks, group_shift, lane);
             } else if (bc == 2u) {
                 device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(hidden_dim) + lane * 8u;
-                float tw1 = topk_weights[ts1] * kT16InvRms;
+                float tw1 = topk_weights[ts1] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
                 t16_w2_4rows_2tok_prerot<K_TOTAL, LUT_MODE>(h0, h1, q0, s0, cb_u8, s_sg, lt0, lt1, tw0, tw1, r1, r2, r3, rb, rs, n_chunks, group_shift, lane);
             } else if (bc == 3u) {
                 device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(hidden_dim) + lane * 8u;
                 device const bfloat* h2 = expert_hidden + ulong(ts2) * ulong(hidden_dim) + lane * 8u;
-                float tw1 = topk_weights[ts1] * kT16InvRms;
-                float tw2 = topk_weights[ts2] * kT16InvRms;
+                float tw1 = topk_weights[ts1] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
+                float tw2 = topk_weights[ts2] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
                 t16_w2_4rows_3tok_prerot<K_TOTAL, LUT_MODE>(h0, h1, h2, q0, s0, cb_u8, s_sg, lt0, lt1, lt2, tw0, tw1, tw2, r1, r2, r3, rb, rs, n_chunks, group_shift, lane);
             } else {
                 device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(hidden_dim) + lane * 8u;
                 device const bfloat* h2 = expert_hidden + ulong(ts2) * ulong(hidden_dim) + lane * 8u;
                 device const bfloat* h3 = expert_hidden + ulong(ts3) * ulong(hidden_dim) + lane * 8u;
-                float tw1 = topk_weights[ts1] * kT16InvRms;
-                float tw2 = topk_weights[ts2] * kT16InvRms;
-                float tw3 = topk_weights[ts3] * kT16InvRms;
+                float tw1 = topk_weights[ts1] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
+                float tw2 = topk_weights[ts2] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
+                float tw3 = topk_weights[ts3] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
                 t16_w2_4rows_4tok_prerot<K_TOTAL, LUT_MODE>(h0, h1, h2, h3, q0, s0, cb_u8, s_sg, lt0, lt1, lt2, lt3, tw0, tw1, tw2, tw3, r1, r2, r3, rb, rs, n_chunks, group_shift, lane);
             }
         }
@@ -1378,7 +1447,7 @@ template <uint K_TOTAL, uint LUT_MODE>
             }
             if (bc == 0u) break;
             device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(hidden_dim) + lane * 8u;
-            float tw0 = topk_weights[ts0] * kT16InvRms;
+            float tw0 = topk_weights[ts0] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
             if (bc == 1u) {
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 for (uint ch = 0u; ch < n_chunks; ++ch) {
@@ -1411,7 +1480,7 @@ template <uint K_TOTAL, uint LUT_MODE>
                 }
             } else {
                 device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(hidden_dim) + lane * 8u;
-                float tw1 = topk_weights[ts1] * kT16InvRms;
+                float tw1 = topk_weights[ts1] * ((LUT_MODE == 4u) ? kT16GaussInvRms : kT16InvRms);
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
                 for (uint ch = 0u; ch < n_chunks; ++ch) {
@@ -1477,6 +1546,10 @@ template <uint K_TOTAL, uint LUT_MODE>
 ///
 /// Exact ABI match to `laminar_moe_qtip_v2_k*_gate_up_swiglu_csr` on Metal.
 #[cfg(feature = "backend-metal")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single verbatim Metal Gate+Up+SwiGLU CSR kernel emitter covering K=2..=8 and T12C/T12P/Quad/Pair/ALU LUT modes."
+)]
 pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
     out: &mut String,
     sym: &str,
@@ -1492,7 +1565,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
     let ch_bytes = 16u32 * k_bits;
     let single_dispatch = if k_bits <= 3 {
         format!(
-            "        if (lut_mode == 3u) {{\n\
+            "        if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 4u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 3u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
                  }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 2u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
@@ -1504,7 +1579,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
         )
     } else {
         format!(
-            "        if (lut_mode == 3u) {{\n\
+            "        if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 4u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 3u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_gate_up_single_acc<{k_bits}u, 1u>(x_tok, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, n_chunks, p.group_shift, p.pre_rotated, lane, ag, au);\n\
@@ -1515,7 +1592,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
     };
     let multi_dispatch = if k_bits <= 3 {
         format!(
-            "    if (lut_mode == 3u) {{\n\
+            "    if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 4u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 3u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
                  }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 2u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
@@ -1527,7 +1606,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
         )
     } else {
         format!(
-            "    if (lut_mode == 3u) {{\n\
+            "    if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 4u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 3u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_gate_up_multi_loop<{k_bits}u, 1u>(x, sorted_tok_slot, gq_ptr, gs_ptr, uq_ptr, us_ptr, cb_u8, expert_hidden, start, end, p.topk, p.hidden_dim, p.inter_dim, out_n, n_chunks, p.group_shift, p.swiglu_limit, p.pre_rotated, lane);\n\
@@ -1569,8 +1650,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_metal(
                  float ag = 0.0f;\n\
                  float au = 0.0f;\n\
          {single_dispatch}\n\
-                 float gv = simd_sum(ag) * laminar_t16_metal::kT16InvRms;\n\
-                 float uv = simd_sum(au) * laminar_t16_metal::kT16InvRms;\n\
+                 float inv_rms = laminar_t16_metal::t16_inv_rms_for_mode(lut_mode);\n\
+                 float gv = simd_sum(ag) * inv_rms;\n\
+                 float uv = simd_sum(au) * inv_rms;\n\
                  if (lane == 0u) {{\n\
                      if (p.swiglu_limit > 0.0f) {{ gv = min(gv, p.swiglu_limit); uv = clamp(uv, -p.swiglu_limit, p.swiglu_limit); }}\n\
                      expert_hidden[ulong(ts0) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(gv) * uv);\n\
@@ -1611,7 +1693,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     let ch_bytes = 16u32 * k_bits;
     let t1_prerot_dispatch = if k_bits <= 3 {
         format!(
-            "            if (lut_mode == 3u) {{\n\
+            "            if (lut_mode == 4u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 3u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else if (lut_mode == 2u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1623,7 +1707,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "            if (lut_mode == 3u) {{\n\
+            "            if (lut_mode == 4u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 3u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else if (lut_mode == 1u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_prerot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1634,7 +1720,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     };
     let t1_rot_dispatch = if k_bits <= 3 {
         format!(
-            "            if (lut_mode == 3u) {{\n\
+            "            if (lut_mode == 4u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 3u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else if (lut_mode == 2u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1646,7 +1734,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "            if (lut_mode == 3u) {{\n\
+            "            if (lut_mode == 4u) {{\n\
+                         part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                     }} else if (lut_mode == 3u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                      }} else if (lut_mode == 1u) {{\n\
                          part = laminar_t16_metal::t16_w2_t1_4rows_rot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, n_uniq, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1657,7 +1747,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     };
     let multi_prerot_dispatch = if k_bits <= 3 {
         format!(
-            "        if (lut_mode == 3u) {{\n\
+            "        if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1669,7 +1761,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "        if (lut_mode == 3u) {{\n\
+            "        if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_prerot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1680,7 +1774,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
     };
     let multi_rot_dispatch = if k_bits <= 3 {
         format!(
-            "        if (lut_mode == 3u) {{\n\
+            "        if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else if (lut_mode == 2u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 2u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
@@ -1692,7 +1788,9 @@ pub(crate) fn emit_t16_moe_down_combine_csr_metal(
         )
     } else {
         format!(
-            "        if (lut_mode == 3u) {{\n\
+            "        if (lut_mode == 4u) {{\n\
+                     laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 4u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
+                 }} else if (lut_mode == 3u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 3u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\
                  }} else if (lut_mode == 1u) {{\n\
                      laminar_t16_metal::t16_w2_multi_4rows_rot<{k_bits}u, 1u>(expert_hidden, topk_weights, unique_expert_ids, csr_offsets, sorted_tok_slot, w2_q, w2_s, cb_u8, s_sg, n_uniq, t_base, t_end, p.topk, p.latent_dim, p.hidden_dim, out_d0, r1, r2, r3, n_chunks, row_bytes, row_scales, p.group_shift, sg, lane);\n\

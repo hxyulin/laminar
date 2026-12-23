@@ -13,7 +13,7 @@ use laminar_core::dsl::{
     LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
     LaminarWkvNormRopeSwaNvfp4Params, T16_GAUSS_INV_RMS_F64, T16_GAUSS_S12_FLAG, T16_INV_RMS_F64,
     T16_SCALE_UE4M4_FLAG, build_t12_metal_pair_lut_32k_raw_bytes, build_t12_metal_pair_lut_bytes,
-    build_t16_metal_lut_bytes, build_t16_metal_lut_bytes_gauss,
+    build_t12_metal_pair_lut_i8_bytes, build_t16_metal_lut_bytes, build_t16_metal_lut_bytes_gauss,
     build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_8k_raw_bytes_gauss,
     build_t16_metal_pair_lut_bytes, e4m3_to_f32_alu, emit_canonical_decoder_metal_source,
     emit_canonical_metal4_fast_paths_source, t16_decode_i8, t16_f32_to_ue4m4, t16_gauss_decode_i8,
@@ -3056,7 +3056,12 @@ fn metal4_t16_gauss_s10_and_s12_fp64_parity() {
     let b_nu = upload_slice(&rt, &num_unique);
     let b_tw = upload_slice(&rt, &topk_weights);
 
-    for (k_bits, s_bits) in [(3u32, 10u32), (3u32, 12u32), (2u32, 12u32)] {
+    for (k_bits, s_bits, use_t12c) in [
+        (3u32, 10u32, false),
+        (3u32, 12u32, false),
+        (3u32, 12u32, true),
+        (2u32, 12u32, true),
+    ] {
         let ch_bytes = (16 * k_bits) as usize;
         let w_gate_q: Vec<u8> = (0..num_experts * inter_dim * ch_bytes)
             .map(|_| (rng.next_u64() & 0xFF) as u8)
@@ -3130,7 +3135,13 @@ fn metal4_t16_gauss_s10_and_s12_fp64_parity() {
             }
         }
 
-        let (lut_main, lut_prefill_raw, gs_flags) = if s_bits == 12 {
+        let (lut_main, lut_prefill_raw, gs_flags) = if s_bits == 12 && use_t12c {
+            (
+                build_t12_metal_pair_lut_i8_bytes(k_bits),
+                build_t12_metal_pair_lut_i8_bytes(k_bits),
+                group_shift | T16_SCALE_UE4M4_FLAG | T16_GAUSS_S12_FLAG,
+            )
+        } else if s_bits == 12 {
             (
                 build_t12_metal_pair_lut_bytes(k_bits),
                 build_t12_metal_pair_lut_32k_raw_bytes(),

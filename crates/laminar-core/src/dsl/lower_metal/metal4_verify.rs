@@ -39,8 +39,10 @@ struct LaminarFwht256Params {
 namespace laminar_m4_t16_verify {
 
 constant float kT16VerifyInvRms = 0.0192275058f;
+constant float kT16VerifyGaussInvRms = 0.022765245f;
 constant uint kT16QuadLutMagic = 0x54313651u;
 constant uint kT16Pair12LutMagic = 0x54313250u;
+constant uint kT16Pair12I8LutMagic = 0x54313243u;
 
 static inline float silu_f32(float x) {
     return x / (1.0f + exp(-x));
@@ -73,11 +75,19 @@ static inline uint fast_div_topk(uint tsv, uint topk, float inv_topk) {
 static inline device const uchar* resolve_lut_bytes(
     device const uchar* cb_u8,
     uint group_shift,
-    thread bool& is_s12
+    thread uint& lut_kind
 ) {
     uint magic = *(device const uint*)cb_u8;
-    is_s12 = (magic == kT16Pair12LutMagic) || ((group_shift & 0x20000000u) != 0u);
-    return (magic == kT16QuadLutMagic || magic == kT16Pair12LutMagic) ? (cb_u8 + 16u) : cb_u8;
+    if (magic == kT16Pair12I8LutMagic) {
+        lut_kind = 2u;
+        return cb_u8 + 16u;
+    }
+    if (magic == kT16Pair12LutMagic || (group_shift & 0x20000000u) != 0u) {
+        lut_kind = 1u;
+        return (magic == kT16Pair12LutMagic) ? (cb_u8 + 16u) : cb_u8;
+    }
+    lut_kind = 0u;
+    return (magic == kT16QuadLutMagic) ? (cb_u8 + 16u) : cb_u8;
 }
 
 static inline half4 load_act_h4(device const bfloat* ptr) {
@@ -106,7 +116,7 @@ static inline void extract_pair(
     win1 = w >> (2u * K_TOTAL);
 }
 
-template <uint K_TOTAL, bool IS_S12>
+template <uint K_TOTAL, uint LUT_KIND>
 static inline void decode8_lut(
     uint win0,
     uint win1,
@@ -114,7 +124,11 @@ static inline void decode8_lut(
     thread half4& v0,
     thread half4& v1
 ) {
-    if (IS_S12) {
+    if (LUT_KIND == 2u) {
+        device const char2* plut = (device const char2*)lut_bytes;
+        v0 = half4(half2(plut[win0 & 0x1FFFu]), half2(plut[(win0 >> K_TOTAL) & 0x1FFFu]));
+        v1 = half4(half2(plut[win1 & 0x1FFFu]), half2(plut[(win1 >> K_TOTAL) & 0x1FFFu]));
+    } else if (LUT_KIND == 1u) {
         device const half2* plut = (device const half2*)lut_bytes;
         v0 = half4(plut[win0 & 0x1FFFu], plut[(win0 >> K_TOTAL) & 0x1FFFu]);
         v1 = half4(plut[win1 & 0x1FFFu], plut[(win1 >> K_TOTAL) & 0x1FFFu]);
@@ -127,7 +141,7 @@ static inline void decode8_lut(
 }
 
 // Direct-Read R=2 Quad/Pair12-LUT Gate+Up+SwiGLU (BC = 1..=4)
-template <uint K_TOTAL, uint BC, typename ActT, bool IS_S12>
+template <uint K_TOTAL, uint BC, typename ActT, uint LUT_KIND>
 static inline void gu_run_bc(
     device const ActT* x,
     device const uint* sorted_tok_slot,
@@ -181,10 +195,10 @@ static inline void gu_run_bc(
 
         // Row 0
         extract_pair<K_TOTAL>((device const uint*)(gq0 + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, wg0, wg1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, wg0, wg1);
         float sg0 = t16_load_scale_f32(gs0, ulong(s_idx), is_ue4m4);
         extract_pair<K_TOTAL>((device const uint*)(uq0 + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, wu0, wu1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, wu0, wu1);
         float su0 = t16_load_scale_f32(us0, ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
@@ -194,10 +208,10 @@ static inline void gu_run_bc(
 
         // Row 1
         extract_pair<K_TOTAL>((device const uint*)(gq0 + r1b + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, wg0, wg1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, wg0, wg1);
         float sg1 = t16_load_scale_f32(gs0, r1s + ulong(s_idx), is_ue4m4);
         extract_pair<K_TOTAL>((device const uint*)(uq0 + r1b + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, wu0, wu1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, wu0, wu1);
         float su1 = t16_load_scale_f32(us0, r1s + ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
@@ -205,12 +219,13 @@ static inline void gu_run_bc(
             au1[t] = fma(float(dot(wu0, x0[t]) + dot(wu1, x1[t])), su1, au1[t]);
         }
     }
+    constexpr float inv_rms = (LUT_KIND == 2u) ? kT16VerifyGaussInvRms : kT16VerifyInvRms;
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
-        float gv0 = simd_sum(ag0[t]) * kT16VerifyInvRms;
-        float uv0 = simd_sum(au0[t]) * kT16VerifyInvRms;
-        float gv1 = simd_sum(ag1[t]) * kT16VerifyInvRms;
-        float uv1 = simd_sum(au1[t]) * kT16VerifyInvRms;
+        float gv0 = simd_sum(ag0[t]) * inv_rms;
+        float uv0 = simd_sum(au0[t]) * inv_rms;
+        float gv1 = simd_sum(ag1[t]) * inv_rms;
+        float uv1 = simd_sum(au1[t]) * inv_rms;
         if (lane == 0u) {
             ulong base = ulong(ts[t]) * ulong(inter_dim) + ulong(out_n0);
             expert_hidden[base] = swiglu_bf16(gv0, uv0, swiglu_limit);
@@ -222,7 +237,7 @@ static inline void gu_run_bc(
 }
 
 // Single-row-at-a-time 1x-weight-read path for hot experts (BC in 5..=8, <= 16 float accs).
-template <uint K_TOTAL, uint BC, typename ActT, bool IS_S12>
+template <uint K_TOTAL, uint BC, typename ActT, uint LUT_KIND>
 static inline void gu_run_bc_1r(
     device const ActT* x,
     device const uint* sorted_tok_slot,
@@ -263,10 +278,10 @@ static inline void gu_run_bc_1r(
         uint w0, w1;
         half4 wg0, wg1, wu0, wu1;
         extract_pair<K_TOTAL>((device const uint*)(gq_row + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, wg0, wg1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, wg0, wg1);
         float sg = t16_load_scale_f32(gs_row, ulong(s_idx), is_ue4m4);
         extract_pair<K_TOTAL>((device const uint*)(uq_row + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, wu0, wu1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, wu0, wu1);
         float su = t16_load_scale_f32(us_row, ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
@@ -276,10 +291,11 @@ static inline void gu_run_bc_1r(
             au[t] = fma(float(dot(wu0, x0) + dot(wu1, x1)), su, au[t]);
         }
     }
+    constexpr float inv_rms = (LUT_KIND == 2u) ? kT16VerifyGaussInvRms : kT16VerifyInvRms;
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
-        float gv = simd_sum(ag[t]) * kT16VerifyInvRms;
-        float uv = simd_sum(au[t]) * kT16VerifyInvRms;
+        float gv = simd_sum(ag[t]) * inv_rms;
+        float uv = simd_sum(au[t]) * inv_rms;
         if (lane == 0u) {
             expert_hidden[ulong(ts[t]) * ulong(inter_dim) + ulong(out_n)] =
                 swiglu_bf16(gv, uv, swiglu_limit);
@@ -287,7 +303,7 @@ static inline void gu_run_bc_1r(
     }
 }
 
-template <uint K_TOTAL, uint BC, typename ActT, bool IS_S12>
+template <uint K_TOTAL, uint BC, typename ActT, uint LUT_KIND>
 static inline void gu_run_bc_hot(
     device const ActT* x,
     device const uint* sorted_tok_slot,
@@ -312,19 +328,19 @@ static inline void gu_run_bc_hot(
     uint lane
 ) {
     const ulong rs_bytes = ((group_shift & 0x80000000u) != 0u) ? rs : (rs << 1ul);
-    gu_run_bc_1r<K_TOTAL, BC, ActT, IS_S12>(
+    gu_run_bc_1r<K_TOTAL, BC, ActT, LUT_KIND>(
         x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
         pos, topk, inv_topk, hidden_dim, inter_dim, out_n0, n_chunks, group_shift, swiglu_limit, lane
     );
     if (row1_ok != 0u) {
-        gu_run_bc_1r<K_TOTAL, BC, ActT, IS_S12>(
+        gu_run_bc_1r<K_TOTAL, BC, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0 + rb, gs0 + rs_bytes, uq0 + rb, us0 + rs_bytes, lut_bytes, expert_hidden,
             pos, topk, inv_topk, hidden_dim, inter_dim, out_n0 + 1u, n_chunks, group_shift, swiglu_limit, lane
         );
     }
 }
 
-template <uint K_TOTAL, typename ActT, bool IS_S12>
+template <uint K_TOTAL, typename ActT, uint LUT_KIND>
 static inline void gu_verify_body(
     device const ActT* x,
     device const uint* sorted_tok_slot,
@@ -347,7 +363,7 @@ static inline void gu_verify_body(
 ) {
     uint pos = start;
     while (pos + 8u <= end) {
-        gu_run_bc_hot<K_TOTAL, 8u, ActT, IS_S12>(
+        gu_run_bc_hot<K_TOTAL, 8u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
@@ -356,43 +372,43 @@ static inline void gu_verify_body(
     }
     uint rem = end - pos;
     if (rem == 7u) {
-        gu_run_bc_hot<K_TOTAL, 7u, ActT, IS_S12>(
+        gu_run_bc_hot<K_TOTAL, 7u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 6u) {
-        gu_run_bc_hot<K_TOTAL, 6u, ActT, IS_S12>(
+        gu_run_bc_hot<K_TOTAL, 6u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 5u) {
-        gu_run_bc_hot<K_TOTAL, 5u, ActT, IS_S12>(
+        gu_run_bc_hot<K_TOTAL, 5u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 4u) {
-        gu_run_bc<K_TOTAL, 4u, ActT, IS_S12>(
+        gu_run_bc<K_TOTAL, 4u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 3u) {
-        gu_run_bc<K_TOTAL, 3u, ActT, IS_S12>(
+        gu_run_bc<K_TOTAL, 3u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 2u) {
-        gu_run_bc<K_TOTAL, 2u, ActT, IS_S12>(
+        gu_run_bc<K_TOTAL, 2u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 1u) {
-        gu_run_bc<K_TOTAL, 1u, ActT, IS_S12>(
+        gu_run_bc<K_TOTAL, 1u, ActT, LUT_KIND>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             pos, p.topk, inv_topk, p.hidden_dim, p.inter_dim, out_n0, row1_ok,
             rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
@@ -440,17 +456,22 @@ static inline void gu_verify_quad_r2_run(
     device const uchar* gs0 = (device const uchar*)w_gate_s + erow * rs_bytes;
     device const uchar* uq0 = w_up_q + erow * rb;
     device const uchar* us0 = (device const uchar*)w_up_s + erow * rs_bytes;
-    bool is_s12;
-    device const uchar* lut_bytes = resolve_lut_bytes(cb_u8, p.group_shift, is_s12);
+    uint lut_kind;
+    device const uchar* lut_bytes = resolve_lut_bytes(cb_u8, p.group_shift, lut_kind);
     float inv_topk = 1.0f / float(p.topk);
 
-    if (is_s12) {
-        gu_verify_body<K_TOTAL, ActT, true>(
+    if (lut_kind == 2u) {
+        gu_verify_body<K_TOTAL, ActT, 2u>(
+            x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
+            start, end, out_n0, row1_ok, rb, rs, n_chunks, p, inv_topk, lane
+        );
+    } else if (lut_kind == 1u) {
+        gu_verify_body<K_TOTAL, ActT, 1u>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             start, end, out_n0, row1_ok, rb, rs, n_chunks, p, inv_topk, lane
         );
     } else {
-        gu_verify_body<K_TOTAL, ActT, false>(
+        gu_verify_body<K_TOTAL, ActT, 0u>(
             x, sorted_tok_slot, gq0, gs0, uq0, us0, lut_bytes, expert_hidden,
             start, end, out_n0, row1_ok, rb, rs, n_chunks, p, inv_topk, lane
         );
@@ -458,7 +479,7 @@ static inline void gu_verify_quad_r2_run(
 }
 
 // Expert-Parallel R=4 Quad/Pair12-LUT W2 (BC = 1..=4)
-template <uint K_TOTAL, uint BC, typename ActT, bool IS_S12>
+template <uint K_TOTAL, uint BC, typename ActT, uint LUT_KIND>
 static inline void w2_run_bc(
     device const ActT* eh_rot,
     device const float* topk_weights,
@@ -488,7 +509,7 @@ static inline void w2_run_bc(
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
         ts[t] = sorted_tok_slot[pos + t];
-        tw[t] = topk_weights[ts[t]] * kT16VerifyInvRms;
+        tw[t] = topk_weights[ts[t]] * ((LUT_KIND == 2u) ? kT16VerifyGaussInvRms : kT16VerifyInvRms);
         hp[t] = eh_rot + ulong(ts[t]) * ulong(hidden_dim) + lane * 8u;
         a0[t] = 0.0f; a1[t] = 0.0f; a2[t] = 0.0f; a3[t] = 0.0f;
     }
@@ -513,25 +534,25 @@ static inline void w2_run_bc(
         half4 d0, d1;
 
         extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, d0, d1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, d0, d1);
         float sc0 = t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) a0[t] = fma(float(dot(d0, x0[t]) + dot(d1, x1[t])), sc0, a0[t]);
 
         extract_pair<K_TOTAL>((device const uint*)(q0 + r1b + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, d0, d1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, d0, d1);
         float sc1 = t16_load_scale_f32(s0, r1s + ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) a1[t] = fma(float(dot(d0, x0[t]) + dot(d1, x1[t])), sc1, a1[t]);
 
         extract_pair<K_TOTAL>((device const uint*)(q0 + r2b + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, d0, d1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, d0, d1);
         float sc2 = t16_load_scale_f32(s0, r2s + ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) a2[t] = fma(float(dot(d0, x0[t]) + dot(d1, x1[t])), sc2, a2[t]);
 
         extract_pair<K_TOTAL>((device const uint*)(q0 + r3b + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, d0, d1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, d0, d1);
         float sc3 = t16_load_scale_f32(s0, r3s + ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) a3[t] = fma(float(dot(d0, x0[t]) + dot(d1, x1[t])), sc3, a3[t]);
@@ -556,7 +577,7 @@ static inline void w2_run_bc(
 }
 
 // 2-row-at-a-time 1x-weight-read W2 path for hot experts (BC in 5..=8, <= 16 float accs).
-template <uint K_TOTAL, uint BC, typename ActT, bool IS_S12>
+template <uint K_TOTAL, uint BC, typename ActT, uint LUT_KIND>
 static inline void w2_run_bc_2r(
     device const ActT* eh_rot,
     device const float* topk_weights,
@@ -586,7 +607,7 @@ static inline void w2_run_bc_2r(
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
         ts[t] = sorted_tok_slot[pos + t];
-        tw[t] = topk_weights[ts[t]] * kT16VerifyInvRms;
+        tw[t] = topk_weights[ts[t]] * ((LUT_KIND == 2u) ? kT16VerifyGaussInvRms : kT16VerifyInvRms);
         hp[t] = eh_rot + ulong(ts[t]) * ulong(hidden_dim) + lane * 8u;
         a0[t] = 0.0f; a1[t] = 0.0f;
     }
@@ -599,10 +620,10 @@ static inline void w2_run_bc_2r(
         uint w0, w1;
         half4 d0, d1, d2, d3;
         extract_pair<K_TOTAL>((device const uint*)(q0 + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, d0, d1);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, d0, d1);
         float sc0 = t16_load_scale_f32(s0, ulong(s_idx), is_ue4m4);
         extract_pair<K_TOTAL>((device const uint*)(q0 + r1b + ch_off), lane, w0, w1);
-        decode8_lut<K_TOTAL, IS_S12>(w0, w1, lut_bytes, d2, d3);
+        decode8_lut<K_TOTAL, LUT_KIND>(w0, w1, lut_bytes, d2, d3);
         float sc1 = t16_load_scale_f32(s0, r1s + ulong(s_idx), is_ue4m4);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
@@ -627,7 +648,7 @@ static inline void w2_run_bc_2r(
     }
 }
 
-template <uint K_TOTAL, uint BC, typename ActT, bool IS_S12>
+template <uint K_TOTAL, uint BC, typename ActT, uint LUT_KIND>
 static inline void w2_run_bc_hot(
     device const ActT* eh_rot,
     device const float* topk_weights,
@@ -648,13 +669,13 @@ static inline void w2_run_bc_hot(
     uint lane
 ) {
     const ulong rs_bytes = ((group_shift & 0x80000000u) != 0u) ? rs : (rs << 1ul);
-    w2_run_bc_2r<K_TOTAL, BC, ActT, IS_S12>(
+    w2_run_bc_2r<K_TOTAL, BC, ActT, LUT_KIND>(
         eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
         pos, latent_dim, hidden_dim, out_d0, (rem_d > 1u) ? 1u : 0u,
         rb, rs, n_chunks, group_shift, lane
     );
     if (rem_d > 2u) {
-        w2_run_bc_2r<K_TOTAL, BC, ActT, IS_S12>(
+        w2_run_bc_2r<K_TOTAL, BC, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0 + 2ul * rb, s0 + 2ul * rs_bytes, lut_bytes, slot_out,
             pos, latent_dim, hidden_dim, out_d0 + 2u, (rem_d > 3u) ? 1u : 0u,
             rb, rs, n_chunks, group_shift, lane
@@ -662,7 +683,7 @@ static inline void w2_run_bc_hot(
     }
 }
 
-template <uint K_TOTAL, typename ActT, bool IS_S12>
+template <uint K_TOTAL, typename ActT, uint LUT_KIND>
 static inline void w2_verify_body(
     device const ActT* eh_rot,
     device const float* topk_weights,
@@ -683,7 +704,7 @@ static inline void w2_verify_body(
 ) {
     uint pos = start;
     while (pos + 8u <= end) {
-        w2_run_bc_hot<K_TOTAL, 8u, ActT, IS_S12>(
+        w2_run_bc_hot<K_TOTAL, 8u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
@@ -691,37 +712,37 @@ static inline void w2_verify_body(
     }
     uint rem = end - pos;
     if (rem == 7u) {
-        w2_run_bc_hot<K_TOTAL, 7u, ActT, IS_S12>(
+        w2_run_bc_hot<K_TOTAL, 7u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 6u) {
-        w2_run_bc_hot<K_TOTAL, 6u, ActT, IS_S12>(
+        w2_run_bc_hot<K_TOTAL, 6u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 5u) {
-        w2_run_bc_hot<K_TOTAL, 5u, ActT, IS_S12>(
+        w2_run_bc_hot<K_TOTAL, 5u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 4u) {
-        w2_run_bc<K_TOTAL, 4u, ActT, IS_S12>(
+        w2_run_bc<K_TOTAL, 4u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 3u) {
-        w2_run_bc<K_TOTAL, 3u, ActT, IS_S12>(
+        w2_run_bc<K_TOTAL, 3u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 2u) {
-        w2_run_bc<K_TOTAL, 2u, ActT, IS_S12>(
+        w2_run_bc<K_TOTAL, 2u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
     } else if (rem == 1u) {
-        w2_run_bc<K_TOTAL, 1u, ActT, IS_S12>(
+        w2_run_bc<K_TOTAL, 1u, ActT, LUT_KIND>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             pos, p.latent_dim, p.hidden_dim, out_d0, rem_d, rb, rs, n_chunks, p.group_shift, lane
         );
@@ -765,16 +786,21 @@ static inline void w2_ep_verify_quad_r4_run(
     ulong erow = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d0);
     device const uchar* q0 = w2_q + erow * rb;
     device const uchar* s0 = (device const uchar*)w2_s + erow * rs_bytes;
-    bool is_s12;
-    device const uchar* lut_bytes = resolve_lut_bytes(cb_u8, p.group_shift, is_s12);
+    uint lut_kind;
+    device const uchar* lut_bytes = resolve_lut_bytes(cb_u8, p.group_shift, lut_kind);
 
-    if (is_s12) {
-        w2_verify_body<K_TOTAL, ActT, true>(
+    if (lut_kind == 2u) {
+        w2_verify_body<K_TOTAL, ActT, 2u>(
+            eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
+            start, end, out_d0, rem_d, rb, rs, n_chunks, p, lane
+        );
+    } else if (lut_kind == 1u) {
+        w2_verify_body<K_TOTAL, ActT, 1u>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             start, end, out_d0, rem_d, rb, rs, n_chunks, p, lane
         );
     } else {
-        w2_verify_body<K_TOTAL, ActT, false>(
+        w2_verify_body<K_TOTAL, ActT, 0u>(
             eh_rot, topk_weights, sorted_tok_slot, q0, s0, lut_bytes, slot_out,
             start, end, out_d0, rem_d, rb, rs, n_chunks, p, lane
         );
