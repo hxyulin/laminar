@@ -54,6 +54,8 @@ pub enum TargetArch {
     CudaSm120a,
     /// NVIDIA Blackwell GB10 (`sm_121a`, DGX Spark, 48 SMs, unified LPDDR5X): PDL, TMA, portable clusters (<=8), FP4/FP8 MMA, no cluster16.
     CudaSm121a,
+    /// AMD RDNA 4 (`gfx1201`, RX 9070 XT): native ROCm/HIP `wave32`, BF16/FP8 `16x16x16` WMMA, 64 KiB LDS.
+    RocmGfx1201,
     /// Apple Silicon Metal 3.x (`simdgroup_matrix` + `simd_sum`).
     Metal,
     /// Vulkan 1.3 / GLSL 4.60 (`GL_KHR_shader_subgroup_arithmetic` + `GL_KHR_cooperative_matrix`).
@@ -74,7 +76,7 @@ pub enum TargetArch {
 
 impl TargetArch {
     /// All supported target architectures in canonical order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::CudaSm75,
         Self::CudaSm80,
         Self::CudaSm86,
@@ -82,6 +84,7 @@ impl TargetArch {
         Self::CudaSm90a,
         Self::CudaSm120a,
         Self::CudaSm121a,
+        Self::RocmGfx1201,
         Self::Metal,
         Self::VulkanCoopMat,
         Self::LevelZero,
@@ -103,6 +106,7 @@ impl TargetArch {
             Self::CudaSm90a => "cuda-sm90a",
             Self::CudaSm120a => "cuda-sm120a",
             Self::CudaSm121a => "cuda-sm121a",
+            Self::RocmGfx1201 => "rocm-gfx1201",
             Self::Metal => "metal",
             Self::VulkanCoopMat => "vulkan",
             Self::LevelZero => "level-zero",
@@ -127,6 +131,21 @@ impl TargetArch {
                 | Self::CudaSm120a
                 | Self::CudaSm121a
         )
+    }
+
+    /// Returns `true` if this target lowers to AMD ROCm / HIP C++.
+    #[must_use]
+    pub const fn is_rocm(self) -> bool {
+        matches!(self, Self::RocmGfx1201)
+    }
+
+    /// `hipcc --offload-arch=<flag>` target string for ROCm architectures.
+    #[must_use]
+    pub const fn rocm_arch_flag(self) -> Option<&'static str> {
+        match self {
+            Self::RocmGfx1201 => Some("gfx1201"),
+            _ => None,
+        }
     }
 
     /// Numeric CUDA compute capability (`75`, `80`, `86`, `89`, `90`, `120`, `121`), if CUDA.
@@ -173,12 +192,16 @@ impl TargetArch {
         )
     }
 
-    /// Returns `true` if this CUDA architecture supports native FP8 Tensor Cores (`sm_89+`).
+    /// Returns `true` if this architecture supports native FP8 matrix instructions (`sm_89+` or `gfx1201`).
     #[must_use]
     pub const fn has_fp8_mma(self) -> bool {
         matches!(
             self,
-            Self::CudaSm89 | Self::CudaSm90a | Self::CudaSm120a | Self::CudaSm121a
+            Self::CudaSm89
+                | Self::CudaSm90a
+                | Self::CudaSm120a
+                | Self::CudaSm121a
+                | Self::RocmGfx1201
         )
     }
 
@@ -225,7 +248,9 @@ impl TargetArch {
             }
             Self::CudaSm90a => Some(CUDA_SM90_MAX_SMEM_BYTES),
             Self::Metal => Some(METAL_MAX_SMEM_BYTES),
-            Self::VulkanCoopMat | Self::LevelZero => Some(VULKAN_MAX_SMEM_BYTES),
+            Self::RocmGfx1201 | Self::VulkanCoopMat | Self::LevelZero => {
+                Some(VULKAN_MAX_SMEM_BYTES)
+            }
             Self::WebGpu => Some(WEBGPU_MAX_SMEM_BYTES),
             Self::WebGl2 | Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => None,
         }
@@ -238,6 +263,7 @@ impl TargetArch {
             "cu"
         } else {
             match self {
+                Self::RocmGfx1201 => "hip",
                 Self::Metal => "metal",
                 Self::VulkanCoopMat => "comp",
                 Self::LevelZero => "cl",
@@ -273,6 +299,7 @@ impl FromStr for TargetArch {
             }
             "cuda-sm121a" | "cuda-sm121" | "sm_121a" | "sm121a" | "sm_121" | "sm121" | "gb10"
             | "dgx-spark" => Ok(Self::CudaSm121a),
+            "rocm-gfx1201" | "rocm" | "hip" | "gfx1201" | "rdna4-rocm" => Ok(Self::RocmGfx1201),
             "metal" | "msl" => Ok(Self::Metal),
             "vulkan" | "vulkan-coopmat" | "glsl" => Ok(Self::VulkanCoopMat),
             "level-zero" | "level_zero" | "levelzero" | "l0" | "opencl" => Ok(Self::LevelZero),
@@ -1128,6 +1155,18 @@ impl TileSchedule {
                     self.mma
                 );
             }
+            TargetArch::RocmGfx1201 => {
+                ensure!(
+                    !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
+                    "LoadPolicy::{:?} is unsupported on {arch}",
+                    self.load_policy
+                );
+                ensure!(!self.pdl.enabled, "PDL is unsupported on {arch}");
+                ensure!(
+                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
+                    "thread-block clusters are unsupported on {arch}"
+                );
+            }
             TargetArch::VulkanCoopMat => {
                 ensure!(
                     !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
@@ -1546,7 +1585,8 @@ impl TileSchedule {
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 s.clamp_smem_for_limit(body, arch, METAL_MAX_SMEM_BYTES);
             }
-            TargetArch::VulkanCoopMat
+            TargetArch::RocmGfx1201
+            | TargetArch::VulkanCoopMat
             | TargetArch::LevelZero
             | TargetArch::WebGpu
             | TargetArch::WebGl2 => {

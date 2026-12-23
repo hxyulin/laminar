@@ -175,6 +175,7 @@ impl TargetSpec {
         "metal-m1-max",
         "rx7900xtx",
         "rx9070xt",
+        "rocm-rx9070xt",
         "vulkan-radv",
         "vulkan-intel",
         "intel-iris-xe",
@@ -206,6 +207,7 @@ impl TargetSpec {
             TargetArch::CudaSm90a => "h100-sxm",
             TargetArch::CudaSm120a => "rtx5090",
             TargetArch::CudaSm121a => "dgx-spark",
+            TargetArch::RocmGfx1201 => "rocm-rx9070xt",
             TargetArch::Metal => "metal-m5-max",
             TargetArch::VulkanCoopMat => "rx7900xtx",
             TargetArch::LevelZero => "nuc-iris-xe",
@@ -782,6 +784,31 @@ impl TargetSpec {
                 cpu_l3_bytes: 64 * MIB,
                 cpu_simd: CpuSimdKind::Avx512,
             }),
+            "rocm-rx9070xt" | "rocm-9070xt" | "rx9070xt-rocm" | "gfx1201" | "rocm" => Some(Self {
+                id: "rocm-rx9070xt".to_owned(),
+                name: "AMD Radeon RX 9070 XT (RDNA4 ROCm/HIP gfx1201)".to_owned(),
+                arch: TargetArch::RocmGfx1201,
+                sm_count: 64,
+                l2_bytes: 64 * MIB,
+                max_smem_per_block: 64 * KIB,
+                reg_file_per_sm: 65_536,
+                subgroup_size: 32,
+                pdl_overlap: false,
+                native_fp4_mma: false,
+                native_fp8_mma: true,
+                cp_async: false,
+                tma: false,
+                unified_memory: false,
+                cooperative_matrix: true,
+                vram_gib: 16.0,
+                usable_vram_gib: 15.2,
+                hbm_bw_gbs: 640.0,
+                pcie_bw_gbs: 52.0,
+                host_ram_gib: 48.0,
+                cpu_ddr_bw_gbs: 65.0,
+                cpu_l3_bytes: 128 * MIB,
+                cpu_simd: CpuSimdKind::Avx512Bf16,
+            }),
             "vulkan-radv" | "radv" | "amd-vulkan" | "vulkan" => Some(Self {
                 id: "vulkan-radv".to_owned(),
                 name: "AMD RDNA3/4 Vulkan RADV (subgroup 64/32)".to_owned(),
@@ -1022,7 +1049,8 @@ impl TargetSpec {
             TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
             TargetArch::CudaSm75 => BackendProfile::CudaSm75,
             TargetArch::Metal => BackendProfile::Metal,
-            TargetArch::VulkanCoopMat
+            TargetArch::RocmGfx1201
+            | TargetArch::VulkanCoopMat
             | TargetArch::LevelZero
             | TargetArch::WebGpu
             | TargetArch::WebGl2 => BackendProfile::Vulkan,
@@ -1511,7 +1539,7 @@ mod tests {
     fn all_presets_load_validate_and_roundtrip_json() {
         let presets = TargetSpec::presets();
         assert_eq!(presets.len(), TargetSpec::PRESET_IDS.len());
-        assert_eq!(presets.len(), 31);
+        assert_eq!(presets.len(), 32);
 
         for spec in &presets {
             spec.validate().expect("preset must validate");

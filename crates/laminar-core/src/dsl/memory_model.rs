@@ -771,7 +771,8 @@ impl BackendMemoryModel {
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
             | TargetArch::CudaSm120a
-            | TargetArch::CudaSm121a => Self::Cuda,
+            | TargetArch::CudaSm121a
+            | TargetArch::RocmGfx1201 => Self::Cuda,
             TargetArch::Metal => Self::Metal,
             TargetArch::VulkanCoopMat
             | TargetArch::LevelZero

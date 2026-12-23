@@ -314,6 +314,7 @@ pub fn launch_overhead_us(
                 (1.10, 1.10)
             }
         }
+        TargetArch::RocmGfx1201 => (0.85, 0.55),
         TargetArch::VulkanCoopMat
         | TargetArch::LevelZero
         | TargetArch::WebGpu
@@ -372,6 +373,10 @@ pub fn peak_tflops_for(target: &TargetSpec, mma: MmaInst) -> f64 {
         TargetArch::Metal => match mma {
             MmaInst::MetalSimdgroup8x8 => sm * 0.95,
             _ => sm * 0.48,
+        },
+        TargetArch::RocmGfx1201 => match mma {
+            MmaInst::CudaM16n8k32Fp8F16Accum | MmaInst::CudaM16n8k32Int8 => sm * 3.28,
+            _ => sm * 1.72,
         },
         TargetArch::VulkanCoopMat
         | TargetArch::LevelZero
@@ -455,6 +460,7 @@ pub fn estimate_blocks_per_sm(
         | TargetArch::CudaSm89
         | TargetArch::CudaSm86 => 1536,
         TargetArch::CudaSm75
+        | TargetArch::RocmGfx1201
         | TargetArch::Metal
         | TargetArch::VulkanCoopMat
         | TargetArch::LevelZero
@@ -467,6 +473,7 @@ pub fn estimate_blocks_per_sm(
         TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm89 => 24,
         TargetArch::CudaSm86
         | TargetArch::CudaSm75
+        | TargetArch::RocmGfx1201
         | TargetArch::Metal
         | TargetArch::VulkanCoopMat
         | TargetArch::LevelZero
@@ -626,7 +633,7 @@ pub fn effective_bandwidth_gbs(
         | TargetArch::CudaSm89
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80 => 0.93,
-        TargetArch::CudaSm75 | TargetArch::Metal => 0.90,
+        TargetArch::CudaSm75 | TargetArch::RocmGfx1201 | TargetArch::Metal => 0.90,
         TargetArch::VulkanCoopMat
         | TargetArch::LevelZero
         | TargetArch::WebGpu

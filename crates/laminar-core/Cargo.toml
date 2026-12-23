@@ -11,6 +11,7 @@ description = "Tile-Schedule Kernel DSL, Graph IR, fusion passes, and static act
 default = ["all-backends", "graph", "vision", "reference-eval"]
 all-backends = [
     "backend-cuda",
+    "backend-rocm",
     "backend-metal",
     "backend-vulkan",
     "backend-cpu-cpp",
@@ -20,6 +21,7 @@ all-backends = [
     "backend-webgl",
 ]
 backend-cuda = []
+backend-rocm = []
 backend-metal = []
 backend-vulkan = []
 backend-cpu-cpp = []

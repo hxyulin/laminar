@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsl::{
         KernelProgram, TargetArch, embedded_program, emit_cuda_bundle, emit_level_zero_bundle,
-        emit_metal_bundle, emit_vulkan, metal4_abi::Metal4FastPathFlags,
+        emit_metal_bundle, emit_rocm_bundle, emit_vulkan, metal4_abi::Metal4FastPathFlags,
     },
     target::TargetSpec,
 };
@@ -993,6 +993,19 @@ pub fn emit_canonical_decoder_cuda_source(
 ) -> anyhow::Result<String> {
     let programs = select_canonical_decoder_programs(spec);
     emit_cuda_bundle(&programs, arch)
+}
+
+/// Emits one minimal, self-contained AMD ROCm / HIP C++ source bundle for `spec` targeting `arch`
+/// (`TargetArch::RocmGfx1201`).
+///
+/// # Errors
+/// Returns an error if any selected kernel fails validation or ROCm lowering.
+pub fn emit_canonical_decoder_rocm_source(
+    spec: &CanonicalBundleSpec,
+    arch: TargetArch,
+) -> anyhow::Result<String> {
+    let programs = select_canonical_decoder_programs(spec);
+    emit_rocm_bundle(&programs, arch)
 }
 
 /// Emits one minimal, self-contained Apple Silicon Metal Shading Language (MSL 3.1/4.0) source

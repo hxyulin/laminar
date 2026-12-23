@@ -99,6 +99,7 @@ pub unsafe extern "C" fn laminar_rt_emit_kernel_json(
         "cuda-sm90" | "cuda-sm90a" | "sm_90" | "sm_90a" => TargetArch::CudaSm90a,
         "cuda-sm120" | "cuda-sm120a" | "sm_120a" | "cuda" => TargetArch::CudaSm120a,
         "cuda-sm121" | "cuda-sm121a" | "sm_121a" | "sm_121" => TargetArch::CudaSm121a,
+        "rocm" | "rocm-gfx1201" | "gfx1201" | "hip" => TargetArch::RocmGfx1201,
         "metal" => TargetArch::Metal,
         "vulkan" => TargetArch::VulkanCoopMat,
         "level-zero" | "level_zero" | "l0" => TargetArch::LevelZero,

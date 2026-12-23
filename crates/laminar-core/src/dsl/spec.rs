@@ -1199,6 +1199,7 @@ impl KernelProgram {
             | TargetArch::CudaSm90a
             | TargetArch::CudaSm120a
             | TargetArch::CudaSm121a => super::emit_cuda(self, arch),
+            TargetArch::RocmGfx1201 => super::emit_rocm(self, arch),
             TargetArch::Metal => super::emit_metal(self),
             TargetArch::VulkanCoopMat => super::emit_vulkan(self),
             TargetArch::LevelZero => super::emit_level_zero(

@@ -568,6 +568,7 @@ pub const fn block_quant_for_target(dtype: DType, arch: TargetArch) -> BlockQuan
         DType::Mxfp8 => BlockQuantSpec::mxfp8(),
         DType::Int4 => match arch {
             TargetArch::Metal
+            | TargetArch::RocmGfx1201
             | TargetArch::VulkanCoopMat
             | TargetArch::LevelZero
             | TargetArch::WebGpu
@@ -677,6 +678,7 @@ pub fn compile_model_graph(
         | TargetArch::CudaSm120a
         | TargetArch::CudaSm121a => "cuda",
         TargetArch::Metal => "metal",
+        TargetArch::RocmGfx1201 => "rocm",
         TargetArch::VulkanCoopMat => "vulkan",
         TargetArch::LevelZero => "level_zero",
         TargetArch::WebGpu => "webgpu",
@@ -903,6 +905,7 @@ fn build_weight_layout_plan(
         TargetArch::CudaSm120a | TargetArch::CudaSm121a => DType::Nvfp4,
         TargetArch::CudaSm90a
         | TargetArch::CudaSm89
+        | TargetArch::RocmGfx1201
         | TargetArch::VulkanCoopMat
         | TargetArch::LevelZero => DType::Fp8E4m3,
         TargetArch::CudaSm86 | TargetArch::CudaSm80 | TargetArch::CudaSm75 => DType::Int8,
@@ -1133,7 +1136,8 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     (128, 2, LoadPolicy::EvictFirstL2, 1, 1)
                 }
                 TargetArch::CudaSm75 => (128, 2, LoadPolicy::StreamingCs, 1, 0),
-                TargetArch::VulkanCoopMat
+                TargetArch::RocmGfx1201
+                | TargetArch::VulkanCoopMat
                 | TargetArch::LevelZero
                 | TargetArch::WebGpu
                 | TargetArch::WebGl2 => (128, 2, LoadPolicy::CachedCa, 1, 0),
@@ -1220,7 +1224,8 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     LoadPolicy::CachedCa,
                     1,
                 ),
-                TargetArch::VulkanCoopMat
+                TargetArch::RocmGfx1201
+                | TargetArch::VulkanCoopMat
                 | TargetArch::LevelZero
                 | TargetArch::WebGpu
                 | TargetArch::WebGl2 => (

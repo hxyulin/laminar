@@ -58,7 +58,8 @@ impl LoweredBackend {
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
             | TargetArch::CudaSm120a
-            | TargetArch::CudaSm121a => Self::Cuda,
+            | TargetArch::CudaSm121a
+            | TargetArch::RocmGfx1201 => Self::Cuda,
             TargetArch::Metal => Self::Metal,
             TargetArch::VulkanCoopMat
             | TargetArch::LevelZero
@@ -72,7 +73,7 @@ impl LoweredBackend {
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
-            "cu" | "cuh" => Some(Self::Cuda),
+            "cu" | "cuh" | "hip" => Some(Self::Cuda),
             "metal" | "msl" => Some(Self::Metal),
             "comp" | "glsl" => Some(Self::Vulkan),
             "cpp" | "cc" | "cxx" | "hpp" => Some(Self::Cpu),

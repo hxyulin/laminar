@@ -1169,6 +1169,7 @@ fn format_prefill_eff_tflops(
             }
         }
         TargetArch::Metal => (peak_tflops_for(target, MmaInst::MetalSimdgroup8x8), 0.28),
+        TargetArch::RocmGfx1201 => (peak_tflops_for(target, MmaInst::VulkanCoopMat16x16), 0.35),
         TargetArch::VulkanCoopMat
         | TargetArch::LevelZero
         | TargetArch::WebGpu
@@ -1480,6 +1481,7 @@ pub fn evaluate_candidate(
             TargetArch::CudaSm86 => 0.0410,
             TargetArch::CudaSm75 => 0.0480,
             TargetArch::Metal => 0.0160,
+            TargetArch::RocmGfx1201 => 0.0190,
             TargetArch::VulkanCoopMat
             | TargetArch::LevelZero
             | TargetArch::WebGpu

@@ -32,6 +32,8 @@ pub mod emit_block_keel;
 pub mod emit_block_l0;
 #[cfg(feature = "backend-metal")]
 pub mod emit_block_metal;
+#[cfg(feature = "backend-rocm")]
+pub mod emit_block_rocm;
 #[cfg(feature = "backend-vulkan")]
 pub mod emit_block_vulkan;
 #[cfg(feature = "backend-wgsl")]
@@ -75,6 +77,8 @@ pub mod lower_moe_metal;
 mod lower_qtip_cuda;
 #[cfg(feature = "backend-metal")]
 mod lower_qtip_metal;
+#[cfg(feature = "backend-rocm")]
+pub mod lower_rocm;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_scan_cuda;
 #[cfg(feature = "backend-cuda")]
@@ -172,8 +176,9 @@ pub use canonical::{
     CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements, canonical_core_programs,
     canonical_spatial_programs, emit_canonical_decoder_cuda_source,
     emit_canonical_decoder_level_zero_source, emit_canonical_decoder_metal_source,
-    emit_canonical_decoder_vulkan_shaders, emit_canonical_metal4_fast_paths_source,
-    kernel_pattern_matches, select_canonical_decoder_programs,
+    emit_canonical_decoder_rocm_source, emit_canonical_decoder_vulkan_shaders,
+    emit_canonical_metal4_fast_paths_source, kernel_pattern_matches,
+    select_canonical_decoder_programs,
 };
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use codec_proofs::{
@@ -498,6 +503,37 @@ pub fn emit_cuda_bundle(programs: &[KernelProgram], arch: TargetArch) -> anyhow:
     {
         let _ = (programs, arch);
         anyhow::bail!("laminar-core was built without the `backend-cuda` feature")
+    }
+}
+
+/// Lowers `program` into AMD ROCm / HIP C++ source for `arch` (`TargetArch::RocmGfx1201`).
+///
+/// Returns an error if `laminar-core` was built without the `backend-rocm` feature.
+pub fn emit_rocm(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-rocm")]
+    {
+        lower_rocm::emit_rocm(program, arch)
+    }
+    #[cfg(not(feature = "backend-rocm"))]
+    {
+        let _ = (program, arch);
+        anyhow::bail!("laminar-core was built without the `backend-rocm` feature")
+    }
+}
+
+/// Lowers a slice of `programs` into a single self-contained AMD ROCm / HIP C++ source bundle
+/// for `arch` (`TargetArch::RocmGfx1201`).
+///
+/// Returns an error if `laminar-core` was built without the `backend-rocm` feature.
+pub fn emit_rocm_bundle(programs: &[KernelProgram], arch: TargetArch) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-rocm")]
+    {
+        lower_rocm::emit_rocm_bundle(programs, arch)
+    }
+    #[cfg(not(feature = "backend-rocm"))]
+    {
+        let _ = (programs, arch);
+        anyhow::bail!("laminar-core was built without the `backend-rocm` feature")
     }
 }
 
@@ -957,6 +993,10 @@ mod tests {
                                 .contains("createpolicy.fractional.L2::evict_first")
                         );
                         assert!(emitted.source.contains("extern \"C\" __global__"));
+                    }
+                    TargetArch::RocmGfx1201 => {
+                        assert!(emitted.source.contains("extern \"C\" __global__"));
+                        assert!(emitted.source.contains("namespace laminar_rocm"));
                     }
                     TargetArch::Metal => {
                         assert!(emitted.source.contains("#include <metal_stdlib>"));

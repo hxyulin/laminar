@@ -350,7 +350,8 @@ pub(crate) fn run_check_with_options(
             Some(TargetArch::CudaSm90a) => graph::BackendProfile::CudaSm90,
             Some(TargetArch::Metal) => graph::BackendProfile::Metal,
             Some(
-                TargetArch::VulkanCoopMat
+                TargetArch::RocmGfx1201
+                | TargetArch::VulkanCoopMat
                 | TargetArch::LevelZero
                 | TargetArch::WebGpu
                 | TargetArch::WebGl2,

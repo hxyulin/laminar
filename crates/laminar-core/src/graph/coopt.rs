@@ -421,6 +421,7 @@ fn default_coopt_build_options(cfg: &ModelConfig, target: &TargetSpec) -> GraphB
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80
         | TargetArch::CudaSm75
+        | TargetArch::RocmGfx1201
         | TargetArch::VulkanCoopMat
         | TargetArch::LevelZero
         | TargetArch::WebGpu
@@ -1705,7 +1706,7 @@ const fn default_mma_for(target: &TargetSpec) -> MmaInst {
         | TargetArch::CudaSm80 => MmaInst::CudaM16n8k16Bf16,
         TargetArch::CudaSm75 => MmaInst::CudaM16n8k8F16,
         TargetArch::Metal => MmaInst::MetalSimdgroup8x8,
-        TargetArch::VulkanCoopMat => MmaInst::VulkanCoopMat16x16,
+        TargetArch::RocmGfx1201 | TargetArch::VulkanCoopMat => MmaInst::VulkanCoopMat16x16,
         TargetArch::LevelZero
         | TargetArch::WebGpu
         | TargetArch::WebGl2
@@ -2179,6 +2180,7 @@ fn discover_concurrent_groups(
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80
         | TargetArch::CudaSm75 => "CUDA dual-stream",
+        TargetArch::RocmGfx1201 => "ROCm HIP dual-stream",
         TargetArch::VulkanCoopMat => "Vulkan async compute",
         TargetArch::LevelZero => "Level Zero command list",
         TargetArch::WebGpu => "WebGPU compute pass",
@@ -3372,6 +3374,7 @@ fn assign_concurrent_streams(
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80
         | TargetArch::CudaSm75 => "CUDA dual-stream",
+        TargetArch::RocmGfx1201 => "ROCm HIP dual-stream",
         TargetArch::VulkanCoopMat => "Vulkan async compute",
         TargetArch::LevelZero => "Level Zero command list",
         TargetArch::WebGpu => "WebGPU compute pass",

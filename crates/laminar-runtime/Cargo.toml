@@ -20,8 +20,10 @@ default = [
     "level-zero",
     "vulkan",
     "laminar-core/backend-cuda",
+    "laminar-core/backend-rocm",
     "laminar-core/backend-metal",
 ]
+rocm = ["laminar-core/backend-rocm"]
 autotune = ["laminar-core/graph"]
 graph = ["laminar-core/graph"]
 verify = ["laminar-core/reference-eval"]

@@ -220,6 +220,7 @@ impl CustomKernelOp {
             | TargetArch::CudaSm90a
             | TargetArch::CudaSm120a
             | TargetArch::CudaSm121a => "cuda",
+            TargetArch::RocmGfx1201 => "rocm",
             TargetArch::Metal => "metal",
             TargetArch::VulkanCoopMat => "vulkan",
             TargetArch::LevelZero => "level_zero",

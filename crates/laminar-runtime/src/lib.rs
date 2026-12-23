@@ -23,6 +23,7 @@ pub mod metal;
 #[cfg(feature = "autotune")]
 pub mod metal_tools;
 pub mod parity;
+pub mod rocm;
 #[cfg(feature = "verify")]
 pub mod verify;
 #[cfg(feature = "level-zero")]
@@ -95,6 +96,11 @@ pub use parity::{
     BlockSample, BufferParityMetrics, CustomBlockQuant, CustomNumberFormat, Hint4XlBlockQuant,
     NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
     TestInputSuite, compare_buffers, synthesize_buffer, synthesize_buffer_for_role,
+};
+pub use rocm::{
+    CapturedHipGraph, HipCompilerKind, HipDevicePtr, HipEvent, HipFunction, HipGraph, HipGraphExec,
+    HipModule, HipStream, RocmDeviceInfo, RocmRuntime, compile_hsaco_cached, compile_hsaco_hiprtc,
+    find_hipcc, rocm_is_available,
 };
 #[cfg(feature = "verify")]
 pub use verify::{

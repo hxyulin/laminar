@@ -1,0 +1,1024 @@
+//! Thin AMD ROCm / HIP C++ backend printer for [`crate::dsl::block_ir::BlockKernel`].
+//!
+//! Prints 4-pass-verified `BlockIr` kernels directly to zero-spill, `hiprtc`-compilable HIP C++
+//! (`gfx1201` RDNA 4 `wave32`) using [`crate::dsl::abi::KernelAbi`] and `laminar_rocm::` helpers.
+//! Zero PTX inline assembly and zero external ROCm header dependencies are required.
+
+use std::{collections::BTreeMap, fmt::Write as _};
+
+use crate::dsl::{
+    abi::KernelAbiParam,
+    block_ir::{
+        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
+        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
+        MmaTileOp, ScalarType, SyncOp, SyncScope, TileMmaCompute, VecLoadStore,
+    },
+    spec::{ArgRole, QuantEncoding},
+};
+
+/// Maps a [`QuantEncoding`] to its `hiprtc`-safe C++ storage type (`uint16_t` for BF16/F16).
+#[must_use]
+pub const fn rocm_quant_storage_type(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::U16 => "uint16_t",
+        QuantEncoding::F32 => "float",
+        QuantEncoding::F64 => "double",
+        QuantEncoding::Int8 => "int8_t",
+        QuantEncoding::U8
+        | QuantEncoding::Nvfp4
+        | QuantEncoding::Fp8E4m3
+        | QuantEncoding::Mxfp8
+        | QuantEncoding::Int4G32
+        | QuantEncoding::Int4G64 => "uint8_t",
+        QuantEncoding::I32 => "int",
+        QuantEncoding::I64 => "int64_t",
+        QuantEncoding::U32 => "uint32_t",
+        QuantEncoding::U64 => "uint64_t",
+    }
+}
+
+/// Emits a verified [`BlockKernel`] as an `extern "C" __global__` HIP C++ kernel into `out`.
+///
+/// Returns `kernel.launch.default_grid`.
+pub fn emit_block_kernel_rocm(out: &mut String, kernel: &BlockKernel) -> [u32; 3] {
+    let mut var_types = BTreeMap::new();
+    let mut sig_params = Vec::with_capacity(kernel.abi.params.len());
+    for param in &kernel.abi.params {
+        match param {
+            KernelAbiParam::Buffer(arg) => {
+                let c_ty = rocm_quant_storage_type(arg.encoding);
+                let const_q = if arg.read_only { "const " } else { "" };
+                let restrict_q = if arg.read_only || arg.role == ArgRole::Output {
+                    " __restrict__"
+                } else {
+                    ""
+                };
+                sig_params.push(format!(
+                    "{const_q}{c_ty}*{restrict_q} {}",
+                    rocm_safe_ident(&arg.name)
+                ));
+            }
+            KernelAbiParam::Scalar(s) => {
+                var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
+                sig_params.push(format!("{} {}", s.c_type(), rocm_safe_ident(&s.name)));
+            }
+        }
+    }
+
+    let threads = kernel.launch.block_dim[0].max(32);
+    let launch_bounds = if kernel.launch.min_blocks_per_sm > 0 {
+        format!(
+            "__launch_bounds__({threads}, {})",
+            kernel.launch.min_blocks_per_sm
+        )
+    } else {
+        format!("__launch_bounds__({threads})")
+    };
+
+    let _ = writeln!(
+        out,
+        "\n// Lowered via Laminar BlockIr -> ROCm HIP (4-pass verified, gfx1201 wave32)\n\
+         extern \"C\" __global__ {launch_bounds} void {}(\n    {}\n) {{",
+        kernel.name,
+        sig_params.join(",\n    ")
+    );
+
+    let mut has_shared_inits = false;
+    for alloc in &kernel.shared_allocs {
+        let ty = rocm_scalar_type(alloc.elem_ty);
+        let sname = rocm_safe_ident(&alloc.name);
+        let _ = writeln!(out, "    __shared__ {ty} {sname}[{}];", alloc.count);
+        if alloc.init_values.is_some() {
+            has_shared_inits = true;
+        }
+    }
+    if has_shared_inits {
+        let _ = writeln!(
+            out,
+            "    {{\n        const uint32_t _lam_tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             \x20       const uint32_t _lam_nt = blockDim.x * blockDim.y * blockDim.z;"
+        );
+        for alloc in &kernel.shared_allocs {
+            if let Some(vals) = &alloc.init_values {
+                let sname = rocm_safe_ident(&alloc.name);
+                let lits: Vec<String> = vals.iter().map(|&v| format!("{v:.9}f")).collect();
+                let assign = match alloc.elem_ty {
+                    ScalarType::F16 => {
+                        format!("laminar_rocm::f32_to_f16(_lam_init_{sname}[_lam_i])")
+                    }
+                    ScalarType::Bf16 => {
+                        format!("laminar_rocm::f32_to_bf16(_lam_init_{sname}[_lam_i])")
+                    }
+                    ScalarType::F32 => format!("_lam_init_{sname}[_lam_i]"),
+                    other => format!(
+                        "static_cast<{}>(_lam_init_{sname}[_lam_i])",
+                        rocm_scalar_type(other)
+                    ),
+                };
+                let _ = writeln!(
+                    out,
+                    "        static constexpr float _lam_init_{sname}[{}] = {{ {} }};\n\
+                     \x20       for (uint32_t _lam_i = _lam_tid; _lam_i < {}u; _lam_i += _lam_nt) {{\n\
+                     \x20           {sname}[_lam_i] = {assign};\n\
+                     \x20       }}",
+                    vals.len(),
+                    lits.join(", "),
+                    vals.len()
+                );
+            }
+        }
+        let _ = writeln!(out, "        __syncthreads();\n    }}");
+    }
+    if block_stmts_has_block_reduce(&kernel.body) {
+        let _ = writeln!(out, "    __shared__ float _laminar_br_out;");
+    }
+
+    let mut ctx = RocmPrinter {
+        var_types,
+        reduce_id: 0,
+    };
+    ctx.emit_block_stmts(out, &kernel.body, 1);
+
+    let _ = writeln!(out, "}}");
+    kernel.launch.default_grid
+}
+
+struct RocmPrinter {
+    var_types: BTreeMap<String, ScalarType>,
+    reduce_id: usize,
+}
+
+fn block_stmts_has_block_reduce(stmts: &[BlockStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        BlockStmt::BlockReduce { .. } => true,
+        BlockStmt::UniformIf {
+            then_body,
+            else_body,
+            ..
+        } => block_stmts_has_block_reduce(then_body) || block_stmts_has_block_reduce(else_body),
+        BlockStmt::UniformFor { body, .. } => block_stmts_has_block_reduce(body),
+        _ => false,
+    })
+}
+
+impl RocmPrinter {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockStmt variant to HIP C++."
+    )]
+    fn emit_block_stmts(&mut self, out: &mut String, stmts: &[BlockStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                BlockStmt::Let { name, ty, expr } => {
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let cty = rocm_block_type(*ty);
+                    let sname = rocm_safe_ident(name);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{cty} {sname} = {rhs};");
+                }
+                BlockStmt::LocalArray { name, elem_ty, len } => {
+                    let cty = rocm_scalar_type(*elem_ty);
+                    let sname = rocm_safe_ident(name);
+                    let _ = writeln!(out, "{pad}{cty} {sname}[{len}];");
+                }
+                BlockStmt::Assign { name, expr } => {
+                    let sname = rocm_safe_ident(name);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
+                }
+                BlockStmt::Store {
+                    buf, index, value, ..
+                } => {
+                    let sbuf = rocm_safe_ident(buf);
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_expr(value);
+                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+                }
+                BlockStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                BlockStmt::UniformEarlyReturn { cond } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) return;");
+                }
+                BlockStmt::UniformIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_block_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_block_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::UniformFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let cty = rocm_scalar_type(*ty);
+                    let svar = rocm_safe_ident(var);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    if let Some(u) = unroll {
+                        if *u == 0 {
+                            let _ = writeln!(out, "{pad}#pragma unroll");
+                        } else {
+                            let _ = writeln!(out, "{pad}#pragma unroll {u}");
+                        }
+                    }
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_block_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LanePredicated { cond, body } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let cty = rocm_scalar_type(*ty);
+                    let svar = rocm_safe_ident(var);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    if let Some(u) = unroll {
+                        if *u == 0 {
+                            let _ = writeln!(out, "{pad}#pragma unroll");
+                        } else {
+                            let _ = writeln!(out, "{pad}#pragma unroll {u}");
+                        }
+                    }
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::Sync(op) => {
+                    emit_rocm_sync(out, op, &pad);
+                }
+                BlockStmt::BlockReduce {
+                    dst,
+                    op,
+                    value,
+                    scratch,
+                    width,
+                    trailing_barrier,
+                } => {
+                    self.var_types.insert(dst.clone(), ScalarType::F32);
+                    let sdst = rocm_safe_ident(dst);
+                    let sscr = rocm_safe_ident(scratch);
+                    let val = self.emit_expr(value);
+                    let rid = self.reduce_id;
+                    self.reduce_id += 1;
+                    let warps = (*width).max(32).div_ceil(32);
+                    let init_lit = match op {
+                        BlockReduceOp::Sum => "0.0f",
+                        BlockReduceOp::Max => "-3.402823466e38f",
+                        BlockReduceOp::Min => "3.402823466e38f",
+                    };
+                    let warp_fn = match op {
+                        BlockReduceOp::Sum => format!("laminar_rocm::warp_sum_f32(_rv_{rid})"),
+                        BlockReduceOp::Max => format!("laminar_rocm::warp_max_f32(_rv_{rid})"),
+                        BlockReduceOp::Min => format!("laminar_rocm::warp_min_f32(_rv_{rid})"),
+                    };
+                    let comb = match op {
+                        BlockReduceOp::Sum => format!("_rtot_{rid} += {sscr}[_rw_{rid}]"),
+                        BlockReduceOp::Max => {
+                            format!("_rtot_{rid} = fmaxf(_rtot_{rid}, {sscr}[_rw_{rid}])")
+                        }
+                        BlockReduceOp::Min => {
+                            format!("_rtot_{rid} = fminf(_rtot_{rid}, {sscr}[_rw_{rid}])")
+                        }
+                    };
+                    let _ = writeln!(out, "{pad}float _rv_{rid} = {val};");
+                    let _ = writeln!(out, "{pad}_rv_{rid} = {warp_fn};");
+                    let _ = writeln!(
+                        out,
+                        "{pad}if ((threadIdx.x & 31u) == 0u) {sscr}[threadIdx.x >> 5u] = _rv_{rid};"
+                    );
+                    let _ = writeln!(out, "{pad}__syncthreads();");
+                    let _ = writeln!(out, "{pad}if (threadIdx.x == 0u) {{");
+                    let _ = writeln!(out, "{pad}    float _rtot_{rid} = {init_lit};");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    for (uint32_t _rw_{rid} = 0u; _rw_{rid} < {warps}u; ++_rw_{rid}) {comb};"
+                    );
+                    let _ = writeln!(out, "{pad}    _laminar_br_out = _rtot_{rid};");
+                    let _ = writeln!(out, "{pad}}}");
+                    let _ = writeln!(out, "{pad}__syncthreads();");
+                    let _ = writeln!(out, "{pad}const float {sdst} = _laminar_br_out;");
+                    if *trailing_barrier {
+                        let _ = writeln!(out, "{pad}__syncthreads();");
+                    }
+                }
+                BlockStmt::AsyncCopy(ac) => match ac {
+                    AsyncCopyOp::Copy {
+                        dst_shared,
+                        dst_index,
+                        src_global,
+                        src_index,
+                        bytes,
+                        ..
+                    } => {
+                        let sd = rocm_safe_ident(dst_shared);
+                        let di = self.emit_expr(dst_index);
+                        let sg = rocm_safe_ident(src_global);
+                        let si = self.emit_expr(src_index);
+                        let copy_stmt = match bytes {
+                            16 => format!(
+                                "*reinterpret_cast<uint4*>(&{sd}[{di}]) = *reinterpret_cast<const uint4*>(&{sg}[{si}]);"
+                            ),
+                            8 => format!(
+                                "*reinterpret_cast<uint2*>(&{sd}[{di}]) = *reinterpret_cast<const uint2*>(&{sg}[{si}]);"
+                            ),
+                            _ => format!(
+                                "*reinterpret_cast<uint32_t*>(&{sd}[{di}]) = *reinterpret_cast<const uint32_t*>(&{sg}[{si}]);"
+                            ),
+                        };
+                        let _ = writeln!(out, "{pad}{copy_stmt}");
+                    }
+                    AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. } => {
+                        // Synchronous LDS copy on ROCm; explicit CTA sync handles visibility.
+                    }
+                },
+                BlockStmt::Pdl(_) => {
+                    // PDL is NVIDIA Hopper/Blackwell-only; no-op on ROCm.
+                }
+                BlockStmt::MmaTile(mma) => {
+                    if let Some(comp) = &mma.compute {
+                        self.emit_tile_mma_compute(out, mma, comp, indent);
+                    }
+                    if !mma.fast_body.is_empty() {
+                        self.emit_block_stmts(out, &mma.fast_body, indent);
+                    }
+                }
+                BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
+                BlockStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                LaneStmt::Let { name, ty, expr } => {
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let cty = rocm_block_type(*ty);
+                    let sname = rocm_safe_ident(name);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{cty} {sname} = {rhs};");
+                }
+                LaneStmt::LocalArray { name, elem_ty, len } => {
+                    let cty = rocm_scalar_type(*elem_ty);
+                    let sname = rocm_safe_ident(name);
+                    let _ = writeln!(out, "{pad}{cty} {sname}[{len}];");
+                }
+                LaneStmt::Assign { name, expr } => {
+                    let sname = rocm_safe_ident(name);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
+                }
+                LaneStmt::Store {
+                    buf, index, value, ..
+                } => {
+                    let sbuf = rocm_safe_ident(buf);
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_expr(value);
+                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+                }
+                LaneStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                LaneStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::For {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let cty = rocm_scalar_type(*ty);
+                    let svar = rocm_safe_ident(var);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    if let Some(u) = unroll {
+                        if *u == 0 {
+                            let _ = writeln!(out, "{pad}#pragma unroll");
+                        } else {
+                            let _ = writeln!(out, "{pad}#pragma unroll {u}");
+                        }
+                    }
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
+                    let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
+                }
+                LaneStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits HIP cooperative tiled FMA for both SharedTile and direct device destinations."
+    )]
+    fn emit_tile_mma_compute(
+        &self,
+        out: &mut String,
+        mma: &MmaTileOp,
+        comp: &TileMmaCompute,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        let pad1 = "    ".repeat(indent + 1);
+        let a_buf = rocm_safe_ident(&mma.a_buf);
+        let b_buf = rocm_safe_ident(&mma.b_buf);
+        let c_buf = rocm_safe_ident(&comp.c_shared);
+        let lda = self.emit_expr(&comp.lda);
+        let ldb = self.emit_expr(&comp.ldb);
+        let a_off = self.emit_expr(&comp.a_offset);
+        let b_off = self.emit_expr(&comp.b_offset);
+        let mv = self.emit_expr(&comp.m_valid);
+        let nv = self.emit_expr(&comp.n_valid);
+        let m = mma.m;
+        let n = mma.n;
+        let k = mma.k;
+        let a_read = |expr: &str| match comp.a_ty {
+            ScalarType::F16 => format!("laminar_rocm::f16_to_f32({expr})"),
+            ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({expr})"),
+            _ => format!("static_cast<float>({expr})"),
+        };
+        let b_read = |expr: &str| match comp.b_ty {
+            ScalarType::F16 => format!("laminar_rocm::f16_to_f32({expr})"),
+            ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({expr})"),
+            _ => format!("static_cast<float>({expr})"),
+        };
+        let a_elem = a_read(&format!(
+            "{a_buf}[_a_off + static_cast<size_t>(_r) * static_cast<size_t>(_lda) + static_cast<size_t>(_kk)]"
+        ));
+        let b_idx = if comp.transpose_b {
+            "_b_off + static_cast<size_t>(_c) * static_cast<size_t>(_ldb) + static_cast<size_t>(_kk)"
+        } else {
+            "_b_off + static_cast<size_t>(_kk) * static_cast<size_t>(_ldb) + static_cast<size_t>(_c)"
+        };
+        let b_elem = b_read(&format!("{b_buf}[{b_idx}]"));
+        let init_acc = if comp.zero_init_c {
+            "0.0f".to_owned()
+        } else {
+            format!("{c_buf}[_mn]")
+        };
+        let oob_else = if comp.zero_init_c {
+            format!(" else {{ {c_buf}[_mn] = 0.0f; }}")
+        } else {
+            String::new()
+        };
+        let mn_total = m * n;
+        let _ = writeln!(
+            out,
+            "{pad}{{\n\
+             {pad1}const uint32_t _lda = static_cast<uint32_t>({lda});\n\
+             {pad1}const uint32_t _ldb = static_cast<uint32_t>({ldb});\n\
+             {pad1}const size_t _a_off = static_cast<size_t>({a_off});\n\
+             {pad1}const size_t _b_off = static_cast<size_t>({b_off});\n\
+             {pad1}const uint32_t _mv = min(static_cast<uint32_t>({mv}), {m}u);\n\
+             {pad1}const uint32_t _nv = min(static_cast<uint32_t>({nv}), {n}u);"
+        );
+        let (init_acc, store_stmt, oob_else) = if let Some(d) = &comp.direct_dst {
+            let ldc = self.emit_expr(&d.ldc);
+            let c_off = self.emit_expr(&d.c_offset);
+            let _ = writeln!(
+                out,
+                "{pad1}const uint32_t _ldc = static_cast<uint32_t>({ldc});"
+            );
+            let _ = writeln!(
+                out,
+                "{pad1}const size_t _c_off = static_cast<size_t>({c_off});"
+            );
+            let d_buf = rocm_safe_ident(&d.dst_buf);
+            let di = "_c_off + static_cast<size_t>(_r) * static_cast<size_t>(_ldc) + static_cast<size_t>(_c)";
+            let init = if d.add_inplace {
+                match d.dst_ty {
+                    ScalarType::F16 => format!("laminar_rocm::f16_to_f32({d_buf}[{di}])"),
+                    ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({d_buf}[{di}])"),
+                    _ => format!("static_cast<float>({d_buf}[{di}])"),
+                }
+            } else {
+                "0.0f".to_owned()
+            };
+            let store = match d.dst_ty {
+                ScalarType::F16 => format!("{d_buf}[{di}] = laminar_rocm::f32_to_f16(_acc);"),
+                ScalarType::Bf16 => format!("{d_buf}[{di}] = laminar_rocm::f32_to_bf16(_acc);"),
+                _ => format!("{d_buf}[{di}] = _acc;"),
+            };
+            (init, store, String::new())
+        } else {
+            (init_acc, format!("{c_buf}[_mn] = _acc;"), oob_else)
+        };
+        let _ = writeln!(
+            out,
+            "{pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
+             {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
+             {pad1}for (uint32_t _mn = _tid; _mn < {mn_total}u; _mn += _nt) {{\n\
+             {pad1}    uint32_t _r = _mn / {n}u;\n\
+             {pad1}    uint32_t _c = _mn % {n}u;\n\
+             {pad1}    if (_r < _mv && _c < _nv) {{\n\
+             {pad1}        float _acc = {init_acc};\n\
+             {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+             {pad1}            _acc = fmaf({a_elem}, {b_elem}, _acc);\n\
+             {pad1}        }}\n\
+             {pad1}        {store_stmt}\n\
+             {pad1}    }}{oob_else}\n\
+             {pad1}}}\n\
+             {pad}}}"
+        );
+    }
+
+    fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
+        let vty = rocm_vec_type(vs.elem_ty, vs.lanes);
+        let sbuf = rocm_safe_ident(&vs.buf);
+        let idx = self.emit_expr(&vs.index);
+        let val = vs
+            .value
+            .as_ref()
+            .map_or_else(|| "{}".to_owned(), |v| self.emit_expr(v));
+        let _ = writeln!(
+            out,
+            "{pad}*reinterpret_cast<{vty}*>(&{sbuf}[{idx}]) = {val};"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockExpr variant to HIP C++."
+    )]
+    fn emit_expr(&self, expr: &BlockExpr) -> String {
+        match expr {
+            BlockExpr::IntLit(v, ScalarType::I64) => format!("{v}LL"),
+            BlockExpr::IntLit(v, _) => format!("{v}"),
+            BlockExpr::UIntLit(v, ScalarType::U64) => format!("{v}ULL"),
+            BlockExpr::UIntLit(v, _) => format!("{v}u"),
+            BlockExpr::FloatLit(v, ScalarType::F64) => format_f64_lit(*v),
+            BlockExpr::FloatLit(v, ScalarType::F16) => {
+                format!("laminar_rocm::f32_to_f16({})", format_f32_lit(*v))
+            }
+            BlockExpr::FloatLit(v, ScalarType::Bf16) => {
+                format!("laminar_rocm::f32_to_bf16({})", format_f32_lit(*v))
+            }
+            BlockExpr::FloatLit(v, _) => format_f32_lit(*v),
+            BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
+            BlockExpr::Var(name) => rocm_safe_ident(name),
+            BlockExpr::Builtin(b) => match b {
+                BlockBuiltin::BlockIdxX => "blockIdx.x".to_owned(),
+                BlockBuiltin::BlockIdxY => "blockIdx.y".to_owned(),
+                BlockBuiltin::BlockIdxZ => "blockIdx.z".to_owned(),
+                BlockBuiltin::ThreadIdxX => "threadIdx.x".to_owned(),
+                BlockBuiltin::ThreadIdxY => "threadIdx.y".to_owned(),
+                BlockBuiltin::ThreadIdxZ => "threadIdx.z".to_owned(),
+                BlockBuiltin::BlockDimX => "blockDim.x".to_owned(),
+                BlockBuiltin::GridDimX => "gridDim.x".to_owned(),
+                BlockBuiltin::GridDimY => "gridDim.y".to_owned(),
+                BlockBuiltin::WarpId => "(threadIdx.x >> 5u)".to_owned(),
+                BlockBuiltin::LaneId => "(threadIdx.x & 31u)".to_owned(),
+            },
+            BlockExpr::Cast { expr, to } => {
+                let inner = self.emit_expr(expr);
+                match to {
+                    ScalarType::Bf16 => {
+                        format!("laminar_rocm::f32_to_bf16(static_cast<float>({inner}))")
+                    }
+                    ScalarType::F16 => {
+                        format!("laminar_rocm::f32_to_f16(static_cast<float>({inner}))")
+                    }
+                    other => format!("static_cast<{}>({inner})", rocm_scalar_type(*other)),
+                }
+            }
+            BlockExpr::CodecConvert { op, expr } => {
+                if *op == CodecConvertOp::Bf16ToF32
+                    && let BlockExpr::VecExtract {
+                        vec,
+                        elem_ty: ScalarType::Bf16,
+                        lane,
+                    } = expr.as_ref()
+                {
+                    let v = self.emit_expr(vec);
+                    return match *lane {
+                        0 => format!("laminar_rocm::bf16_lo(({v}).x)"),
+                        1 => format!("laminar_rocm::bf16_hi(({v}).x)"),
+                        2 => format!("laminar_rocm::bf16_lo(({v}).y)"),
+                        _ => format!("laminar_rocm::bf16_hi(({v}).y)"),
+                    };
+                }
+                let x = self.emit_expr(expr);
+                match op {
+                    CodecConvertOp::Bf16ToF32 => format!("laminar_rocm::bf16_to_f32({x})"),
+                    CodecConvertOp::F32ToBf16 => format!("laminar_rocm::f32_to_bf16({x})"),
+                    CodecConvertOp::F16ToF32 => format!("laminar_rocm::f16_to_f32({x})"),
+                    CodecConvertOp::F32ToF16 => format!("laminar_rocm::f32_to_f16({x})"),
+                    CodecConvertOp::E4m3ToF32 => {
+                        format!("laminar_rocm::e4m3_to_f32(static_cast<uint8_t>({x}))")
+                    }
+                    CodecConvertOp::F32ToE4m3 => {
+                        format!("laminar_rocm::f32_to_fp8_e4m3_bits({x})")
+                    }
+                    CodecConvertOp::E2m1NibbleToF32 => {
+                        format!("laminar_rocm::e2m1_to_f32(static_cast<uint32_t>({x}) & 0xFu)")
+                    }
+                    CodecConvertOp::F32ToE2m1Nibble => {
+                        format!("laminar_rocm::f32_to_e2m1_nibble({x})")
+                    }
+                    CodecConvertOp::Ue8m0ToF32 => format!(
+                        "__uint_as_float((static_cast<uint32_t>({x}) == 0u) ? 0x00400000u : (static_cast<uint32_t>({x}) << 23u))"
+                    ),
+                }
+            }
+            BlockExpr::Unary { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    BlockUnaryOp::Neg => format!("(-({x}))"),
+                    BlockUnaryOp::Not => format!("(!({x}))"),
+                    BlockUnaryOp::Abs => format!("fabsf({x})"),
+                    BlockUnaryOp::Sqrt => format!("sqrtf({x})"),
+                    BlockUnaryOp::Rsqrt => format!("rsqrtf({x})"),
+                    BlockUnaryOp::Exp => format!("expf({x})"),
+                    BlockUnaryOp::Log => format!("logf({x})"),
+                    BlockUnaryOp::Tanh => format!("tanhf({x})"),
+                    BlockUnaryOp::Sigmoid => format!("laminar_rocm::fast_sigmoid_f32({x})"),
+                    BlockUnaryOp::Silu => format!("laminar_rocm::fast_silu_f32({x})"),
+                    BlockUnaryOp::Floor => format!("floorf({x})"),
+                    BlockUnaryOp::Ceil => format!("ceilf({x})"),
+                    BlockUnaryOp::RoundEven => format!("rintf({x})"),
+                    BlockUnaryOp::Sin => format!("sinf({x})"),
+                    BlockUnaryOp::Cos => format!("cosf({x})"),
+                }
+            }
+            BlockExpr::Binary { op, lhs, rhs } => {
+                let l = self.emit_expr(lhs);
+                let r = self.emit_expr(rhs);
+                match op {
+                    BlockBinaryOp::Min => {
+                        if self.is_float_expr(lhs) || self.is_float_expr(rhs) {
+                            format!("fminf({l}, {r})")
+                        } else {
+                            format!("(({l}) < ({r}) ? ({l}) : ({r}))")
+                        }
+                    }
+                    BlockBinaryOp::Max => {
+                        if self.is_float_expr(lhs) || self.is_float_expr(rhs) {
+                            format!("fmaxf({l}, {r})")
+                        } else {
+                            format!("(({l}) > ({r}) ? ({l}) : ({r}))")
+                        }
+                    }
+                    BlockBinaryOp::Pow => format!("powf({l}, {r})"),
+                    other => {
+                        let tok = binary_op_token(*other);
+                        format!("({l} {tok} {r})")
+                    }
+                }
+            }
+            BlockExpr::Fma { a, b, c } => {
+                format!(
+                    "fmaf({}, {}, {})",
+                    self.emit_expr(a),
+                    self.emit_expr(b),
+                    self.emit_expr(c)
+                )
+            }
+            BlockExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "(({}) ? ({}) : ({}))",
+                self.emit_expr(cond),
+                self.emit_expr(then_val),
+                self.emit_expr(else_val)
+            ),
+            BlockExpr::Load { buf, index, .. } => {
+                format!("{}[{}]", rocm_safe_ident(buf), self.emit_expr(index))
+            }
+            BlockExpr::VecLoad(vl) => {
+                let vty = rocm_vec_type(vl.elem_ty, vl.lanes);
+                format!(
+                    "(*reinterpret_cast<const {vty}*>(&{}[{}]))",
+                    rocm_safe_ident(&vl.buf),
+                    self.emit_expr(&vl.index)
+                )
+            }
+            BlockExpr::VecExtract { vec, elem_ty, lane } => {
+                let v = self.emit_expr(vec);
+                if matches!(*elem_ty, ScalarType::Bf16 | ScalarType::F16) {
+                    match *lane {
+                        0 => format!("static_cast<uint16_t>(({v}).x & 0xffffu)"),
+                        1 => format!("static_cast<uint16_t>(({v}).x >> 16u)"),
+                        2 => format!("static_cast<uint16_t>(({v}).y & 0xffffu)"),
+                        _ => format!("static_cast<uint16_t>(({v}).y >> 16u)"),
+                    }
+                } else {
+                    let comp = match *lane {
+                        0 => "x",
+                        1 => "y",
+                        2 => "z",
+                        _ => "w",
+                    };
+                    format!("(({v}).{comp})")
+                }
+            }
+            BlockExpr::QuantRead(q) => self.emit_quant_read(q),
+            BlockExpr::WarpShuffleXor { value, mask } => format!(
+                "__shfl_xor({}, {}, 32)",
+                self.emit_expr(value),
+                self.emit_expr(mask)
+            ),
+            BlockExpr::WarpReduce { op, value } => {
+                let v = self.emit_expr(value);
+                match op {
+                    BlockReduceOp::Sum => format!("laminar_rocm::warp_sum_f32({v})"),
+                    BlockReduceOp::Max => format!("laminar_rocm::warp_max_f32({v})"),
+                    BlockReduceOp::Min => format!("laminar_rocm::warp_min_f32({v})"),
+                }
+            }
+        }
+    }
+
+    fn emit_quant_read(&self, q: &BlockQuantAccess) -> String {
+        let dbase = self.emit_expr(&q.data_base);
+        let sbase = self.emit_expr(&q.scale_base);
+        let bi = self.emit_expr(&q.block_index);
+        let nb = self.emit_expr(&q.n_blocks);
+        let eib = self.emit_expr(&q.elem_in_block);
+        let byte_idx = format!("({dbase} + ({bi}) * 8ULL + (({eib}) >> 1u))");
+        let shift = format!("((({eib}) & 1u) << 2u)");
+        let nib = format!(
+            "((static_cast<uint32_t>({}[{byte_idx}]) >> {shift}) & 0xFu)",
+            rocm_safe_ident(&q.data_buf)
+        );
+        let sc = format!(
+            "laminar_rocm::e4m3_to_f32({}[{sbase} + ({bi})])",
+            rocm_safe_ident(&q.scale_buf)
+        );
+        let full_sc = match &q.outer_scale {
+            Some(os) => format!("({sc} * ({}))", self.emit_expr(os)),
+            None => sc,
+        };
+        let val = format!("(laminar_rocm::e2m1_to_f32({nib}) * {full_sc})");
+        if q.predicated {
+            format!("((({bi}) < ({nb})) ? {val} : 0.0f)")
+        } else {
+            val
+        }
+    }
+
+    fn is_float_expr(&self, expr: &BlockExpr) -> bool {
+        match expr {
+            BlockExpr::FloatLit(..)
+            | BlockExpr::Fma { .. }
+            | BlockExpr::QuantRead(_)
+            | BlockExpr::WarpReduce { .. } => true,
+            BlockExpr::Var(n) => self.var_types.get(n).is_some_and(|t| t.is_float()),
+            BlockExpr::Cast { to, .. } => to.is_float(),
+            BlockExpr::CodecConvert { op, .. } => matches!(
+                op,
+                CodecConvertOp::Bf16ToF32
+                    | CodecConvertOp::F16ToF32
+                    | CodecConvertOp::E4m3ToF32
+                    | CodecConvertOp::E2m1NibbleToF32
+                    | CodecConvertOp::Ue8m0ToF32
+            ),
+            BlockExpr::Load { elem_ty, .. } | BlockExpr::VecExtract { elem_ty, .. } => {
+                elem_ty.is_float()
+            }
+            BlockExpr::Unary { op, expr } => match op {
+                BlockUnaryOp::Not => false,
+                BlockUnaryOp::Neg => self.is_float_expr(expr),
+                _ => true,
+            },
+            BlockExpr::Binary { lhs, rhs, .. } => {
+                self.is_float_expr(lhs) || self.is_float_expr(rhs)
+            }
+            BlockExpr::Select { then_val, .. } => self.is_float_expr(then_val),
+            BlockExpr::WarpShuffleXor { value, .. } => self.is_float_expr(value),
+            _ => false,
+        }
+    }
+}
+
+fn emit_rocm_sync(out: &mut String, op: &SyncOp, pad: &str) {
+    match op.scope {
+        SyncScope::Warp => {
+            // RDNA 4 wave32 executes in lockstep; compiler fence preserves ordering.
+            let _ = writeln!(out, "{pad}__builtin_amdgcn_wave_barrier();");
+        }
+        SyncScope::Cta | SyncScope::Cluster => {
+            let _ = writeln!(out, "{pad}__syncthreads();");
+        }
+        SyncScope::Device => {
+            let _ = writeln!(out, "{pad}__threadfence();");
+        }
+    }
+}
+
+/// Escapes HIP/C++ reserved identifiers that may appear as `.lam` parameter names.
+#[must_use]
+pub fn rocm_safe_ident(name: &str) -> String {
+    match name {
+        "__global__" | "__device__" | "__host__" | "__shared__" | "__constant__"
+        | "__restrict__" | "threadIdx" | "blockIdx" | "blockDim" | "gridDim" | "warpSize"
+        | "half" | "half2" | "bfloat16" | "hip_bfloat16" => format!("{name}_v"),
+        other => other.to_owned(),
+    }
+}
+
+const fn rocm_scalar_type(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::Bool => "bool",
+        ScalarType::I8 => "int8_t",
+        ScalarType::U8 => "uint8_t",
+        ScalarType::I16 => "int16_t",
+        ScalarType::U16 | ScalarType::F16 | ScalarType::Bf16 => "uint16_t",
+        ScalarType::I32 => "int",
+        ScalarType::U32 => "uint32_t",
+        ScalarType::I64 => "int64_t",
+        ScalarType::U64 => "uint64_t",
+        ScalarType::F32 => "float",
+        ScalarType::F64 => "double",
+    }
+}
+
+fn rocm_block_type(ty: BlockType) -> String {
+    match ty {
+        BlockType::Scalar(s) => rocm_scalar_type(s).to_owned(),
+        BlockType::Vector { elem, lanes } => rocm_vec_type(elem, lanes).to_owned(),
+        BlockType::Array { elem, .. } => rocm_scalar_type(elem).to_owned(),
+    }
+}
+
+const fn rocm_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
+    match (elem, lanes) {
+        (ScalarType::F32, 2) => "float2",
+        (ScalarType::F32, 4) => "float4",
+        (ScalarType::U32, 2) | (ScalarType::Bf16 | ScalarType::F16, 4) => "uint2",
+        (ScalarType::Bf16 | ScalarType::F16, 2) => "uint32_t",
+        (ScalarType::I32, 2) => "int2",
+        (ScalarType::I32, 4) => "int4",
+        (ScalarType::U8, 4) => "uchar4",
+        (ScalarType::I8, 4) => "char4",
+        _ => "uint4",
+    }
+}
+
+const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
+    match op {
+        BlockBinaryOp::Add => "+",
+        BlockBinaryOp::Sub => "-",
+        BlockBinaryOp::Mul => "*",
+        BlockBinaryOp::Div => "/",
+        BlockBinaryOp::Rem => "%",
+        BlockBinaryOp::BitAnd => "&",
+        BlockBinaryOp::BitOr => "|",
+        BlockBinaryOp::BitXor => "^",
+        BlockBinaryOp::Shl => "<<",
+        BlockBinaryOp::Shr => ">>",
+        BlockBinaryOp::Eq => "==",
+        BlockBinaryOp::Ne => "!=",
+        BlockBinaryOp::Lt => "<",
+        BlockBinaryOp::Le => "<=",
+        BlockBinaryOp::Gt => ">",
+        BlockBinaryOp::Ge => ">=",
+        BlockBinaryOp::And => "&&",
+        BlockBinaryOp::Or => "||",
+        BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => "",
+    }
+}
+
+fn format_f32_lit(v: f64) -> String {
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "-3.402823466e38f".to_owned()
+        } else {
+            "3.402823466e38f".to_owned()
+        };
+    }
+    if v != 0.0 && (v.abs() >= 1e12 || v.abs() < 1e-6) {
+        return format!("{v:e}f");
+    }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        format!("{s}f")
+    } else {
+        format!("{s}.0f")
+    }
+}
+
+fn format_f64_lit(v: f64) -> String {
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
