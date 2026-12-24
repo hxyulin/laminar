@@ -1660,3 +1660,158 @@ impl BlockExpr {
         }
     }
 }
+
+/// Borrowed view of the 7 non-recursive statement variants shared identically by
+/// [`BlockStmt`] and [`LaneStmt`], eliminating duplicate code across all backend emitters,
+/// printers, and interpreters.
+#[derive(Clone, Copy)]
+pub(crate) enum CommonLeafStmtRef<'a> {
+    Let {
+        name: &'a str,
+        ty: BlockType,
+        expr: &'a BlockExpr,
+    },
+    LocalArray {
+        name: &'a str,
+        elem_ty: ScalarType,
+        len: usize,
+    },
+    Assign {
+        name: &'a str,
+        expr: &'a BlockExpr,
+    },
+    Store {
+        space: MemSpace,
+        buf: &'a str,
+        elem_ty: ScalarType,
+        index: &'a BlockExpr,
+        value: &'a BlockExpr,
+        scope: AccessScope,
+        align: &'a AlignProof,
+    },
+    VecStore(&'a VecLoadStore),
+    AtomicRmw {
+        dst: Option<&'a str>,
+        space: MemSpace,
+        buf: &'a str,
+        elem_ty: ScalarType,
+        index: &'a BlockExpr,
+        value: &'a BlockExpr,
+        op: AtomicOp,
+    },
+    Comment(&'a str),
+}
+
+impl BlockStmt {
+    /// Projects leaf variants shared with [`LaneStmt`] into [`CommonLeafStmtRef`].
+    #[must_use]
+    pub(crate) fn as_common_leaf(&self) -> Option<CommonLeafStmtRef<'_>> {
+        match self {
+            Self::Let { name, ty, expr } => Some(CommonLeafStmtRef::Let {
+                name,
+                ty: *ty,
+                expr,
+            }),
+            Self::LocalArray { name, elem_ty, len } => Some(CommonLeafStmtRef::LocalArray {
+                name,
+                elem_ty: *elem_ty,
+                len: *len,
+            }),
+            Self::Assign { name, expr } => Some(CommonLeafStmtRef::Assign { name, expr }),
+            Self::Store {
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                scope,
+                align,
+            } => Some(CommonLeafStmtRef::Store {
+                space: *space,
+                buf,
+                elem_ty: *elem_ty,
+                index,
+                value,
+                scope: *scope,
+                align,
+            }),
+            Self::VecStore(vs) => Some(CommonLeafStmtRef::VecStore(vs)),
+            Self::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => Some(CommonLeafStmtRef::AtomicRmw {
+                dst: dst.as_deref(),
+                space: *space,
+                buf,
+                elem_ty: *elem_ty,
+                index,
+                value,
+                op: *op,
+            }),
+            Self::Comment(c) => Some(CommonLeafStmtRef::Comment(c)),
+            _ => None,
+        }
+    }
+}
+
+impl LaneStmt {
+    /// Projects leaf variants shared with [`BlockStmt`] into [`CommonLeafStmtRef`].
+    #[must_use]
+    pub(crate) fn as_common_leaf(&self) -> Option<CommonLeafStmtRef<'_>> {
+        match self {
+            Self::Let { name, ty, expr } => Some(CommonLeafStmtRef::Let {
+                name,
+                ty: *ty,
+                expr,
+            }),
+            Self::LocalArray { name, elem_ty, len } => Some(CommonLeafStmtRef::LocalArray {
+                name,
+                elem_ty: *elem_ty,
+                len: *len,
+            }),
+            Self::Assign { name, expr } => Some(CommonLeafStmtRef::Assign { name, expr }),
+            Self::Store {
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                scope,
+                align,
+            } => Some(CommonLeafStmtRef::Store {
+                space: *space,
+                buf,
+                elem_ty: *elem_ty,
+                index,
+                value,
+                scope: *scope,
+                align,
+            }),
+            Self::VecStore(vs) => Some(CommonLeafStmtRef::VecStore(vs)),
+            Self::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => Some(CommonLeafStmtRef::AtomicRmw {
+                dst: dst.as_deref(),
+                space: *space,
+                buf,
+                elem_ty: *elem_ty,
+                index,
+                value,
+                op: *op,
+            }),
+            Self::Comment(c) => Some(CommonLeafStmtRef::Comment(c)),
+            _ => None,
+        }
+    }
+}

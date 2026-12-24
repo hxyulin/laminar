@@ -27,8 +27,8 @@ use crate::dsl::{
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, ScalarType,
-        SwizzleMode, Uniformity,
+        CommonLeafStmtRef, CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp,
+        MmaTailGuard, ScalarType, SwizzleMode, Uniformity,
     },
     block_passes::BlockPassReport,
     lower_to_block_ir::try_lower_to_block_ir,
@@ -469,22 +469,36 @@ impl<'a> KeelFuncEmitter<'a> {
         let _ = writeln!(out, "}}");
     }
 
+    fn preallocate_common_leaf(&mut self, leaf: CommonLeafStmtRef<'_>, force_per_lane: bool) {
+        match leaf {
+            CommonLeafStmtRef::Let { name, ty, .. } => match ty {
+                BlockType::Vector { elem, lanes } => {
+                    self.ensure_local_array_slot(name, elem, usize::from(lanes));
+                }
+                BlockType::Scalar(s)
+                | BlockType::Array { elem: s, .. }
+                | BlockType::TileFragment { elem: s, .. } => {
+                    if force_per_lane {
+                        self.ensure_var_slot_with_uniformity(name, s, true);
+                    } else {
+                        self.ensure_var_slot(name, s);
+                    }
+                }
+            },
+            CommonLeafStmtRef::LocalArray { name, elem_ty, len } => {
+                self.ensure_local_array_slot(name, elem_ty, len);
+            }
+            _ => {}
+        }
+    }
+
     fn preallocate_block_locals(&mut self, stmts: &[BlockStmt]) {
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.preallocate_common_leaf(leaf, false);
+                continue;
+            }
             match stmt {
-                BlockStmt::Let { name, ty, .. } => match ty {
-                    BlockType::Vector { elem, lanes } => {
-                        self.ensure_local_array_slot(name, *elem, usize::from(*lanes));
-                    }
-                    BlockType::Scalar(s)
-                    | BlockType::Array { elem: s, .. }
-                    | BlockType::TileFragment { elem: s, .. } => {
-                        self.ensure_var_slot(name, *s);
-                    }
-                },
-                BlockStmt::LocalArray { name, elem_ty, len } => {
-                    self.ensure_local_array_slot(name, *elem_ty, *len);
-                }
                 BlockStmt::BlockReduce { dst, .. } => {
                     self.ensure_var_slot_with_uniformity(dst, ScalarType::F32, false);
                 }
@@ -500,9 +514,7 @@ impl<'a> KeelFuncEmitter<'a> {
                     self.ensure_var_slot_with_uniformity(var, *ty, false);
                     self.preallocate_block_locals(body);
                 }
-                BlockStmt::LanePredicated { body, .. } => {
-                    self.preallocate_lane_locals(body);
-                }
+                BlockStmt::LanePredicated { body, .. } => self.preallocate_lane_locals(body),
                 BlockStmt::LaneIf {
                     then_body,
                     else_body,
@@ -556,20 +568,11 @@ impl<'a> KeelFuncEmitter<'a> {
 
     fn preallocate_lane_locals(&mut self, stmts: &[LaneStmt]) {
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.preallocate_common_leaf(leaf, true);
+                continue;
+            }
             match stmt {
-                LaneStmt::Let { name, ty, .. } => match ty {
-                    BlockType::Vector { elem, lanes } => {
-                        self.ensure_local_array_slot(name, *elem, usize::from(*lanes));
-                    }
-                    BlockType::Scalar(s)
-                    | BlockType::Array { elem: s, .. }
-                    | BlockType::TileFragment { elem: s, .. } => {
-                        self.ensure_var_slot_with_uniformity(name, *s, true);
-                    }
-                },
-                LaneStmt::LocalArray { name, elem_ty, len } => {
-                    self.ensure_local_array_slot(name, *elem_ty, *len);
-                }
                 LaneStmt::If {
                     then_body,
                     else_body,
@@ -730,26 +733,11 @@ impl<'a> KeelFuncEmitter<'a> {
                 then_body,
                 else_body,
             } => {
-                let (cv, ct) = self.emit_expr(cond);
-                let c8 = self.coerce_to_bool_i8(cv, ct);
-                let then_blk = self.new_block(&[]);
-                let else_blk = self.new_block(&[]);
-                let merge_blk = self.new_block(&[]);
-                self.terminate(format!("brif v{c8}, b{then_blk}, b{else_blk}"));
-
-                self.switch_to(then_blk);
-                self.lower_block_stmts(then_body);
-                if !self.terminated {
-                    self.terminate(format!("jump b{merge_blk}"));
-                }
-
-                self.switch_to(else_blk);
-                self.lower_block_stmts(else_body);
-                if !self.terminated {
-                    self.terminate(format!("jump b{merge_blk}"));
-                }
-
-                self.switch_to(merge_blk);
+                self.emit_if_blocks(
+                    cond,
+                    |this| this.lower_block_stmts(then_body),
+                    |this| this.lower_block_stmts(else_body),
+                );
             }
             BlockStmt::UniformFor {
                 var,
@@ -760,51 +748,9 @@ impl<'a> KeelFuncEmitter<'a> {
                 body,
                 ..
             } => {
-                let iv_kt = KTy::reg_from_scalar(*ty);
-                let (sv, st) = self.emit_expr(start);
-                let sv_c = self.coerce_val(sv, st, iv_kt, ty.is_unsigned_int());
-                self.store_var(var, sv_c, iv_kt);
-
-                let hdr_blk = self.new_block(&[]);
-                let body_blk = self.new_block(&[]);
-                let exit_blk = self.new_block(&[]);
-                self.terminate(format!("jump b{hdr_blk}"));
-
-                self.switch_to(hdr_blk);
-                let cur_v = self.load_var(var).0;
-                let (ev, et) = self.emit_expr(end);
-                let ev_c = self.coerce_val(ev, et, iv_kt, ty.is_unsigned_int());
-                let cc = match (step, ty.is_unsigned_int()) {
-                    (ForStep::Add(_), true) => "ult",
-                    (ForStep::Add(_), false) => "slt",
-                    (ForStep::Shr(_), true) => "ugt",
-                    (ForStep::Shr(_), false) => "sgt",
-                };
-                let cond = self.emit_icmp(cc, cur_v, ev_c);
-                self.terminate(format!("brif v{cond}, b{body_blk}, b{exit_blk}"));
-
-                self.switch_to(body_blk);
-                self.lower_block_stmts(body);
-                if !self.terminated {
-                    let cur_end = self.load_var(var).0;
-                    let next_v = match step {
-                        ForStep::Add(step_e) => {
-                            let (step_val, step_ty) = self.emit_expr(step_e);
-                            let step_c =
-                                self.coerce_val(step_val, step_ty, iv_kt, ty.is_unsigned_int());
-                            self.emit_bin("iadd", cur_end, step_c)
-                        }
-                        ForStep::Shr(shift) => {
-                            let sh = self.emit_iconst(iv_kt, i64::from(*shift));
-                            let op = if ty.is_unsigned_int() { "ushr" } else { "sshr" };
-                            self.emit_bin(op, cur_end, sh)
-                        }
-                    };
-                    self.store_var(var, next_v, iv_kt);
-                    self.terminate(format!("jump b{hdr_blk}"));
-                }
-
-                self.switch_to(exit_blk);
+                self.emit_for_loop(var, *ty, start, end, step, |this| {
+                    this.lower_block_stmts(body);
+                });
             }
             BlockStmt::BlockReduce {
                 dst,
@@ -861,25 +807,15 @@ impl<'a> KeelFuncEmitter<'a> {
                     guard_cond,
                     tail_fallback,
                 } => {
-                    let (cv, ct) = self.emit_expr(guard_cond);
-                    let c8 = self.coerce_to_bool_i8(cv, ct);
-                    let fast_blk = self.new_block(&[]);
-                    let fb_blk = self.new_block(&[]);
-                    let merge_blk = self.new_block(&[]);
-                    self.terminate(format!("brif v{c8}, b{fast_blk}, b{fb_blk}"));
-                    self.switch_to(fast_blk);
-                    if !mma.fast_body.is_empty() {
-                        self.lower_block_stmts(&mma.fast_body);
-                    }
-                    if !self.terminated {
-                        self.terminate(format!("jump b{merge_blk}"));
-                    }
-                    self.switch_to(fb_blk);
-                    self.lower_block_stmts(tail_fallback);
-                    if !self.terminated {
-                        self.terminate(format!("jump b{merge_blk}"));
-                    }
-                    self.switch_to(merge_blk);
+                    self.emit_if_blocks(
+                        guard_cond,
+                        |this| {
+                            if !mma.fast_body.is_empty() {
+                                this.lower_block_stmts(&mma.fast_body);
+                            }
+                        },
+                        |this| this.lower_block_stmts(tail_fallback),
+                    );
                 }
             },
             BlockStmt::CopyTile(ct) => self.lower_copy_tile(ct),
@@ -1612,9 +1548,10 @@ impl<'a> KeelFuncEmitter<'a> {
         }
     }
 
-    fn lower_phase_block_stmt(&mut self, stmt: &BlockStmt) {
-        match stmt {
-            BlockStmt::Let { name, expr, .. } | BlockStmt::Assign { name, expr } => {
+    fn lower_common_leaf(&mut self, leaf: CommonLeafStmtRef<'_>) {
+        match leaf {
+            CommonLeafStmtRef::Let { name, expr, .. }
+            | CommonLeafStmtRef::Assign { name, expr } => {
                 if let BlockExpr::VecLoad(vl) = expr {
                     self.emit_vec_load_to_local(name, vl);
                 } else {
@@ -1622,17 +1559,15 @@ impl<'a> KeelFuncEmitter<'a> {
                     self.store_var(name, v, t);
                 }
             }
-            BlockStmt::Store {
+            CommonLeafStmtRef::Store {
                 space,
                 buf,
                 elem_ty,
                 index,
                 value,
                 ..
-            } => {
-                self.emit_mem_store(*space, buf, *elem_ty, index, value);
-            }
-            BlockStmt::AtomicRmw {
+            } => self.emit_mem_store(space, buf, elem_ty, index, value),
+            CommonLeafStmtRef::AtomicRmw {
                 dst,
                 space,
                 buf,
@@ -1640,14 +1575,22 @@ impl<'a> KeelFuncEmitter<'a> {
                 index,
                 value,
                 op,
-            } => {
-                self.emit_atomic_rmw(dst.as_deref(), *space, buf, *elem_ty, index, value, *op);
-            }
-            BlockStmt::VecStore(vs) => {
+            } => self.emit_atomic_rmw(dst, space, buf, elem_ty, index, value, op),
+            CommonLeafStmtRef::VecStore(vs) => {
                 if let Some(val) = &vs.value {
                     self.emit_mem_store(vs.space, &vs.buf, vs.elem_ty, &vs.index, val);
                 }
             }
+            CommonLeafStmtRef::LocalArray { .. } | CommonLeafStmtRef::Comment(_) => {}
+        }
+    }
+
+    fn lower_phase_block_stmt(&mut self, stmt: &BlockStmt) {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            self.lower_common_leaf(leaf);
+            return;
+        }
+        match stmt {
             BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
                 dst_shared,
                 dst_index,
@@ -1663,14 +1606,18 @@ impl<'a> KeelFuncEmitter<'a> {
                 self.emit_mem_store(MemSpace::Shared, dst_shared, st, dst_index, &val_expr);
             }
             BlockStmt::LanePredicated { cond, body } => {
-                self.emit_lane_if(cond, body, &[]);
+                self.emit_if_blocks(cond, |this| this.lower_lane_stmts(body), |_| {});
             }
             BlockStmt::LaneIf {
                 cond,
                 then_body,
                 else_body,
             } => {
-                self.emit_lane_if(cond, then_body, else_body);
+                self.emit_if_blocks(
+                    cond,
+                    |this| this.lower_lane_stmts(then_body),
+                    |this| this.lower_lane_stmts(else_body),
+                );
             }
             BlockStmt::LaneFor {
                 var,
@@ -1681,7 +1628,9 @@ impl<'a> KeelFuncEmitter<'a> {
                 body,
                 ..
             } => {
-                self.emit_lane_for(var, *ty, start, end, step, body);
+                self.emit_for_loop(var, *ty, start, end, step, |this| {
+                    this.lower_lane_stmts(body);
+                });
             }
             _ => {}
         }
@@ -1692,51 +1641,21 @@ impl<'a> KeelFuncEmitter<'a> {
             if self.terminated {
                 break;
             }
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.lower_common_leaf(leaf);
+                continue;
+            }
             match stmt {
-                LaneStmt::Let { name, expr, .. } | LaneStmt::Assign { name, expr } => {
-                    if let BlockExpr::VecLoad(vl) = expr {
-                        self.emit_vec_load_to_local(name, vl);
-                    } else {
-                        let (v, t) = self.emit_expr(expr);
-                        self.store_var(name, v, t);
-                    }
-                }
-                LaneStmt::LocalArray { .. }
-                | LaneStmt::ComptimeIf { .. }
-                | LaneStmt::ComptimeFor { .. }
-                | LaneStmt::Comment(_) => {}
-                LaneStmt::Store {
-                    space,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    ..
-                } => {
-                    self.emit_mem_store(*space, buf, *elem_ty, index, value);
-                }
-                LaneStmt::AtomicRmw {
-                    dst,
-                    space,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    op,
-                } => {
-                    self.emit_atomic_rmw(dst.as_deref(), *space, buf, *elem_ty, index, value, *op);
-                }
-                LaneStmt::VecStore(vs) => {
-                    if let Some(val) = &vs.value {
-                        self.emit_mem_store(vs.space, &vs.buf, vs.elem_ty, &vs.index, val);
-                    }
-                }
                 LaneStmt::If {
                     cond,
                     then_body,
                     else_body,
                 } => {
-                    self.emit_lane_if(cond, then_body, else_body);
+                    self.emit_if_blocks(
+                        cond,
+                        |this| this.lower_lane_stmts(then_body),
+                        |this| this.lower_lane_stmts(else_body),
+                    );
                 }
                 LaneStmt::For {
                     var,
@@ -1747,13 +1666,21 @@ impl<'a> KeelFuncEmitter<'a> {
                     body,
                     ..
                 } => {
-                    self.emit_lane_for(var, *ty, start, end, step, body);
+                    self.emit_for_loop(var, *ty, start, end, step, |this| {
+                        this.lower_lane_stmts(body);
+                    });
                 }
+                _ => {}
             }
         }
     }
 
-    fn emit_lane_if(&mut self, cond: &BlockExpr, then_body: &[LaneStmt], else_body: &[LaneStmt]) {
+    fn emit_if_blocks(
+        &mut self,
+        cond: &BlockExpr,
+        then_fn: impl FnOnce(&mut Self),
+        else_fn: impl FnOnce(&mut Self),
+    ) {
         let (cv, ct) = self.emit_expr(cond);
         let c8 = self.coerce_to_bool_i8(cv, ct);
         let then_blk = self.new_block(&[]);
@@ -1762,13 +1689,13 @@ impl<'a> KeelFuncEmitter<'a> {
         self.terminate(format!("brif v{c8}, b{then_blk}, b{else_blk}"));
 
         self.switch_to(then_blk);
-        self.lower_lane_stmts(then_body);
+        then_fn(self);
         if !self.terminated {
             self.terminate(format!("jump b{merge_blk}"));
         }
 
         self.switch_to(else_blk);
-        self.lower_lane_stmts(else_body);
+        else_fn(self);
         if !self.terminated {
             self.terminate(format!("jump b{merge_blk}"));
         }
@@ -1776,14 +1703,14 @@ impl<'a> KeelFuncEmitter<'a> {
         self.switch_to(merge_blk);
     }
 
-    fn emit_lane_for(
+    fn emit_for_loop(
         &mut self,
         var: &str,
         ty: ScalarType,
         start: &BlockExpr,
         end: &BlockExpr,
         step: &ForStep,
-        body: &[LaneStmt],
+        body_fn: impl FnOnce(&mut Self),
     ) {
         let iv_kt = KTy::reg_from_scalar(ty);
         let (sv, st) = self.emit_expr(start);
@@ -1809,7 +1736,7 @@ impl<'a> KeelFuncEmitter<'a> {
         self.terminate(format!("brif v{cond}, b{body_blk}, b{exit_blk}"));
 
         self.switch_to(body_blk);
-        self.lower_lane_stmts(body);
+        body_fn(self);
         if !self.terminated {
             let cur_end = self.load_var(var).0;
             let next_v = match step {
@@ -2835,27 +2762,39 @@ const fn common_ty(a: KTy, b: KTy) -> KTy {
 // Helper Usage Scanner & Inline Pure-Keel Codec Helpers
 // ============================================================================
 
+fn scan_common_leaf_helpers(leaf: CommonLeafStmtRef<'_>, needs: &mut HelperNeeds) {
+    match leaf {
+        CommonLeafStmtRef::Let { expr, .. } | CommonLeafStmtRef::Assign { expr, .. } => {
+            scan_expr_helpers(expr, needs);
+        }
+        CommonLeafStmtRef::Store { index, value, .. }
+        | CommonLeafStmtRef::AtomicRmw { index, value, .. } => {
+            scan_expr_helpers(index, needs);
+            scan_expr_helpers(value, needs);
+        }
+        CommonLeafStmtRef::VecStore(vs) => {
+            scan_expr_helpers(&vs.index, needs);
+            if let Some(v) = &vs.value {
+                scan_expr_helpers(v, needs);
+            }
+        }
+        CommonLeafStmtRef::LocalArray { .. } | CommonLeafStmtRef::Comment(_) => {}
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Scans every BlockStmt variant for required inline Keel codec helpers."
 )]
 fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
     for stmt in stmts {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            scan_common_leaf_helpers(leaf, needs);
+            continue;
+        }
         match stmt {
-            BlockStmt::Let { expr, .. }
-            | BlockStmt::Assign { expr, .. }
-            | BlockStmt::UniformEarlyReturn { cond: expr }
+            BlockStmt::UniformEarlyReturn { cond: expr }
             | BlockStmt::BlockReduce { value: expr, .. } => scan_expr_helpers(expr, needs),
-            BlockStmt::Store { index, value, .. } | BlockStmt::AtomicRmw { index, value, .. } => {
-                scan_expr_helpers(index, needs);
-                scan_expr_helpers(value, needs);
-            }
-            BlockStmt::VecStore(vs) => {
-                scan_expr_helpers(&vs.index, needs);
-                if let Some(v) = &vs.value {
-                    scan_expr_helpers(v, needs);
-                }
-            }
             BlockStmt::UniformIf {
                 cond,
                 then_body,
@@ -2918,25 +2857,27 @@ fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
                 }
             }
             BlockStmt::CopyTile(ct) => {
-                scan_expr_helpers(&ct.src_offset, needs);
-                scan_expr_helpers(&ct.src_stride, needs);
-                scan_expr_helpers(&ct.dst_offset, needs);
-                scan_expr_helpers(&ct.dst_stride, needs);
-                if let Some(rl) = &ct.row_limit {
-                    scan_expr_helpers(rl, needs);
-                }
-                if let Some(cl) = &ct.col_limit {
-                    scan_expr_helpers(cl, needs);
+                for e in [
+                    Some(&ct.src_offset),
+                    Some(&ct.src_stride),
+                    Some(&ct.dst_offset),
+                    Some(&ct.dst_stride),
+                    ct.row_limit.as_ref(),
+                    ct.col_limit.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    scan_expr_helpers(e, needs);
                 }
             }
             BlockStmt::MmaAccum(ma) => {
                 if ma.a_ty == ScalarType::F16 || ma.b_ty == ScalarType::F16 {
                     needs.f16_to_f32 = true;
                 }
-                scan_expr_helpers(&ma.a_offset, needs);
-                scan_expr_helpers(&ma.a_stride, needs);
-                scan_expr_helpers(&ma.b_offset, needs);
-                scan_expr_helpers(&ma.b_stride, needs);
+                for e in [&ma.a_offset, &ma.a_stride, &ma.b_offset, &ma.b_stride] {
+                    scan_expr_helpers(e, needs);
+                }
             }
             BlockStmt::FragStore(fs) => {
                 if fs.dst_ty == ScalarType::Bf16 {
@@ -2944,13 +2885,16 @@ fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
                 } else if fs.dst_ty == ScalarType::F16 {
                     needs.f32_to_f16 = true;
                 }
-                scan_expr_helpers(&fs.dst_offset, needs);
-                scan_expr_helpers(&fs.dst_stride, needs);
-                if let Some(rl) = &fs.row_limit {
-                    scan_expr_helpers(rl, needs);
-                }
-                if let Some(cl) = &fs.col_limit {
-                    scan_expr_helpers(cl, needs);
+                for e in [
+                    Some(&fs.dst_offset),
+                    Some(&fs.dst_stride),
+                    fs.row_limit.as_ref(),
+                    fs.col_limit.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    scan_expr_helpers(e, needs);
                 }
                 if let Some(MmaTailGuard::UniformGuarded {
                     guard_cond,
@@ -2968,20 +2912,11 @@ fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
 
 fn scan_lane_helpers(stmts: &[LaneStmt], needs: &mut HelperNeeds) {
     for stmt in stmts {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            scan_common_leaf_helpers(leaf, needs);
+            continue;
+        }
         match stmt {
-            LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => {
-                scan_expr_helpers(expr, needs);
-            }
-            LaneStmt::Store { index, value, .. } | LaneStmt::AtomicRmw { index, value, .. } => {
-                scan_expr_helpers(index, needs);
-                scan_expr_helpers(value, needs);
-            }
-            LaneStmt::VecStore(vs) => {
-                scan_expr_helpers(&vs.index, needs);
-                if let Some(v) = &vs.value {
-                    scan_expr_helpers(v, needs);
-                }
-            }
             LaneStmt::If {
                 cond,
                 then_body,

@@ -169,6 +169,14 @@ pub(super) fn i32_to_bytes(src: &[i32]) -> Vec<u8> {
     out
 }
 
+pub(super) fn bytes_to_i32(src: &[u8]) -> Vec<i32> {
+    src.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
+        .collect()
+}
+
 pub(super) fn f32_to_bytes(src: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() * 4);
     for &v in src {
@@ -189,6 +197,104 @@ pub(super) fn copy_bytes_to_f32(src: &[u8], dst: &mut [f32]) {
     for (d, &c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
         *d = f32::from_le_bytes(c);
     }
+}
+
+pub(super) fn apply_clamped_swiglu_f64(gate: f64, up: f64, limit: f64) -> f64 {
+    let (g, u) = if limit > 0.0 {
+        (gate.min(limit), up.clamp(-limit, limit))
+    } else {
+        (gate, up)
+    };
+    silu_f64(g) * u
+}
+
+pub(super) fn prepare_fwht256_rows_f64(
+    src: &[u16],
+    rows: usize,
+    dim: usize,
+    pre_rotated: bool,
+) -> Vec<f64> {
+    let n_chunks = dim / 256;
+    let mut out = vec![0.0_f64; rows * dim];
+    for r in 0..rows {
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            let base = r * dim + ch * 256;
+            for j in 0..256 {
+                buf[j] = bf16_to_f64(src[base + j]);
+            }
+            if !pre_rotated {
+                fwht256_in_place_f64(&mut buf);
+            }
+            out[base..base + 256].copy_from_slice(&buf);
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared FP64 CSR gate+up+SwiGLU loop across AbsVQ/MXFP4/NVFP4/QTIP/T16."
+)]
+pub(super) fn eval_moe_gate_up_csr_f64(
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    num_tokens: usize,
+    topk: usize,
+    inter_dim: usize,
+    swiglu_limit: f64,
+    mut dot_gate_up: impl FnMut(usize, usize, usize) -> (f64, f64),
+) -> Vec<u16> {
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            for n in 0..inter_dim {
+                let (ag, au) = dot_gate_up(tok_idx, e, n);
+                out[ts * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, swiglu_limit));
+            }
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared FP64 CSR W2+weighted-combine loop across AbsVQ/MXFP4/NVFP4/QTIP/T16."
+)]
+pub(super) fn eval_moe_w2_combine_csr_f64(
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    mut dot_w2: impl FnMut(usize, usize, usize) -> f64,
+) -> Vec<u16> {
+    let mut acc_out = vec![0.0_f64; num_tokens * latent_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            let wt = f64::from(topk_weights[ts]);
+            for d in 0..latent_dim {
+                acc_out[tok_idx * latent_dim + d] += wt * dot_w2(ts, e, d);
+            }
+        }
+    }
+    acc_out.into_iter().map(f64_to_bf16).collect()
 }
 
 pub(super) fn run_f64_block_ir(

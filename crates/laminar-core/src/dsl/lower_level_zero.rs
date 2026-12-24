@@ -426,10 +426,7 @@ pub fn emit_level_zero(
                 emit_l0_contract(&mut src, &entry_symbol, spec, target)?
             }
         }
-        KernelBody::ScalarKernel(spec) => {
-            emit_l0_scalar_kernel(&mut src, &entry_symbol, spec, program, target)?
-        }
-        KernelBody::BlockKernel(_) | KernelBody::DflashDesc(_) => {
+        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) | KernelBody::DflashDesc(_) => {
             emit_l0_block_program(&mut src, &entry_symbol, program, target)?
         }
         KernelBody::TiledGemmDesc(spec) => {
@@ -1426,18 +1423,6 @@ fn emit_l0_block_program(
     emit_opencl_preamble(out, target, sym, need_f16);
     out.push_str(L0_CANONICAL_HELPERS);
     Ok(super::emit_block_l0::emit_block_kernel_l0(out, &kernel))
-}
-
-fn emit_l0_scalar_kernel(
-    out: &mut String,
-    sym: &str,
-    spec: &crate::dsl::ScalarKernelSpec,
-    program: &KernelProgram,
-    target: &TargetSpec,
-) -> anyhow::Result<([u32; 3], [u32; 3])> {
-    let (_, block) = emit_l0_block_program(out, sym, program, target)?;
-    let grid = spec.default_grid_with_reduce(block[0], program.schedule.reduce_scope);
-    Ok((grid, block))
 }
 
 fn format_l0_params(params: &[TileParam]) -> String {

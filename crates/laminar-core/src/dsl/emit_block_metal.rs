@@ -10,14 +10,15 @@ use std::{
     fmt::Write as _,
 };
 
+use crate::dsl::emit_block_common::{c_binary_op_token as binary_op_token, format_f32_lit};
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaSourceKind,
-        MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SwizzleMode, SyncOp, SyncScope, TileMmaCompute,
-        VecLoadStore,
+        CommonLeafStmtRef, CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp,
+        MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SwizzleMode, SyncOp, SyncScope,
+        TileMmaCompute, VecLoadStore,
     },
     memory_model::MetalMemFlags,
     spec::QuantEncoding,
@@ -386,62 +387,58 @@ struct MetalPrinter {
 }
 
 impl MetalPrinter {
+    fn emit_common_leaf(&mut self, out: &mut String, leaf: CommonLeafStmtRef<'_>, pad: &str) {
+        match leaf {
+            CommonLeafStmtRef::Let { name, ty, expr } => {
+                if let BlockType::Scalar(st) = ty {
+                    self.var_types.insert(name.to_owned(), st);
+                }
+                let mty = metal_block_type(ty);
+                let sname = metal_safe_ident(name);
+                let rhs = self.emit_expr(expr);
+                let _ = writeln!(out, "{pad}{mty} {sname} = {rhs};");
+            }
+            CommonLeafStmtRef::LocalArray { name, elem_ty, len } => {
+                let mty = metal_scalar_type(elem_ty);
+                let sname = metal_safe_ident(name);
+                let _ = writeln!(out, "{pad}{mty} {sname}[{len}];");
+            }
+            CommonLeafStmtRef::Assign { name, expr } => {
+                let sname = metal_safe_ident(name);
+                let rhs = self.emit_expr(expr);
+                let _ = writeln!(out, "{pad}{sname} = {rhs};");
+            }
+            CommonLeafStmtRef::Store {
+                buf, index, value, ..
+            } => self.emit_scalar_store(out, buf, index, value, pad),
+            CommonLeafStmtRef::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => self.emit_atomic_rmw(out, dst, space, buf, elem_ty, index, value, op, pad),
+            CommonLeafStmtRef::VecStore(vs) => self.emit_vec_store(out, vs, pad),
+            CommonLeafStmtRef::Comment(c) => {
+                let _ = writeln!(out, "{pad}// {c}");
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "Directly prints every BlockStmt variant to Metal MSL."
+        reason = "Emits MSL code for all BlockStmt variants."
     )]
     fn emit_block_stmts(&mut self, out: &mut String, stmts: &[BlockStmt], indent: usize) {
         let pad = "    ".repeat(indent);
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.emit_common_leaf(out, leaf, &pad);
+                continue;
+            }
             match stmt {
-                BlockStmt::Let { name, ty, expr } => {
-                    if let BlockType::Scalar(st) = ty {
-                        self.var_types.insert(name.clone(), *st);
-                    }
-                    let mty = metal_block_type(*ty);
-                    let sname = metal_safe_ident(name);
-                    let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{mty} {sname} = {rhs};");
-                }
-                BlockStmt::LocalArray { name, elem_ty, len } => {
-                    let mty = metal_scalar_type(*elem_ty);
-                    let sname = metal_safe_ident(name);
-                    let _ = writeln!(out, "{pad}{mty} {sname}[{len}];");
-                }
-                BlockStmt::Assign { name, expr } => {
-                    let sname = metal_safe_ident(name);
-                    let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
-                }
-                BlockStmt::Store {
-                    buf, index, value, ..
-                } => {
-                    self.emit_scalar_store(out, buf, index, value, &pad);
-                }
-                BlockStmt::AtomicRmw {
-                    dst,
-                    space,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    op,
-                } => {
-                    self.emit_atomic_rmw(
-                        out,
-                        dst.as_deref(),
-                        *space,
-                        buf,
-                        *elem_ty,
-                        index,
-                        value,
-                        *op,
-                        &pad,
-                    );
-                }
-                BlockStmt::VecStore(vs) => {
-                    self.emit_vec_store(out, vs, &pad);
-                }
                 BlockStmt::UniformEarlyReturn { cond } => {
                     let c = self.emit_expr(cond);
                     let _ = writeln!(out, "{pad}if ({c}) return;");
@@ -673,69 +670,19 @@ impl MetalPrinter {
                 BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
                 }
-                BlockStmt::Comment(c) => {
-                    let _ = writeln!(out, "{pad}// {c}");
-                }
+                _ => unreachable!("handled by as_common_leaf"),
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Directly prints every LaneStmt variant to Metal MSL."
-    )]
     fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
         let pad = "    ".repeat(indent);
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.emit_common_leaf(out, leaf, &pad);
+                continue;
+            }
             match stmt {
-                LaneStmt::Let { name, ty, expr } => {
-                    if let BlockType::Scalar(st) = ty {
-                        self.var_types.insert(name.clone(), *st);
-                    }
-                    let mty = metal_block_type(*ty);
-                    let sname = metal_safe_ident(name);
-                    let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{mty} {sname} = {rhs};");
-                }
-                LaneStmt::LocalArray { name, elem_ty, len } => {
-                    let mty = metal_scalar_type(*elem_ty);
-                    let sname = metal_safe_ident(name);
-                    let _ = writeln!(out, "{pad}{mty} {sname}[{len}];");
-                }
-                LaneStmt::Assign { name, expr } => {
-                    let sname = metal_safe_ident(name);
-                    let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
-                }
-                LaneStmt::Store {
-                    buf, index, value, ..
-                } => {
-                    self.emit_scalar_store(out, buf, index, value, &pad);
-                }
-                LaneStmt::AtomicRmw {
-                    dst,
-                    space,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    op,
-                } => {
-                    self.emit_atomic_rmw(
-                        out,
-                        dst.as_deref(),
-                        *space,
-                        buf,
-                        *elem_ty,
-                        index,
-                        value,
-                        *op,
-                        &pad,
-                    );
-                }
-                LaneStmt::VecStore(vs) => {
-                    self.emit_vec_store(out, vs, &pad);
-                }
                 LaneStmt::If {
                     cond,
                     then_body,
@@ -785,9 +732,7 @@ impl MetalPrinter {
                 LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
                 }
-                LaneStmt::Comment(c) => {
-                    let _ = writeln!(out, "{pad}// {c}");
-                }
+                _ => unreachable!("handled by as_common_leaf"),
             }
         }
     }
@@ -1959,30 +1904,6 @@ const fn metal_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
     }
 }
 
-const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
-    match op {
-        BlockBinaryOp::Add => "+",
-        BlockBinaryOp::Sub => "-",
-        BlockBinaryOp::Mul => "*",
-        BlockBinaryOp::Div => "/",
-        BlockBinaryOp::Rem => "%",
-        BlockBinaryOp::BitAnd => "&",
-        BlockBinaryOp::BitOr => "|",
-        BlockBinaryOp::BitXor => "^",
-        BlockBinaryOp::Shl => "<<",
-        BlockBinaryOp::Shr => ">>",
-        BlockBinaryOp::Eq => "==",
-        BlockBinaryOp::Ne => "!=",
-        BlockBinaryOp::Lt => "<",
-        BlockBinaryOp::Le => "<=",
-        BlockBinaryOp::Gt => ">",
-        BlockBinaryOp::Ge => ">=",
-        BlockBinaryOp::And => "&&",
-        BlockBinaryOp::Or => "||",
-        BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => "",
-    }
-}
-
 fn format_metal_init_lit(v: f64, ty: ScalarType) -> String {
     match ty {
         ScalarType::Bool => if v == 0.0 { "false" } else { "true" }.to_owned(),
@@ -2010,24 +1931,5 @@ fn format_metal_init_lit(v: f64, ty: ScalarType) -> String {
             let uv = v as u64;
             format!("{uv}u")
         }
-    }
-}
-
-fn format_f32_lit(v: f64) -> String {
-    if v.is_infinite() {
-        return if v.is_sign_negative() {
-            "-3.402823466e38f".to_owned()
-        } else {
-            "3.402823466e38f".to_owned()
-        };
-    }
-    if v != 0.0 && (v.abs() >= 1e12 || v.abs() < 1e-6) {
-        return format!("{v:e}f");
-    }
-    let s = format!("{v}");
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        format!("{s}f")
-    } else {
-        format!("{s}.0f")
     }
 }

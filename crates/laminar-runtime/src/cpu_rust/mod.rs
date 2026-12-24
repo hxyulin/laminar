@@ -24,7 +24,6 @@ use anyhow::{Context as _, bail};
 use crate::cpu_pool::RustHybridPool;
 
 mod attn;
-mod dflash;
 mod gemm;
 #[cfg(kani)]
 mod kani_proofs;
@@ -32,7 +31,6 @@ mod moe;
 mod moe_absvq;
 mod moe_qtip;
 mod moe_t16;
-mod norm_elem;
 mod quant;
 mod simd;
 #[cfg(all(test, feature = "verify"))]
@@ -426,26 +424,6 @@ pub(super) fn read_u32(bytes: &[u8], idx: usize) -> u32 {
 }
 
 #[inline]
-pub(super) fn write_u32(bytes: &mut [u8], idx: usize, val: u32) {
-    let off = idx * 4;
-    let le = val.to_le_bytes();
-    bytes[off] = le[0];
-    bytes[off + 1] = le[1];
-    bytes[off + 2] = le[2];
-    bytes[off + 3] = le[3];
-}
-
-#[inline]
-pub(super) fn write_i32(bytes: &mut [u8], idx: usize, val: i32) {
-    let off = idx * 4;
-    let le = val.to_le_bytes();
-    bytes[off] = le[0];
-    bytes[off + 1] = le[1];
-    bytes[off + 2] = le[2];
-    bytes[off + 3] = le[3];
-}
-
-#[inline]
 pub(super) fn write_f16_from_f32(bytes: &mut [u8], idx: usize, val: f32) {
     let off = idx * 2;
     let bits = laminar_core::dsl::f64_to_f16(f64::from(val));
@@ -546,6 +524,12 @@ pub(crate) fn with_disjoint_logical_slices<R>(
 }
 
 impl RustCpuRuntime {
+    /// Returns the list of all supported canonical kernel symbols.
+    #[must_use]
+    pub const fn supported_kernels() -> &'static [&'static str] {
+        RUST_CPU_CANONICAL_KERNELS
+    }
+
     /// Creates a runtime backed by a host-sized [`RustHybridPool`] (**0 ms startup time**).
     #[must_use]
     pub fn new() -> Self {
@@ -746,29 +730,33 @@ impl RustCpuRuntime {
             "laminar_moe_bf16_w1_relu2" => self.k_moe_bf16_w1_relu2(bufs, scalars),
             "laminar_moe_nvfp4_w1_relu2" => self.k_moe_nvfp4_w1_relu2(bufs, scalars),
 
-            // --- Mamba-2 SSM & TopK (4) ---
-            "laminar_mamba2_conv1d_silu" => self.k_mamba2_conv1d_silu(bufs, scalars),
-            "laminar_mamba2_ssd_scan" => self.k_mamba2_ssd_scan(bufs, scalars),
-            "laminar_mamba_rmsnorm_gated_bf16" => self.k_mamba_rmsnorm_gated_bf16(bufs, scalars),
-            "laminar_topk_f32_i32" => Self::k_topk_f32_i32(bufs, scalars),
-
-            // --- AbsVQ / MXFP4 / NVFP4-PE SwiGLU & CSR MoE + Quantizers (23) ---
-            "laminar_fwht256_bf16_to_f32" => Self::k_fwht256_bf16_to_f32(bufs, scalars),
-            "laminar_fwht256_bf16" => Self::k_fwht256_bf16(bufs, scalars),
+            // --- AbsVQ / MXFP4 / NVFP4-PE CSR MoE + Quantizers ---
+            // Note: BlockIr-backed DFlash-2, Mamba-2, TopK, FWHT-256, CSR-group, MXFP4/NVFP4-PE
+            // dense MoE all fall through to `eval_canonical_block_ir(..., EvalPrecision::F32)`.
             "laminar_moe_absvq4d256_gate_up_swiglu" => {
-                Self::k_moe_absvq4d256_gate_up_swiglu(bufs, scalars)
+                Self::k_moe_absvq_gate_up_swiglu(bufs, scalars, moe_absvq::AbsVqCpuKind::V4d256)
             }
-            "laminar_moe_absvq4d256_w2_combine" => Self::k_moe_absvq4d256_w2_combine(bufs, scalars),
-            "laminar_moe_absvq4096_w2_combine" => Self::k_moe_absvq4096_w2_combine(bufs, scalars),
+            "laminar_moe_absvq4d256_w2_combine" => {
+                Self::k_moe_absvq_w2_combine(bufs, scalars, moe_absvq::AbsVqCpuKind::V4d256)
+            }
             "laminar_moe_absvq4096_gate_up_swiglu" => {
-                Self::k_moe_absvq4096_gate_up_swiglu(bufs, scalars)
+                Self::k_moe_absvq_gate_up_swiglu(bufs, scalars, moe_absvq::AbsVqCpuKind::V4096)
             }
-            "laminar_moe_mxfp4_gate_up_swiglu" => Self::k_moe_mxfp4_gate_up_swiglu(bufs, scalars),
-            "laminar_moe_nvfp4_pe_gate_up_swiglu" => {
-                Self::k_moe_nvfp4_pe_gate_up_swiglu(bufs, scalars)
+            "laminar_moe_absvq4096_w2_combine" => {
+                Self::k_moe_absvq_w2_combine(bufs, scalars, moe_absvq::AbsVqCpuKind::V4096)
             }
-            "laminar_moe_nvfp4_pe_w2_combine" => Self::k_moe_nvfp4_pe_w2_combine(bufs, scalars),
-            "laminar_moe_csr_group_u32" => Self::k_moe_csr_group_u32(bufs, scalars),
+            "laminar_moe_absvq8d256_gate_up_swiglu" => {
+                Self::k_moe_absvq_gate_up_swiglu(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d256)
+            }
+            "laminar_moe_absvq8d256_w2_combine" => {
+                Self::k_moe_absvq_w2_combine(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d256)
+            }
+            "laminar_moe_absvq8d16_gate_up_swiglu" => {
+                Self::k_moe_absvq_gate_up_swiglu(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d16)
+            }
+            "laminar_moe_absvq8d16_w2_combine" => {
+                Self::k_moe_absvq_w2_combine(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d16)
+            }
             "laminar_moe_nvfp4_pe_gate_up_swiglu_csr" => {
                 Self::k_moe_nvfp4_pe_gate_up_swiglu_csr(bufs, scalars)
             }
@@ -780,40 +768,28 @@ impl RustCpuRuntime {
             }
             "laminar_moe_mxfp4_w2_combine_csr" => Self::k_moe_mxfp4_w2_combine_csr(bufs, scalars),
             "laminar_moe_absvq4d256_gate_up_swiglu_csr" => {
-                Self::k_moe_absvq4d256_gate_up_swiglu_csr(bufs, scalars)
+                Self::k_moe_absvq_gate_up_swiglu_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V4d256)
             }
             "laminar_moe_absvq4d256_w2_combine_csr" => {
-                Self::k_moe_absvq4d256_w2_combine_csr(bufs, scalars)
+                Self::k_moe_absvq_w2_combine_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V4d256)
             }
             "laminar_moe_absvq4096_gate_up_swiglu_csr" => {
-                Self::k_moe_absvq4096_gate_up_swiglu_csr(bufs, scalars)
+                Self::k_moe_absvq_gate_up_swiglu_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V4096)
             }
             "laminar_moe_absvq4096_w2_combine_csr" => {
-                Self::k_moe_absvq4096_w2_combine_csr(bufs, scalars)
-            }
-            "laminar_moe_absvq8d256_gate_up_swiglu" => {
-                Self::k_moe_absvq8d_small_gate_up_swiglu(bufs, scalars, false)
-            }
-            "laminar_moe_absvq8d256_w2_combine" => {
-                Self::k_moe_absvq8d_small_w2_combine(bufs, scalars, false)
+                Self::k_moe_absvq_w2_combine_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V4096)
             }
             "laminar_moe_absvq8d256_gate_up_swiglu_csr" => {
-                Self::k_moe_absvq8d_small_gate_up_swiglu_csr(bufs, scalars, false)
+                Self::k_moe_absvq_gate_up_swiglu_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d256)
             }
             "laminar_moe_absvq8d256_w2_combine_csr" => {
-                Self::k_moe_absvq8d_small_w2_combine_csr(bufs, scalars, false)
-            }
-            "laminar_moe_absvq8d16_gate_up_swiglu" => {
-                Self::k_moe_absvq8d_small_gate_up_swiglu(bufs, scalars, true)
-            }
-            "laminar_moe_absvq8d16_w2_combine" => {
-                Self::k_moe_absvq8d_small_w2_combine(bufs, scalars, true)
+                Self::k_moe_absvq_w2_combine_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d256)
             }
             "laminar_moe_absvq8d16_gate_up_swiglu_csr" => {
-                Self::k_moe_absvq8d_small_gate_up_swiglu_csr(bufs, scalars, true)
+                Self::k_moe_absvq_gate_up_swiglu_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d16)
             }
             "laminar_moe_absvq8d16_w2_combine_csr" => {
-                Self::k_moe_absvq8d_small_w2_combine_csr(bufs, scalars, true)
+                Self::k_moe_absvq_w2_combine_csr(bufs, scalars, moe_absvq::AbsVqCpuKind::V8d16)
             }
             "laminar_moe_qtip_v2_k3_gate_up_swiglu_csr" => {
                 Self::k_moe_qtip_v2_gate_up_swiglu_csr(bufs, scalars, 3)
@@ -877,10 +853,6 @@ impl RustCpuRuntime {
             "laminar_quant_nvfp4_to_absvq4096" => Self::k_quant_nvfp4_to_absvq4096(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq8d256" => Self::k_quant_nvfp4_to_absvq8d256(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq8d16" => Self::k_quant_nvfp4_to_absvq8d16(bufs, scalars),
-
-            // --- DFlash-2 (2) ---
-            "laminar_dflash_attn_bf16" => self.k_dflash_attn_bf16(bufs, scalars),
-            "laminar_sample_topkp_dflash_f32" => Self::k_sample_topkp_dflash_f32(bufs, scalars),
 
             other => {
                 if laminar_core::dsl::canonical_compiled_block_kernel(other).is_some() {

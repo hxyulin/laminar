@@ -1,6 +1,6 @@
 //! Recursive-descent parser for first-class inline `.lam` scalar kernel blocks:
 //! - `map idx in 0..n_elems { ... }`
-//! - `reduce_rows r in 0..rows, c in 0..cols { ... }`
+//! - `reduce_rows [g in 0..groups,] r in 0..rows, c in 0..cols { ... }`
 
 use crate::dsl::{
     ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex, ScalarReduceOp, ScalarStmt,
@@ -9,200 +9,126 @@ use crate::dsl::{
 
 use super::{
     ParseError, Span,
+    cursor::TokenCursor,
     lexer::{Token, TokenKind},
 };
 
-struct ScalarCursor<'a> {
-    tokens: &'a [Token],
-    pos: &'a mut usize,
+struct ScalarParser<'a> {
+    cur: TokenCursor<'a>,
 }
 
-impl ScalarCursor<'_> {
-    fn peek(&self) -> &Token {
-        &self.tokens[(*self.pos).min(self.tokens.len() - 1)]
-    }
-
-    fn peek_next(&self) -> &Token {
-        &self.tokens[(*self.pos + 1).min(self.tokens.len() - 1)]
-    }
-
-    fn at(&self, kind: &TokenKind) -> bool {
-        &self.peek().kind == kind
-    }
-
-    fn at_ident(&self, kw: &str) -> bool {
-        matches!(&self.peek().kind, TokenKind::Ident(s) if s == kw)
-    }
-
-    fn bump(&mut self) -> Token {
-        let tok = self.peek().clone();
-        if *self.pos + 1 < self.tokens.len() {
-            *self.pos += 1;
-        }
-        tok
-    }
-
-    fn expect(&mut self, expected: &TokenKind) -> Result<Span, ParseError> {
-        let tok = self.peek().clone();
-        if &tok.kind == expected {
-            self.bump();
-            Ok(tok.span)
-        } else {
-            Err(ParseError::new(
-                tok.span,
-                format!(
-                    "expected {}, found {}",
-                    expected.describe(),
-                    tok.kind.describe()
-                ),
-            ))
-        }
-    }
-
-    fn expect_ident(&mut self, what: &str) -> Result<(String, Span), ParseError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Ident(s) => {
-                self.bump();
-                Ok((s, tok.span))
-            }
-            other => Err(ParseError::new(
-                tok.span,
-                format!("expected {what}, found {}", other.describe()),
-            )),
-        }
-    }
-
-    fn expect_keyword(&mut self, kw: &str) -> Result<Span, ParseError> {
-        let tok = self.peek().clone();
-        match &tok.kind {
-            TokenKind::Ident(s) if s == kw => {
-                self.bump();
-                Ok(tok.span)
-            }
-            other => Err(ParseError::new(
-                tok.span,
-                format!("expected keyword `{kw}`, found {}", other.describe()),
-            )),
+impl<'a> ScalarParser<'a> {
+    const fn new(tokens: &'a [Token], pos: &'a mut usize) -> Self {
+        Self {
+            cur: TokenCursor::new(tokens, pos),
         }
     }
 
     fn parse_zero_to_bound(&mut self) -> Result<ScalarBound, ParseError> {
-        let start_tok = self.bump();
-        match start_tok.kind {
-            TokenKind::Int(0) => {}
-            other => {
-                return Err(ParseError::new(
-                    start_tok.span,
-                    format!(
-                        "range start must be `0` in `0..bound`, found {}",
-                        other.describe()
-                    ),
-                ));
-            }
+        let start_tok = self.cur.bump();
+        if start_tok.kind != TokenKind::Int(0) {
+            return Err(ParseError::new(
+                start_tok.span,
+                format!(
+                    "range start must be `0` in `0..bound`, found {}",
+                    start_tok.kind.describe()
+                ),
+            ));
         }
-        self.expect(&TokenKind::Dot)?;
-        self.expect(&TokenKind::Dot)?;
-        let expr_span = self.peek().span;
-        let expr = self.parse_expr(false)?;
-        match expr {
+        self.cur.expect(&TokenKind::Dot)?;
+        self.cur.expect(&TokenKind::Dot)?;
+        let expr_span = self.cur.peek().span;
+        match self.parse_expr()? {
             ScalarExpr::Var(ref name) if name == "grid_rows" => Ok(ScalarBound::GridX),
             ScalarExpr::Var(ref name) if name == "grid_groups" => Ok(ScalarBound::GridY),
             ScalarExpr::Var(name) => Ok(ScalarBound::Param(name)),
-            ScalarExpr::Int(n) => {
-                let n32 = u32::try_from(n).map_err(|_| {
-                    ParseError::new(
-                        expr_span,
-                        format!("range upper bound `{n}` exceeds u32::MAX"),
-                    )
-                })?;
-                Ok(ScalarBound::Lit(n32))
-            }
+            ScalarExpr::Int(n) => u32::try_from(n).map(ScalarBound::Lit).map_err(|_| {
+                ParseError::new(
+                    expr_span,
+                    format!("range upper bound `{n}` exceeds u32::MAX"),
+                )
+            }),
             other => Ok(ScalarBound::Expr(Box::new(other))),
         }
     }
 
-    fn parse_block_stmts(&mut self, is_reduce_rows: bool) -> Result<Vec<ScalarStmt>, ParseError> {
-        self.expect(&TokenKind::LBrace)?;
+    fn parse_block_stmts(&mut self) -> Result<Vec<ScalarStmt>, ParseError> {
+        self.cur.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
-        while !self.at(&TokenKind::RBrace) {
-            stmts.push(self.parse_stmt(is_reduce_rows)?);
+        while !self.cur.at(&TokenKind::RBrace) {
+            stmts.push(self.parse_stmt()?);
         }
-        self.expect(&TokenKind::RBrace)?;
+        self.cur.expect(&TokenKind::RBrace)?;
         Ok(stmts)
     }
 
-    fn parse_stmt(&mut self, is_reduce_rows: bool) -> Result<ScalarStmt, ParseError> {
-        if self.at_ident("let") {
-            self.bump();
-            let is_mut = if self.at_ident("mut") {
-                self.bump();
+    fn parse_stmt(&mut self) -> Result<ScalarStmt, ParseError> {
+        if self.cur.at_ident("let") {
+            self.cur.bump();
+            let is_mut = if self.cur.at_ident("mut") {
+                self.cur.bump();
                 true
             } else {
                 false
             };
-            let (name, _) = self.expect_ident("local variable name")?;
-            self.expect(&TokenKind::Eq)?;
-            let expr = self.parse_expr(is_reduce_rows)?;
-            self.expect(&TokenKind::Semi)?;
+            let (name, _) = self.cur.expect_ident("local variable name")?;
+            self.cur.expect(&TokenKind::Eq)?;
+            let expr = self.parse_expr()?;
+            self.cur.expect(&TokenKind::Semi)?;
             return Ok(if is_mut {
                 ScalarStmt::LetMut { name, expr }
             } else {
                 ScalarStmt::Let { name, expr }
             });
         }
-
-        if self.at_ident("if") {
-            return self.parse_if_stmt(is_reduce_rows);
+        if self.cur.at_ident("if") {
+            return self.parse_if_stmt();
         }
-
-        if self.at_ident("once") {
-            self.bump();
-            let body = self.parse_block_stmts(is_reduce_rows)?;
-            return Ok(ScalarStmt::Once { body });
+        if self.cur.at_ident("once") {
+            self.cur.bump();
+            return Ok(ScalarStmt::Once {
+                body: self.parse_block_stmts()?,
+            });
         }
-
-        if self.at_ident("for") {
-            self.bump();
-            let (var, _) = self.expect_ident("loop index variable")?;
-            self.expect_keyword("in")?;
+        if self.cur.at_ident("for") {
+            self.cur.bump();
+            let (var, _) = self.cur.expect_ident("loop index variable")?;
+            self.cur.expect_keyword("in")?;
             let bound = self.parse_zero_to_bound()?;
-            let body = self.parse_block_stmts(is_reduce_rows)?;
+            let body = self.parse_block_stmts()?;
             return Ok(ScalarStmt::For { var, bound, body });
         }
-
-        if self.at_ident("atomic_add") {
-            self.bump();
-            self.expect(&TokenKind::LParen)?;
-            let (buf, _) = self.expect_ident("atomic_add buffer name")?;
-            let index = self.parse_index(is_reduce_rows)?;
-            self.expect(&TokenKind::Comma)?;
-            let value = self.parse_expr(is_reduce_rows)?;
-            self.expect(&TokenKind::RParen)?;
-            self.expect(&TokenKind::Semi)?;
+        if self.cur.at_ident("atomic_add") {
+            self.cur.bump();
+            self.cur.expect(&TokenKind::LParen)?;
+            let (buf, _) = self.cur.expect_ident("atomic_add buffer name")?;
+            let index = self.parse_index()?;
+            self.cur.expect(&TokenKind::Comma)?;
+            let value = self.parse_expr()?;
+            self.cur.expect(&TokenKind::RParen)?;
+            self.cur.expect(&TokenKind::Semi)?;
             return Ok(ScalarStmt::AtomicAdd { buf, index, value });
         }
 
-        // Mutable variable assignment `name = expr;` or buffer store `buf[...] = expr;`
-        let (ident, span) = self.expect_ident(
+        let (ident, span) = self.cur.expect_ident(
             "statement (`let`, `for`, `if`, variable assignment `x = ...`, or buffer store `buf[...] = ...`)",
         )?;
-        if self.at(&TokenKind::Eq) {
-            self.bump();
-            let expr = self.parse_expr(is_reduce_rows)?;
-            self.expect(&TokenKind::Semi)?;
+        if self.cur.at(&TokenKind::Eq) {
+            self.cur.bump();
+            let expr = self.parse_expr()?;
+            self.cur.expect(&TokenKind::Semi)?;
             return Ok(ScalarStmt::Assign { name: ident, expr });
         }
-        if !self.at(&TokenKind::LBracket) {
+        if !self.cur.at(&TokenKind::LBracket) {
             return Err(ParseError::new(
                 span,
                 format!("expected `=` for assignment or `[` for buffer store after `{ident}`"),
             ));
         }
-        let index = self.parse_index(is_reduce_rows)?;
-        self.expect(&TokenKind::Eq)?;
-        let value = self.parse_expr(is_reduce_rows)?;
-        self.expect(&TokenKind::Semi)?;
+        let index = self.parse_index()?;
+        self.cur.expect(&TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        self.cur.expect(&TokenKind::Semi)?;
         Ok(ScalarStmt::Store {
             buf: ident,
             index,
@@ -210,16 +136,16 @@ impl ScalarCursor<'_> {
         })
     }
 
-    fn parse_if_stmt(&mut self, is_reduce_rows: bool) -> Result<ScalarStmt, ParseError> {
-        self.expect_keyword("if")?;
-        let cond = self.parse_expr(is_reduce_rows)?;
-        let then_stmts = self.parse_block_stmts(is_reduce_rows)?;
-        let else_stmts = if self.at_ident("else") {
-            self.bump();
-            if self.at_ident("if") {
-                vec![self.parse_if_stmt(is_reduce_rows)?]
+    fn parse_if_stmt(&mut self) -> Result<ScalarStmt, ParseError> {
+        self.cur.expect_keyword("if")?;
+        let cond = self.parse_expr()?;
+        let then_stmts = self.parse_block_stmts()?;
+        let else_stmts = if self.cur.at_ident("else") {
+            self.cur.bump();
+            if self.cur.at_ident("if") {
+                vec![self.parse_if_stmt()?]
             } else {
-                self.parse_block_stmts(is_reduce_rows)?
+                self.parse_block_stmts()?
             }
         } else {
             Vec::new()
@@ -231,141 +157,62 @@ impl ScalarCursor<'_> {
         })
     }
 
-    fn parse_index(&mut self, is_reduce_rows: bool) -> Result<ScalarIndex, ParseError> {
-        self.expect(&TokenKind::LBracket)?;
-        let first = self.parse_expr(is_reduce_rows)?;
-        let idx = if self.at(&TokenKind::Comma) {
-            self.bump();
-            let second = self.parse_expr(is_reduce_rows)?;
-            ScalarIndex::Idx2(Box::new(first), Box::new(second))
+    fn parse_index(&mut self) -> Result<ScalarIndex, ParseError> {
+        self.cur.expect(&TokenKind::LBracket)?;
+        let first = self.parse_expr()?;
+        let idx = if self.cur.at(&TokenKind::Comma) {
+            self.cur.bump();
+            ScalarIndex::Idx2(Box::new(first), Box::new(self.parse_expr()?))
         } else {
             ScalarIndex::Idx1(Box::new(first))
         };
-        self.expect(&TokenKind::RBracket)?;
+        self.cur.expect(&TokenKind::RBracket)?;
         Ok(idx)
     }
 
-    fn parse_expr(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        self.parse_or(is_reduce_rows)
-    }
-
-    fn parse_or(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_and(is_reduce_rows)?;
-        while self.at(&TokenKind::OrOr) {
-            self.bump();
-            let rhs = self.parse_and(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op: ScalarBinaryOp::Or,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+    fn peek_binary_op(&self) -> Option<(ScalarBinaryOp, u8, usize)> {
+        if self.cur.at_adjacent_shift(&TokenKind::Lt) {
+            return Some((ScalarBinaryOp::Shl, 7, 2));
         }
-        Ok(lhs)
-    }
-
-    fn parse_and(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_cmp(is_reduce_rows)?;
-        while self.at(&TokenKind::AndAnd) {
-            self.bump();
-            let rhs = self.parse_cmp(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op: ScalarBinaryOp::And,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+        if self.cur.at_adjacent_shift(&TokenKind::Gt) {
+            return Some((ScalarBinaryOp::Shr, 7, 2));
         }
-        Ok(lhs)
+        let (op, prec) = match self.cur.peek().kind {
+            TokenKind::OrOr => (ScalarBinaryOp::Or, 1),
+            TokenKind::AndAnd => (ScalarBinaryOp::And, 2),
+            TokenKind::EqEq => (ScalarBinaryOp::Eq, 3),
+            TokenKind::BangEq => (ScalarBinaryOp::Ne, 3),
+            TokenKind::Lt => (ScalarBinaryOp::Lt, 3),
+            TokenKind::Le => (ScalarBinaryOp::Le, 3),
+            TokenKind::Gt => (ScalarBinaryOp::Gt, 3),
+            TokenKind::Ge => (ScalarBinaryOp::Ge, 3),
+            TokenKind::Pipe => (ScalarBinaryOp::BitOr, 4),
+            TokenKind::Caret => (ScalarBinaryOp::BitXor, 5),
+            TokenKind::Amp => (ScalarBinaryOp::BitAnd, 6),
+            TokenKind::Plus => (ScalarBinaryOp::Add, 8),
+            TokenKind::Minus => (ScalarBinaryOp::Sub, 8),
+            TokenKind::Star => (ScalarBinaryOp::Mul, 9),
+            TokenKind::Slash => (ScalarBinaryOp::Div, 9),
+            TokenKind::Percent => (ScalarBinaryOp::Rem, 9),
+            _ => return None,
+        };
+        Some((op, prec, 1))
     }
 
-    fn at_adjacent_shift(&self, kind: &TokenKind) -> bool {
-        let cur = self.peek();
-        let next = self.peek_next();
-        &cur.kind == kind
-            && &next.kind == kind
-            && next.span.line == cur.span.line
-            && next.span.col == cur.span.col + 1
+    fn parse_expr(&mut self) -> Result<ScalarExpr, ParseError> {
+        self.parse_bin_expr(1)
     }
 
-    fn parse_cmp(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_bitor(is_reduce_rows)?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::EqEq => ScalarBinaryOp::Eq,
-                TokenKind::BangEq => ScalarBinaryOp::Ne,
-                TokenKind::Lt if !self.at_adjacent_shift(&TokenKind::Lt) => ScalarBinaryOp::Lt,
-                TokenKind::Le => ScalarBinaryOp::Le,
-                TokenKind::Gt if !self.at_adjacent_shift(&TokenKind::Gt) => ScalarBinaryOp::Gt,
-                TokenKind::Ge => ScalarBinaryOp::Ge,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_bitor(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bitor(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_bitxor(is_reduce_rows)?;
-        while self.at(&TokenKind::Pipe) {
-            self.bump();
-            let rhs = self.parse_bitxor(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op: ScalarBinaryOp::BitOr,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bitxor(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_bitand(is_reduce_rows)?;
-        while self.at(&TokenKind::Caret) {
-            self.bump();
-            let rhs = self.parse_bitand(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op: ScalarBinaryOp::BitXor,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bitand(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_shift(is_reduce_rows)?;
-        while self.at(&TokenKind::Amp) {
-            self.bump();
-            let rhs = self.parse_shift(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op: ScalarBinaryOp::BitAnd,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_shift(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_add(is_reduce_rows)?;
-        loop {
-            let op = if self.at_adjacent_shift(&TokenKind::Lt) {
-                self.bump();
-                self.bump();
-                ScalarBinaryOp::Shl
-            } else if self.at_adjacent_shift(&TokenKind::Gt) {
-                self.bump();
-                self.bump();
-                ScalarBinaryOp::Shr
-            } else {
+    fn parse_bin_expr(&mut self, min_prec: u8) -> Result<ScalarExpr, ParseError> {
+        let mut lhs = self.parse_unary()?;
+        while let Some((op, prec, width)) = self.peek_binary_op() {
+            if prec < min_prec {
                 break;
-            };
-            let rhs = self.parse_add(is_reduce_rows)?;
+            }
+            for _ in 0..width {
+                self.cur.bump();
+            }
+            let rhs = self.parse_bin_expr(prec + 1)?;
             lhs = ScalarExpr::Binary {
                 op,
                 lhs: Box::new(lhs),
@@ -375,106 +222,64 @@ impl ScalarCursor<'_> {
         Ok(lhs)
     }
 
-    fn parse_add(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_mul(is_reduce_rows)?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Plus => ScalarBinaryOp::Add,
-                TokenKind::Minus => ScalarBinaryOp::Sub,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_mul(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let mut lhs = self.parse_unary(is_reduce_rows)?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Star => ScalarBinaryOp::Mul,
-                TokenKind::Slash => ScalarBinaryOp::Div,
-                TokenKind::Percent => ScalarBinaryOp::Rem,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_unary(is_reduce_rows)?;
-            lhs = ScalarExpr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_unary(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        if self.at(&TokenKind::Minus) {
-            self.bump();
-            // Fold negative numeric literal cleanly when followed by a float literal.
-            if let TokenKind::Float(v) = self.peek().kind {
-                self.bump();
+    fn parse_unary(&mut self) -> Result<ScalarExpr, ParseError> {
+        if self.cur.at(&TokenKind::Minus) {
+            self.cur.bump();
+            if let TokenKind::Float(v) = self.cur.peek().kind {
+                self.cur.bump();
                 return Ok(ScalarExpr::Float(-v));
             }
-            let inner = self.parse_unary(is_reduce_rows)?;
             return Ok(ScalarExpr::Unary {
                 op: ScalarUnaryOp::Neg,
-                expr: Box::new(inner),
+                expr: Box::new(self.parse_unary()?),
             });
         }
-        if self.at(&TokenKind::Bang) {
-            self.bump();
-            let inner = self.parse_unary(is_reduce_rows)?;
+        if self.cur.at(&TokenKind::Bang) {
+            self.cur.bump();
             return Ok(ScalarExpr::Unary {
                 op: ScalarUnaryOp::Not,
-                expr: Box::new(inner),
+                expr: Box::new(self.parse_unary()?),
             });
         }
-        self.parse_primary(is_reduce_rows)
+        self.parse_primary()
     }
 
-    fn parse_primary(&mut self, is_reduce_rows: bool) -> Result<ScalarExpr, ParseError> {
-        let tok = self.peek().clone();
+    fn parse_primary(&mut self) -> Result<ScalarExpr, ParseError> {
+        let tok = self.cur.peek().clone();
         match tok.kind {
             TokenKind::Float(v) => {
-                self.bump();
+                self.cur.bump();
                 Ok(ScalarExpr::Float(v))
             }
             TokenKind::Int(v) => {
-                self.bump();
+                self.cur.bump();
                 Ok(ScalarExpr::Int(v))
             }
             TokenKind::LParen => {
-                self.bump();
-                let inner = self.parse_expr(is_reduce_rows)?;
-                self.expect(&TokenKind::RParen)?;
+                self.cur.bump();
+                let inner = self.parse_expr()?;
+                self.cur.expect(&TokenKind::RParen)?;
                 Ok(inner)
             }
             TokenKind::Ident(ref name) if name == "true" => {
-                self.bump();
+                self.cur.bump();
                 Ok(ScalarExpr::Bool(true))
             }
             TokenKind::Ident(ref name) if name == "false" => {
-                self.bump();
+                self.cur.bump();
                 Ok(ScalarExpr::Bool(false))
             }
             TokenKind::Ident(name) => {
-                let next_kind = self.peek_next().kind.clone();
+                let next_kind = self.cur.peek_next().kind.clone();
+                self.cur.bump();
                 if next_kind == TokenKind::LParen {
-                    self.bump();
-                    self.parse_call(&name, tok.span, is_reduce_rows)
+                    self.parse_call(&name, tok.span)
                 } else if next_kind == TokenKind::LBracket {
-                    self.bump();
-                    let index = self.parse_index(is_reduce_rows)?;
-                    Ok(ScalarExpr::Load { buf: name, index })
+                    Ok(ScalarExpr::Load {
+                        buf: name,
+                        index: self.parse_index()?,
+                    })
                 } else {
-                    self.bump();
                     Ok(ScalarExpr::Var(name))
                 }
             }
@@ -487,17 +292,12 @@ impl ScalarCursor<'_> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Dispatches all scalar math, cast, ternary, and row-reduction builtins with arity validation."
+        reason = "Parses all builtin ScalarKernel function calls and reductions."
     )]
-    fn parse_call(
-        &mut self,
-        fn_name: &str,
-        span: Span,
-        is_reduce_rows: bool,
-    ) -> Result<ScalarExpr, ParseError> {
-        self.expect(&TokenKind::LParen)?;
+    fn parse_call(&mut self, fn_name: &str, span: Span) -> Result<ScalarExpr, ParseError> {
+        self.cur.expect(&TokenKind::LParen)?;
         if fn_name == "round_to" {
-            let (enc, enc_span) = self.expect_ident("rounding target (`bf16` or `f16`)")?;
+            let (enc, enc_span) = self.cur.expect_ident("rounding target (`bf16` or `f16`)")?;
             let op = match enc.as_str() {
                 "bf16" => ScalarUnaryOp::RoundToBf16,
                 "f16" => ScalarUnaryOp::RoundToF16,
@@ -508,32 +308,28 @@ impl ScalarCursor<'_> {
                     ));
                 }
             };
-            self.expect(&TokenKind::Comma)?;
-            let inner = self.parse_expr(is_reduce_rows)?;
-            if self.at(&TokenKind::Comma) {
-                self.bump();
+            self.cur.expect(&TokenKind::Comma)?;
+            let inner = self.parse_expr()?;
+            if self.cur.at(&TokenKind::Comma) {
+                self.cur.bump();
             }
-            self.expect(&TokenKind::RParen)?;
+            self.cur.expect(&TokenKind::RParen)?;
             return Ok(ScalarExpr::Unary {
                 op,
                 expr: Box::new(inner),
             });
         }
+
         let mut args = Vec::new();
-        if !self.at(&TokenKind::RParen) {
-            loop {
-                args.push(self.parse_expr(is_reduce_rows)?);
-                if self.at(&TokenKind::Comma) {
-                    self.bump();
-                    if self.at(&TokenKind::RParen) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+        while !self.cur.at(&TokenKind::RParen) {
+            args.push(self.parse_expr()?);
+            if self.cur.at(&TokenKind::Comma) {
+                self.cur.bump();
+            } else {
+                break;
             }
         }
-        self.expect(&TokenKind::RParen)?;
+        self.cur.expect(&TokenKind::RParen)?;
 
         let expect_arity = |want: usize| -> Result<(), ParseError> {
             if args.len() == want {
@@ -583,69 +379,51 @@ impl ScalarCursor<'_> {
         }
 
         match fn_name {
-            "sum" => {
+            "sum" | "mean" => {
                 expect_arity(1)?;
+                let op = if fn_name == "sum" {
+                    ScalarReduceOp::Sum
+                } else {
+                    ScalarReduceOp::Mean
+                };
                 Ok(ScalarExpr::Reduce {
-                    op: ScalarReduceOp::Sum,
+                    op,
                     expr: Box::new(args.remove(0)),
                 })
             }
-            "mean" => {
-                expect_arity(1)?;
-                Ok(ScalarExpr::Reduce {
-                    op: ScalarReduceOp::Mean,
-                    expr: Box::new(args.remove(0)),
-                })
+            "max" | "min" => {
+                let (rop, bop) = if fn_name == "max" {
+                    (ScalarReduceOp::Max, ScalarBinaryOp::Max)
+                } else {
+                    (ScalarReduceOp::Min, ScalarBinaryOp::Min)
+                };
+                match args.len() {
+                    1 => Ok(ScalarExpr::Reduce {
+                        op: rop,
+                        expr: Box::new(args.remove(0)),
+                    }),
+                    2 => {
+                        let rhs = args.remove(1);
+                        Ok(ScalarExpr::Binary {
+                            op: bop,
+                            lhs: Box::new(args.remove(0)),
+                            rhs: Box::new(rhs),
+                        })
+                    }
+                    n => Err(ParseError::new(
+                        span,
+                        format!(
+                            "`{fn_name}(...)` expects 1 argument (row reduction) or 2 arguments (binary {fn_name}), found {n}"
+                        ),
+                    )),
+                }
             }
-            "max" => match args.len() {
-                1 => Ok(ScalarExpr::Reduce {
-                    op: ScalarReduceOp::Max,
-                    expr: Box::new(args.remove(0)),
-                }),
-                2 => {
-                    let rhs = args.remove(1);
-                    let lhs = args.remove(0);
-                    Ok(ScalarExpr::Binary {
-                        op: ScalarBinaryOp::Max,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    })
-                }
-                n => Err(ParseError::new(
-                    span,
-                    format!(
-                        "`max(...)` expects 1 argument (row reduction) or 2 arguments (binary max), found {n}"
-                    ),
-                )),
-            },
-            "min" => match args.len() {
-                1 => Ok(ScalarExpr::Reduce {
-                    op: ScalarReduceOp::Min,
-                    expr: Box::new(args.remove(0)),
-                }),
-                2 => {
-                    let rhs = args.remove(1);
-                    let lhs = args.remove(0);
-                    Ok(ScalarExpr::Binary {
-                        op: ScalarBinaryOp::Min,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    })
-                }
-                n => Err(ParseError::new(
-                    span,
-                    format!(
-                        "`min(...)` expects 1 argument (row reduction) or 2 arguments (binary min), found {n}"
-                    ),
-                )),
-            },
             "pow" => {
                 expect_arity(2)?;
                 let rhs = args.remove(1);
-                let lhs = args.remove(0);
                 Ok(ScalarExpr::Binary {
                     op: ScalarBinaryOp::Pow,
-                    lhs: Box::new(lhs),
+                    lhs: Box::new(args.remove(0)),
                     rhs: Box::new(rhs),
                 })
             }
@@ -653,9 +431,8 @@ impl ScalarCursor<'_> {
                 expect_arity(3)?;
                 let hi = args.remove(2);
                 let lo = args.remove(1);
-                let x = args.remove(0);
                 Ok(ScalarExpr::Clamp {
-                    x: Box::new(x),
+                    x: Box::new(args.remove(0)),
                     lo: Box::new(lo),
                     hi: Box::new(hi),
                 })
@@ -664,9 +441,8 @@ impl ScalarCursor<'_> {
                 expect_arity(3)?;
                 let c = args.remove(2);
                 let b = args.remove(1);
-                let a = args.remove(0);
                 Ok(ScalarExpr::Fma {
-                    a: Box::new(a),
+                    a: Box::new(args.remove(0)),
                     b: Box::new(b),
                     c: Box::new(c),
                 })
@@ -675,9 +451,8 @@ impl ScalarCursor<'_> {
                 expect_arity(3)?;
                 let else_val = args.remove(2);
                 let then_val = args.remove(1);
-                let cond = args.remove(0);
                 Ok(ScalarExpr::Select {
-                    cond: Box::new(cond),
+                    cond: Box::new(args.remove(0)),
                     then_val: Box::new(then_val),
                     else_val: Box::new(else_val),
                 })
@@ -695,39 +470,38 @@ pub(super) fn parse_scalar_map_block(
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<(ScalarDomain, Vec<ScalarStmt>), ParseError> {
-    let mut cur = ScalarCursor { tokens, pos };
-    let (var, _) = cur.expect_ident("map index variable")?;
-    cur.expect_keyword("in")?;
-    let bound = cur.parse_zero_to_bound()?;
-    let stmts = cur.parse_block_stmts(false)?;
+    let mut p = ScalarParser::new(tokens, pos);
+    let (var, _) = p.cur.expect_ident("map index variable")?;
+    p.cur.expect_keyword("in")?;
+    let bound = p.parse_zero_to_bound()?;
+    let stmts = p.parse_block_stmts()?;
     Ok((ScalarDomain::Map { var, bound }, stmts))
 }
 
-/// Parses `reduce_rows [g in 0..groups,] r in 0..rows, c in 0..cols { <stmts> }`
-/// (after `reduce_rows` keyword has already been consumed).
+/// Parses `reduce_rows [g in 0..groups,] r in 0..rows, c in 0..cols { <stmts> }`.
 pub(super) fn parse_scalar_reduce_rows_block(
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<(ScalarDomain, Vec<ScalarStmt>), ParseError> {
-    let mut cur = ScalarCursor { tokens, pos };
-    let (var1, _) = cur.expect_ident("reduce_rows axis variable")?;
-    cur.expect_keyword("in")?;
-    let bound1 = cur.parse_zero_to_bound()?;
-    cur.expect(&TokenKind::Comma)?;
-    let (var2, _) = cur.expect_ident("reduce_rows second axis variable")?;
-    cur.expect_keyword("in")?;
-    let bound2 = cur.parse_zero_to_bound()?;
+    let mut p = ScalarParser::new(tokens, pos);
+    let (var1, _) = p.cur.expect_ident("reduce_rows axis variable")?;
+    p.cur.expect_keyword("in")?;
+    let bound1 = p.parse_zero_to_bound()?;
+    p.cur.expect(&TokenKind::Comma)?;
+    let (var2, _) = p.cur.expect_ident("reduce_rows second axis variable")?;
+    p.cur.expect_keyword("in")?;
+    let bound2 = p.parse_zero_to_bound()?;
     let (group_var, groups_bound, row_var, rows_bound, col_var, cols_bound) =
-        if cur.at(&TokenKind::Comma) {
-            cur.bump();
-            let (var3, _) = cur.expect_ident("reduce_rows column variable")?;
-            cur.expect_keyword("in")?;
-            let bound3 = cur.parse_zero_to_bound()?;
+        if p.cur.at(&TokenKind::Comma) {
+            p.cur.bump();
+            let (var3, _) = p.cur.expect_ident("reduce_rows column variable")?;
+            p.cur.expect_keyword("in")?;
+            let bound3 = p.parse_zero_to_bound()?;
             (Some(var1), Some(bound1), var2, bound2, var3, bound3)
         } else {
             (None, None, var1, bound1, var2, bound2)
         };
-    let stmts = cur.parse_block_stmts(true)?;
+    let stmts = p.parse_block_stmts()?;
     Ok((
         ScalarDomain::ReduceRows {
             group_var,

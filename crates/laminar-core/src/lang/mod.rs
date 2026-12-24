@@ -8,6 +8,7 @@
 
 pub mod block_parser;
 pub mod block_printer;
+mod cursor;
 pub mod generics;
 pub mod graph_ast;
 pub mod lexer;

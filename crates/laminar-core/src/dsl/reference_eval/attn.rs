@@ -3,9 +3,8 @@
 use crate::dsl::eval_block_ir::EvalScalar;
 
 use super::{
-    bf16_to_f64, bytes_to_f32, bytes_to_u16, copy_bytes_to_u16, dequant_nvfp4_block16,
-    f32_to_bytes, f64_to_bf16, i32_to_bytes, run_f64_block_ir, sigmoid_f64, u16_to_bytes,
-    u32_to_bytes,
+    bytes_to_f32, bytes_to_u16, copy_bytes_to_u16, f32_to_bytes, i32_to_bytes, run_f64_block_ir,
+    u16_to_bytes, u32_to_bytes,
 };
 
 /// Pure `f64` reference for `laminar_qk_norm_rope_kv_append_bf16`:
@@ -138,60 +137,59 @@ pub fn ref_gqa_attn_bf16(
 ) -> Vec<u16> {
     assert!(n_q.is_multiple_of(n_kv));
     assert_eq!(q.len(), n_toks * n_q * head_dim);
-    let gqa = n_q / n_kv;
-    let mut out = vec![0u16; n_toks * n_q * head_dim];
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(kv_k);
+    let mut vb = u16_to_bytes(kv_v);
+    let mut gb = gate.map_or_else(
+        || vec![0u8; (n_toks * n_q * head_dim).max(1) * 2],
+        u16_to_bytes,
+    );
+    let mut ob = vec![0u8; n_toks * n_q * head_dim * 2];
+    run_f64_block_ir(
+        "laminar_gqa_attn_bf16",
+        &mut [&mut qb, &mut kb, &mut vb, &mut gb, &mut ob],
+        &[
+            EvalScalar::U32(pos0 as u32),
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(scale),
+            EvalScalar::U32(window as u32),
+            EvalScalar::U32(kv_cap as u32),
+            EvalScalar::U32(u32::from(is_ring)),
+            EvalScalar::U32(u32::from(gate.is_some())),
+        ],
+    );
+    bytes_to_u16(&ob)
+}
 
-    for t in 0..n_toks {
-        let q_pos = pos0 + t;
-        let start_pos = if window > 0 && q_pos + 1 > window {
-            q_pos + 1 - window
-        } else {
-            0
-        };
-        let end_pos = q_pos + 1;
-
-        for qh in 0..n_q {
-            let kvh = qh / gqa;
-            let q_off = (t * n_q + qh) * head_dim;
-            let q_vec: Vec<f64> = q[q_off..q_off + head_dim]
-                .iter()
-                .map(|&b| bf16_to_f64(b))
-                .collect();
-
-            let mut scores = Vec::with_capacity(end_pos - start_pos);
-            let mut max_s = f64::NEG_INFINITY;
-            for p_idx in start_pos..end_pos {
-                let slot = if is_ring { p_idx % kv_cap } else { p_idx };
-                let kv_off = (slot * n_kv + kvh) * head_dim;
-                let mut dot = 0.0_f64;
-                for d in 0..head_dim {
-                    dot += q_vec[d] * bf16_to_f64(kv_k[kv_off + d]);
-                }
-                let s = dot * scale;
-                max_s = max_s.max(s);
-                scores.push((slot, s));
-            }
-
-            let mut acc = vec![0.0_f64; head_dim];
-            let mut l_sum = 0.0_f64;
-            for &(slot, s) in &scores {
-                let pw = (s - max_s).exp();
-                l_sum += pw;
-                let kv_off = (slot * n_kv + kvh) * head_dim;
-                for d in 0..head_dim {
-                    acc[d] += pw * bf16_to_f64(kv_v[kv_off + d]);
-                }
-            }
-            for d in 0..head_dim {
-                let mut res = if l_sum > 0.0 { acc[d] / l_sum } else { 0.0 };
-                if let Some(g) = gate {
-                    res *= sigmoid_f64(bf16_to_f64(g[q_off + d]));
-                }
-                out[q_off + d] = f64_to_bf16(res);
-            }
-        }
-    }
-    out
+fn run_splitk_reduce_f64(
+    part_o: &mut [u8],
+    part_ml: &mut [u8],
+    gate: Option<&[u16]>,
+    n_toks: usize,
+    n_q: usize,
+    head_dim: usize,
+    n_splits: usize,
+) -> Vec<u16> {
+    let mut gb = gate.map_or_else(
+        || vec![0u8; (n_toks * n_q * head_dim).max(1) * 2],
+        u16_to_bytes,
+    );
+    let mut ob = vec![0u8; n_toks * n_q * head_dim * 2];
+    run_f64_block_ir(
+        "laminar_gqa_attn_splitk_reduce",
+        &mut [part_o, part_ml, &mut gb, &mut ob],
+        &[
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::U32(n_splits as u32),
+            EvalScalar::U32(u32::from(gate.is_some())),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for Split-K stage-1 + stage-2 (`laminar_gqa_attn_bf16_splitk` +
@@ -220,95 +218,37 @@ pub fn ref_gqa_attn_bf16_splitk(
 ) -> Vec<u16> {
     assert!(n_splits >= 1);
     assert!(n_q.is_multiple_of(n_kv));
-    let gqa = n_q / n_kv;
     let total_slots = n_toks * n_q * n_splits;
-    let mut part_o = vec![0.0_f64; total_slots * head_dim];
-    let mut part_m = vec![f64::NEG_INFINITY; total_slots];
-    let mut part_l = vec![0.0_f64; total_slots];
-
-    for t in 0..n_toks {
-        let q_pos = pos0 + t;
-        let start_pos = if window > 0 && q_pos + 1 > window {
-            q_pos + 1 - window
-        } else {
-            0
-        };
-        let end_pos = q_pos + 1;
-        let kv_len = end_pos - start_pos;
-        let chunk = kv_len.div_ceil(n_splits);
-
-        for qh in 0..n_q {
-            let kvh = qh / gqa;
-            let q_off = (t * n_q + qh) * head_dim;
-            for sp in 0..n_splits {
-                let s_start = start_pos + sp * chunk;
-                let s_end = end_pos.min(s_start + chunk);
-                if s_start >= s_end {
-                    continue;
-                }
-                let mut scores = Vec::with_capacity(s_end - s_start);
-                let mut m_sp = f64::NEG_INFINITY;
-                for p_idx in s_start..s_end {
-                    let slot = if is_ring { p_idx % kv_cap } else { p_idx };
-                    let kv_off = (slot * n_kv + kvh) * head_dim;
-                    let mut dot = 0.0_f64;
-                    for d in 0..head_dim {
-                        dot += bf16_to_f64(q[q_off + d]) * bf16_to_f64(kv_k[kv_off + d]);
-                    }
-                    let s = dot * scale;
-                    m_sp = m_sp.max(s);
-                    scores.push((slot, s));
-                }
-                let slot_out = (t * n_q + qh) * n_splits + sp;
-                let mut l_sp = 0.0_f64;
-                for &(slot, s) in &scores {
-                    let pw = (s - m_sp).exp();
-                    l_sp += pw;
-                    let kv_off = (slot * n_kv + kvh) * head_dim;
-                    for d in 0..head_dim {
-                        part_o[slot_out * head_dim + d] += pw * bf16_to_f64(kv_v[kv_off + d]);
-                    }
-                }
-                part_m[slot_out] = m_sp;
-                part_l[slot_out] = l_sp;
-            }
-        }
-    }
-
-    // Log-sum-exp reduction across splits.
-    let mut out = vec![0u16; n_toks * n_q * head_dim];
-    for t in 0..n_toks {
-        for qh in 0..n_q {
-            let base = (t * n_q + qh) * n_splits;
-            let mut m_max = f64::NEG_INFINITY;
-            for sp in 0..n_splits {
-                if part_l[base + sp] > 0.0 {
-                    m_max = m_max.max(part_m[base + sp]);
-                }
-            }
-            let mut acc = vec![0.0_f64; head_dim];
-            let mut l_tot = 0.0_f64;
-            for sp in 0..n_splits {
-                let l_sp = part_l[base + sp];
-                if l_sp > 0.0 {
-                    let w = (part_m[base + sp] - m_max).exp();
-                    l_tot += l_sp * w;
-                    for d in 0..head_dim {
-                        acc[d] += part_o[(base + sp) * head_dim + d] * w;
-                    }
-                }
-            }
-            let q_off = (t * n_q + qh) * head_dim;
-            for d in 0..head_dim {
-                let mut res = if l_tot > 0.0 { acc[d] / l_tot } else { 0.0 };
-                if let Some(g) = gate {
-                    res *= sigmoid_f64(bf16_to_f64(g[q_off + d]));
-                }
-                out[q_off + d] = f64_to_bf16(res);
-            }
-        }
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(kv_k);
+    let mut vb = u16_to_bytes(kv_v);
+    let mut part_o = vec![0u8; total_slots * head_dim * 4];
+    let mut part_ml = vec![0u8; total_slots * 8];
+    run_f64_block_ir(
+        "laminar_gqa_attn_bf16_splitk",
+        &mut [&mut qb, &mut kb, &mut vb, &mut part_o, &mut part_ml],
+        &[
+            EvalScalar::U32(pos0 as u32),
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(scale),
+            EvalScalar::U32(window as u32),
+            EvalScalar::U32(kv_cap as u32),
+            EvalScalar::U32(u32::from(is_ring)),
+            EvalScalar::U32(n_splits as u32),
+        ],
+    );
+    run_splitk_reduce_f64(
+        &mut part_o,
+        &mut part_ml,
+        gate,
+        n_toks,
+        n_q,
+        head_dim,
+        n_splits,
+    )
 }
 
 /// Pure `f64` reference for causal GQA attention over unit-scale NVFP4 KV cache with optional
@@ -336,67 +276,35 @@ pub fn ref_gqa_attn_nvfp4(
     assert!(head_dim.is_multiple_of(16));
     assert!(n_q.is_multiple_of(n_kv));
     assert_eq!(q.len(), n_toks * n_q * head_dim);
-    let gqa = n_q / n_kv;
-    let n_blk = head_dim / 16;
-    let half_d = head_dim / 2;
-
-    let decode_nvfp4_head = |u8_buf: &[u8], sc_buf: &[u8], slot_h: usize| -> Vec<f64> {
-        let mut out = vec![0.0_f64; head_dim];
-        for b in 0..n_blk {
-            let blk = dequant_nvfp4_block16(
-                &u8_buf[slot_h * half_d + b * 8..slot_h * half_d + (b + 1) * 8],
-                sc_buf[slot_h * n_blk + b],
-                1.0,
-            );
-            out[b * 16..(b + 1) * 16].copy_from_slice(&blk);
-        }
-        out
-    };
-
-    let mut out = vec![0u16; n_toks * n_q * head_dim];
-    for t in 0..n_toks {
-        let end_pos = pos0 + t + 1;
-        for qh in 0..n_q {
-            let kvh = qh / gqa;
-            let q_off = (t * n_q + qh) * head_dim;
-            let q_vec: Vec<f64> = q[q_off..q_off + head_dim]
-                .iter()
-                .map(|&b| bf16_to_f64(b))
-                .collect();
-
-            let mut scores = Vec::with_capacity(end_pos);
-            let mut max_s = f64::NEG_INFINITY;
-            for p_idx in 0..end_pos {
-                let k_vec = decode_nvfp4_head(kv_k_u8, kv_k_sc, p_idx * n_kv + kvh);
-                let mut dot = 0.0_f64;
-                for d in 0..head_dim {
-                    dot += q_vec[d] * k_vec[d];
-                }
-                let s = dot * scale;
-                max_s = max_s.max(s);
-                scores.push(s);
-            }
-
-            let mut acc = vec![0.0_f64; head_dim];
-            let mut l_sum = 0.0_f64;
-            for (p_idx, &s) in scores.iter().enumerate() {
-                let pw = (s - max_s).exp();
-                l_sum += pw;
-                let v_vec = decode_nvfp4_head(kv_v_u8, kv_v_sc, p_idx * n_kv + kvh);
-                for d in 0..head_dim {
-                    acc[d] += pw * v_vec[d];
-                }
-            }
-            for d in 0..head_dim {
-                let mut res = if l_sum > 0.0 { acc[d] / l_sum } else { 0.0 };
-                if let Some(g) = gate {
-                    res *= sigmoid_f64(bf16_to_f64(g[q_off + d]));
-                }
-                out[q_off + d] = f64_to_bf16(res);
-            }
-        }
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kq = kv_k_u8.to_vec();
+    let mut ks = kv_k_sc.to_vec();
+    let mut vq = kv_v_u8.to_vec();
+    let mut vs = kv_v_sc.to_vec();
+    let mut part_o = vec![0u8; n_toks * n_q * head_dim * 4];
+    let mut part_ml = vec![0u8; n_toks * n_q * 8];
+    run_f64_block_ir(
+        "laminar_gqa_attn_nvfp4_splitk",
+        &mut [
+            &mut qb,
+            &mut kq,
+            &mut ks,
+            &mut vq,
+            &mut vs,
+            &mut part_o,
+            &mut part_ml,
+        ],
+        &[
+            EvalScalar::U32(pos0 as u32),
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(scale),
+            EvalScalar::U32(1),
+        ],
+    );
+    run_splitk_reduce_f64(&mut part_o, &mut part_ml, gate, n_toks, n_q, head_dim, 1)
 }
 
 /// Pure `f64` reference for `laminar_qk_norm_rope_kv_append_bf16_batched`:
@@ -535,30 +443,32 @@ pub fn ref_gqa_attn_bf16_batched(
     slot_kv_stride: usize,
 ) -> Vec<u16> {
     assert_eq!(pos_ids.len(), batch);
-    let mut out = vec![0u16; batch * n_q * head_dim];
-    for (b, &pos_u32) in pos_ids.iter().enumerate() {
-        let q_slice = &q[b * n_q * head_dim..(b + 1) * n_q * head_dim];
-        let slot_k = &kv_k[b * slot_kv_stride..(b + 1) * slot_kv_stride];
-        let slot_v = &kv_v[b * slot_kv_stride..(b + 1) * slot_kv_stride];
-        let gate_slice = gate.map(|g| &g[b * n_q * head_dim..(b + 1) * n_q * head_dim]);
-        let y_b = ref_gqa_attn_bf16(
-            q_slice,
-            slot_k,
-            slot_v,
-            gate_slice,
-            pos_u32 as usize,
-            1,
-            n_q,
-            n_kv,
-            head_dim,
-            scale,
-            window,
-            kv_cap,
-            is_ring,
-        );
-        out[b * n_q * head_dim..(b + 1) * n_q * head_dim].copy_from_slice(&y_b);
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(kv_k);
+    let mut vb = u16_to_bytes(kv_v);
+    let mut gb = gate.map_or_else(
+        || vec![0u8; (batch * n_q * head_dim).max(1) * 2],
+        u16_to_bytes,
+    );
+    let mut ob = vec![0u8; batch * n_q * head_dim * 2];
+    let mut pos_b = u32_to_bytes(pos_ids);
+    run_f64_block_ir(
+        "laminar_gqa_attn_bf16_batched",
+        &mut [&mut qb, &mut kb, &mut vb, &mut gb, &mut ob, &mut pos_b],
+        &[
+            EvalScalar::U32(batch as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(scale),
+            EvalScalar::U32(window as u32),
+            EvalScalar::U32(kv_cap as u32),
+            EvalScalar::U32(u32::from(is_ring)),
+            EvalScalar::U32(u32::from(gate.is_some())),
+            EvalScalar::U32(slot_kv_stride as u32),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for batched multi-stream causal GQA attention over unit-scale NVFP4 KV
@@ -586,36 +496,38 @@ pub fn ref_gqa_attn_nvfp4_batched(
 ) -> Vec<u16> {
     assert_eq!(pos_ids.len(), batch);
     assert_eq!(slot_tok_offsets.len(), batch);
-    let half_d = head_dim / 2;
-    let n_blk = head_dim / 16;
-    let mut out = vec![0u16; batch * n_q * head_dim];
-    for b in 0..batch {
-        let tok_base = slot_tok_offsets[b] as usize;
-        let q_pos = pos_ids[b] as usize;
-        let end_tok = tok_base + q_pos + 1;
-        let q_slice = &q[b * n_q * head_dim..(b + 1) * n_q * head_dim];
-        let gate_slice = gate.map(|g| &g[b * n_q * head_dim..(b + 1) * n_q * head_dim]);
-        let u8_start = tok_base * n_kv * half_d;
-        let u8_end = end_tok * n_kv * half_d;
-        let sc_start = tok_base * n_kv * n_blk;
-        let sc_end = end_tok * n_kv * n_blk;
-        let y_b = ref_gqa_attn_nvfp4(
-            q_slice,
-            &kv_k_u8[u8_start..u8_end],
-            &kv_k_sc[sc_start..sc_end],
-            &kv_v_u8[u8_start..u8_end],
-            &kv_v_sc[sc_start..sc_end],
-            gate_slice,
-            q_pos,
-            1,
-            n_q,
-            n_kv,
-            head_dim,
-            scale,
-        );
-        out[b * n_q * head_dim..(b + 1) * n_q * head_dim].copy_from_slice(&y_b);
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kq = kv_k_u8.to_vec();
+    let mut ks = kv_k_sc.to_vec();
+    let mut vq = kv_v_u8.to_vec();
+    let mut vs = kv_v_sc.to_vec();
+    let mut part_o = vec![0u8; batch * n_q * head_dim * 4];
+    let mut part_ml = vec![0u8; batch * n_q * 8];
+    let mut pos_b = u32_to_bytes(pos_ids);
+    let mut off_b = u32_to_bytes(slot_tok_offsets);
+    run_f64_block_ir(
+        "laminar_gqa_attn_nvfp4_splitk_batched",
+        &mut [
+            &mut qb,
+            &mut kq,
+            &mut ks,
+            &mut vq,
+            &mut vs,
+            &mut part_o,
+            &mut part_ml,
+            &mut pos_b,
+            &mut off_b,
+        ],
+        &[
+            EvalScalar::U32(batch as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(scale),
+            EvalScalar::U32(1),
+        ],
+    );
+    run_splitk_reduce_f64(&mut part_o, &mut part_ml, gate, batch, n_q, head_dim, 1)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_gqa_attn_sink_bf16`:

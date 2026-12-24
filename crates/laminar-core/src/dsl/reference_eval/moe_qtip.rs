@@ -2,7 +2,9 @@
 
 use crate::dsl::lower_qtip_cuda::QTIP_GAUSS_LUT_256_F16_BITS;
 
-use super::{bf16_to_f64, f16_to_f64, f64_to_bf16, fwht256_in_place_f64};
+use super::{
+    eval_moe_gate_up_csr_f64, eval_moe_w2_combine_csr_f64, f16_to_f64, prepare_fwht256_rows_f64,
+};
 
 #[inline]
 const fn qtip_mix(key: u32) -> u32 {
@@ -10,16 +12,6 @@ const fn qtip_mix(key: u32) -> u32 {
     h ^= h >> 15;
     h = h.wrapping_mul(0x2C1B_3C6D);
     h ^ (h >> 12)
-}
-
-#[inline]
-fn apply_clamped_swiglu_f64(gate: f64, up: f64, limit: f64) -> f64 {
-    let (g, u) = if limit > 0.0 {
-        (gate.min(limit), up.clamp(-limit, limit))
-    } else {
-        (gate, up)
-    };
-    (g / (1.0 + (-g).exp())) * u
 }
 
 fn qtip_v2_dot_rot_f64(
@@ -83,55 +75,40 @@ pub fn ref_moe_qtip_v2_gate_up_swiglu_csr(
     swiglu_limit: f32,
     pre_rotated: bool,
 ) -> Vec<u16> {
-    let n_chunks = hidden_dim / 256;
-    let row_bytes = n_chunks * 16 * (k_bits as usize);
+    let row_bytes = (hidden_dim / 256) * 16 * (k_bits as usize);
     let row_scales = hidden_dim >> group_shift;
-    let mut x_rot = vec![0.0_f64; num_tokens * hidden_dim];
-    for t in 0..num_tokens {
-        for ch in 0..n_chunks {
-            let mut buf = [0.0_f64; 256];
-            for j in 0..256 {
-                buf[j] = bf16_to_f64(x[t * hidden_dim + ch * 256 + j]);
-            }
-            if !pre_rotated {
-                fwht256_in_place_f64(&mut buf);
-            }
-            x_rot[t * hidden_dim + ch * 256..t * hidden_dim + (ch + 1) * 256].copy_from_slice(&buf);
-        }
-    }
-    let mut out = vec![0u16; num_tokens * topk * inter_dim];
-    for u in 0..num_unique {
-        let e = unique_expert_ids[u] as usize;
-        let start = csr_offsets[u] as usize;
-        let end = csr_offsets[u + 1] as usize;
-        for &ts_u32 in &sorted_tok_slot[start..end] {
-            let ts = ts_u32 as usize;
-            let tok_idx = ts / topk;
+    let x_rot = prepare_fwht256_rows_f64(x, num_tokens, hidden_dim, pre_rotated);
+    eval_moe_gate_up_csr_f64(
+        unique_expert_ids,
+        csr_offsets,
+        sorted_tok_slot,
+        num_unique,
+        num_tokens,
+        topk,
+        inter_dim,
+        f64::from(swiglu_limit),
+        |tok_idx, e, n| {
             let rx = &x_rot[tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim];
-            for n in 0..inter_dim {
-                let erow = e * inter_dim + n;
-                let ag = qtip_v2_dot_rot_f64(
-                    rx,
-                    &w_gate_q[erow * row_bytes..(erow + 1) * row_bytes],
-                    &w_gate_s[erow * row_scales..(erow + 1) * row_scales],
-                    hidden_dim,
-                    k_bits,
-                    group_shift as usize,
-                );
-                let au = qtip_v2_dot_rot_f64(
-                    rx,
-                    &w_up_q[erow * row_bytes..(erow + 1) * row_bytes],
-                    &w_up_s[erow * row_scales..(erow + 1) * row_scales],
-                    hidden_dim,
-                    k_bits,
-                    group_shift as usize,
-                );
-                out[ts * inter_dim + n] =
-                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, f64::from(swiglu_limit)));
-            }
-        }
-    }
-    out
+            let erow = e * inter_dim + n;
+            let ag = qtip_v2_dot_rot_f64(
+                rx,
+                &w_gate_q[erow * row_bytes..(erow + 1) * row_bytes],
+                &w_gate_s[erow * row_scales..(erow + 1) * row_scales],
+                hidden_dim,
+                k_bits,
+                group_shift as usize,
+            );
+            let au = qtip_v2_dot_rot_f64(
+                rx,
+                &w_up_q[erow * row_bytes..(erow + 1) * row_bytes],
+                &w_up_s[erow * row_scales..(erow + 1) * row_scales],
+                hidden_dim,
+                k_bits,
+                group_shift as usize,
+            );
+            (ag, au)
+        },
+    )
 }
 
 /// FP64 reference oracle for `laminar_moe_qtip_v2_k{3,4,5,6,7}_w2_combine_csr`.
@@ -157,44 +134,30 @@ pub fn ref_moe_qtip_v2_w2_combine_csr(
     group_shift: u32,
     pre_rotated: bool,
 ) -> Vec<u16> {
-    let n_chunks = hidden_dim / 256;
-    let row_bytes = n_chunks * 16 * (k_bits as usize);
+    let row_bytes = (hidden_dim / 256) * 16 * (k_bits as usize);
     let row_scales = hidden_dim >> group_shift;
-    let mut acc_out = vec![0.0_f64; num_tokens * latent_dim];
-    for u in 0..num_unique {
-        let e = unique_expert_ids[u] as usize;
-        let start = csr_offsets[u] as usize;
-        let end = csr_offsets[u + 1] as usize;
-        for &ts_u32 in &sorted_tok_slot[start..end] {
-            let ts = ts_u32 as usize;
-            let tok_idx = ts / topk;
-            let wt = f64::from(topk_weights[ts]);
-            let mut h_rot = vec![0.0_f64; hidden_dim];
-            for ch in 0..n_chunks {
-                let mut buf = [0.0_f64; 256];
-                for j in 0..256 {
-                    buf[j] = bf16_to_f64(expert_hidden[ts * hidden_dim + ch * 256 + j]);
-                }
-                if !pre_rotated {
-                    fwht256_in_place_f64(&mut buf);
-                }
-                h_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
-            }
-            for d in 0..latent_dim {
-                let erow = e * latent_dim + d;
-                let acc = qtip_v2_dot_rot_f64(
-                    &h_rot,
-                    &w2_q[erow * row_bytes..(erow + 1) * row_bytes],
-                    &w2_s[erow * row_scales..(erow + 1) * row_scales],
-                    hidden_dim,
-                    k_bits,
-                    group_shift as usize,
-                );
-                acc_out[tok_idx * latent_dim + d] += wt * acc;
-            }
-        }
-    }
-    acc_out.into_iter().map(f64_to_bf16).collect()
+    let h_rot = prepare_fwht256_rows_f64(expert_hidden, num_tokens * topk, hidden_dim, pre_rotated);
+    eval_moe_w2_combine_csr_f64(
+        topk_weights,
+        unique_expert_ids,
+        csr_offsets,
+        sorted_tok_slot,
+        num_unique,
+        num_tokens,
+        topk,
+        latent_dim,
+        |ts, e, d| {
+            let erow = e * latent_dim + d;
+            qtip_v2_dot_rot_f64(
+                &h_rot[ts * hidden_dim..(ts + 1) * hidden_dim],
+                &w2_q[erow * row_bytes..(erow + 1) * row_bytes],
+                &w2_s[erow * row_scales..(erow + 1) * row_scales],
+                hidden_dim,
+                k_bits,
+                group_shift as usize,
+            )
+        },
+    )
 }
 
 #[cfg(test)]

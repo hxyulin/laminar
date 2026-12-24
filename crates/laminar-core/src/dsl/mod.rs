@@ -23,10 +23,13 @@ pub mod contract_ir;
 pub mod cpu_microkernels;
 pub mod cuda_modules;
 pub mod dflash_ir;
+pub(crate) mod emit_block_common;
 #[cfg(feature = "backend-cpu-cpp")]
 pub mod emit_block_cpu;
 #[cfg(feature = "backend-cuda")]
 pub mod emit_block_cuda;
+#[cfg(any(feature = "backend-cuda", feature = "backend-rocm"))]
+pub(crate) mod emit_block_gpu_cpp;
 #[cfg(feature = "backend-keel")]
 pub mod emit_block_keel;
 #[cfg(feature = "backend-level-zero")]

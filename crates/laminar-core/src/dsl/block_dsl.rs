@@ -679,240 +679,298 @@ pub fn load_local_u8(buf: impl Into<String>, idx: BlockExpr) -> BlockExpr {
 }
 
 // ============================================================================
-// BlockStmt Constructors
+// BlockStmt & LaneStmt Shared Leaf Constructors
 // ============================================================================
 
-/// Declares a scalar local variable at CTA level.
+macro_rules! define_leaf_stmt_builders {
+    (
+        stmt = $Stmt:ident,
+        scope_doc = $scope:literal,
+        let_scalar = $let_scalar:ident,
+        let_vec = $let_vec:ident,
+        let_f32 = $let_f32:ident,
+        let_u32 = $let_u32:ident,
+        let_u64 = $let_u64:ident,
+        let_i32 = $let_i32:ident,
+        let_bool = $let_bool:ident,
+        let_u8 = $let_u8:ident,
+        let_f16 = $let_f16:ident,
+        let_bf16 = $let_bf16:ident,
+        local_array = $local_array:ident,
+        assign = $assign:ident,
+        add_assign = $add_assign:ident,
+        fma_assign = $fma_assign:ident,
+        store_global = $store_global:ident,
+        store_bf16 = $store_bf16:ident,
+        store_bf16_raw = $store_bf16_raw:ident,
+        store_f16 = $store_f16:ident,
+        store_i32 = $store_i32:ident,
+        store_f32 = $store_f32:ident,
+        store_u32 = $store_u32:ident,
+        store_u8 = $store_u8:ident,
+        store_shared = $store_shared:ident,
+        store_shared_f32 = $store_shared_f32:ident,
+        store_shared_u32 = $store_shared_u32:ident,
+        store_shared_i32 = $store_shared_i32:ident,
+        store_local = $store_local:ident,
+        atomic_shared_u32 = $atomic_shared_u32:ident,
+        atomic_shared_f32 = $atomic_shared_f32:ident,
+        atomic_global_u32 = $atomic_global_u32:ident,
+        atomic_global_f32 = $atomic_global_f32:ident,
+    ) => {
+        #[doc = concat!("Declares a scalar local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_scalar(name: impl Into<String>, ty: ScalarType, expr: BlockExpr) -> $Stmt {
+            $Stmt::Let { name: name.into(), ty: BlockType::scalar(ty), expr }
+        }
+        #[doc = concat!("Declares a packed vector local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_vec(name: impl Into<String>, elem: ScalarType, lanes: u8, expr: BlockExpr) -> $Stmt {
+            $Stmt::Let { name: name.into(), ty: BlockType::Vector { elem, lanes }, expr }
+        }
+        #[doc = concat!("Declares an `f32` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_f32(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::F32, expr) }
+        #[doc = concat!("Declares a `u32` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_u32(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::U32, expr) }
+        #[doc = concat!("Declares a `u64` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_u64(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::U64, expr) }
+        #[doc = concat!("Declares an `i32` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_i32(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::I32, expr) }
+        #[doc = concat!("Declares a `bool` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_bool(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::Bool, expr) }
+        #[doc = concat!("Declares a `u8` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_u8(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::U8, expr) }
+        #[doc = concat!("Declares an `f16` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_f16(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::F16, expr) }
+        #[doc = concat!("Declares a `bf16` local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $let_bf16(name: impl Into<String>, expr: BlockExpr) -> $Stmt { $let_scalar(name, ScalarType::Bf16, expr) }
+        #[doc = concat!("Declares a thread-private fixed-size local array ", $scope, ".")]
+        #[must_use]
+        pub fn $local_array(name: impl Into<String>, elem_ty: ScalarType, len: usize) -> $Stmt {
+            $Stmt::LocalArray { name: name.into(), elem_ty, len }
+        }
+        #[doc = concat!("Assigns to an existing local variable ", $scope, ".")]
+        #[must_use]
+        pub fn $assign(name: impl Into<String>, expr: BlockExpr) -> $Stmt {
+            $Stmt::Assign { name: name.into(), expr }
+        }
+        #[doc = concat!("Adds `rhs` into an existing local variable (`name = name + rhs`) ", $scope, ".")]
+        #[must_use]
+        pub fn $add_assign(name: &str, rhs: BlockExpr) -> $Stmt { $assign(name, var(name) + rhs) }
+        #[doc = concat!("Accumulates `a * b` into an existing local variable (`name = fma(a, b, name)`) ", $scope, ".")]
+        #[must_use]
+        pub fn $fma_assign(name: &str, a: BlockExpr, b: BlockExpr) -> $Stmt { $assign(name, fma(a, b, var(name))) }
+        #[doc = concat!("Stores a scalar value to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_global(buf: impl Into<String>, elem_ty: ScalarType, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $Stmt::Store {
+                space: MemSpace::Global,
+                buf: buf.into(),
+                elem_ty,
+                index,
+                value,
+                scope: AccessScope::CrossWarp,
+                align: AlignProof::Unaligned,
+            }
+        }
+        #[doc = concat!("Encodes an F32 value to BF16 and stores it to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_bf16(buf: impl Into<String>, index: BlockExpr, f32_val: BlockExpr) -> $Stmt {
+            $store_global(buf, ScalarType::Bf16, index, f32_val.f32_to_bf16())
+        }
+        #[doc = concat!("Stores a raw BF16 value to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_bf16_raw(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $store_global(buf, ScalarType::Bf16, index, value)
+        }
+        #[doc = concat!("Encodes an F32 value to F16 and stores it to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_f16(buf: impl Into<String>, index: BlockExpr, f32_val: BlockExpr) -> $Stmt {
+            $store_global(buf, ScalarType::F16, index, f32_val.f32_to_f16())
+        }
+        #[doc = concat!("Stores an I32 value to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_i32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $store_global(buf, ScalarType::I32, index, value)
+        }
+        #[doc = concat!("Stores an F32 value to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_f32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $store_global(buf, ScalarType::F32, index, value)
+        }
+        #[doc = concat!("Stores a U32 value to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_u32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $store_global(buf, ScalarType::U32, index, value)
+        }
+        #[doc = concat!("Stores a U8 value to global memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_u8(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $store_global(buf, ScalarType::U8, index, value)
+        }
+        #[doc = concat!("Stores a scalar value to shared memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_shared(
+            buf: impl Into<String>,
+            elem_ty: ScalarType,
+            index: BlockExpr,
+            value: BlockExpr,
+            scope: AccessScope,
+        ) -> $Stmt {
+            $Stmt::Store {
+                space: MemSpace::Shared,
+                buf: buf.into(),
+                elem_ty,
+                index,
+                value,
+                scope,
+                align: AlignProof::Unaligned,
+            }
+        }
+        #[doc = concat!("Stores an F32 value to shared memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_shared_f32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr, scope: AccessScope) -> $Stmt {
+            $store_shared(buf, ScalarType::F32, index, value, scope)
+        }
+        #[doc = concat!("Stores a U32 value to shared memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_shared_u32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr, scope: AccessScope) -> $Stmt {
+            $store_shared(buf, ScalarType::U32, index, value, scope)
+        }
+        #[doc = concat!("Stores an I32 value to shared memory ", $scope, ".")]
+        #[must_use]
+        pub fn $store_shared_i32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr, scope: AccessScope) -> $Stmt {
+            $store_shared(buf, ScalarType::I32, index, value, scope)
+        }
+        #[doc = concat!("Stores a scalar value to a thread-private local array ", $scope, ".")]
+        #[must_use]
+        pub fn $store_local(buf: impl Into<String>, elem_ty: ScalarType, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $Stmt::Store {
+                space: MemSpace::Register,
+                buf: buf.into(),
+                elem_ty,
+                index,
+                value,
+                scope: AccessScope::DisjointPerLane,
+                align: AlignProof::Unaligned,
+            }
+        }
+        #[doc = concat!("Atomic add to shared `u32` allocation ", $scope, ".")]
+        #[must_use]
+        pub fn $atomic_shared_u32(dst: Option<&str>, buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $Stmt::AtomicRmw { dst: dst.map(str::to_owned), space: MemSpace::Shared, buf: buf.into(), elem_ty: ScalarType::U32, index, value, op: AtomicOp::Add }
+        }
+        #[doc = concat!("Atomic add to shared `f32` allocation ", $scope, ".")]
+        #[must_use]
+        pub fn $atomic_shared_f32(dst: Option<&str>, buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $Stmt::AtomicRmw { dst: dst.map(str::to_owned), space: MemSpace::Shared, buf: buf.into(), elem_ty: ScalarType::F32, index, value, op: AtomicOp::Add }
+        }
+        #[doc = concat!("Atomic add to global `u32` buffer ", $scope, ".")]
+        #[must_use]
+        pub fn $atomic_global_u32(dst: Option<&str>, buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $Stmt::AtomicRmw { dst: dst.map(str::to_owned), space: MemSpace::Global, buf: buf.into(), elem_ty: ScalarType::U32, index, value, op: AtomicOp::Add }
+        }
+        #[doc = concat!("Atomic add to global `f32` buffer ", $scope, ".")]
+        #[must_use]
+        pub fn $atomic_global_f32(dst: Option<&str>, buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> $Stmt {
+            $Stmt::AtomicRmw { dst: dst.map(str::to_owned), space: MemSpace::Global, buf: buf.into(), elem_ty: ScalarType::F32, index, value, op: AtomicOp::Add }
+        }
+    };
+}
+
+define_leaf_stmt_builders! {
+    stmt = BlockStmt,
+    scope_doc = "at CTA level",
+    let_scalar = let_scalar,
+    let_vec = let_vec,
+    let_f32 = let_f32,
+    let_u32 = let_u32,
+    let_u64 = let_u64,
+    let_i32 = let_i32,
+    let_bool = let_bool,
+    let_u8 = let_u8,
+    let_f16 = let_f16,
+    let_bf16 = let_bf16,
+    local_array = local_array,
+    assign = assign,
+    add_assign = add_assign,
+    fma_assign = fma_assign,
+    store_global = store_global,
+    store_bf16 = store_bf16,
+    store_bf16_raw = store_bf16_raw,
+    store_f16 = store_f16,
+    store_i32 = store_i32,
+    store_f32 = store_f32,
+    store_u32 = store_u32,
+    store_u8 = store_u8,
+    store_shared = store_shared,
+    store_shared_f32 = store_shared_f32,
+    store_shared_u32 = store_shared_u32,
+    store_shared_i32 = store_shared_i32,
+    store_local = store_local,
+    atomic_shared_u32 = atomic_add_shared_u32,
+    atomic_shared_f32 = atomic_add_shared_f32,
+    atomic_global_u32 = atomic_add_global_u32,
+    atomic_global_f32 = atomic_add_global_f32,
+}
+
+define_leaf_stmt_builders! {
+    stmt = LaneStmt,
+    scope_doc = "inside a lane-divergent region",
+    let_scalar = l_let,
+    let_vec = l_let_vec,
+    let_f32 = l_let_f32,
+    let_u32 = l_let_u32,
+    let_u64 = l_let_u64,
+    let_i32 = l_let_i32,
+    let_bool = l_let_bool,
+    let_u8 = l_let_u8,
+    let_f16 = l_let_f16,
+    let_bf16 = l_let_bf16,
+    local_array = l_local_array,
+    assign = l_assign,
+    add_assign = l_add_assign,
+    fma_assign = l_fma_assign,
+    store_global = l_store_global,
+    store_bf16 = l_store_bf16,
+    store_bf16_raw = l_store_bf16_raw,
+    store_f16 = l_store_f16,
+    store_i32 = l_store_i32,
+    store_f32 = l_store_f32,
+    store_u32 = l_store_u32,
+    store_u8 = l_store_u8,
+    store_shared = l_store_shared,
+    store_shared_f32 = l_store_shared_f32,
+    store_shared_u32 = l_store_shared_u32,
+    store_shared_i32 = l_store_shared_i32,
+    store_local = l_store_local,
+    atomic_shared_u32 = l_atomic_add_shared_u32,
+    atomic_shared_f32 = l_atomic_add_shared_f32,
+    atomic_global_u32 = l_atomic_add_global_u32,
+    atomic_global_f32 = l_atomic_add_global_f32,
+}
+
+/// Packed 4-way signed 8-bit integer dot-product accumulate (`acc + dot4_i8(a, b)`).
 #[must_use]
-pub fn let_scalar(name: impl Into<String>, ty: ScalarType, expr: BlockExpr) -> BlockStmt {
-    BlockStmt::Let {
-        name: name.into(),
-        ty: BlockType::scalar(ty),
-        expr,
+pub fn dot4_i8(a: BlockExpr, b: BlockExpr, acc: BlockExpr) -> BlockExpr {
+    BlockExpr::Dot4I8 {
+        a: Box::new(a),
+        b: Box::new(b),
+        acc: Box::new(acc),
     }
 }
 
-/// Declares an `f32` local variable at CTA level.
-#[must_use]
-pub fn let_f32(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::F32, expr)
-}
-
-/// Declares a `u32` local variable at CTA level.
-#[must_use]
-pub fn let_u32(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::U32, expr)
-}
-
-/// Declares a `u64` local variable at CTA level.
-#[must_use]
-pub fn let_u64(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::U64, expr)
-}
-
-/// Declares an `i32` local variable at CTA level.
-#[must_use]
-pub fn let_i32(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::I32, expr)
-}
-
-/// Declares a `bool` local variable at CTA level.
-#[must_use]
-pub fn let_bool(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::Bool, expr)
-}
-
-/// Declares a `u8` local variable at CTA level.
-#[must_use]
-pub fn let_u8(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::U8, expr)
-}
-
-/// Declares an `f16` local variable at CTA level.
-#[must_use]
-pub fn let_f16(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::F16, expr)
-}
-
-/// Declares a `bf16` local variable at CTA level.
-#[must_use]
-pub fn let_bf16(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    let_scalar(name, ScalarType::Bf16, expr)
-}
-
-/// Declares a packed vector local variable at CTA level.
-#[must_use]
-pub fn let_vec(name: impl Into<String>, elem: ScalarType, lanes: u8, expr: BlockExpr) -> BlockStmt {
-    BlockStmt::Let {
-        name: name.into(),
-        ty: BlockType::Vector { elem, lanes },
-        expr,
-    }
-}
-
-/// Declares a thread-private fixed-size local array at CTA level.
-#[must_use]
-pub fn local_array(name: impl Into<String>, elem_ty: ScalarType, len: usize) -> BlockStmt {
-    BlockStmt::LocalArray {
-        name: name.into(),
-        elem_ty,
-        len,
-    }
-}
-
-/// Assigns to an existing local variable at CTA level.
-#[must_use]
-pub fn assign(name: impl Into<String>, expr: BlockExpr) -> BlockStmt {
-    BlockStmt::Assign {
-        name: name.into(),
-        expr,
-    }
-}
-
-/// Adds `rhs` into an existing local variable (`name = name + rhs`) at CTA level.
-#[must_use]
-pub fn add_assign(name: &str, rhs: BlockExpr) -> BlockStmt {
-    assign(name, var(name) + rhs)
-}
-
-/// Accumulates `a * b` into an existing local variable (`name = fma(a, b, name)`) at CTA level.
-#[must_use]
-pub fn fma_assign(name: &str, a: BlockExpr, b: BlockExpr) -> BlockStmt {
-    assign(name, fma(a, b, var(name)))
-}
-
-/// Stores a scalar value to global memory at CTA level.
-#[must_use]
-pub fn store_global(
-    buf: impl Into<String>,
-    elem_ty: ScalarType,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> BlockStmt {
-    BlockStmt::Store {
-        space: MemSpace::Global,
-        buf: buf.into(),
-        elem_ty,
-        index,
-        value,
-        scope: AccessScope::CrossWarp,
-        align: AlignProof::Unaligned,
-    }
-}
-
-/// Encodes an F32 value to BF16 and stores it to global memory at CTA level.
-#[must_use]
-pub fn store_bf16(buf: impl Into<String>, index: BlockExpr, f32_val: BlockExpr) -> BlockStmt {
-    store_global(buf, ScalarType::Bf16, index, f32_val.f32_to_bf16())
-}
-
-/// Stores a raw BF16 value to global memory at CTA level.
-#[must_use]
-pub fn store_bf16_raw(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> BlockStmt {
-    store_global(buf, ScalarType::Bf16, index, value)
-}
-
-/// Encodes an F32 value to F16 and stores it to global memory at CTA level.
-#[must_use]
-pub fn store_f16(buf: impl Into<String>, index: BlockExpr, f32_val: BlockExpr) -> BlockStmt {
-    store_global(buf, ScalarType::F16, index, f32_val.f32_to_f16())
-}
-
-/// Stores an I32 value to global memory at CTA level.
-#[must_use]
-pub fn store_i32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> BlockStmt {
-    store_global(buf, ScalarType::I32, index, value)
-}
-
-/// Stores an F32 value to global memory at CTA level.
-#[must_use]
-pub fn store_f32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> BlockStmt {
-    store_global(buf, ScalarType::F32, index, value)
-}
-
-/// Stores a U32 value to global memory at CTA level.
-#[must_use]
-pub fn store_u32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> BlockStmt {
-    store_global(buf, ScalarType::U32, index, value)
-}
-
-/// Stores a U8 value to global memory at CTA level.
-#[must_use]
-pub fn store_u8(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> BlockStmt {
-    store_global(buf, ScalarType::U8, index, value)
-}
-
-/// Stores a scalar value to shared memory at CTA level.
-#[must_use]
-pub fn store_shared(
-    buf: impl Into<String>,
-    elem_ty: ScalarType,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> BlockStmt {
-    BlockStmt::Store {
-        space: MemSpace::Shared,
-        buf: buf.into(),
-        elem_ty,
-        index,
-        value,
-        scope,
-        align: AlignProof::Unaligned,
-    }
-}
-
-/// Stores an F32 value to shared memory at CTA level.
-#[must_use]
-pub fn store_shared_f32(
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> BlockStmt {
-    store_shared(buf, ScalarType::F32, index, value, scope)
-}
-
-/// Stores a U32 value to shared memory at CTA level.
-#[must_use]
-pub fn store_shared_u32(
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> BlockStmt {
-    store_shared(buf, ScalarType::U32, index, value, scope)
-}
-
-/// Stores an I32 value to shared memory at CTA level.
-#[must_use]
-pub fn store_shared_i32(
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> BlockStmt {
-    store_shared(buf, ScalarType::I32, index, value, scope)
-}
-
-/// Stores a scalar value to a thread-private local array at CTA level.
-#[must_use]
-pub fn store_local(
-    buf: impl Into<String>,
-    elem_ty: ScalarType,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> BlockStmt {
-    BlockStmt::Store {
-        space: MemSpace::Register,
-        buf: buf.into(),
-        elem_ty,
-        index,
-        value,
-        scope: AccessScope::DisjointPerLane,
-        align: AlignProof::Unaligned,
-    }
-}
+// ============================================================================
+// BlockStmt Control-Flow & Collective Constructors
+// ============================================================================
 
 /// CTA-uniform early return (`if (cond) return;`).
 #[must_use]
@@ -1140,409 +1198,6 @@ pub fn grid_stride_for(
         ForStep::Add(step),
         body,
     )
-}
-
-// ============================================================================
-// LaneStmt Constructors
-// ============================================================================
-
-/// Declares a scalar local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let(name: impl Into<String>, ty: ScalarType, expr: BlockExpr) -> LaneStmt {
-    LaneStmt::Let {
-        name: name.into(),
-        ty: BlockType::scalar(ty),
-        expr,
-    }
-}
-
-/// Declares a packed vector local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_vec(
-    name: impl Into<String>,
-    elem: ScalarType,
-    lanes: u8,
-    expr: BlockExpr,
-) -> LaneStmt {
-    LaneStmt::Let {
-        name: name.into(),
-        ty: BlockType::Vector { elem, lanes },
-        expr,
-    }
-}
-
-/// Declares an `f32` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_f32(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::F32, expr)
-}
-
-/// Declares a `u32` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_u32(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::U32, expr)
-}
-
-/// Declares a `u64` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_u64(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::U64, expr)
-}
-
-/// Declares an `i32` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_i32(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::I32, expr)
-}
-
-/// Declares a `bool` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_bool(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::Bool, expr)
-}
-
-/// Declares a `u8` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_u8(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::U8, expr)
-}
-
-/// Declares an `f16` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_f16(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::F16, expr)
-}
-
-/// Declares a `bf16` local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_let_bf16(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    l_let(name, ScalarType::Bf16, expr)
-}
-
-/// Declares a thread-private fixed-size local array inside a lane-divergent region.
-#[must_use]
-pub fn l_local_array(name: impl Into<String>, elem_ty: ScalarType, len: usize) -> LaneStmt {
-    LaneStmt::LocalArray {
-        name: name.into(),
-        elem_ty,
-        len,
-    }
-}
-
-/// Assigns to an existing local variable inside a lane-divergent region.
-#[must_use]
-pub fn l_assign(name: impl Into<String>, expr: BlockExpr) -> LaneStmt {
-    LaneStmt::Assign {
-        name: name.into(),
-        expr,
-    }
-}
-
-/// Adds `rhs` into an existing local variable (`name = name + rhs`) inside a lane region.
-#[must_use]
-pub fn l_add_assign(name: &str, rhs: BlockExpr) -> LaneStmt {
-    l_assign(name, var(name) + rhs)
-}
-
-/// Accumulates `a * b` into an existing local variable (`name = fma(a, b, name)`) inside a lane region.
-#[must_use]
-pub fn l_fma_assign(name: &str, a: BlockExpr, b: BlockExpr) -> LaneStmt {
-    l_assign(name, fma(a, b, var(name)))
-}
-
-/// Stores a scalar value to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_global(
-    buf: impl Into<String>,
-    elem_ty: ScalarType,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> LaneStmt {
-    LaneStmt::Store {
-        space: MemSpace::Global,
-        buf: buf.into(),
-        elem_ty,
-        index,
-        value,
-        scope: AccessScope::CrossWarp,
-        align: AlignProof::Unaligned,
-    }
-}
-
-/// Encodes an F32 value to BF16 and stores it to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_bf16(buf: impl Into<String>, index: BlockExpr, f32_val: BlockExpr) -> LaneStmt {
-    l_store_global(buf, ScalarType::Bf16, index, f32_val.f32_to_bf16())
-}
-
-/// Stores a raw BF16 value to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_bf16_raw(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> LaneStmt {
-    l_store_global(buf, ScalarType::Bf16, index, value)
-}
-
-/// Encodes an F32 value to F16 and stores it to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_f16(buf: impl Into<String>, index: BlockExpr, f32_val: BlockExpr) -> LaneStmt {
-    l_store_global(buf, ScalarType::F16, index, f32_val.f32_to_f16())
-}
-
-/// Stores an F32 value to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_f32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> LaneStmt {
-    l_store_global(buf, ScalarType::F32, index, value)
-}
-
-/// Stores a U32 value to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_u32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> LaneStmt {
-    l_store_global(buf, ScalarType::U32, index, value)
-}
-
-/// Stores an I32 value to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_i32(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> LaneStmt {
-    l_store_global(buf, ScalarType::I32, index, value)
-}
-
-/// Stores a U8 value to global memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_u8(buf: impl Into<String>, index: BlockExpr, value: BlockExpr) -> LaneStmt {
-    l_store_global(buf, ScalarType::U8, index, value)
-}
-
-/// Stores a scalar value to shared memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_shared(
-    buf: impl Into<String>,
-    elem_ty: ScalarType,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> LaneStmt {
-    LaneStmt::Store {
-        space: MemSpace::Shared,
-        buf: buf.into(),
-        elem_ty,
-        index,
-        value,
-        scope,
-        align: AlignProof::Unaligned,
-    }
-}
-
-/// Stores an F32 value to shared memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_shared_f32(
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> LaneStmt {
-    l_store_shared(buf, ScalarType::F32, index, value, scope)
-}
-
-/// Stores a U32 value to shared memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_shared_u32(
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> LaneStmt {
-    l_store_shared(buf, ScalarType::U32, index, value, scope)
-}
-
-/// Stores an I32 value to shared memory inside a lane-divergent region.
-#[must_use]
-pub fn l_store_shared_i32(
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-    scope: AccessScope,
-) -> LaneStmt {
-    l_store_shared(buf, ScalarType::I32, index, value, scope)
-}
-
-/// Stores a scalar value to a thread-private local array inside a lane-divergent region.
-#[must_use]
-pub fn l_store_local(
-    buf: impl Into<String>,
-    elem_ty: ScalarType,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> LaneStmt {
-    LaneStmt::Store {
-        space: MemSpace::Register,
-        buf: buf.into(),
-        elem_ty,
-        index,
-        value,
-        scope: AccessScope::DisjointPerLane,
-        align: AlignProof::Unaligned,
-    }
-}
-
-/// Packed 4-way signed 8-bit integer dot-product accumulate (`acc + dot4_i8(a, b)`).
-#[must_use]
-pub fn dot4_i8(a: BlockExpr, b: BlockExpr, acc: BlockExpr) -> BlockExpr {
-    BlockExpr::Dot4I8 {
-        a: Box::new(a),
-        b: Box::new(b),
-        acc: Box::new(acc),
-    }
-}
-
-/// CTA-level atomic add to shared `u32` allocation, optionally writing the old value to `dst`.
-#[must_use]
-pub fn atomic_add_shared_u32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> BlockStmt {
-    BlockStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Shared,
-        buf: buf.into(),
-        elem_ty: ScalarType::U32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
-}
-
-/// CTA-level atomic add to shared `f32` allocation, optionally writing the old value to `dst`.
-#[must_use]
-pub fn atomic_add_shared_f32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> BlockStmt {
-    BlockStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Shared,
-        buf: buf.into(),
-        elem_ty: ScalarType::F32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
-}
-
-/// CTA-level atomic add to global `u32` buffer, optionally writing the old value to `dst`.
-#[must_use]
-pub fn atomic_add_global_u32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> BlockStmt {
-    BlockStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Global,
-        buf: buf.into(),
-        elem_ty: ScalarType::U32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
-}
-
-/// CTA-level atomic add to global `f32` buffer, optionally writing the old value to `dst`.
-#[must_use]
-pub fn atomic_add_global_f32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> BlockStmt {
-    BlockStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Global,
-        buf: buf.into(),
-        elem_ty: ScalarType::F32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
-}
-
-/// Lane-level atomic add to shared `u32` allocation, optionally writing the old value to `dst`.
-#[must_use]
-pub fn l_atomic_add_shared_u32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> LaneStmt {
-    LaneStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Shared,
-        buf: buf.into(),
-        elem_ty: ScalarType::U32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
-}
-
-/// Lane-level atomic add to shared `f32` allocation, optionally writing the old value to `dst`.
-#[must_use]
-pub fn l_atomic_add_shared_f32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> LaneStmt {
-    LaneStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Shared,
-        buf: buf.into(),
-        elem_ty: ScalarType::F32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
-}
-
-/// Lane-level atomic add to global `u32` buffer, optionally writing the old value to `dst`.
-#[must_use]
-pub fn l_atomic_add_global_u32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> LaneStmt {
-    LaneStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Global,
-        buf: buf.into(),
-        elem_ty: ScalarType::U32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
-}
-
-/// Lane-level atomic add to global `f32` buffer, optionally writing the old value to `dst`.
-#[must_use]
-pub fn l_atomic_add_global_f32(
-    dst: Option<&str>,
-    buf: impl Into<String>,
-    index: BlockExpr,
-    value: BlockExpr,
-) -> LaneStmt {
-    LaneStmt::AtomicRmw {
-        dst: dst.map(str::to_owned),
-        space: MemSpace::Global,
-        buf: buf.into(),
-        elem_ty: ScalarType::F32,
-        index,
-        value,
-        op: AtomicOp::Add,
-    }
 }
 
 /// Lane-divergent `if / else` inside a lane region.

@@ -192,6 +192,76 @@ impl UtilityOp {
             Self::Fwht256Bf16 => "fwht256_bf16",
         }
     }
+
+    /// Canonical `(default_in_enc, default_out_enc)` pair for `.lam` parsing and printing.
+    #[must_use]
+    pub const fn default_encodings(self) -> (QuantEncoding, QuantEncoding) {
+        let default_in = match self {
+            Self::Argmax
+            | Self::MhcSinkhorn
+            | Self::TopkF32I32
+            | Self::LdlqChunkAbsvq4d256
+            | Self::LdlqChunkAbsvq4096
+            | Self::LdlqChunkAbsvq8d256
+            | Self::LdlqChunkAbsvq8d16
+            | Self::LdlqChunkQtipV2K3
+            | Self::LdlqChunkQtipV2K4
+            | Self::LdlqChunkQtipV2K5
+            | Self::LdlqChunkQtipV2K6
+            | Self::LdlqChunkQtipV2K7
+            | Self::LdlqChunkT16K2
+            | Self::LdlqChunkT16K3
+            | Self::LdlqChunkT16K4
+            | Self::LdlqChunkT16K5
+            | Self::LdlqChunkT16K6
+            | Self::LdlqChunkT16K7
+            | Self::LdlqChunkT16K8
+            | Self::LdlqChunkT16S12K2
+            | Self::LdlqChunkT16S12K3
+            | Self::LdlqChunkT16S12K4
+            | Self::LdlqBatchedChol256F32
+            | Self::LdlqT16GainStats
+            | Self::LdlqCrossChunkGemmF32 => QuantEncoding::F32,
+            Self::EmbedQuant
+            | Self::QuantNvfp4ToAbsvq4d256
+            | Self::QuantNvfp4ToAbsvq4096
+            | Self::QuantNvfp4ToAbsvq8d256
+            | Self::QuantNvfp4ToAbsvq8d16
+            | Self::LdlqDequantFwht256Nvfp4 => QuantEncoding::Nvfp4,
+            _ => QuantEncoding::Bf16,
+        };
+        let default_out = match self {
+            Self::EmbedQuant
+            | Self::GemvFp8
+            | Self::LinearInt8Dp4a
+            | Self::Mamba2Conv1dSilu
+            | Self::Mamba2SsdScan
+            | Self::MambaRmsnormGated
+            | Self::AttnResMix
+            | Self::MhcMix
+            | Self::Conv1dShort
+            | Self::DeltaRuleStep
+            | Self::MhcPre
+            | Self::MhcPost
+            | Self::GatedStreamInject
+            | Self::GemmFp8B32Ue8m0
+            | Self::Fwht256Bf16 => QuantEncoding::Bf16,
+            Self::Argmax => QuantEncoding::U32,
+            Self::TopkF32I32 => QuantEncoding::I32,
+            Self::LdlqT16GainStats => QuantEncoding::F64,
+            Self::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
+            Self::QuantActInt8 => QuantEncoding::Int8,
+            Self::EmbedWideInit
+            | Self::MhcSinkhorn
+            | Self::GemvInt8RowwiseF32
+            | Self::LdlqDequantFwht256Nvfp4
+            | Self::LdlqBatchedChol256F32
+            | Self::LdlqCrossChunkGemmF32
+            | Self::Fwht256Bf16ToF32 => QuantEncoding::F32,
+            _ => QuantEncoding::Nvfp4,
+        };
+        (default_in, default_out)
+    }
 }
 
 /// Complete composable Utility / Quantization IR descriptor (`KernelBody::UtilityDesc`).

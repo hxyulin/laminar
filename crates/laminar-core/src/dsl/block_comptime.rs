@@ -492,6 +492,67 @@ pub fn specialize_block_kernel(
     Ok(out)
 }
 
+macro_rules! spec_common_leaf_stmt {
+    ($Stmt:ident, $leaf:expr, $env:expr) => {
+        match $leaf {
+            crate::dsl::block_ir::CommonLeafStmtRef::Let { name, ty, expr } => $Stmt::Let {
+                name: name.to_owned(),
+                ty,
+                expr: spec_expr(expr, $env),
+            },
+            crate::dsl::block_ir::CommonLeafStmtRef::LocalArray { name, elem_ty, len } => {
+                $Stmt::LocalArray {
+                    name: name.to_owned(),
+                    elem_ty,
+                    len,
+                }
+            }
+            crate::dsl::block_ir::CommonLeafStmtRef::Assign { name, expr } => $Stmt::Assign {
+                name: name.to_owned(),
+                expr: spec_expr(expr, $env),
+            },
+            crate::dsl::block_ir::CommonLeafStmtRef::Store {
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                scope,
+                align,
+            } => $Stmt::Store {
+                space,
+                buf: buf.to_owned(),
+                elem_ty,
+                index: spec_expr(index, $env),
+                value: spec_expr(value, $env),
+                scope,
+                align: align.clone(),
+            },
+            crate::dsl::block_ir::CommonLeafStmtRef::AtomicRmw {
+                dst,
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+            } => $Stmt::AtomicRmw {
+                dst: dst.map(str::to_owned),
+                space,
+                buf: buf.to_owned(),
+                elem_ty,
+                index: spec_expr(index, $env),
+                value: spec_expr(value, $env),
+                op,
+            },
+            crate::dsl::block_ir::CommonLeafStmtRef::VecStore(v) => {
+                $Stmt::VecStore(spec_vec_ls(v, $env))
+            }
+            crate::dsl::block_ir::CommonLeafStmtRef::Comment(c) => $Stmt::Comment(c.to_owned()),
+        }
+    };
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Specializes every BlockStmt variant in Pass 0."
@@ -502,6 +563,10 @@ fn spec_block_stmts(
 ) -> Result<Vec<BlockStmt>> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            out.push(spec_common_leaf_stmt!(BlockStmt, leaf, env));
+            continue;
+        }
         match stmt {
             BlockStmt::ComptimeIf {
                 cond,
@@ -538,55 +603,6 @@ fn spec_block_stmts(
                     out.extend(iter_stmts);
                 }
             }
-            BlockStmt::Let { name, ty, expr } => out.push(BlockStmt::Let {
-                name: name.clone(),
-                ty: *ty,
-                expr: spec_expr(expr, env),
-            }),
-            BlockStmt::LocalArray { name, elem_ty, len } => out.push(BlockStmt::LocalArray {
-                name: name.clone(),
-                elem_ty: *elem_ty,
-                len: *len,
-            }),
-            BlockStmt::Assign { name, expr } => out.push(BlockStmt::Assign {
-                name: name.clone(),
-                expr: spec_expr(expr, env),
-            }),
-            BlockStmt::Store {
-                space,
-                buf,
-                elem_ty,
-                index,
-                value,
-                scope,
-                align,
-            } => out.push(BlockStmt::Store {
-                space: *space,
-                buf: buf.clone(),
-                elem_ty: *elem_ty,
-                index: spec_expr(index, env),
-                value: spec_expr(value, env),
-                scope: *scope,
-                align: align.clone(),
-            }),
-            BlockStmt::AtomicRmw {
-                dst,
-                space,
-                buf,
-                elem_ty,
-                index,
-                value,
-                op,
-            } => out.push(BlockStmt::AtomicRmw {
-                dst: dst.clone(),
-                space: *space,
-                buf: buf.clone(),
-                elem_ty: *elem_ty,
-                index: spec_expr(index, env),
-                value: spec_expr(value, env),
-                op: *op,
-            }),
-            BlockStmt::VecStore(v) => out.push(BlockStmt::VecStore(spec_vec_ls(v, env))),
             BlockStmt::UniformIf {
                 cond,
                 then_body,
@@ -755,22 +771,28 @@ fn spec_block_stmts(
                 }));
             }
             BlockStmt::Pdl(p) => out.push(BlockStmt::Pdl(*p)),
-            BlockStmt::Comment(c) => out.push(BlockStmt::Comment(c.clone())),
+            BlockStmt::Let { .. }
+            | BlockStmt::LocalArray { .. }
+            | BlockStmt::Assign { .. }
+            | BlockStmt::Store { .. }
+            | BlockStmt::VecStore(_)
+            | BlockStmt::AtomicRmw { .. }
+            | BlockStmt::Comment(_) => unreachable!("handled by as_common_leaf"),
         }
     }
     Ok(out)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Specializes every LaneStmt variant in Pass 0."
-)]
 fn spec_lane_stmts(
     stmts: &[LaneStmt],
     env: &BTreeMap<String, BlockComptimeValue>,
 ) -> Result<Vec<LaneStmt>> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            out.push(spec_common_leaf_stmt!(LaneStmt, leaf, env));
+            continue;
+        }
         match stmt {
             LaneStmt::ComptimeIf {
                 cond,
@@ -807,55 +829,6 @@ fn spec_lane_stmts(
                     out.extend(iter_stmts);
                 }
             }
-            LaneStmt::Let { name, ty, expr } => out.push(LaneStmt::Let {
-                name: name.clone(),
-                ty: *ty,
-                expr: spec_expr(expr, env),
-            }),
-            LaneStmt::LocalArray { name, elem_ty, len } => out.push(LaneStmt::LocalArray {
-                name: name.clone(),
-                elem_ty: *elem_ty,
-                len: *len,
-            }),
-            LaneStmt::Assign { name, expr } => out.push(LaneStmt::Assign {
-                name: name.clone(),
-                expr: spec_expr(expr, env),
-            }),
-            LaneStmt::Store {
-                space,
-                buf,
-                elem_ty,
-                index,
-                value,
-                scope,
-                align,
-            } => out.push(LaneStmt::Store {
-                space: *space,
-                buf: buf.clone(),
-                elem_ty: *elem_ty,
-                index: spec_expr(index, env),
-                value: spec_expr(value, env),
-                scope: *scope,
-                align: align.clone(),
-            }),
-            LaneStmt::AtomicRmw {
-                dst,
-                space,
-                buf,
-                elem_ty,
-                index,
-                value,
-                op,
-            } => out.push(LaneStmt::AtomicRmw {
-                dst: dst.clone(),
-                space: *space,
-                buf: buf.clone(),
-                elem_ty: *elem_ty,
-                index: spec_expr(index, env),
-                value: spec_expr(value, env),
-                op: *op,
-            }),
-            LaneStmt::VecStore(v) => out.push(LaneStmt::VecStore(spec_vec_ls(v, env))),
             LaneStmt::If {
                 cond,
                 then_body,
@@ -890,7 +863,13 @@ fn spec_lane_stmts(
                 unroll: *unroll,
                 body: spec_lane_stmts(body, env)?,
             }),
-            LaneStmt::Comment(c) => out.push(LaneStmt::Comment(c.clone())),
+            LaneStmt::Let { .. }
+            | LaneStmt::LocalArray { .. }
+            | LaneStmt::Assign { .. }
+            | LaneStmt::Store { .. }
+            | LaneStmt::VecStore(_)
+            | LaneStmt::AtomicRmw { .. }
+            | LaneStmt::Comment(_) => unreachable!("handled by as_common_leaf"),
         }
     }
     Ok(out)

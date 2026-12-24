@@ -10,12 +10,13 @@ use std::{
     fmt::Write as _,
 };
 
+use crate::dsl::emit_block_common::c_swizzle_offset as cpu_swizzle_offset;
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
         BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep, FragStoreOp, LaneStmt,
-        MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, SwizzleMode, TileMmaCompute,
+        MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, TileMmaCompute,
     },
     scalar_ir::{
         ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarKernelSpec, ScalarUnaryOp,
@@ -1304,20 +1305,6 @@ const fn cpu_scalar_type(ty: ScalarType) -> &'static str {
         ScalarType::U64 => "uint64_t",
         ScalarType::F32 => "float",
         ScalarType::F64 => "double",
-    }
-}
-
-fn cpu_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
-    match swizzle {
-        SwizzleMode::None => {
-            format!("(static_cast<size_t>({row}) * {stride} + static_cast<size_t>({col}))")
-        }
-        SwizzleMode::Xor { bits, base, shift } => {
-            let mask = (1u32 << bits) - 1;
-            format!(
-                "((static_cast<size_t>({row}) * {stride} + static_cast<size_t>({col})) ^ (((static_cast<size_t>({row}) >> {base}u) & {mask}u) << {shift}u))"
-            )
-        }
     }
 }
 
