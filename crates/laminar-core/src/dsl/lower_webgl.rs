@@ -56,7 +56,12 @@ pub fn emit_webgl(
     );
 
     match &program.body {
-        KernelBody::QuantGemv { .. } => {
+        KernelBody::Contract(c)
+            if matches!(
+                c.geometry,
+                crate::dsl::contract_ir::ContractGeometry::DenseGemv { .. }
+            ) =>
+        {
             src.push_str(WEBGL2_Q4_0_MATVEC_FS);
         }
         KernelBody::Custom(custom) => {

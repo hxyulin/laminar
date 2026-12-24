@@ -23,19 +23,9 @@ use crate::dsl::{
 /// once per translation unit when any kernel references `siphon_hint4::`.
 const HINT4_CUDA_PRELUDE: &str = include_str!("../hint4_cuda_prelude.cuh");
 
-mod attention;
-mod gemm;
-mod gemv;
-mod moe;
 mod norm_elem;
-mod train;
 
-use attention::{emit_attention_decode, emit_attention_prefill, emit_attention_prefill_varlen};
-use gemm::{emit_hint4xl_gemm_cuda, emit_tiled_gemm};
-use gemv::{emit_quant_gemv, emit_swiglu_fused};
-use moe::emit_hint4xl_moe_cuda;
 use norm_elem::emit_custom_cuda;
-use train::{emit_attention_bwd, emit_attention_bwd_varlen};
 
 fn program_uses_marker(program: &KernelProgram, marker: &str) -> bool {
     let KernelBody::Custom(custom) = &program.body else {
@@ -374,223 +364,6 @@ fn emit_cuda_body(
     }
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
-        KernelBody::QuantGemv {
-            m,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => emit_quant_gemv(
-            src,
-            entry_symbol,
-            *m,
-            *k,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *grouped_experts,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::TiledGemm {
-            m,
-            n,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            trans_a,
-            trans_b,
-            accumulate,
-        } => emit_tiled_gemm(
-            src,
-            entry_symbol,
-            *m,
-            *n,
-            *k,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *trans_a,
-            *trans_b,
-            *accumulate,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => emit_swiglu_fused(
-            src,
-            entry_symbol,
-            *hidden,
-            *intermediate,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *grouped_experts,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::AttentionDecode {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            kv_enc,
-            split_kv,
-            sliding_window,
-            sink_tokens,
-            logit_softcap,
-            gqa_group_shared,
-            output_gate,
-            paged_block_size,
-        } => emit_attention_decode(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *kv_enc,
-            *split_kv,
-            *sliding_window,
-            *sink_tokens,
-            *logit_softcap,
-            *gqa_group_shared,
-            *output_gate,
-            *paged_block_size,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::AttentionPrefill {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            sliding_window,
-            logit_softcap,
-            causal,
-            save_lse,
-            varlen,
-            out_enc,
-        } => {
-            if *varlen {
-                emit_attention_prefill_varlen(
-                    src,
-                    entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *sliding_window,
-                    *logit_softcap,
-                    *causal,
-                    *save_lse,
-                    *out_enc,
-                    program,
-                    is_sm89,
-                    pdl_enabled,
-                    req,
-                )
-            } else {
-                emit_attention_prefill(
-                    src,
-                    entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *sliding_window,
-                    *logit_softcap,
-                    *causal,
-                    *save_lse,
-                    *out_enc,
-                    program,
-                    is_sm89,
-                    pdl_enabled,
-                    req,
-                )
-            }
-        }
-        KernelBody::AttentionBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            causal,
-            sliding_window,
-            act_enc,
-            use_lse,
-            varlen,
-            out_enc,
-        } => {
-            if *varlen {
-                emit_attention_bwd_varlen(
-                    src,
-                    entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *causal,
-                    *sliding_window,
-                    *act_enc,
-                    *use_lse,
-                    *out_enc,
-                    program,
-                    pdl_enabled,
-                    req,
-                )
-            } else {
-                emit_attention_bwd(
-                    src,
-                    entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *causal,
-                    *sliding_window,
-                    *act_enc,
-                    *use_lse,
-                    *out_enc,
-                    program,
-                    pdl_enabled,
-                    req,
-                )
-            }
-        }
-        KernelBody::Hint4XlGemm {
-            m,
-            n,
-            k,
-            per_row,
-            out_enc,
-        } => emit_hint4xl_gemm_cuda(src, entry_symbol, *m, *n, *k, *per_row, *out_enc),
-        KernelBody::Hint4XlMoe {
-            hidden,
-            intermediate,
-            top_k,
-            is_down,
-            out_enc,
-        } => emit_hint4xl_moe_cuda(
-            src,
-            entry_symbol,
-            *hidden,
-            *intermediate,
-            *top_k,
-            *is_down,
-            *out_enc,
-            program,
-        ),
         KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }
@@ -894,42 +667,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #endif\n\
          }}\n\
          \n\
-         __device__ __forceinline__ uint32_t cluster_cta_rank() {{\n\
-         #if SIPHON_HAS_HOPPER\n\
-             uint32_t r;\n\
-             asm volatile(\"mov.u32 %0, %%cluster_ctarank;\" : \"=r\"(r));\n\
-             return r;\n\
-         #else\n\
-             return 0u;\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ float ld_cluster_f32(uint32_t addr, uint32_t rank) {{\n\
-         #if SIPHON_HAS_HOPPER\n\
-             uint32_t remote;\n\
-             float v;\n\
-             asm volatile(\"mapa.shared::cluster.u32 %0, %1, %2;\" : \"=r\"(remote) : \"r\"(addr), \"r\"(rank));\n\
-             asm volatile(\"ld.shared::cluster.f32 %0, [%1];\" : \"=f\"(v) : \"r\"(remote) : \"memory\");\n\
-             return v;\n\
-         #else\n\
-             (void)addr;\n\
-             (void)rank;\n\
-             return 0.0f;\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void cluster_barrier_arrive() {{\n\
-         #if SIPHON_HAS_HOPPER\n\
-             asm volatile(\"barrier.cluster.arrive.release.aligned;\" ::: \"memory\");\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void cluster_barrier_wait() {{\n\
-         #if SIPHON_HAS_HOPPER\n\
-             asm volatile(\"barrier.cluster.wait.acquire.aligned;\" ::: \"memory\");\n\
-         #endif\n\
-         }}\n\
-         \n\
          __device__ __forceinline__ uint64_t evict_first_policy() {{\n\
          #if SIPHON_HAS_AMPERE\n\
              uint64_t policy;\n\
@@ -1060,36 +797,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 16);\n\
          }}\n\
          \n\
-         __device__ __forceinline__ uint2 load_global_ca_u2(const void* p) {{\n\
-             uint2 v;\n\
-             asm volatile(\"ld.global.ca.v2.u32 {{%0, %1}}, [%2];\"\n\
-                          : \"=r\"(v.x), \"=r\"(v.y)\n\
-                          : \"l\"(p));\n\
-             return v;\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ uint32_t load_global_ca_u32(const void* p) {{\n\
-             uint32_t v;\n\
-             asm volatile(\"ld.global.ca.u32 %0, [%1];\" : \"=r\"(v) : \"l\"(p));\n\
-             return v;\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ uint16_t load_global_ca_u16(const void* p) {{\n\
-             uint16_t v;\n\
-             asm volatile(\"ld.global.ca.u16 %0, [%1];\" : \"=h\"(v) : \"l\"(p));\n\
-             return v;\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ float load_global_cg_f32(const float* p) {{\n\
-             float v;\n\
-             asm volatile(\"ld.global.cg.f32 %0, [%1];\" : \"=f\"(v) : \"l\"(p) : \"memory\");\n\
-             return v;\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void store_global_cg_f32(float* p, float v) {{\n\
-             asm volatile(\"st.global.cg.f32 [%0], %1;\" :: \"l\"(p), \"f\"(v) : \"memory\");\n\
-         }}\n\
-         \n\
          __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {{\n\
          #if SIPHON_HAS_AMPERE\n\
              asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" ::\"r\"(smem_addr(dst)), \"l\"(src)\n\
@@ -1097,32 +804,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #else\n\
              *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);\n\
          #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void cp_async16_cg_smem(uint32_t smem_dst, const void* src) {{\n\
-         #if SIPHON_HAS_AMPERE\n\
-             asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" ::\"r\"(smem_dst), \"l\"(src)\n\
-                          : \"memory\");\n\
-         #else\n\
-             uint4 v = *reinterpret_cast<const uint4*>(src);\n\
-             asm volatile(\"st.shared.v4.u32 [%0], {{%1, %2, %3, %4}};\" ::\"r\"(smem_dst), \"r\"(v.x), \"r\"(v.y), \"r\"(v.z), \"r\"(v.w) : \"memory\");\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void cp_async8_ca_smem(uint32_t smem_dst, const void* src) {{\n\
-         #if SIPHON_HAS_AMPERE\n\
-             asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8;\" ::\"r\"(smem_dst), \"l\"(src)\n\
-                          : \"memory\");\n\
-         #else\n\
-             uint2 v = *reinterpret_cast<const uint2*>(src);\n\
-             asm volatile(\"st.shared.v2.u32 [%0], {{%1, %2}};\" ::\"r\"(smem_dst), \"r\"(v.x), \"r\"(v.y) : \"memory\");\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ uint32_t lds_u32_smem(uint32_t smem_src) {{\n\
-             uint32_t v;\n\
-             asm volatile(\"ld.shared.b32 %0, [%1];\" : \"=r\"(v) : \"r\"(smem_src));\n\
-             return v;\n\
          }}\n\
          \n\
          __device__ __forceinline__ void cp_async16_cg_evict(void* dst, const void* src, uint64_t policy) {{\n\
@@ -1149,17 +830,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              uint32_t r;\n\
              asm(\"prmt.b32 %0, %1, %2, %3;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(sel));\n\
              return r;\n\
-         }}\n\
-         \n\
-         // Transposes a 16-row x 8-col FP8 tile in-place across 4-lane quads (xor 4, xor 8) into\n\
-         // mma.m16n8k32 fragment layout using only 2 shfl + 2 prmt: lane (g=lane>>2, q=lane&3)\n\
-         // loads row r_t = q*4 + (g&3), cols (g&4)+0..3 and receives [M(q*4+0..3, g)].\n\
-         __device__ __forceinline__ uint32_t transpose_fp8_8x16_frag(uint32_t v, int lane) {{\n\
-             const int g_lo = (lane >> 2) & 3;\n\
-             const uint32_t v1 = __shfl_xor_sync(0xffffffffu, v, 4);\n\
-             const uint32_t t = (g_lo & 1) ? prmt_b32(v1, v, 0x7351u) : prmt_b32(v, v1, 0x6240u);\n\
-             const uint32_t t2 = __shfl_xor_sync(0xffffffffu, t, 8);\n\
-             return (g_lo & 2) ? prmt_b32(t2, t, 0x7632u) : prmt_b32(t, t2, 0x5410u);\n\
          }}\n\
          \n\
          __device__ __forceinline__ uint32_t bf16x2_mul(uint32_t a, uint32_t b) {{\n\
@@ -1306,11 +976,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          __device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 x) {{ return __bfloat162float(x); }}\n\
          __device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float x) {{ return __float2bfloat16_rn(x); }}\n\
          __device__ __forceinline__ float sigmoidf_fast(float x) {{ return 1.0f / (1.0f + expf(-x)); }}\n\
-         __device__ __forceinline__ float ex2_approx_ftz(float x) {{\n\
-             float r;\n\
-             asm(\"ex2.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(x));\n\
-             return r;\n\
-         }}\n\
          __device__ __forceinline__ float siluf(float x) {{ return x * sigmoidf_fast(x); }}\n\
          __device__ __forceinline__ float gelu_tanh_f32(float x) {{ return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x))); }}\n\
          __device__ __forceinline__ float relu2_f32(float x) {{ const float r = fmaxf(x, 0.0f); return r * r; }}\n\
@@ -1325,14 +990,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          \n\
          __device__ __forceinline__ void st_global_cs_u16(void* p, uint16_t v) {{\n\
              asm volatile(\"st.global.cs.u16 [%0], %1;\" : : \"l\"(p), \"h\"(v) : \"memory\");\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void st_global_cs_u4(void* p, uint4 v) {{\n\
-             asm volatile(\"st.global.cs.v4.u32 [%0], {{%1, %2, %3, %4}};\" : : \"l\"(p), \"r\"(v.x), \"r\"(v.y), \"r\"(v.z), \"r\"(v.w) : \"memory\");\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void red_global_add_f32(float* p, float v) {{\n\
-             asm volatile(\"red.global.add.f32 [%0], %1;\" : : \"l\"(p), \"f\"(v) : \"memory\");\n\
          }}\n\
          \n\
          __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {{\n\
@@ -1352,14 +1009,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              dst[1] = static_cast<float>(static_cast<int8_t>((s >> 8) & 0xff));\n\
              dst[2] = static_cast<float>(static_cast<int8_t>((s >> 16) & 0xff));\n\
              dst[3] = static_cast<float>(static_cast<int8_t>(s >> 24));\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ uint32_t pack_i8x4_f32(float a, float b, float c, float d) {{\n\
-             const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(a, -127.0f), 127.0f)))));\n\
-             const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(b, -127.0f), 127.0f)))));\n\
-             const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(c, -127.0f), 127.0f)))));\n\
-             const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(d, -127.0f), 127.0f)))));\n\
-             return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);\n\
          }}\n\
          \n\
          __device__ __forceinline__ void decode_bf16x4(uint2 w, float* dst) {{\n\
@@ -1433,12 +1082,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                           : \"r\"(smem_addr(p)));\n\
          }}\n\
          \n\
-         __device__ __forceinline__ void ldmatrix_x4_trans_smem(uint32_t (&r)[4], uint32_t smem_src) {{\n\
-             asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%0,%1,%2,%3}}, [%4];\"\n\
-                          : \"=r\"(r[0]), \"=r\"(r[1]), \"=r\"(r[2]), \"=r\"(r[3])\n\
-                          : \"r\"(smem_src));\n\
-         }}\n\
-         \n\
          // Exact 4-way ILP 16-element E2M1 x BF16 dot product matching qwen4.cu bit-for-bit.\n\
          __device__ __forceinline__ float dot16_e2m1_bf16(\n\
              const uint32_t* x_bf16x2, const uint32_t w0, const uint32_t w1) {{\n\
@@ -1469,29 +1112,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              a2 = fmaf(bf16_lo(x1.w), w13.x, a2);\n\
              a3 = fmaf(bf16_hi(x1.w), w13.y, a3);\n\
              return (a0 + a1) + (a2 + a3);\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ __half2 dot8_e2m1_h2(\n\
-             const uint32_t wd, const __half2 x0, const __half2 x1, const __half2 x2, const __half2 x3) {{\n\
-             __half2 acc = __hmul2(e2m1x2_to_half2(wd & 0xffu), x0);\n\
-             acc = __hfma2(e2m1x2_to_half2((wd >> 8) & 0xffu), x1, acc);\n\
-             acc = __hfma2(e2m1x2_to_half2((wd >> 16) & 0xffu), x2, acc);\n\
-             acc = __hfma2(e2m1x2_to_half2(wd >> 24), x3, acc);\n\
-             return acc;\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ __half2 dot8_q4_h2(\n\
-             const uint32_t wd, const __half2 x0, const __half2 x1, const __half2 x2, const __half2 x3) {{\n\
-             const __half2 bias = __float2half2_rn(-1032.0f);\n\
-             const uint32_t p0 = ((wd & 0x0000000fu) | ((wd & 0x000000f0u) << 12)) | 0x64006400u;\n\
-             const uint32_t p1 = (((wd >> 8) & 0x0000000fu) | (((wd >> 8) & 0x000000f0u) << 12)) | 0x64006400u;\n\
-             const uint32_t p2 = (((wd >> 16) & 0x0000000fu) | (((wd >> 16) & 0x000000f0u) << 12)) | 0x64006400u;\n\
-             const uint32_t p3 = (((wd >> 24) & 0x0000000fu) | (((wd >> 24) & 0x000000f0u) << 12)) | 0x64006400u;\n\
-             __half2 acc = __hmul2(__hadd2(*reinterpret_cast<const __half2*>(&p0), bias), x0);\n\
-             acc = __hfma2(__hadd2(*reinterpret_cast<const __half2*>(&p1), bias), x1, acc);\n\
-             acc = __hfma2(__hadd2(*reinterpret_cast<const __half2*>(&p2), bias), x2, acc);\n\
-             acc = __hfma2(__hadd2(*reinterpret_cast<const __half2*>(&p3), bias), x3, acc);\n\
-             return acc;\n\
          }}\n\
          \n\
          __device__ __forceinline__ float dot8_q4_f4(\n\
@@ -1635,20 +1255,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(x_blk), packed.x, packed.y) * sc;\n\
          }}\n\
          \n\
-         __device__ __forceinline__ float dot32_nvfp4_bf16(\n\
-             const __nv_bfloat16* __restrict__ x_blk32,\n\
-             const uint8_t* __restrict__ w_blk16,\n\
-             const uint8_t* __restrict__ sc_pair\n\
-         ) {{\n\
-             const uint4 wv = *reinterpret_cast<const uint4*>(w_blk16);\n\
-             const uint32_t s_bits = static_cast<uint32_t>(sc_pair[0]) | (static_cast<uint32_t>(sc_pair[1]) << 8u);\n\
-             const float2 sc = e4m3x2_to_float2(s_bits);\n\
-             const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_blk32);\n\
-             const float d0 = dot16_e2m1_bf16(xp, wv.x, wv.y);\n\
-             const float d1 = dot16_e2m1_bf16(xp + 8, wv.z, wv.w);\n\
-             return fmaf(d1, sc.y, d0 * sc.x);\n\
-         }}\n\
-         \n\
          __device__ __forceinline__ void dot8_split_reg(uint32_t w, uint4 xv, float& a0, float& a1) {{\n\
              const float2 p0 = e2m1x2_to_float2(w & 0xFFu);\n\
              const float2 p1 = e2m1x2_to_float2((w >> 8u) & 0xFFu);\n\
@@ -1725,11 +1331,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #else\n\
              (void)dst_smem; (void)src; (void)src_bytes;\n\
          #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void cp_async16_cg_ptr(void* dst, const void* src) {{\n\
-             const uint32_t smem = smem_addr(dst);\n\
-             asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" :: \"r\"(smem), \"l\"(src));\n\
          }}\n\
          \n\
          __device__ __forceinline__ void cp_async16_cg_evict_ptr(void* dst, const void* src, uint64_t policy) {{\n\
@@ -2104,33 +1705,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return u ^ mask;\n\
          }}\n\
          \n\
-         __device__ __forceinline__ void mma_f16_m16n8k8_f32(\n\
-             float* c, uint32_t a0, uint32_t a1, uint32_t b0) {{\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {{%0, %1, %2, %3}}, \"\n\
-                 \"{{%4, %5}}, {{%6}}, {{%0, %1, %2, %3}};\"\n\
-                 : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
-                 : \"r\"(a0), \"r\"(a1), \"r\"(b0));\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void mma_f16_m16n8k8_f16(\n\
-             uint32_t* c, uint32_t a0, uint32_t a1, uint32_t b0) {{\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {{%0, %1}}, \"\n\
-                 \"{{%2, %3}}, {{%4}}, {{%0, %1}};\"\n\
-                 : \"+r\"(c[0]), \"+r\"(c[1])\n\
-                 : \"r\"(a0), \"r\"(a1), \"r\"(b0));\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void mma_int8_m8n8k16(\n\
-             int32_t* c, uint32_t a0, uint32_t b0) {{\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {{%0, %1}}, \"\n\
-                 \"{{%2}}, {{%3}}, {{%0, %1}};\"\n\
-                 : \"+r\"(c[0]), \"+r\"(c[1])\n\
-                 : \"r\"(a0), \"r\"(b0));\n\
-         }}\n\
-         \n\
          __device__ __forceinline__ void mma_bf16_m16n8k16(\n\
              float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {{\n\
          #if SIPHON_HAS_AMPERE\n\
@@ -2138,73 +1712,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                  \"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {{%0, %1, %2, %3}}, \"\n\
                  \"{{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\"\n\
                  : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
-                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
-         #else\n\
-             (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void mma_f16_m16n8k16(\n\
-             float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {{\n\
-         #if SIPHON_HAS_AMPERE\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%0, %1, %2, %3}}, \"\n\
-                 \"{{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\"\n\
-                 : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
-                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
-         #else\n\
-             mma_f16_m16n8k8_f32(c, a0, a1, b0);\n\
-             mma_f16_m16n8k8_f32(c, a2, a3, b1);\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void mma_f16_m16n8k16_f16(\n\
-             uint32_t* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {{\n\
-         #if SIPHON_HAS_AMPERE\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%0, %1}}, \"\n\
-                 \"{{%2, %3, %4, %5}}, {{%6, %7}}, {{%0, %1}};\"\n\
-                 : \"+r\"(c[0]), \"+r\"(c[1])\n\
-                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
-         #else\n\
-             mma_f16_m16n8k8_f16(c, a0, a1, b0);\n\
-             mma_f16_m16n8k8_f16(c, a2, a3, b1);\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void mma_fp8_m16n8k32(\n\
-             float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {{\n\
-         #if SIPHON_HAS_FP8_MMA\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {{%0, %1, %2, %3}}, \"\n\
-                 \"{{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\"\n\
-                 : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
-                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
-         #else\n\
-             (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void mma_fp8_m16n8k32_f16(\n\
-             uint32_t* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {{\n\
-         #if SIPHON_HAS_FP8_MMA\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {{%0, %1}}, \"\n\
-                 \"{{%2, %3, %4, %5}}, {{%6, %7}}, {{%0, %1}};\"\n\
-                 : \"+r\"(c[0]), \"+r\"(c[1])\n\
-                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
-         #else\n\
-             (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;\n\
-         #endif\n\
-         }}\n\
-         \n\
-         __device__ __forceinline__ void mma_int8_m16n8k32(\n\
-             int32_t* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {{\n\
-         #if SIPHON_HAS_AMPERE\n\
-             asm volatile(\n\
-                 \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%0, %1, %2, %3}}, \"\n\
-                 \"{{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\"\n\
-                 : \"+r\"(c[0]), \"+r\"(c[1]), \"+r\"(c[2]), \"+r\"(c[3])\n\
                  : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
          #else\n\
              (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;\n\
@@ -2221,12 +1728,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return desc;\n\
          }}\n\
          \n\
-         __device__ __forceinline__ void wgmma_fence() {{\n\
-         #if SIPHON_HAS_WGMMA\n\
-             asm volatile(\"wgmma.fence.sync.aligned;\\n\" ::: \"memory\");\n\
-         #endif\n\
-         }}\n\
-         \n\
          __device__ __forceinline__ void wgmma_commit_group() {{\n\
          #if SIPHON_HAS_WGMMA\n\
              asm volatile(\"wgmma.commit_group.sync.aligned;\\n\" ::: \"memory\");\n\
@@ -2240,37 +1741,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #endif\n\
          }}\n\
          \n\
-         // Blackwell sm_120a block-scaled MXFP8 MMA (M=16, N=8, K=32, 1x UE8M0 scales) with Ada/Hopper FP8 TC fallback.\n\
-        __device__ __forceinline__ void mma_mxf8_m16n8k32(\n\
-            float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,\n\
-            uint32_t scale_a, uint32_t scale_b) {{\n\
-        #if SIPHON_HAS_BLACKWELL_FP4\n\
-            asm volatile(\n\
-                \"mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.\"\n\
-                \"e4m3.f32.ue8m0 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}}, {{%10}}, {{%11,%12}}, \"\n\
-                \"{{%13}}, {{%14,%15}};\"\n\
-                : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
-                : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1),\n\
-                  \"r\"(scale_a), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)),\n\
-                  \"r\"(scale_b), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)));\n\
-        #else\n\
-            float tmp[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
-            mma_fp8_m16n8k32(tmp, a[0], a[1], a[2], a[3], b0, b1);\n\
-            const int lane = static_cast<int>(threadIdx.x) & 31;\n\
-            const int qbase = lane & ~3;\n\
-            const int c0 = (lane & 3) * 2;\n\
-            const float sa0 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_a, qbase) & 0xffu));\n\
-            const float sa1 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_a, qbase | 1) & 0xffu));\n\
-            const float sb0 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_b, c0 * 4) & 0xffu));\n\
-            const float sb1 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_b, (c0 + 1) * 4) & 0xffu));\n\
-            c[0] = fmaf(tmp[0], sa0 * sb0, c[0]);\n\
-            c[1] = fmaf(tmp[1], sa0 * sb1, c[1]);\n\
-            c[2] = fmaf(tmp[2], sa1 * sb0, c[2]);\n\
-            c[3] = fmaf(tmp[3], sa1 * sb1, c[3]);\n\
-        #endif\n\
-        }}\n\
-        \n\
-        // Blackwell sm_120a block-scaled NVFP4 MMA (M=16, N=8, K=64, 4x UE4M3 scales) with Ada/Hopper fallback.\n\
+         // Blackwell sm_120a block-scaled NVFP4 MMA (M=16, N=8, K=64, 4x UE4M3 scales) with Ada/Hopper fallback.\n\
          __device__ __forceinline__ void mma_mxf4nvf4_m16n8k64(\n\
              float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,\n\
              uint32_t scale_a, uint32_t scale_b) {{\n\
@@ -2385,18 +1856,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return v;\n\
          }}\n\
          \n\
-         __device__ __forceinline__ float load_act_f32(const __nv_bfloat16* p, int i) {{ return __bfloat162float(p[i]); }}\n\
-         __device__ __forceinline__ float load_act_f32(const __half* p, int i) {{ return __half2float(p[i]); }}\n\
-         __device__ __forceinline__ float load_act_f32(const float* p, int i) {{ return p[i]; }}\n\
-         __device__ __forceinline__ float load_act_f32(const uint8_t* p, int i) {{ return e4m3_to_f32(p[i]); }}\n\
-         __device__ __forceinline__ float load_act_f32(const int8_t* p, int i) {{ return static_cast<float>(p[i]); }}\n\
-         \n\
-         __device__ __forceinline__ float load_kv_f32(const __nv_bfloat16* p, size_t i) {{ return __bfloat162float(p[i]); }}\n\
-         __device__ __forceinline__ float load_kv_f32(const __half* p, size_t i) {{ return __half2float(p[i]); }}\n\
-         __device__ __forceinline__ float load_kv_f32(const float* p, size_t i) {{ return p[i]; }}\n\
-         __device__ __forceinline__ float load_kv_f32(const uint8_t* p, size_t i) {{ return e4m3_to_f32(p[i]); }}\n\
-         __device__ __forceinline__ float load_kv_f32(const int8_t* p, size_t i) {{ return static_cast<float>(p[i]); }}\n\
-         \n\
          __device__ __forceinline__ void store_elem(__nv_bfloat16* p, size_t i, float v) {{ p[i] = __float2bfloat16_rn(v); }}\n\
          __device__ __forceinline__ void store_elem(__half* p, size_t i, float v) {{ p[i] = __float2half_rn(v); }}\n\
          __device__ __forceinline__ void store_elem(float* p, size_t i, float v) {{ p[i] = v; }}\n\
@@ -2453,25 +1912,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
     );
 }
 
-pub(super) fn cuda_to_f32(enc: QuantEncoding, expr: &str) -> String {
-    match enc {
-        QuantEncoding::Bf16 => format!("__bfloat162float({expr})"),
-        QuantEncoding::F16 => format!("__half2float({expr})"),
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
-            format!("siphon_dsl::decode_e4m3({expr})")
-        }
-        _ => format!("static_cast<float>({expr})"),
-    }
-}
-
-pub(super) fn cuda_from_f32(enc: QuantEncoding, expr: &str) -> String {
-    match enc {
-        QuantEncoding::Bf16 => format!("__float2bfloat16({expr})"),
-        QuantEncoding::F16 => format!("__float2half({expr})"),
-        _ => format!("static_cast<{}>({expr})", enc.cuda_storage_type()),
-    }
-}
-
 fn emit_standalone_harness(out: &mut String, sym: &str) {
     let _ = writeln!(
         out,
@@ -2483,117 +1923,4 @@ fn emit_standalone_harness(out: &mut String, sym: &str) {
          }}\n\
          #endif"
     );
-}
-
-pub(super) fn cuda_store_fn(enc: QuantEncoding) -> &'static str {
-    match enc {
-        QuantEncoding::Bf16 => "__float2bfloat16_rn",
-        QuantEncoding::F16 => "__float2half_rn",
-        _ => "static_cast<float>",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dsl::{EpilogueOp, KernelBuilder};
-
-    #[test]
-    fn quant_gemv_split_k_emits_self_contained_deterministic_reduction() {
-        // Baseline split_k=1 must emit zero workspace overhead.
-        let base = KernelBuilder::quant_gemv("gemv_sk1", 512, 2048, QuantEncoding::Nvfp4)
-            .threads(128)
-            .rows_per_warp(4)
-            .split_k(1)
-            .no_pdl()
-            .build()
-            .adapted_for(TargetArch::CudaSm89);
-        let emitted_sk1 = emit_cuda(&base, TargetArch::CudaSm89).expect("emit split_k=1");
-        assert_eq!(emitted_sk1.launch_grid[2], 1);
-        assert!(
-            !emitted_sk1.source.contains("_splitk_partials"),
-            "split_k=1 must not emit split-K workspace"
-        );
-        assert!(
-            !emitted_sk1.source.contains("atomicAdd"),
-            "split_k=1 without atomic epilogue must overwrite output directly"
-        );
-
-        // split_k=2 must emit single-pass global partial reduction + barrier reset and overwrite `out`
-        // (no atomicAdd into `out`), so uninitialized/poisoned `out` buffers match split_k=1.
-        let sk2 = KernelBuilder::quant_gemv("gemv_sk2", 512, 2048, QuantEncoding::Nvfp4)
-            .threads(128)
-            .rows_per_warp(4)
-            .split_k(2)
-            .epilogue(EpilogueOp::ScaleOuter)
-            .no_pdl()
-            .build()
-            .adapted_for(TargetArch::CudaSm89);
-        let emitted_sk2 = emit_cuda(&sk2, TargetArch::CudaSm89).expect("emit split_k=2");
-        assert_eq!(emitted_sk2.launch_grid[2], 2);
-        assert!(
-            emitted_sk2
-                .source
-                .contains("static __device__ float gemv_sk2_splitk_partials[1024];"),
-            "expected 512 * 2 split-K partial slots"
-        );
-        assert!(
-            emitted_sk2
-                .source
-                .contains("static __device__ uint32_t gemv_sk2_splitk_barriers[128];"),
-            "expected grid_x(32) * warps(4) = 128 warp barrier slots"
-        );
-        assert!(
-            emitted_sk2
-                .source
-                .contains("siphon_dsl::store_global_cg_f32")
-        );
-        assert!(
-            emitted_sk2
-                .source
-                .contains("siphon_dsl::load_global_cg_f32")
-        );
-        assert!(emitted_sk2.source.contains("__threadfence();"));
-        assert!(
-            emitted_sk2
-                .source
-                .contains("atomicExch(&gemv_sk2_splitk_barriers[warp_slot], 0u);")
-        );
-        assert!(
-            !emitted_sk2.source.contains("atomicAdd(&out["),
-            "non-accumulating split_k=2 must overwrite out directly rather than atomicAdd into out"
-        );
-
-        // Grouped experts + split_k=4 scales partials & barriers by grid_y (experts).
-        let grouped_sk4 =
-            KernelBuilder::quant_gemv("gemv_moe_sk4", 256, 2048, QuantEncoding::Fp8E4m3)
-                .grouped_experts(8)
-                .threads(128)
-                .rows_per_warp(2)
-                .split_k(4)
-                .no_pdl()
-                .build()
-                .adapted_for(TargetArch::CudaSm89);
-        let emitted_moe =
-            emit_cuda(&grouped_sk4, TargetArch::CudaSm89).expect("emit moe split_k=4");
-        assert_eq!(emitted_moe.launch_grid, [32, 8, 4]);
-        assert!(
-            emitted_moe
-                .source
-                .contains("static __device__ float gemv_moe_sk4_splitk_partials[8192];"),
-            "expected 256 * 8 * 4 = 8192 split-K partial slots"
-        );
-        assert!(
-            emitted_moe
-                .source
-                .contains("static __device__ uint32_t gemv_moe_sk4_splitk_barriers[1024];"),
-            "expected 32 * 8 * 4 = 1024 warp barrier slots"
-        );
-
-        // Bundle containing multiple split_k kernels isolates static __device__ workspaces cleanly.
-        let bundle = emit_cuda_bundle(&[sk2, grouped_sk4], TargetArch::CudaSm89)
-            .expect("emit split-K bundle");
-        assert!(bundle.contains("gemv_sk2_splitk_partials"));
-        assert!(bundle.contains("gemv_moe_sk4_splitk_partials"));
-    }
 }

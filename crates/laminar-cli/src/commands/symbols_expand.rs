@@ -179,13 +179,12 @@ fn kernel_body_kind(body: &KernelBody) -> &'static str {
         KernelBody::BlockKernel(_) => "block_kernel",
         KernelBody::MoeDesc(_) => "moe_desc",
         KernelBody::UtilityDesc(_) => "utility_desc",
-        KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_) => "tiled_gemm",
+        KernelBody::TiledGemmDesc(_) => "tiled_gemm",
         KernelBody::AttentionDesc(_) => "attention_desc",
         KernelBody::DflashDesc(_) => "dflash_desc",
         KernelBody::Scan(_) => "scan",
         KernelBody::Contract(_) => "contract",
         KernelBody::Custom(_) => "custom",
-        _ => "kernel",
     }
 }
 

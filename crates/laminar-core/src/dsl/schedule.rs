@@ -780,77 +780,7 @@ impl TileSchedule {
     /// Estimates the shared/threadgroup memory footprint in bytes required by `body` under this schedule.
     #[must_use]
     pub fn estimate_smem_bytes(&self, body: &KernelBody) -> usize {
-        let warps = (self.block_threads as usize).div_ceil(32);
         let estimated = match body {
-            KernelBody::QuantGemv { k, act_enc, .. } => {
-                if self.staging == StagingMode::RegisterDirect {
-                    // Zero weight SMEM; only tiny cross-warp MMA reduction scratch (`warps * kNT * 4 * 32 * 4`).
-                    let k_nt = (self.tile_n as usize).div_ceil(8).max(1);
-                    warps * k_nt * 4 * 32 * 4
-                } else {
-                    let chunk_k = (*k).div_ceil((self.split_k as usize).max(1));
-                    let x_bytes = act_enc.payload_row_bytes(chunk_k);
-                    let reduce_bytes = if matches!(
-                        self.reduce_scope,
-                        ReduceScope::Block | ReduceScope::Cluster { .. }
-                    ) {
-                        warps * (self.rows_per_warp as usize) * 4
-                    } else {
-                        0
-                    };
-                    x_bytes + reduce_bytes
-                }
-            }
-            KernelBody::TiledGemm {
-                act_enc,
-                weight_enc,
-                ..
-            } => {
-                let stages = (self.stages as usize).max(1);
-                let tm = self.tile_m as usize;
-                let tn = self.tile_n as usize;
-                let tk = self.tile_k as usize;
-                let a_tile = tm * act_enc.payload_row_bytes(tk);
-                let b_tile = tn * weight_enc.payload_row_bytes(tk);
-                let scale_tile = if *act_enc == QuantEncoding::Nvfp4
-                    || *weight_enc == QuantEncoding::Nvfp4
-                    || self.mma == MmaInst::CudaMxf4Nvf4Sm120
-                {
-                    (tm + tn) * tk.div_ceil(16)
-                } else {
-                    0
-                };
-                stages * (a_tile + b_tile + scale_tile)
-            }
-            KernelBody::SwiGluFused {
-                hidden,
-                act_enc,
-                grouped_experts,
-                ..
-            } => {
-                if grouped_experts.is_some() {
-                    0
-                } else {
-                    act_enc.payload_row_bytes(*hidden) + warps * 8
-                }
-            }
-            KernelBody::AttentionDecode {
-                head_dim,
-                num_q_heads,
-                num_kv_heads,
-                gqa_group_shared,
-                ..
-            } => {
-                if *gqa_group_shared {
-                    let g = (*num_q_heads / (*num_kv_heads).max(1)).max(1);
-                    // q_smem[G*D] + o_smem[G*D] + k_smem[D] + v_smem[D] + m_smem[G] + l_smem[G]
-                    (2 * g + 2) * (*head_dim) * 4 + g * 8 + warps * 8
-                } else {
-                    // q_smem[D] + o_smem[D]
-                    2 * (*head_dim) * 4 + warps * 8
-                }
-            }
-            KernelBody::AttentionPrefill { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8,
             KernelBody::Contract(_) => 0,
             KernelBody::Scan(s) => s.estimated_smem_bytes(),
             KernelBody::TiledGemmDesc(g) => g.estimated_smem_bytes(),
@@ -858,15 +788,6 @@ impl TileSchedule {
             KernelBody::DflashDesc(d) => d.estimated_smem_bytes(),
             KernelBody::UtilityDesc(u) => u.estimated_smem_bytes(),
             KernelBody::MoeDesc(m) => m.estimated_smem_bytes(),
-            KernelBody::Hint4XlGemm { .. } => 8192 + 512,
-            KernelBody::Hint4XlMoe { is_down, .. } => {
-                if *is_down {
-                    0
-                } else {
-                    4096
-                }
-            }
-            KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
             KernelBody::ScalarKernel(s) => {
                 if s.has_reduction() {
                     (self.block_threads as usize) * 4
@@ -972,7 +893,7 @@ impl TileSchedule {
         if let Some(pct) = self.occupancy.smem_carveout {
             return Some(pct);
         }
-        if matches!(body, KernelBody::TiledGemm { .. })
+        if matches!(body, KernelBody::TiledGemmDesc(_))
             && (self.load_policy == LoadPolicy::TmaBulk
                 || self.warp_spec != WarpSpecialize::None
                 || self.l2_swizzle != L2Swizzle::None)
@@ -1314,16 +1235,18 @@ impl TileSchedule {
                 }
                 s.mma = match s.mma {
                     MmaInst::None => match body {
-                        KernelBody::TiledGemm {
-                            weight_enc: QuantEncoding::Int8,
-                            act_enc: QuantEncoding::Int8,
-                            ..
-                        } => MmaInst::CudaM8n8k16Int8,
-                        KernelBody::TiledGemm {
-                            weight_enc: QuantEncoding::F16,
-                            act_enc: QuantEncoding::F16,
-                            ..
-                        } => MmaInst::CudaM16n8k8F16,
+                        KernelBody::TiledGemmDesc(g)
+                            if g.weight_enc == QuantEncoding::Int8
+                                && g.act_enc == QuantEncoding::Int8 =>
+                        {
+                            MmaInst::CudaM8n8k16Int8
+                        }
+                        KernelBody::TiledGemmDesc(g)
+                            if g.weight_enc == QuantEncoding::F16
+                                && g.act_enc == QuantEncoding::F16 =>
+                        {
+                            MmaInst::CudaM16n8k8F16
+                        }
                         _ => MmaInst::None,
                     },
                     MmaInst::CudaM16n8k8F16
@@ -1346,25 +1269,20 @@ impl TileSchedule {
                 }
                 s.mma = match s.mma {
                     MmaInst::None => {
-                        if let KernelBody::TiledGemm {
-                            weight_enc,
-                            act_enc,
-                            ..
-                        } = body
-                        {
+                        if let KernelBody::TiledGemmDesc(g) = body {
                             if matches!(
-                                (act_enc, weight_enc),
+                                (g.act_enc, g.weight_enc),
                                 (QuantEncoding::Int8, QuantEncoding::Int8)
                             ) {
                                 MmaInst::CudaM16n8k32Int8
                             } else if matches!(
-                                (act_enc, weight_enc),
+                                (g.act_enc, g.weight_enc),
                                 (
                                     QuantEncoding::Bf16 | QuantEncoding::F16,
                                     QuantEncoding::Bf16 | QuantEncoding::F16
                                 )
                             ) {
-                                if matches!(weight_enc, QuantEncoding::F16) {
+                                if matches!(g.weight_enc, QuantEncoding::F16) {
                                     MmaInst::CudaM16n8k16F16
                                 } else {
                                     MmaInst::CudaM16n8k16Bf16
@@ -1419,25 +1337,20 @@ impl TileSchedule {
                 }
                 s.mma = match s.mma {
                     MmaInst::None => {
-                        if let KernelBody::TiledGemm {
-                            weight_enc,
-                            act_enc,
-                            ..
-                        } = body
-                        {
+                        if let KernelBody::TiledGemmDesc(g) = body {
                             if matches!(
-                                (act_enc, weight_enc),
+                                (g.act_enc, g.weight_enc),
                                 (QuantEncoding::Int8, QuantEncoding::Int8)
                             ) {
                                 MmaInst::CudaM16n8k32Int8
                             } else if matches!(
-                                (act_enc, weight_enc),
+                                (g.act_enc, g.weight_enc),
                                 (
                                     QuantEncoding::Bf16 | QuantEncoding::F16,
                                     QuantEncoding::Bf16 | QuantEncoding::F16
                                 ) | (QuantEncoding::Fp8E4m3, QuantEncoding::Fp8E4m3)
                             ) {
-                                if matches!(weight_enc, QuantEncoding::F16) {
+                                if matches!(g.weight_enc, QuantEncoding::F16) {
                                     MmaInst::CudaM16n8k16F16
                                 } else {
                                     MmaInst::CudaM16n8k16Bf16
@@ -1477,10 +1390,11 @@ impl TileSchedule {
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 if matches!(
                     body,
-                    KernelBody::SwiGluFused {
-                        grouped_experts: Some(_),
-                        ..
-                    }
+                    KernelBody::Contract(c)
+                        if matches!(
+                            c.geometry,
+                            crate::dsl::ContractGeometry::GroupedMoeGateUp { .. }
+                        )
                 ) {
                     s.occupancy.min_blocks_per_sm = s.occupancy.min_blocks_per_sm.min(6);
                 }
@@ -1493,19 +1407,23 @@ impl TileSchedule {
                 }
                 s.mma = match s.mma {
                     MmaInst::None => match body {
-                        KernelBody::TiledGemm {
-                            act_enc:
-                                QuantEncoding::Bf16
-                                | QuantEncoding::F16
-                                | QuantEncoding::Fp8E4m3
-                                | QuantEncoding::Int8,
-                            weight_enc:
-                                QuantEncoding::Bf16
-                                | QuantEncoding::F16
-                                | QuantEncoding::Fp8E4m3
-                                | QuantEncoding::Int8,
-                            ..
-                        } => MmaInst::CudaWgmmaSm90,
+                        KernelBody::TiledGemmDesc(g)
+                            if matches!(
+                                (g.act_enc, g.weight_enc),
+                                (
+                                    QuantEncoding::Bf16
+                                        | QuantEncoding::F16
+                                        | QuantEncoding::Fp8E4m3
+                                        | QuantEncoding::Int8,
+                                    QuantEncoding::Bf16
+                                        | QuantEncoding::F16
+                                        | QuantEncoding::Fp8E4m3
+                                        | QuantEncoding::Int8
+                                )
+                            ) =>
+                        {
+                            MmaInst::CudaWgmmaSm90
+                        }
                         _ => MmaInst::None,
                     },
                     MmaInst::CudaMxf4Nvf4Sm120
@@ -1529,26 +1447,33 @@ impl TileSchedule {
                 }
                 s.mma = match s.mma {
                     MmaInst::None => match body {
-                        KernelBody::TiledGemm {
-                            act_enc: QuantEncoding::Int8,
-                            weight_enc: QuantEncoding::Int8,
-                            ..
-                        } => MmaInst::CudaM16n8k32Int8,
-                        KernelBody::TiledGemm {
-                            act_enc: QuantEncoding::Fp8E4m3,
-                            weight_enc: QuantEncoding::Fp8E4m3,
-                            ..
-                        } => MmaInst::CudaM16n8k32Fp8F16Accum,
-                        KernelBody::TiledGemm {
-                            act_enc: QuantEncoding::F16,
-                            weight_enc: QuantEncoding::F16,
-                            ..
-                        } => MmaInst::CudaM16n8k16F16,
-                        KernelBody::TiledGemm {
-                            act_enc: QuantEncoding::Bf16 | QuantEncoding::F16,
-                            weight_enc: QuantEncoding::Bf16 | QuantEncoding::F16,
-                            ..
-                        } => MmaInst::CudaM16n8k16Bf16,
+                        KernelBody::TiledGemmDesc(g)
+                            if g.act_enc == QuantEncoding::Int8
+                                && g.weight_enc == QuantEncoding::Int8 =>
+                        {
+                            MmaInst::CudaM16n8k32Int8
+                        }
+                        KernelBody::TiledGemmDesc(g)
+                            if g.act_enc == QuantEncoding::Fp8E4m3
+                                && g.weight_enc == QuantEncoding::Fp8E4m3 =>
+                        {
+                            MmaInst::CudaM16n8k32Fp8F16Accum
+                        }
+                        KernelBody::TiledGemmDesc(g)
+                            if g.act_enc == QuantEncoding::F16
+                                && g.weight_enc == QuantEncoding::F16 =>
+                        {
+                            MmaInst::CudaM16n8k16F16
+                        }
+                        KernelBody::TiledGemmDesc(g)
+                            if matches!(g.act_enc, QuantEncoding::Bf16 | QuantEncoding::F16)
+                                && matches!(
+                                    g.weight_enc,
+                                    QuantEncoding::Bf16 | QuantEncoding::F16
+                                ) =>
+                        {
+                            MmaInst::CudaM16n8k16Bf16
+                        }
                         _ => MmaInst::None,
                     },
                     MmaInst::CudaWgmmaSm90
@@ -1596,32 +1521,37 @@ impl TileSchedule {
                 ) || (s.mma == MmaInst::None
                     && matches!(
                         body,
-                        KernelBody::TiledGemm {
-                            act_enc: QuantEncoding::Bf16
-                                | QuantEncoding::F16
-                                | QuantEncoding::Fp8E4m3
-                                | QuantEncoding::Int8
-                                | QuantEncoding::Nvfp4,
-                            weight_enc: QuantEncoding::Bf16
-                                | QuantEncoding::F16
-                                | QuantEncoding::Fp8E4m3
-                                | QuantEncoding::Int8
-                                | QuantEncoding::Nvfp4,
-                            ..
-                        }
+                        KernelBody::TiledGemmDesc(g)
+                            if matches!(
+                                (g.act_enc, g.weight_enc),
+                                (
+                                    QuantEncoding::Bf16
+                                        | QuantEncoding::F16
+                                        | QuantEncoding::Fp8E4m3
+                                        | QuantEncoding::Int8
+                                        | QuantEncoding::Nvfp4,
+                                    QuantEncoding::Bf16
+                                        | QuantEncoding::F16
+                                        | QuantEncoding::Fp8E4m3
+                                        | QuantEncoding::Int8
+                                        | QuantEncoding::Nvfp4
+                                )
+                            )
                     ))
                 {
                     s.mma = match body {
-                        KernelBody::TiledGemm {
-                            weight_enc: QuantEncoding::Nvfp4,
-                            act_enc: QuantEncoding::Nvfp4,
-                            ..
-                        } => MmaInst::CudaMxf4Nvf4Sm120,
-                        KernelBody::TiledGemm {
-                            weight_enc: QuantEncoding::Int8,
-                            act_enc: QuantEncoding::Int8,
-                            ..
-                        } => MmaInst::CudaM16n8k32Int8,
+                        KernelBody::TiledGemmDesc(g)
+                            if g.weight_enc == QuantEncoding::Nvfp4
+                                && g.act_enc == QuantEncoding::Nvfp4 =>
+                        {
+                            MmaInst::CudaMxf4Nvf4Sm120
+                        }
+                        KernelBody::TiledGemmDesc(g)
+                            if g.weight_enc == QuantEncoding::Int8
+                                && g.act_enc == QuantEncoding::Int8 =>
+                        {
+                            MmaInst::CudaM16n8k32Int8
+                        }
                         _ if matches!(body.primary_encoding(), QuantEncoding::F16) => {
                             MmaInst::CudaM16n8k16F16
                         }
@@ -1644,11 +1574,7 @@ impl TileSchedule {
                 if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
                     s.reduce_scope = ReduceScope::Block;
                 }
-                s.mma = if s.mma != MmaInst::None
-                    || matches!(
-                        body,
-                        KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
-                    ) {
+                s.mma = if s.mma != MmaInst::None || matches!(body, KernelBody::TiledGemmDesc(_)) {
                     MmaInst::MetalSimdgroup8x8
                 } else {
                     MmaInst::None
@@ -1689,11 +1615,8 @@ impl TileSchedule {
                     s.reduce_scope = ReduceScope::Block;
                 }
                 s.mma = if arch == TargetArch::VulkanCoopMat
-                    && (s.mma != MmaInst::None
-                        || matches!(
-                            body,
-                            KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
-                        )) {
+                    && (s.mma != MmaInst::None || matches!(body, KernelBody::TiledGemmDesc(_)))
+                {
                     MmaInst::VulkanCoopMat16x16
                 } else {
                     MmaInst::None
@@ -1712,26 +1635,17 @@ impl TileSchedule {
                 if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
                     s.reduce_scope = ReduceScope::Block;
                 }
-                let wants_gemm = matches!(
-                    body,
-                    KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
-                ) || matches!(
-                    body,
-                    KernelBody::Contract(c)
-                        if matches!(
-                            c.geometry,
-                            crate::dsl::ContractGeometry::TiledGemm { .. }
-                                | crate::dsl::ContractGeometry::Conv2d { .. }
-                        )
-                );
+                let wants_gemm = matches!(body, KernelBody::TiledGemmDesc(_))
+                    || matches!(
+                        body,
+                        KernelBody::Contract(c)
+                            if matches!(
+                                c.geometry,
+                                crate::dsl::ContractGeometry::TiledGemm { .. }
+                                    | crate::dsl::ContractGeometry::Conv2d { .. }
+                            )
+                    );
                 let wants_int8 = matches!(
-                    body,
-                    KernelBody::TiledGemm {
-                        act_enc: QuantEncoding::U8 | QuantEncoding::Int8,
-                        weight_enc: QuantEncoding::Int8,
-                        ..
-                    }
-                ) || matches!(
                     body,
                     KernelBody::TiledGemmDesc(spec)
                         if matches!(spec.act_enc, QuantEncoding::U8 | QuantEncoding::Int8)
@@ -1826,7 +1740,7 @@ impl TileSchedule {
                 self.tile_n /= 2;
             } else if self.tile_m > 16 {
                 self.tile_m /= 2;
-            } else if matches!(body, KernelBody::QuantGemv { .. }) && self.split_k < 16 {
+            } else if matches!(body, KernelBody::Contract(_)) && self.split_k < 16 {
                 self.split_k *= 2;
             } else {
                 break;
@@ -1835,137 +1749,8 @@ impl TileSchedule {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Validates structural invariants for all KernelBody variants in one cohesive match."
-)]
 fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
     match body {
-        KernelBody::QuantGemv {
-            m,
-            k,
-            grouped_experts,
-            ..
-        } => {
-            ensure!(
-                *m > 0 && *k > 0,
-                "QuantGemv m ({m}) and k ({k}) must be > 0"
-            );
-            if let Some(e) = *grouped_experts {
-                ensure!(e > 0, "QuantGemv grouped_experts must be > 0");
-            }
-        }
-        KernelBody::TiledGemm { m, n, k, .. } => {
-            ensure!(
-                *m > 0 && *n > 0 && *k > 0,
-                "TiledGemm dimensions ({m}, {n}, {k}) must be > 0"
-            );
-        }
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            grouped_experts,
-            ..
-        } => {
-            ensure!(
-                *hidden > 0 && *intermediate > 0,
-                "SwiGluFused hidden ({hidden}) and intermediate ({intermediate}) must be > 0"
-            );
-            if let Some(e) = *grouped_experts {
-                ensure!(e > 0, "SwiGluFused grouped_experts must be > 0");
-            }
-        }
-        KernelBody::AttentionDecode {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            split_kv,
-            sliding_window,
-            logit_softcap,
-            paged_block_size,
-            ..
-        } => {
-            ensure!(*head_dim > 0, "AttentionDecode head_dim must be > 0");
-            ensure!(
-                *num_q_heads > 0 && *num_kv_heads > 0 && num_q_heads % num_kv_heads == 0,
-                "AttentionDecode num_q_heads ({num_q_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
-            );
-            ensure!(*split_kv > 0, "AttentionDecode split_kv must be > 0");
-            if let Some(w) = *sliding_window {
-                ensure!(w > 0, "AttentionDecode sliding_window ({w}) must be > 0");
-            }
-            if let Some(cap) = *logit_softcap {
-                ensure!(
-                    cap.is_finite() && cap > 0.0,
-                    "AttentionDecode logit_softcap ({cap}) must be finite and > 0"
-                );
-            }
-            if let Some(bs) = *paged_block_size {
-                ensure!(
-                    bs > 0,
-                    "AttentionDecode paged_block_size ({bs}) must be > 0"
-                );
-            }
-        }
-        KernelBody::AttentionPrefill {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            sliding_window,
-            logit_softcap,
-            ..
-        } => {
-            ensure!(*head_dim > 0, "AttentionPrefill head_dim must be > 0");
-            ensure!(
-                *num_q_heads > 0 && *num_kv_heads > 0 && num_q_heads % num_kv_heads == 0,
-                "AttentionPrefill num_q_heads ({num_q_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
-            );
-            if let Some(w) = *sliding_window {
-                ensure!(w > 0, "AttentionPrefill sliding_window ({w}) must be > 0");
-            }
-            if let Some(cap) = *logit_softcap {
-                ensure!(
-                    cap.is_finite() && cap > 0.0,
-                    "AttentionPrefill logit_softcap ({cap}) must be finite and > 0"
-                );
-            }
-        }
-        KernelBody::AttentionBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            ..
-        } => {
-            ensure!(
-                *head_dim > 0 && *num_q_heads > 0 && *num_kv_heads > 0,
-                "AttentionBwd head_dim ({head_dim}), num_q_heads ({num_q_heads}), and num_kv_heads ({num_kv_heads}) must be > 0"
-            );
-            ensure!(
-                num_q_heads.is_multiple_of(*num_kv_heads),
-                "AttentionBwd num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})"
-            );
-        }
-        KernelBody::Hint4XlGemm { m, n, k, .. } => {
-            ensure!(
-                *m > 0 && *n > 0 && *k > 0 && k.is_multiple_of(256),
-                "Hint4XlGemm requires m>0 ({m}), n>0 ({n}), k % 256 == 0 ({k})"
-            );
-        }
-        KernelBody::Hint4XlMoe {
-            hidden,
-            intermediate,
-            top_k,
-            ..
-        } => {
-            ensure!(
-                *hidden > 0
-                    && hidden.is_multiple_of(256)
-                    && *intermediate > 0
-                    && intermediate.is_multiple_of(256)
-                    && *top_k > 0,
-                "Hint4XlMoe requires hidden ({hidden}) and intermediate ({intermediate}) multiples of 256, top_k > 0 ({top_k})"
-            );
-        }
         KernelBody::ScalarKernel(s) => {
             s.validate()?;
         }

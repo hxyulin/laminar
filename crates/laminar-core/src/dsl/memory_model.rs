@@ -340,101 +340,12 @@ const fn classify_conflict(first: &SharedAccess, second: &SharedAccess) -> Optio
 /// # Errors
 ///
 /// Returns all detected [`MemoryRace`] violations if any barrier-free epoch contains a hazard.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches CTA barrier-epoch race verification across all structured KernelBody variants and custom Qwen 4 patterns."
-)]
 pub fn verify_program_memory_model(
     program: &crate::dsl::KernelProgram,
 ) -> Result<(), Vec<MemoryRace>> {
-    use crate::dsl::{KernelBody, StagingMode};
+    use crate::dsl::KernelBody;
 
-    let sched = &program.schedule;
     match &program.body {
-        KernelBody::TiledGemm { .. } => {
-            let mut m = CtaMemoryModel::new();
-            let a_tile = m.add_region("a_smem", 0, 8192);
-            let b_tile = m.add_region("b_smem", 8192, 8192);
-            let ops = vec![SyncOp::Loop {
-                label: "gemm_k_loop".to_owned(),
-                body: vec![
-                    SyncOp::Access(SharedAccess {
-                        label: "stage_a".to_owned(),
-                        region: a_tile,
-                        kind: AccessKind::Write,
-                        scope: AccessScope::CrossWarp,
-                    }),
-                    SyncOp::Access(SharedAccess {
-                        label: "stage_b".to_owned(),
-                        region: b_tile,
-                        kind: AccessKind::Write,
-                        scope: AccessScope::CrossWarp,
-                    }),
-                    SyncOp::CtaBarrier,
-                    SyncOp::Access(SharedAccess {
-                        label: "mma_a".to_owned(),
-                        region: a_tile,
-                        kind: AccessKind::Read,
-                        scope: AccessScope::CrossWarp,
-                    }),
-                    SyncOp::Access(SharedAccess {
-                        label: "mma_b".to_owned(),
-                        region: b_tile,
-                        kind: AccessKind::Read,
-                        scope: AccessScope::CrossWarp,
-                    }),
-                    SyncOp::CtaBarrier,
-                ],
-            }];
-            m.verify(&ops)
-        }
-        KernelBody::QuantGemv { .. } | KernelBody::SwiGluFused { .. } => {
-            if sched.staging == StagingMode::RegisterDirect {
-                return Ok(());
-            }
-            let mut m = CtaMemoryModel::new();
-            let x_smem = m.add_region("x_smem", 0, 4096);
-            let ops = vec![
-                SyncOp::Access(SharedAccess {
-                    label: "load_x_smem".to_owned(),
-                    region: x_smem,
-                    kind: AccessKind::Write,
-                    scope: AccessScope::CrossWarp,
-                }),
-                SyncOp::CtaBarrier,
-                SyncOp::Access(SharedAccess {
-                    label: "dot_read_x_smem".to_owned(),
-                    region: x_smem,
-                    kind: AccessKind::Read,
-                    scope: AccessScope::CrossWarp,
-                }),
-            ];
-            m.verify(&ops)
-        }
-        KernelBody::AttentionPrefill { .. } | KernelBody::AttentionDecode { .. } => {
-            let mut m = CtaMemoryModel::new();
-            let kv_smem = m.add_region("kv_smem", 0, 8192);
-            let ops = vec![SyncOp::Loop {
-                label: "kv_tile_loop".to_owned(),
-                body: vec![
-                    SyncOp::Access(SharedAccess {
-                        label: "stage_kv".to_owned(),
-                        region: kv_smem,
-                        kind: AccessKind::Write,
-                        scope: AccessScope::CrossWarp,
-                    }),
-                    SyncOp::CtaBarrier,
-                    SyncOp::Access(SharedAccess {
-                        label: "score_kv".to_owned(),
-                        region: kv_smem,
-                        kind: AccessKind::Read,
-                        scope: AccessScope::CrossWarp,
-                    }),
-                    SyncOp::CtaBarrier,
-                ],
-            }];
-            m.verify(&ops)
-        }
         KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             // Verified by all 4 BlockIr passes (including Pass 2 barrier synthesis & Pass 4 SMEM epochs).
             Ok(())
@@ -500,7 +411,6 @@ pub fn verify_program_memory_model(
                 Ok(())
             }
         }
-        _ => Ok(()),
     }
 }
 

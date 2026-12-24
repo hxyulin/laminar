@@ -165,7 +165,12 @@ pub fn emit_wgsl(
         emit_block_kernel_wgsl(&mut src, &bk)
     } else {
         match &program.body {
-            KernelBody::QuantGemv { .. } => {
+            KernelBody::Contract(c)
+                if matches!(
+                    c.geometry,
+                    crate::dsl::contract_ir::ContractGeometry::DenseGemv { .. }
+                ) =>
+            {
                 src.push_str(WGSL_Q4_0_MATVEC);
                 ([1, 1, 1], [64, 1, 1])
             }

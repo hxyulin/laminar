@@ -1,21 +1,26 @@
 #[doc("Qwen 4 speculative-verify BF16 tiled GEMM with 2-stage cp.async SMEM pipeline and m16n8k16 Tensor Core MMA.")]
 #[occupancy(min_blocks = 2, max_regs = 128, max_spills = 0, max_smem = 16384)]
-kernel qwen4_bf16_tiled_gemm_verify {
-    op tiled_gemm(
+kernel qwen4_bf16_tiled_gemm_verify(
+    act residual: bf16,
+) {
+    tiled_gemm(
         m = 64,
         n = 2048,
         k = 2048,
+        tile = (32, 32, 32),
         weight = bf16,
         act = bf16,
         out = bf16,
-    );
+    ) {
+        epilogue {
+            acc + load_scalar(residual, elem)
+        }
+    }
 
     schedule {
         threads: 128,
         rows_per_warp: 16,
         tile: (32, 32, 32),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 2,
         load: cp_async,
         stages: 2,
@@ -23,30 +28,26 @@ kernel qwen4_bf16_tiled_gemm_verify {
         reduce: block,
         mma: cuda_m16n8k16_bf16,
     }
-
-    epilogue {
-        add_residual();
-    }
 }
 
 #[doc("Qwen 4 Blackwell sm_120a block-scaled NVFP4 Tensor Core GEMM (mma.sync...mxf4nvf4 m16n8k64) with 2-stage cp.async pipeline and sm_89 fallback.")]
 #[occupancy(min_blocks = 2, max_spills = 0, max_smem = 16384)]
 kernel qwen4_nvfp4_tc_gemm_sm120 {
-    op tiled_gemm(
+    tiled_gemm(
         m = 64,
         n = 2048,
         k = 2048,
+        tile = (64, 64, 64),
         weight = nvfp4,
         act = nvfp4,
         out = bf16,
+        scalar_outer_scale = true,
     );
 
     schedule {
         threads: 128,
         rows_per_warp: 16,
-        tile: (32, 32, 64),
-        split_k: 1,
-        vec_bytes: 16,
+        tile: (64, 64, 64),
         unroll: 2,
         load: cp_async,
         stages: 2,
@@ -54,40 +55,34 @@ kernel qwen4_nvfp4_tc_gemm_sm120 {
         reduce: block,
         mma: cuda_mxf4nvf4_sm120,
     }
-
-    epilogue {
-        scale_outer();
-    }
 }
 
 #[doc("Qwen 4 Blackwell cluster16 DSMEM cross-CTA split-K NVFP4 decode GEMV with L2 evict-first streaming, PDL overlap, and SIPHON_CLUSTER16=0/sm_89 fallback.")]
 #[pdl(wait_after_preload = true, trigger = before_epilogue)]
 #[occupancy(min_blocks = 2, max_spills = 0, max_smem = 8192)]
-kernel qwen4_nvfp4_gemv_cluster16_sm120 {
-    op quant_gemv(
+kernel qwen4_nvfp4_gemv_cluster16_sm120(
+    act residual: bf16,
+) {
+    contract dense_gemv(
         m = 2048,
         k = 2048,
         weight = nvfp4,
         act = bf16,
         out = bf16,
-    );
+    ) {
+        epilogue {
+            fma(acc, outer_scale, load_scalar(residual, row))
+        }
+    }
 
     schedule {
         threads: 128,
         rows_per_warp: 2,
         tile: (8, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
         reduce: cluster(16),
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        add_residual();
     }
 }

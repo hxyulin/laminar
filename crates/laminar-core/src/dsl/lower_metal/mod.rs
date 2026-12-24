@@ -15,18 +15,13 @@ use crate::dsl::{
     spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
 };
 
-mod attention;
-mod gemm;
-mod hint4xl;
 mod metal4;
 mod metal4_attn;
 mod metal4_gemm;
 mod metal4_macro_fused;
 mod metal4_t16_prefill;
 mod metal4_verify;
-mod moe;
 mod parametric_gemm;
-mod train;
 
 pub use metal4::{append_canonical_metal4_fast_paths, emit_canonical_metal4_fast_paths_source};
 pub use parametric_gemm::{
@@ -34,11 +29,24 @@ pub use parametric_gemm::{
     registered_metal_weight_codecs,
 };
 
-use attention::{emit_attention_decode, emit_attention_prefill};
-use gemm::{emit_quant_gemv, emit_tiled_gemm};
-use hint4xl::{emit_hint4xl_gemm, emit_hint4xl_moe};
-use moe::emit_swiglu_fused;
-use train::{emit_attention_bwd, emit_metal_atomic_add_f32_helper};
+fn emit_metal_atomic_add_f32_helper(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "#ifndef LAMINAR_METAL_ATOMIC_ADD_F32\n\
+         #define LAMINAR_METAL_ATOMIC_ADD_F32\n\
+         inline void atomic_add_f32(device atomic_uint* addr, float val) {{\n\
+             uint expected = atomic_load_explicit(addr, memory_order_relaxed);\n\
+             while (true) {{\n\
+                 uint desired = as_type<uint>(as_type<float>(expected) + val);\n\
+                 if (atomic_compare_exchange_weak_explicit(\n\
+                         addr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {{\n\
+                     break;\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         #endif\n"
+    );
+}
 
 fn metal_entry_symbol(program: &KernelProgram) -> String {
     if let Some(entry) = &program.entry_symbol
@@ -197,10 +205,6 @@ pub fn emit_metal_bundle(programs: &[KernelProgram]) -> anyhow::Result<String> {
     Ok(out)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches all KernelBody variants into MSL codegen."
-)]
 fn emit_metal_body(
     src: &mut String,
     program: &KernelProgram,
@@ -244,160 +248,6 @@ fn emit_metal_body(
     }
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
-        KernelBody::QuantGemv {
-            m,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => emit_quant_gemv(
-            src,
-            entry_symbol,
-            *m,
-            *k,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *grouped_experts,
-            program,
-            req,
-        ),
-        KernelBody::TiledGemm {
-            m,
-            n,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            trans_a,
-            trans_b,
-            accumulate,
-        } => emit_tiled_gemm(
-            src,
-            entry_symbol,
-            *m,
-            *n,
-            *k,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *trans_a,
-            *trans_b,
-            *accumulate,
-            program,
-            req,
-        ),
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => emit_swiglu_fused(
-            src,
-            entry_symbol,
-            *hidden,
-            *intermediate,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *grouped_experts,
-            program,
-            req,
-        ),
-        KernelBody::AttentionDecode {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            kv_enc,
-            split_kv,
-            sliding_window,
-            sink_tokens,
-            logit_softcap,
-            gqa_group_shared,
-            output_gate,
-            paged_block_size,
-        } => emit_attention_decode(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *kv_enc,
-            *split_kv,
-            *sliding_window,
-            *sink_tokens,
-            *logit_softcap,
-            *gqa_group_shared,
-            *output_gate,
-            *paged_block_size,
-            program,
-            req,
-        ),
-        KernelBody::AttentionPrefill {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            sliding_window,
-            logit_softcap,
-            causal,
-            ..
-        } => emit_attention_prefill(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *sliding_window,
-            *logit_softcap,
-            *causal,
-            program,
-            req,
-        ),
-        KernelBody::AttentionBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            causal,
-            sliding_window,
-            act_enc,
-            ..
-        } => emit_attention_bwd(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *causal,
-            *sliding_window,
-            *act_enc,
-            program,
-        ),
-        KernelBody::Hint4XlGemm {
-            m,
-            n,
-            k,
-            per_row,
-            out_enc,
-        } => emit_hint4xl_gemm(src, entry_symbol, *m, *n, *k, *per_row, *out_enc, program),
-        KernelBody::Hint4XlMoe {
-            hidden,
-            intermediate,
-            top_k,
-            is_down,
-            out_enc,
-        } => emit_hint4xl_moe(
-            src,
-            entry_symbol,
-            *hidden,
-            *intermediate,
-            *top_k,
-            *is_down,
-            *out_enc,
-            program,
-        ),
         KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }
@@ -629,42 +479,6 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          static inline float sign_f32(float x) {{ return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); }}\n\
          static inline float softplus_f32(float x) {{ return (x > 20.0f) ? x : log(1.0f + exp(x)); }}\n\
          \n\
-         static inline float tg_reduce_sum(float v, uint tid, uint threads, threadgroup float* red_smem) {{\n\
-             uint sg = tid >> 5;\n\
-             uint lane = tid & 31u;\n\
-             uint num_sg = (threads + 31u) >> 5;\n\
-             v = simd_sum(v);\n\
-             if (lane == 0u) red_smem[sg] = v;\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             if (sg == 0u) {{\n\
-                 float t = (lane < num_sg) ? red_smem[lane] : 0.0f;\n\
-                 t = simd_sum(t);\n\
-                 if (lane == 0u) red_smem[0] = t;\n\
-             }}\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             float res = red_smem[0];\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             return res;\n\
-         }}\n\
-         \n\
-         static inline float tg_reduce_max(float v, uint tid, uint threads, threadgroup float* red_smem) {{\n\
-             uint sg = tid >> 5;\n\
-             uint lane = tid & 31u;\n\
-             uint num_sg = (threads + 31u) >> 5;\n\
-             v = simd_max(v);\n\
-             if (lane == 0u) red_smem[sg] = v;\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             if (sg == 0u) {{\n\
-                 float t = (lane < num_sg) ? red_smem[lane] : -1.0e30f;\n\
-                 t = simd_max(t);\n\
-                 if (lane == 0u) red_smem[0] = t;\n\
-             }}\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             float res = red_smem[0];\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             return res;\n\
-         }}\n\
-         \n\
          namespace laminar_metal {{\n\
          \n\
          constant float E2M1_LUT[16] = {{\n\
@@ -874,23 +688,6 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
         program.body.kind_name(),
         program.description,
     );
-}
-
-pub(super) fn msl_load_fn(enc: QuantEncoding) -> &'static str {
-    if matches!(enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8) {
-        "e4m3_to_f32"
-    } else {
-        "float"
-    }
-}
-
-pub(super) fn msl_store_fn(enc: QuantEncoding) -> &'static str {
-    match enc {
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "f32_to_fp8_e4m3_bits",
-        QuantEncoding::Bf16 => "bfloat",
-        QuantEncoding::F16 => "half",
-        _ => "float",
-    }
 }
 
 pub(super) fn msl_scalar_type(ty: &str) -> &str {

@@ -1358,7 +1358,7 @@ mod tests {
         let messy_path = dir.path().join("messy.lam");
         fs::write(
             &messy_path,
-            "kernel messy { op quant_gemv(m=64, k=64, weight=nvfp4, act=bf16, out=bf16); schedule { threads: 128, tile: (16, 1, 64) } }\n",
+            "kernel messy { contract dense_gemv(m=64, k=64, weight=nvfp4, act=bf16, out=bf16); schedule { threads: 128, tile: (16, 1, 64) } }\n",
         )
         .expect("write messy.lam");
         assert!(run_fmt(std::slice::from_ref(&messy_path), false, true).is_err());
@@ -1472,7 +1472,7 @@ mod tests {
             &lam_path,
             r"
 kernel demo_tunable {
-    op quant_gemv(
+    contract dense_gemv(
         m = 2048,
         k = 2048,
         weight = nvfp4,

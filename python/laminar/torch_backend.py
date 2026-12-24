@@ -642,16 +642,14 @@ def _ensure_torch_ops_registered() -> None:
         fn = _HUB.get_func(
             f"lam_fa2_fwd_{hq}q_{hkv}kv_d{d}_c{int(causal)}_sw{sliding_window}_{out_enc}",
             {
-                "kind": "attention_prefill",
+                "kind": "attention_desc",
+                "op": "gqa_attn",
+                "kv_enc": "bf16",
+                "mask": "sliding_window" if sw_opt is not None else "causal",
                 "head_dim": d,
                 "num_q_heads": hq,
                 "num_kv_heads": hkv,
-                "sliding_window": sw_opt,
-                "logit_softcap": None,
-                "causal": bool(causal),
-                "save_lse": True,
-                "varlen": False,
-                "out_enc": out_enc,
+                "num_splits": 1,
             },
             arch,
             threads=128,
@@ -733,16 +731,14 @@ def _ensure_torch_ops_registered() -> None:
         out_enc = "bf16" if out_bf16 else "f32"
         kname = f"lam_fa2_bwd_{hq}q_{hkv}kv_d{d}_c{int(causal)}_sw{sliding_window}_{out_enc}"
         body = {
-            "kind": "attention_bwd",
+            "kind": "attention_desc",
+            "op": "gqa_attn",
+            "kv_enc": "bf16",
+            "mask": "sliding_window" if sw_opt is not None else "causal",
             "head_dim": d,
             "num_q_heads": hq,
             "num_kv_heads": hkv,
-            "causal": bool(causal),
-            "sliding_window": sw_opt,
-            "act_enc": "bf16",
-            "use_lse": True,
-            "varlen": False,
-            "out_enc": out_enc,
+            "num_splits": 1,
         }
         fn_prep = _HUB.get_func(
             kname, body, arch, symbol_suffix="_prep", threads=256, mma="cuda_m16n8k16_bf16", min_blocks=1
@@ -895,16 +891,14 @@ def _ensure_torch_ops_registered() -> None:
         fn = _HUB.get_func(
             f"lam_fa2_varlen_fwd_{hq}q_{hkv}kv_d{d}_c{int(causal)}_sw{sliding_window}_{out_enc}",
             {
-                "kind": "attention_prefill",
+                "kind": "attention_desc",
+                "op": "gqa_attn",
+                "kv_enc": "bf16",
+                "mask": "sliding_window" if sw_opt is not None else "causal",
                 "head_dim": d,
                 "num_q_heads": hq,
                 "num_kv_heads": hkv,
-                "sliding_window": sw_opt,
-                "logit_softcap": None,
-                "causal": bool(causal),
-                "save_lse": True,
-                "varlen": True,
-                "out_enc": out_enc,
+                "num_splits": 1,
             },
             arch,
             threads=128,
@@ -993,16 +987,14 @@ def _ensure_torch_ops_registered() -> None:
         out_enc = "bf16" if out_bf16 else "f32"
         kname = f"lam_fa2_varlen_bwd_{hq}q_{hkv}kv_d{d}_c{int(causal)}_sw{sliding_window}_{out_enc}"
         body = {
-            "kind": "attention_bwd",
+            "kind": "attention_desc",
+            "op": "gqa_attn",
+            "kv_enc": "bf16",
+            "mask": "sliding_window" if sw_opt is not None else "causal",
             "head_dim": d,
             "num_q_heads": hq,
             "num_kv_heads": hkv,
-            "causal": bool(causal),
-            "sliding_window": sw_opt,
-            "act_enc": "bf16",
-            "use_lse": True,
-            "varlen": True,
-            "out_enc": out_enc,
+            "num_splits": 1,
         }
         fn_prep = _HUB.get_func(
             kname, body, arch, symbol_suffix="_prep", threads=256, mma="cuda_m16n8k16_bf16", min_blocks=1
@@ -1216,10 +1208,13 @@ def _ensure_torch_ops_registered() -> None:
         fn = _HUB.get_func(
             f"lam_mxfp8_gemm_{out_enc}",
             {
-                "kind": "tiled_gemm",
+                "kind": "tiled_gemm_desc",
                 "m": max(m, 64),
                 "n": max(n, 64),
                 "k": max(k, 64),
+                "bm": 64,
+                "bn": 64,
+                "bk": 64,
                 "weight_enc": "mxfp8",
                 "act_enc": "mxfp8",
                 "out_enc": out_enc,

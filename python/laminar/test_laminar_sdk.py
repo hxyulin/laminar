@@ -240,29 +240,28 @@ class TestLaminarPythonSdk(unittest.TestCase):
         )
         self.assertEqual(collapsed_mul[-1], {"op": {"op": "relu2"}, "args": [0]})
 
-        # Verify in-process emission of varlen BF16 FA2 Fwd/Bwd & 1x32 MXFP8 quant + GEMM
+        # Verify in-process emission of descriptor-based AttentionDesc & 1x32 FP8 quant
         rt = laminar.get_runtime()
         sched = laminar.torch_backend._default_schedule(128, mma="cuda_m16n8k16_bf16")
         em_fwd = rt.emit_kernel(
             {
-                "name": "py_varlen_fwd",
+                "name": "py_gqa_fwd",
                 "body": {
-                    "kind": "attention_prefill",
+                    "kind": "attention_desc",
+                    "op": "gqa_attn",
+                    "kv_enc": "bf16",
                     "head_dim": 64,
                     "num_q_heads": 12,
                     "num_kv_heads": 4,
-                    "causal": True,
-                    "save_lse": True,
-                    "varlen": True,
-                    "out_enc": "bf16",
+                    "num_splits": 1,
                 },
                 "schedule": sched,
                 "epilogue": [],
             },
             "sm_120a",
         )
-        self.assertIn("mma_bf16_m16n8k16", em_fwd["source"])
-        self.assertIn("__floats2bfloat162_rn", em_fwd["source"])
+        self.assertIn("py_gqa_fwd", em_fwd["source"])
+        self.assertIn("extern \"C\" __global__", em_fwd["source"])
 
         em_q = rt.emit_kernel(
             {

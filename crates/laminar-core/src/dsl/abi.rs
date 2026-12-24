@@ -457,7 +457,6 @@ impl KernelProgram {
             KernelBody::UtilityDesc(u) => Some(KernelAbi::from_tile_params(&u.full_cuda_params())),
             KernelBody::MoeDesc(m) => Some(KernelAbi::from_tile_params(&m.full_cuda_params())),
             KernelBody::Custom(c) => Some(KernelAbi::from_custom(c)),
-            _ => None,
         }
     }
 }
