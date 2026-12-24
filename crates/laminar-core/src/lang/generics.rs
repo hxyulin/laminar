@@ -560,98 +560,12 @@ fn slice_source_inclusive_brace(src: &str, start_span: Span, end_brace_span: Spa
 }
 
 // ---------------------------------------------------------------------------
-// Cursor + Recursive-Descent Parser for Generic Headers & Export Items
+// Recursive-Descent & Pratt Parser for Generic Headers & Export Items
 // ---------------------------------------------------------------------------
 
-struct Cursor<'a> {
-    tokens: &'a [Token],
-    pos: &'a mut usize,
-}
+use super::cursor::{TokenCursor, TokenCursor as Cursor};
 
-impl Cursor<'_> {
-    fn peek(&self) -> &Token {
-        &self.tokens[(*self.pos).min(self.tokens.len() - 1)]
-    }
-
-    fn peek_next(&self) -> &Token {
-        &self.tokens[(*self.pos + 1).min(self.tokens.len() - 1)]
-    }
-
-    fn at(&self, kind: &TokenKind) -> bool {
-        &self.peek().kind == kind
-    }
-
-    fn at_ident(&self, kw: &str) -> bool {
-        matches!(&self.peek().kind, TokenKind::Ident(s) if s == kw)
-    }
-
-    fn bump(&mut self) -> Token {
-        let tok = self.peek().clone();
-        if *self.pos + 1 < self.tokens.len() {
-            *self.pos += 1;
-        }
-        tok
-    }
-
-    fn expect(&mut self, expected: &TokenKind) -> Result<Span, ParseError> {
-        let tok = self.peek().clone();
-        if &tok.kind == expected {
-            self.bump();
-            Ok(tok.span)
-        } else {
-            Err(ParseError::new(
-                tok.span,
-                format!(
-                    "expected {}, found {}",
-                    expected.describe(),
-                    tok.kind.describe()
-                ),
-            ))
-        }
-    }
-
-    fn expect_ident(&mut self, what: &str) -> Result<(String, Span), ParseError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Ident(s) => {
-                self.bump();
-                Ok((s, tok.span))
-            }
-            other => Err(ParseError::new(
-                tok.span,
-                format!("expected {what}, found {}", other.describe()),
-            )),
-        }
-    }
-
-    fn expect_keyword(&mut self, kw: &str) -> Result<Span, ParseError> {
-        let tok = self.peek().clone();
-        match &tok.kind {
-            TokenKind::Ident(s) if s == kw => {
-                self.bump();
-                Ok(tok.span)
-            }
-            other => Err(ParseError::new(
-                tok.span,
-                format!("expected keyword `{kw}`, found {}", other.describe()),
-            )),
-        }
-    }
-
-    fn expect_string(&mut self, what: &str) -> Result<(String, Span), ParseError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::String(s) => {
-                self.bump();
-                Ok((s, tok.span))
-            }
-            other => Err(ParseError::new(
-                tok.span,
-                format!("expected {what}, found {}", other.describe()),
-            )),
-        }
-    }
-
+impl TokenCursor<'_> {
     fn parse_generic_param_list(
         &mut self,
     ) -> Result<(Vec<KernelGenericParam>, Vec<DimParam>), ParseError> {
@@ -759,7 +673,7 @@ impl Cursor<'_> {
         if self.at_ident("if") {
             return self.parse_comptime_if_expr();
         }
-        self.parse_comptime_or(stop_at_gt)
+        self.parse_comptime_binary(1, stop_at_gt)
     }
 
     fn parse_comptime_if_expr(&mut self) -> Result<ComptimeExpr, ParseError> {
@@ -784,87 +698,34 @@ impl Cursor<'_> {
         })
     }
 
-    fn parse_comptime_or(&mut self, stop_at_gt: bool) -> Result<ComptimeExpr, ParseError> {
-        let mut lhs = self.parse_comptime_and(stop_at_gt)?;
-        while self.at(&TokenKind::OrOr) {
-            self.bump();
-            let rhs = self.parse_comptime_and(stop_at_gt)?;
-            lhs = ComptimeExpr::Binary {
-                op: ComptimeBinOp::Or,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_comptime_and(&mut self, stop_at_gt: bool) -> Result<ComptimeExpr, ParseError> {
-        let mut lhs = self.parse_comptime_cmp(stop_at_gt)?;
-        while self.at(&TokenKind::AndAnd) {
-            self.bump();
-            let rhs = self.parse_comptime_cmp(stop_at_gt)?;
-            lhs = ComptimeExpr::Binary {
-                op: ComptimeBinOp::And,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_comptime_cmp(&mut self, stop_at_gt: bool) -> Result<ComptimeExpr, ParseError> {
-        let mut lhs = self.parse_comptime_add()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::EqEq => ComptimeBinOp::Eq,
-                TokenKind::BangEq => ComptimeBinOp::Ne,
-                TokenKind::Lt => ComptimeBinOp::Lt,
-                TokenKind::Le => ComptimeBinOp::Le,
-                TokenKind::Gt if !stop_at_gt => ComptimeBinOp::Gt,
-                TokenKind::Ge => ComptimeBinOp::Ge,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_comptime_add()?;
-            lhs = ComptimeExpr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_comptime_add(&mut self) -> Result<ComptimeExpr, ParseError> {
-        let mut lhs = self.parse_comptime_mul()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Plus => ComptimeBinOp::Add,
-                TokenKind::Minus => ComptimeBinOp::Sub,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_comptime_mul()?;
-            lhs = ComptimeExpr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_comptime_mul(&mut self) -> Result<ComptimeExpr, ParseError> {
+    fn parse_comptime_binary(
+        &mut self,
+        min_prec: u8,
+        stop_at_gt: bool,
+    ) -> Result<ComptimeExpr, ParseError> {
         let mut lhs = self.parse_comptime_unary()?;
         loop {
-            let op = match self.peek().kind {
-                TokenKind::Star => ComptimeBinOp::Mul,
-                TokenKind::Slash => ComptimeBinOp::Div,
-                TokenKind::Percent => ComptimeBinOp::Rem,
+            let (op, prec) = match self.peek().kind {
+                TokenKind::OrOr => (ComptimeBinOp::Or, 1),
+                TokenKind::AndAnd => (ComptimeBinOp::And, 2),
+                TokenKind::EqEq => (ComptimeBinOp::Eq, 3),
+                TokenKind::BangEq => (ComptimeBinOp::Ne, 3),
+                TokenKind::Lt => (ComptimeBinOp::Lt, 3),
+                TokenKind::Le => (ComptimeBinOp::Le, 3),
+                TokenKind::Gt if !stop_at_gt => (ComptimeBinOp::Gt, 3),
+                TokenKind::Ge => (ComptimeBinOp::Ge, 3),
+                TokenKind::Plus => (ComptimeBinOp::Add, 4),
+                TokenKind::Minus => (ComptimeBinOp::Sub, 4),
+                TokenKind::Star => (ComptimeBinOp::Mul, 5),
+                TokenKind::Slash => (ComptimeBinOp::Div, 5),
+                TokenKind::Percent => (ComptimeBinOp::Rem, 5),
                 _ => break,
             };
+            if prec < min_prec {
+                break;
+            }
             self.bump();
-            let rhs = self.parse_comptime_unary()?;
+            let rhs = self.parse_comptime_binary(prec + 1, stop_at_gt)?;
             lhs = ComptimeExpr::Binary {
                 op,
                 lhs: Box::new(lhs),
@@ -1195,7 +1056,7 @@ pub(super) fn parse_kernel_template(
 ) -> Result<KernelTemplateDef, ParseError> {
     let start_span = tokens[*pos].span;
     *pos = skip_attr_tokens(tokens, *pos);
-    let mut cur = Cursor { tokens, pos };
+    let mut cur = TokenCursor::new(tokens, pos);
     cur.expect_keyword("kernel")?;
     let (name, _) = cur.expect_ident("generic kernel template name")?;
     let (params, dim_params) = cur.parse_generic_param_list()?;
@@ -1259,7 +1120,7 @@ pub(super) fn parse_export_item(
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<ExportItem, ParseError> {
-    let mut cur = Cursor { tokens, pos };
+    let mut cur = TokenCursor::new(tokens, pos);
     cur.parse_export_item()
 }
 

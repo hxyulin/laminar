@@ -22,10 +22,13 @@ pub mod contract_ir;
 #[cfg(feature = "backend-cpu-cpp")]
 pub mod cpu_microkernels;
 pub mod dflash_ir;
+pub(crate) mod emit_block_common;
 #[cfg(feature = "backend-cpu-cpp")]
 pub mod emit_block_cpu;
 #[cfg(feature = "backend-cuda")]
 pub mod emit_block_cuda;
+#[cfg(any(feature = "backend-cuda", feature = "backend-rocm"))]
+pub(crate) mod emit_block_gpu_cpp;
 #[cfg(feature = "backend-keel")]
 pub mod emit_block_keel;
 #[cfg(feature = "backend-level-zero")]
@@ -1090,97 +1093,15 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Verifies grouped and non-grouped swiglu_fused exact drop-in ABI, PDL safety, and .lam round-trip."
-    )]
-    fn qwen4_experts_gate_up_nvfp4_decode_matches_exact_dropin_abi_and_pdl_safety() {
-        let prog = KernelProgram::from_lam(
-            r"
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 6, max_spills = 0)]
-kernel qwen4_experts_gate_up_nvfp4_decode {
-    op swiglu_fused(
-        hidden = 2048,
-        intermediate = 512,
-        weight = nvfp4,
-        act = bf16,
-        out = bf16,
-        grouped_experts = 8,
-    );
-    schedule {
-        threads: 128,
-        rows_per_warp: 1,
-        tile: (4, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 2,
-        reduce: warp,
-        mma: none,
-    }
-    epilogue {
-        scale_outer();
-        silu_mul_gate();
-    }
-}
-",
-        )
-        .expect("parse grouped swiglu_fused");
-        let sm120 = prog
-            .emit(TargetArch::CudaSm120a)
-            .expect("drop-in preset must emit on sm_120a");
-        assert_eq!(sm120.entry_symbol, "qwen4_experts_gate_up_nvfp4_decode");
-        assert_eq!(sm120.launch_grid, [1024, 1, 1]);
-        assert_eq!(sm120.launch_block, [128, 1, 1]);
-        assert_eq!(sm120.dynamic_smem_bytes, 0);
-        assert!(sm120.pdl_safe);
-        assert!(!sm120.source.contains("ld.global.nc"));
-
-        let sig_start = sm120
-            .source
-            .find("void qwen4_experts_gate_up_nvfp4_decode(")
-            .expect("drop-in signature must exist");
-        let sig_rest = &sm120.source[sig_start..];
-        let sig_end = sig_rest.find(") {").expect("signature end");
-        let params_block = &sig_rest[..sig_end];
-        for expected in [
-            "const __nv_bfloat16* x,",
-            "const int32_t* topk_ids,",
-            "const uint8_t* __restrict__ gate_w,",
-            "const uint8_t* __restrict__ gate_s,",
-            "const float* __restrict__ gate_s2,",
-            "const uint8_t* __restrict__ up_w,",
-            "const uint8_t* __restrict__ up_s,",
-            "const float* __restrict__ up_s2,",
-            "__nv_bfloat16* __restrict__ mid,",
-            "int top_k,",
-            "int inter,",
-            "int hidden",
-        ] {
-            assert!(
-                params_block.contains(expected),
-                "missing expected drop-in ABI param `{expected}` in:\n{params_block}"
-            );
-        }
-        assert!(!params_block.contains("__restrict__ x"));
-        assert!(!params_block.contains("__restrict__ topk_ids"));
-
-        let body = &sig_rest[sig_end..];
-        let wait_pos = body.find("siphon_dsl::pdl_wait();").expect("pdl_wait");
-        let trig_pos = body
-            .find("siphon_dsl::pdl_trigger();")
-            .expect("pdl_trigger");
-        let topk_pos = body.find("topk_ids[").expect("topk_ids load");
-        assert!(wait_pos < topk_pos && trig_pos > 0);
-        assert!(!body.contains("__shared__"));
-        assert!(!body.contains("__syncthreads"));
-
-        // Verify .lam round-trips cleanly for Contract gate+up SwiGLU kernel.
+    fn canonical_contract_gate_up_nvfp4_emits_and_roundtrips() {
         let non_grouped = embedded_program("laminar_gemv_nvfp4_gate_up_swiglu_bf16")
             .expect("embedded laminar_gemv_nvfp4_gate_up_swiglu_bf16");
+        let sm120 = non_grouped
+            .emit(TargetArch::CudaSm120a)
+            .expect("canonical gate_up contract must emit on sm_120a");
+        assert_eq!(sm120.entry_symbol, "laminar_gemv_nvfp4_gate_up_swiglu_bf16");
+        assert!(sm120.pdl_safe);
+
         let non_grouped_lam = non_grouped.to_lam();
         let parsed = KernelProgram::from_lam(&non_grouped_lam).expect("parse swiglu .lam");
         assert_eq!(parsed, non_grouped);

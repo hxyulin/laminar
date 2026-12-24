@@ -16,9 +16,9 @@ use crate::dsl::{
     block_comptime::{ARCH_PREDICATE_VAR_PREFIX, BACKEND_PREDICATE_VAR_PREFIX},
     block_ir::{
         AlignProof, AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep,
-        FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, PdlOp,
-        QuantDecodeMode, ScalarType, SwizzleMode, SyncKind, SyncOp, SyncScope,
+        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, CommonLeafStmtRef,
+        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp,
+        PdlOp, QuantDecodeMode, ScalarType, SwizzleMode, SyncKind, SyncOp, SyncScope,
     },
     memory_model::AccessScope,
 };
@@ -249,79 +249,82 @@ impl BlockPrinter {
     // Block Statements
     // ------------------------------------------------------------------------
 
+    fn print_common_leaf(&mut self, leaf: CommonLeafStmtRef<'_>, pad: &str) {
+        match leaf {
+            CommonLeafStmtRef::Let { name, ty, expr } => {
+                let rhs = self.fmt_expr(expr);
+                let ty_s = fmt_block_type(ty);
+                let _ = writeln!(self.out, "{pad}let {name}: {ty_s} = {rhs};");
+                self.var_types.insert(name.to_owned(), ty);
+                if expr_is_disjoint_tid_index(expr, &self.tid_vars) {
+                    self.tid_vars.insert(name.to_owned());
+                } else {
+                    self.tid_vars.remove(name);
+                }
+            }
+            CommonLeafStmtRef::LocalArray { name, elem_ty, len } => {
+                let _ = writeln!(
+                    self.out,
+                    "{pad}local {name}: [{}; {len}];",
+                    scalar_type_name(elem_ty)
+                );
+                self.buffers
+                    .insert(name.to_owned(), (MemSpace::Register, elem_ty));
+                self.var_types
+                    .insert(name.to_owned(), BlockType::Array { elem: elem_ty, len });
+            }
+            CommonLeafStmtRef::Assign { name, expr } => {
+                let rhs = self.fmt_expr(expr);
+                let _ = writeln!(self.out, "{pad}{name} = {rhs};");
+                if expr_is_disjoint_tid_index(expr, &self.tid_vars) {
+                    self.tid_vars.insert(name.to_owned());
+                } else {
+                    self.tid_vars.remove(name);
+                }
+            }
+            CommonLeafStmtRef::Store {
+                space,
+                buf,
+                elem_ty,
+                index,
+                value,
+                scope,
+                align,
+            } => self.print_store_stmt(pad, space, buf, elem_ty, index, value, scope, align),
+            CommonLeafStmtRef::VecStore(vs) => self.print_vec_store_stmt(pad, vs),
+            CommonLeafStmtRef::AtomicRmw {
+                dst,
+                space,
+                buf,
+                index,
+                value,
+                op,
+                ..
+            } => self.print_atomic_stmt(pad, dst, space, buf, index, value, op),
+            CommonLeafStmtRef::Comment(text) => {
+                let _ = writeln!(self.out, "{pad}comment({});", fmt_quoted(text));
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "Prints every BlockStmt variant losslessly with canonical indentation."
+        reason = "Prints all BlockStmt variants in canonical .lam block syntax."
     )]
     fn print_block_stmts(&mut self, stmts: &[BlockStmt], indent: usize) {
-        let saved_vars = self.var_types.clone();
-        let saved_tids = self.tid_vars.clone();
-        let saved_bufs = self.buffers.clone();
+        let saved = (
+            self.var_types.clone(),
+            self.tid_vars.clone(),
+            self.buffers.clone(),
+        );
         let pad = "    ".repeat(indent);
 
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.print_common_leaf(leaf, &pad);
+                continue;
+            }
             match stmt {
-                BlockStmt::Let { name, ty, expr } => {
-                    let rhs = self.fmt_expr(expr);
-                    let ty_s = fmt_block_type(*ty);
-                    let _ = writeln!(self.out, "{pad}let {name}: {ty_s} = {rhs};");
-                    self.var_types.insert(name.clone(), *ty);
-                    if expr_is_disjoint_tid_index(expr, &self.tid_vars) {
-                        self.tid_vars.insert(name.clone());
-                    } else {
-                        self.tid_vars.remove(name);
-                    }
-                }
-                BlockStmt::LocalArray { name, elem_ty, len } => {
-                    let _ = writeln!(
-                        self.out,
-                        "{pad}local {name}: [{}; {len}];",
-                        scalar_type_name(*elem_ty)
-                    );
-                    self.buffers
-                        .insert(name.clone(), (MemSpace::Register, *elem_ty));
-                    self.var_types.insert(
-                        name.clone(),
-                        BlockType::Array {
-                            elem: *elem_ty,
-                            len: *len,
-                        },
-                    );
-                }
-                BlockStmt::Assign { name, expr } => {
-                    let rhs = self.fmt_expr(expr);
-                    let _ = writeln!(self.out, "{pad}{name} = {rhs};");
-                    if expr_is_disjoint_tid_index(expr, &self.tid_vars) {
-                        self.tid_vars.insert(name.clone());
-                    } else {
-                        self.tid_vars.remove(name);
-                    }
-                }
-                BlockStmt::Store {
-                    space,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    scope,
-                    align,
-                } => {
-                    self.print_store_stmt(&pad, *space, buf, *elem_ty, index, value, *scope, align);
-                }
-                BlockStmt::VecStore(vs) => {
-                    self.print_vec_store_stmt(&pad, vs);
-                }
-                BlockStmt::AtomicRmw {
-                    dst,
-                    space,
-                    buf,
-                    index,
-                    value,
-                    op,
-                    ..
-                } => {
-                    self.print_atomic_stmt(&pad, dst.as_deref(), *space, buf, index, value, *op);
-                }
                 BlockStmt::UniformEarlyReturn { cond } => {
                     let c = self.fmt_expr(cond);
                     let _ = writeln!(self.out, "{pad}if_uniform ({c}) {{ return; }}");
@@ -529,94 +532,31 @@ impl BlockPrinter {
                     }
                     let _ = writeln!(self.out, "{pad}}}");
                 }
-                BlockStmt::Comment(text) => {
-                    let _ = writeln!(self.out, "{pad}comment({});", fmt_quoted(text));
-                }
+                _ => unreachable!("handled by as_common_leaf"),
             }
         }
 
-        self.var_types = saved_vars;
-        self.tid_vars = saved_tids;
-        self.buffers = saved_bufs;
+        (self.var_types, self.tid_vars, self.buffers) = saved;
     }
 
     // ------------------------------------------------------------------------
     // Lane Statements
     // ------------------------------------------------------------------------
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Prints every LaneStmt variant losslessly with canonical indentation."
-    )]
     fn print_lane_stmts(&mut self, stmts: &[LaneStmt], indent: usize) {
-        let saved_vars = self.var_types.clone();
-        let saved_tids = self.tid_vars.clone();
-        let saved_bufs = self.buffers.clone();
+        let saved = (
+            self.var_types.clone(),
+            self.tid_vars.clone(),
+            self.buffers.clone(),
+        );
         let pad = "    ".repeat(indent);
 
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.print_common_leaf(leaf, &pad);
+                continue;
+            }
             match stmt {
-                LaneStmt::Let { name, ty, expr } => {
-                    let rhs = self.fmt_expr(expr);
-                    let ty_s = fmt_block_type(*ty);
-                    let _ = writeln!(self.out, "{pad}let {name}: {ty_s} = {rhs};");
-                    self.var_types.insert(name.clone(), *ty);
-                    if expr_is_disjoint_tid_index(expr, &self.tid_vars) {
-                        self.tid_vars.insert(name.clone());
-                    } else {
-                        self.tid_vars.remove(name);
-                    }
-                }
-                LaneStmt::LocalArray { name, elem_ty, len } => {
-                    let _ = writeln!(
-                        self.out,
-                        "{pad}local {name}: [{}; {len}];",
-                        scalar_type_name(*elem_ty)
-                    );
-                    self.buffers
-                        .insert(name.clone(), (MemSpace::Register, *elem_ty));
-                    self.var_types.insert(
-                        name.clone(),
-                        BlockType::Array {
-                            elem: *elem_ty,
-                            len: *len,
-                        },
-                    );
-                }
-                LaneStmt::Assign { name, expr } => {
-                    let rhs = self.fmt_expr(expr);
-                    let _ = writeln!(self.out, "{pad}{name} = {rhs};");
-                    if expr_is_disjoint_tid_index(expr, &self.tid_vars) {
-                        self.tid_vars.insert(name.clone());
-                    } else {
-                        self.tid_vars.remove(name);
-                    }
-                }
-                LaneStmt::Store {
-                    space,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    scope,
-                    align,
-                } => {
-                    self.print_store_stmt(&pad, *space, buf, *elem_ty, index, value, *scope, align);
-                }
-                LaneStmt::VecStore(vs) => {
-                    self.print_vec_store_stmt(&pad, vs);
-                }
-                LaneStmt::AtomicRmw {
-                    dst,
-                    space,
-                    buf,
-                    index,
-                    value,
-                    op,
-                    ..
-                } => {
-                    self.print_atomic_stmt(&pad, dst.as_deref(), *space, buf, index, value, *op);
-                }
                 LaneStmt::If {
                     cond,
                     then_body,
@@ -680,15 +620,11 @@ impl BlockPrinter {
                     }
                     let _ = writeln!(self.out, "{pad}}}");
                 }
-                LaneStmt::Comment(text) => {
-                    let _ = writeln!(self.out, "{pad}comment({});", fmt_quoted(text));
-                }
+                _ => unreachable!("handled by as_common_leaf"),
             }
         }
 
-        self.var_types = saved_vars;
-        self.tid_vars = saved_tids;
-        self.buffers = saved_bufs;
+        (self.var_types, self.tid_vars, self.buffers) = saved;
     }
 
     // ------------------------------------------------------------------------

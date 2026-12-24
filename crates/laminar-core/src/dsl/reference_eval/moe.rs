@@ -1,11 +1,16 @@
 //! MoE routers and standard MXFP4/NVFP4/BF16 routed expert `f64` reference oracles.
+//!
+//! All canonical MoE routers and dense/NVFP4/MXFP4 routed expert projections delegate directly
+//! to the unified `BlockIr` FP64 evaluator (`eval_block_ir(EvalPrecision::F64)`).
 
-use crate::dsl::{eval_block_ir::EvalScalar, moe_ir::MoeActivation, moe_ir::MoeRouterMode};
+use crate::dsl::{
+    eval_block_ir::EvalScalar,
+    moe_ir::{MoeActivation, MoeRouterMode},
+};
 
 use super::{
-    MoeExpertNvfp4Input, MoeRouterInput, MoeRouterOutput, bf16_to_f64, bytes_to_f32, bytes_to_u32,
-    dequant_mxfp4_block32, dequant_nvfp4_block16, f32_to_bytes, f64_to_bf16, run_f64_block_ir,
-    silu_f64, u16_to_bytes,
+    MoeExpertNvfp4Input, MoeRouterInput, MoeRouterOutput, bytes_to_f32, bytes_to_u16, bytes_to_u32,
+    f32_to_bytes, run_f64_block_ir, u16_to_bytes, u32_to_bytes,
 };
 
 /// Pure `f64` reference for MoE top-K routers (`SigmoidBias` and `Softmax`).
@@ -91,25 +96,12 @@ pub const fn moe_expert_activation(input: &MoeExpertNvfp4Input<'_>) -> MoeActiva
     }
 }
 
-fn nvfp4_dot_row(x_bf16: &[u16], w_row_u8: &[u8], s_row_u8: &[u8], gs2: f64) -> f64 {
-    let k = x_bf16.len();
-    let n_blk = k / 16;
-    let mut acc = 0.0_f64;
-    for b in 0..n_blk {
-        let blk = dequant_nvfp4_block16(&w_row_u8[b * 8..(b + 1) * 8], s_row_u8[b], 1.0);
-        for j in 0..16 {
-            acc += bf16_to_f64(x_bf16[b * 16 + j]) * blk[j];
-        }
-    }
-    acc * gs2
-}
-
 /// Pure `f64` reference for NVFP4 routed expert projections (`SwiGlu`, `ClampedRelu2`, & `Relu2`).
+#[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "Covers SwiGlu, ClampedRelu2, and Relu2 routed expert NVFP4 paths."
+    reason = "Dispatches all MoE NVFP4 expert stages (GateUp, DownCombine, W1Relu2, W1Act) onto BlockIr FP64."
 )]
-#[must_use]
 pub fn ref_moe_expert_nvfp4(input: &MoeExpertNvfp4Input<'_>) -> Vec<u16> {
     match input {
         MoeExpertNvfp4Input::SwiGlu {
@@ -127,32 +119,28 @@ pub fn ref_moe_expert_nvfp4(input: &MoeExpertNvfp4Input<'_>) -> Vec<u16> {
             gs2_up,
         } => {
             assert!(hidden_dim.is_multiple_of(16));
-            let row_q = hidden_dim / 2;
-            let row_s = hidden_dim / 16;
-            let mut out = vec![0u16; num_tokens * topk * inter_dim];
-            for t in 0..*num_tokens {
-                let x_row = &x[t * hidden_dim..(t + 1) * hidden_dim];
-                for s in 0..*topk {
-                    let e = topk_ids[t * topk + s] as usize;
-                    for n in 0..*inter_dim {
-                        let erow = e * inter_dim + n;
-                        let g = nvfp4_dot_row(
-                            x_row,
-                            &w_gate_q[erow * row_q..(erow + 1) * row_q],
-                            &w_gate_s[erow * row_s..(erow + 1) * row_s],
-                            *gs2_gate,
-                        );
-                        let u = nvfp4_dot_row(
-                            x_row,
-                            &w_up_q[erow * row_q..(erow + 1) * row_q],
-                            &w_up_s[erow * row_s..(erow + 1) * row_s],
-                            *gs2_up,
-                        );
-                        out[(t * topk + s) * inter_dim + n] = f64_to_bf16(silu_f64(g) * u);
-                    }
-                }
-            }
-            out
+            let mut xb = u16_to_bytes(x);
+            let mut idb = u32_to_bytes(topk_ids);
+            let mut wgq = w_gate_q.to_vec();
+            let mut wgs = w_gate_s.to_vec();
+            let mut wuq = w_up_q.to_vec();
+            let mut wus = w_up_s.to_vec();
+            let mut ob = vec![0u8; num_tokens * topk * inter_dim * 2];
+            run_f64_block_ir(
+                "laminar_moe_nvfp4_gate_up_swiglu",
+                &mut [
+                    &mut xb, &mut idb, &mut wgq, &mut wgs, &mut wuq, &mut wus, &mut ob,
+                ],
+                &[
+                    EvalScalar::U32(*num_tokens as u32),
+                    EvalScalar::U32(*topk as u32),
+                    EvalScalar::U32(*hidden_dim as u32),
+                    EvalScalar::U32(*inter_dim as u32),
+                    EvalScalar::F64(*gs2_gate),
+                    EvalScalar::F64(*gs2_up),
+                ],
+            );
+            bytes_to_u16(&ob)
         }
         MoeExpertNvfp4Input::ClampedRelu2 {
             latent_in,
@@ -168,29 +156,25 @@ pub fn ref_moe_expert_nvfp4(input: &MoeExpertNvfp4Input<'_>) -> Vec<u16> {
             inv_clamp_scale,
         } => {
             assert!(latent_dim.is_multiple_of(16));
-            let row_q = latent_dim / 2;
-            let row_s = latent_dim / 16;
-            let mut out = vec![0u16; num_tokens * topk * hidden_dim];
-            for t in 0..*num_tokens {
-                let x_row = &latent_in[t * latent_dim..(t + 1) * latent_dim];
-                for s in 0..*topk {
-                    let e = topk_ids[t * topk + s] as usize;
-                    for n in 0..*hidden_dim {
-                        let erow = e * hidden_dim + n;
-                        let acc = nvfp4_dot_row(
-                            x_row,
-                            &w1_q[erow * row_q..(erow + 1) * row_q],
-                            &w1_s[erow * row_s..(erow + 1) * row_s],
-                            *global_scale,
-                        );
-                        let scaled = (acc * inv_clamp_scale).clamp(-10.0, 10.0);
-                        let c = bf16_to_f64(f64_to_bf16(clamp_scale * scaled.tanh()));
-                        let r = c.max(0.0);
-                        out[(t * topk + s) * hidden_dim + n] = f64_to_bf16(r * r);
-                    }
-                }
-            }
-            out
+            let mut xb = u16_to_bytes(latent_in);
+            let mut idb = u32_to_bytes(topk_ids);
+            let mut wq = w1_q.to_vec();
+            let mut ws = w1_s.to_vec();
+            let mut ob = vec![0u8; num_tokens * topk * hidden_dim * 2];
+            run_f64_block_ir(
+                "laminar_moe_nvfp4_w1_act",
+                &mut [&mut xb, &mut idb, &mut wq, &mut ws, &mut ob],
+                &[
+                    EvalScalar::U32(*num_tokens as u32),
+                    EvalScalar::U32(*topk as u32),
+                    EvalScalar::U32(*latent_dim as u32),
+                    EvalScalar::U32(*hidden_dim as u32),
+                    EvalScalar::F64(*global_scale),
+                    EvalScalar::F64(*clamp_scale),
+                    EvalScalar::F64(*inv_clamp_scale),
+                ],
+            );
+            bytes_to_u16(&ob)
         }
         MoeExpertNvfp4Input::Relu2 {
             latent_in,
@@ -204,51 +188,25 @@ pub fn ref_moe_expert_nvfp4(input: &MoeExpertNvfp4Input<'_>) -> Vec<u16> {
             global_scale,
         } => {
             assert!(latent_dim.is_multiple_of(16));
-            let row_q = latent_dim / 2;
-            let row_s = latent_dim / 16;
-            let mut out = vec![0u16; num_tokens * topk * hidden_dim];
-            for t in 0..*num_tokens {
-                let x_row = &latent_in[t * latent_dim..(t + 1) * latent_dim];
-                for s in 0..*topk {
-                    let e = topk_ids[t * topk + s] as usize;
-                    for n in 0..*hidden_dim {
-                        let erow = e * hidden_dim + n;
-                        let acc = nvfp4_dot_row(
-                            x_row,
-                            &w1_q[erow * row_q..(erow + 1) * row_q],
-                            &w1_s[erow * row_s..(erow + 1) * row_s],
-                            *global_scale,
-                        );
-                        let r = acc.max(0.0);
-                        out[(t * topk + s) * hidden_dim + n] = f64_to_bf16(r * r);
-                    }
-                }
-            }
-            out
+            let mut xb = u16_to_bytes(latent_in);
+            let mut idb = u32_to_bytes(topk_ids);
+            let mut wq = w1_q.to_vec();
+            let mut ws = w1_s.to_vec();
+            let mut ob = vec![0u8; num_tokens * topk * hidden_dim * 2];
+            run_f64_block_ir(
+                "laminar_moe_nvfp4_w1_relu2",
+                &mut [&mut xb, &mut idb, &mut wq, &mut ws, &mut ob],
+                &[
+                    EvalScalar::U32(*num_tokens as u32),
+                    EvalScalar::U32(*topk as u32),
+                    EvalScalar::U32(*latent_dim as u32),
+                    EvalScalar::U32(*hidden_dim as u32),
+                    EvalScalar::F64(*global_scale),
+                ],
+            );
+            bytes_to_u16(&ob)
         }
     }
-}
-
-fn mxfp4_dot_row(x_bf16: &[u16], w_row_u8: &[u8], s_row_u8: &[u8]) -> f64 {
-    let k = x_bf16.len();
-    assert!(k.is_multiple_of(32), "MXFP4 k must be multiple of 32");
-    let n_blk = k / 32;
-    let mut acc = 0.0_f64;
-    for b in 0..n_blk {
-        let blk = dequant_mxfp4_block32(&w_row_u8[b * 16..(b + 1) * 16], s_row_u8[b]);
-        for j in 0..32 {
-            acc += bf16_to_f64(x_bf16[b * 32 + j]) * blk[j];
-        }
-    }
-    acc
-}
-
-fn bf16_dot_row(a: &[u16], b: &[u16]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| bf16_to_f64(x) * bf16_to_f64(y))
-        .sum()
 }
 
 /// Pure `f64` reference for `laminar_moe_mxfp4_w1_act` (OCP MXFP4 routed expert W1 + clamped ReLU²).
@@ -270,28 +228,24 @@ pub fn ref_moe_mxfp4_w1_act(
     inv_clamp_scale: f64,
 ) -> Vec<u16> {
     assert!(latent_dim.is_multiple_of(32));
-    let row_q = latent_dim / 2;
-    let row_s = latent_dim / 32;
-    let mut out = vec![0u16; num_tokens * topk * hidden_dim];
-    for t in 0..num_tokens {
-        let x_row = &latent_in[t * latent_dim..(t + 1) * latent_dim];
-        for s in 0..topk {
-            let e = topk_ids[t * topk + s] as usize;
-            for n in 0..hidden_dim {
-                let erow = e * hidden_dim + n;
-                let acc = mxfp4_dot_row(
-                    x_row,
-                    &w1_q[erow * row_q..(erow + 1) * row_q],
-                    &w1_s[erow * row_s..(erow + 1) * row_s],
-                );
-                let scaled = (acc * inv_clamp_scale).clamp(-10.0, 10.0);
-                let c = bf16_to_f64(f64_to_bf16(clamp_scale * scaled.tanh()));
-                let r = c.max(0.0);
-                out[(t * topk + s) * hidden_dim + n] = f64_to_bf16(r * r);
-            }
-        }
-    }
-    out
+    let mut xb = u16_to_bytes(latent_in);
+    let mut idb = u32_to_bytes(topk_ids);
+    let mut wq = w1_q.to_vec();
+    let mut ws = w1_s.to_vec();
+    let mut ob = vec![0u8; num_tokens * topk * hidden_dim * 2];
+    run_f64_block_ir(
+        "laminar_moe_mxfp4_w1_act",
+        &mut [&mut xb, &mut idb, &mut wq, &mut ws, &mut ob],
+        &[
+            EvalScalar::U32(num_tokens as u32),
+            EvalScalar::U32(topk as u32),
+            EvalScalar::U32(latent_dim as u32),
+            EvalScalar::U32(hidden_dim as u32),
+            EvalScalar::F64(clamp_scale),
+            EvalScalar::F64(inv_clamp_scale),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for `laminar_moe_mxfp4_w2_combine` (OCP MXFP4 routed expert W2 + weighted combine).
@@ -312,29 +266,23 @@ pub fn ref_moe_mxfp4_w2_combine(
     hidden_dim: usize,
 ) -> Vec<u16> {
     assert!(hidden_dim.is_multiple_of(32));
-    let row_q = hidden_dim / 2;
-    let row_s = hidden_dim / 32;
-    let mut out = vec![0u16; num_tokens * latent_dim];
-    for t in 0..num_tokens {
-        for d in 0..latent_dim {
-            let mut total = 0.0_f64;
-            for s in 0..topk {
-                let slot = t * topk + s;
-                let e = topk_ids[slot] as usize;
-                let wt = f64::from(topk_weights[slot]);
-                let h_row = &expert_hidden[slot * hidden_dim..(slot + 1) * hidden_dim];
-                let erow = e * latent_dim + d;
-                let acc = mxfp4_dot_row(
-                    h_row,
-                    &w2_q[erow * row_q..(erow + 1) * row_q],
-                    &w2_s[erow * row_s..(erow + 1) * row_s],
-                );
-                total += acc * wt;
-            }
-            out[t * latent_dim + d] = f64_to_bf16(total);
-        }
-    }
-    out
+    let mut hb = u16_to_bytes(expert_hidden);
+    let mut idb = u32_to_bytes(topk_ids);
+    let mut wb = f32_to_bytes(topk_weights);
+    let mut wq = w2_q.to_vec();
+    let mut ws = w2_s.to_vec();
+    let mut ob = vec![0u8; num_tokens * latent_dim * 2];
+    run_f64_block_ir(
+        "laminar_moe_mxfp4_w2_combine",
+        &mut [&mut hb, &mut idb, &mut wb, &mut wq, &mut ws, &mut ob],
+        &[
+            EvalScalar::U32(num_tokens as u32),
+            EvalScalar::U32(topk as u32),
+            EvalScalar::U32(latent_dim as u32),
+            EvalScalar::U32(hidden_dim as u32),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for `laminar_moe_nvfp4_w2_combine` (NVFP4 routed expert W2 + weighted combine).
@@ -356,30 +304,24 @@ pub fn ref_moe_nvfp4_w2_combine(
     global_scale: f64,
 ) -> Vec<u16> {
     assert!(hidden_dim.is_multiple_of(16));
-    let row_q = hidden_dim / 2;
-    let row_s = hidden_dim / 16;
-    let mut out = vec![0u16; num_tokens * latent_dim];
-    for t in 0..num_tokens {
-        for d in 0..latent_dim {
-            let mut total = 0.0_f64;
-            for s in 0..topk {
-                let slot = t * topk + s;
-                let e = topk_ids[slot] as usize;
-                let wt = f64::from(topk_weights[slot]);
-                let h_row = &expert_hidden[slot * hidden_dim..(slot + 1) * hidden_dim];
-                let erow = e * latent_dim + d;
-                let acc = nvfp4_dot_row(
-                    h_row,
-                    &w2_q[erow * row_q..(erow + 1) * row_q],
-                    &w2_s[erow * row_s..(erow + 1) * row_s],
-                    global_scale,
-                );
-                total += acc * wt;
-            }
-            out[t * latent_dim + d] = f64_to_bf16(total);
-        }
-    }
-    out
+    let mut hb = u16_to_bytes(expert_hidden);
+    let mut idb = u32_to_bytes(topk_ids);
+    let mut wb = f32_to_bytes(topk_weights);
+    let mut wq = w2_q.to_vec();
+    let mut ws = w2_s.to_vec();
+    let mut ob = vec![0u8; num_tokens * latent_dim * 2];
+    run_f64_block_ir(
+        "laminar_moe_nvfp4_w2_combine",
+        &mut [&mut hb, &mut idb, &mut wb, &mut wq, &mut ws, &mut ob],
+        &[
+            EvalScalar::U32(num_tokens as u32),
+            EvalScalar::U32(topk as u32),
+            EvalScalar::U32(latent_dim as u32),
+            EvalScalar::U32(hidden_dim as u32),
+            EvalScalar::F64(global_scale),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for `laminar_moe_bf16_gate_up_swiglu` (dense BF16 routed expert Gate + Up + SwiGLU).
@@ -398,20 +340,22 @@ pub fn ref_moe_bf16_gate_up_swiglu(
     hidden_dim: usize,
     inter_dim: usize,
 ) -> Vec<u16> {
-    let mut out = vec![0u16; num_tokens * topk * inter_dim];
-    for t in 0..num_tokens {
-        let x_row = &x[t * hidden_dim..(t + 1) * hidden_dim];
-        for s in 0..topk {
-            let e = topk_ids[t * topk + s] as usize;
-            for n in 0..inter_dim {
-                let erow = e * inter_dim + n;
-                let g = bf16_dot_row(x_row, &w_gate[erow * hidden_dim..(erow + 1) * hidden_dim]);
-                let u = bf16_dot_row(x_row, &w_up[erow * hidden_dim..(erow + 1) * hidden_dim]);
-                out[(t * topk + s) * inter_dim + n] = f64_to_bf16(silu_f64(g) * u);
-            }
-        }
-    }
-    out
+    let mut xb = u16_to_bytes(x);
+    let mut idb = u32_to_bytes(topk_ids);
+    let mut wgb = u16_to_bytes(w_gate);
+    let mut wub = u16_to_bytes(w_up);
+    let mut ob = vec![0u8; num_tokens * topk * inter_dim * 2];
+    run_f64_block_ir(
+        "laminar_moe_bf16_gate_up_swiglu",
+        &mut [&mut xb, &mut idb, &mut wgb, &mut wub, &mut ob],
+        &[
+            EvalScalar::U32(num_tokens as u32),
+            EvalScalar::U32(topk as u32),
+            EvalScalar::U32(hidden_dim as u32),
+            EvalScalar::U32(inter_dim as u32),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for `laminar_moe_bf16_down_combine` (dense BF16 routed expert W2 + weighted combine).
@@ -430,23 +374,22 @@ pub fn ref_moe_bf16_down_combine(
     latent_dim: usize,
     hidden_dim: usize,
 ) -> Vec<u16> {
-    let mut out = vec![0u16; num_tokens * latent_dim];
-    for t in 0..num_tokens {
-        for d in 0..latent_dim {
-            let mut total = 0.0_f64;
-            for s in 0..topk {
-                let slot = t * topk + s;
-                let e = topk_ids[slot] as usize;
-                let wt = f64::from(topk_weights[slot]);
-                let h_row = &expert_hidden[slot * hidden_dim..(slot + 1) * hidden_dim];
-                let erow = e * latent_dim + d;
-                let acc = bf16_dot_row(h_row, &w2[erow * hidden_dim..(erow + 1) * hidden_dim]);
-                total += acc * wt;
-            }
-            out[t * latent_dim + d] = f64_to_bf16(total);
-        }
-    }
-    out
+    let mut hb = u16_to_bytes(expert_hidden);
+    let mut idb = u32_to_bytes(topk_ids);
+    let mut wb = f32_to_bytes(topk_weights);
+    let mut w2b = u16_to_bytes(w2);
+    let mut ob = vec![0u8; num_tokens * latent_dim * 2];
+    run_f64_block_ir(
+        "laminar_moe_bf16_down_combine",
+        &mut [&mut hb, &mut idb, &mut wb, &mut w2b, &mut ob],
+        &[
+            EvalScalar::U32(num_tokens as u32),
+            EvalScalar::U32(topk as u32),
+            EvalScalar::U32(latent_dim as u32),
+            EvalScalar::U32(hidden_dim as u32),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for `laminar_moe_bf16_w1_relu2`: dense BF16 routed expert W1 + unclamped ReLU².
@@ -462,32 +405,24 @@ pub fn ref_moe_bf16_w1_relu2(
 ) -> Vec<u16> {
     assert_eq!(latent_in.len(), num_tokens * latent_dim);
     assert_eq!(topk_ids.len(), num_tokens * topk);
-    let mut out = vec![0u16; num_tokens * topk * hidden_dim];
-    for t in 0..num_tokens {
-        let x_row = &latent_in[t * latent_dim..(t + 1) * latent_dim];
-        for s in 0..topk {
-            let e = topk_ids[t * topk + s] as usize;
-            for n in 0..hidden_dim {
-                let erow = e * hidden_dim + n;
-                let w_row = &w1[erow * latent_dim..(erow + 1) * latent_dim];
-                let mut acc = 0.0_f64;
-                for c in 0..latent_dim {
-                    acc += bf16_to_f64(w_row[c]) * bf16_to_f64(x_row[c]);
-                }
-                let r = acc.max(0.0);
-                out[(t * topk + s) * hidden_dim + n] = f64_to_bf16(r * r);
-            }
-        }
-    }
-    out
+    let mut xb = u16_to_bytes(latent_in);
+    let mut idb = u32_to_bytes(topk_ids);
+    let mut w1b = u16_to_bytes(w1);
+    let mut ob = vec![0u8; num_tokens * topk * hidden_dim * 2];
+    run_f64_block_ir(
+        "laminar_moe_bf16_w1_relu2",
+        &mut [&mut xb, &mut idb, &mut w1b, &mut ob],
+        &[
+            EvalScalar::U32(num_tokens as u32),
+            EvalScalar::U32(topk as u32),
+            EvalScalar::U32(latent_dim as u32),
+            EvalScalar::U32(hidden_dim as u32),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
-/// Pure-Rust `f64` oracle for `laminar_moe_router_group_topk`:
-/// - `scoring_mode`: `0 = softmax`, `1 = sigmoid`, `2 = sqrtsoftplus` (`sqrt(log(1 + exp(x)))`)
-/// - Optional `bias` added to selection scores only
-/// - Grouped selection (`n_group > 1 && topk_group < n_group`: top-2 sum per group)
-/// - Deterministic top-K (lower index breaks ties), optional renorm (`w / (w_sum + 1e-20)`),
-///   and `routed_scaling_factor`.
+/// Pure-Rust `f64` oracle for `laminar_moe_router_group_topk`.
 #[expect(
     clippy::too_many_arguments,
     reason = "Matches laminar_moe_router_group_topk exact ABI parameters."

@@ -11,9 +11,9 @@ use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
-        BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep, FragStoreOp, LaneStmt,
-        MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, SwizzleMode, SyncScope,
-        TileMmaCompute,
+        BlockType, BlockUnaryOp, CodecConvertOp, CommonLeafStmtRef, CopyTileOp, ForStep,
+        FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType,
+        SwizzleMode, SyncScope, TileMmaCompute,
     },
     spec::QuantEncoding,
 };
@@ -544,13 +544,13 @@ impl WgslPrinter {
         }
     }
 
-    fn emit_lane_stmt(&self, out: &mut String, stmt: &LaneStmt, ind: &str) {
-        match stmt {
-            LaneStmt::Let { name, ty, expr } => {
+    fn emit_common_leaf(&self, out: &mut String, leaf: CommonLeafStmtRef<'_>, ind: &str) {
+        match leaf {
+            CommonLeafStmtRef::Let { name, ty, expr } => {
                 let ty_s = match ty {
-                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s).to_owned(),
+                    BlockType::Scalar(s) => wgsl_block_scalar_ty(s).to_owned(),
                     BlockType::Vector { elem, lanes } => {
-                        format!("vec{lanes}<{}>", wgsl_block_scalar_ty(*elem))
+                        format!("vec{lanes}<{}>", wgsl_block_scalar_ty(elem))
                     }
                     BlockType::Array { .. } | BlockType::TileFragment { .. } => "f32".to_owned(),
                 };
@@ -561,15 +561,15 @@ impl WgslPrinter {
                     self.emit_expr(expr)
                 );
             }
-            LaneStmt::LocalArray { name, elem_ty, len } => {
+            CommonLeafStmtRef::LocalArray { name, elem_ty, len } => {
                 let _ = writeln!(
                     out,
                     "{ind}var {}: array<{}, {len}>;",
                     wgsl_safe_ident(name),
-                    wgsl_block_scalar_ty(*elem_ty)
+                    wgsl_block_scalar_ty(elem_ty)
                 );
             }
-            LaneStmt::Assign { name, expr } => {
+            CommonLeafStmtRef::Assign { name, expr } => {
                 let _ = writeln!(
                     out,
                     "{ind}{} = {};",
@@ -577,12 +577,10 @@ impl WgslPrinter {
                     self.emit_expr(expr)
                 );
             }
-            LaneStmt::Store {
+            CommonLeafStmtRef::Store {
                 buf, index, value, ..
-            } => {
-                self.emit_scalar_store(out, buf, index, value, ind);
-            }
-            LaneStmt::AtomicRmw {
+            } => self.emit_scalar_store(out, buf, index, value, ind),
+            CommonLeafStmtRef::AtomicRmw {
                 dst,
                 buf,
                 elem_ty,
@@ -590,9 +588,17 @@ impl WgslPrinter {
                 value,
                 op,
                 ..
-            } => {
-                self.emit_atomic_rmw(out, dst.as_deref(), buf, *elem_ty, index, value, *op, ind);
-            }
+            } => self.emit_atomic_rmw(out, dst, buf, elem_ty, index, value, op, ind),
+            CommonLeafStmtRef::VecStore(_) | CommonLeafStmtRef::Comment(_) => {}
+        }
+    }
+
+    fn emit_lane_stmt(&self, out: &mut String, stmt: &LaneStmt, ind: &str) {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            self.emit_common_leaf(out, leaf, ind);
+            return;
+        }
+        match stmt {
             LaneStmt::If {
                 cond,
                 then_body,
@@ -638,10 +644,8 @@ impl WgslPrinter {
                 }
                 let _ = writeln!(out, "{ind}}}");
             }
-            LaneStmt::VecStore(_)
-            | LaneStmt::ComptimeIf { .. }
-            | LaneStmt::ComptimeFor { .. }
-            | LaneStmt::Comment(_) => {}
+            LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {}
+            _ => unreachable!("handled by as_common_leaf"),
         }
     }
 
@@ -729,57 +733,14 @@ impl WgslPrinter {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Formats all CTA-level BlockIr statements including workgroup reductions into WGSL 1.0."
+        reason = "Emits WGSL 1.0 code for all BlockStmt variants."
     )]
     fn emit_block_stmt(&self, out: &mut String, stmt: &BlockStmt, ind: &str) {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            self.emit_common_leaf(out, leaf, ind);
+            return;
+        }
         match stmt {
-            BlockStmt::Let { name, ty, expr } => {
-                let ty_s = match ty {
-                    BlockType::Scalar(s) => wgsl_block_scalar_ty(*s).to_owned(),
-                    BlockType::Vector { elem, lanes } => {
-                        format!("vec{lanes}<{}>", wgsl_block_scalar_ty(*elem))
-                    }
-                    BlockType::Array { .. } | BlockType::TileFragment { .. } => "f32".to_owned(),
-                };
-                let _ = writeln!(
-                    out,
-                    "{ind}var {}: {ty_s} = {};",
-                    wgsl_safe_ident(name),
-                    self.emit_expr(expr)
-                );
-            }
-            BlockStmt::LocalArray { name, elem_ty, len } => {
-                let _ = writeln!(
-                    out,
-                    "{ind}var {}: array<{}, {len}>;",
-                    wgsl_safe_ident(name),
-                    wgsl_block_scalar_ty(*elem_ty)
-                );
-            }
-            BlockStmt::Assign { name, expr } => {
-                let _ = writeln!(
-                    out,
-                    "{ind}{} = {};",
-                    wgsl_safe_ident(name),
-                    self.emit_expr(expr)
-                );
-            }
-            BlockStmt::Store {
-                buf, index, value, ..
-            } => {
-                self.emit_scalar_store(out, buf, index, value, ind);
-            }
-            BlockStmt::AtomicRmw {
-                dst,
-                buf,
-                elem_ty,
-                index,
-                value,
-                op,
-                ..
-            } => {
-                self.emit_atomic_rmw(out, dst.as_deref(), buf, *elem_ty, index, value, *op, ind);
-            }
             BlockStmt::UniformEarlyReturn { cond } => {
                 let _ = writeln!(out, "{ind}if ({}) {{ return; }}", self.emit_expr(cond));
             }
@@ -977,10 +938,15 @@ impl WgslPrinter {
             }
             BlockStmt::AsyncCopy(_)
             | BlockStmt::Pdl(_)
-            | BlockStmt::VecStore(_)
             | BlockStmt::ComptimeIf { .. }
-            | BlockStmt::ComptimeFor { .. }
-            | BlockStmt::Comment(_) => {}
+            | BlockStmt::ComptimeFor { .. } => {}
+            BlockStmt::Let { .. }
+            | BlockStmt::LocalArray { .. }
+            | BlockStmt::Assign { .. }
+            | BlockStmt::Store { .. }
+            | BlockStmt::VecStore(_)
+            | BlockStmt::AtomicRmw { .. }
+            | BlockStmt::Comment(_) => unreachable!("handled by as_common_leaf"),
         }
     }
 

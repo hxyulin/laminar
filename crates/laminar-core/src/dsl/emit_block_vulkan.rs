@@ -10,13 +10,15 @@ use std::{
     fmt::Write as _,
 };
 
+use crate::dsl::emit_block_common::c_binary_op_token as binary_op_token;
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
-        CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp,
-        PdlOp, ScalarType, SwizzleMode, SyncKind, SyncOp, TileMmaCompute, VecLoadStore,
+        CommonLeafStmtRef, CopyTileOp, ForStep, FragStoreOp, LaneStmt, MemSpace, MmaAccumOp,
+        MmaTailGuard, MmaTileOp, PdlOp, ScalarType, SwizzleMode, SyncKind, SyncOp, TileMmaCompute,
+        VecLoadStore,
     },
     memory_model::VulkanMemoryBarrier,
     spec::QuantEncoding,
@@ -591,67 +593,64 @@ struct VulkanPrinter {
 }
 
 impl VulkanPrinter {
+    fn emit_common_leaf(&mut self, out: &mut String, leaf: CommonLeafStmtRef<'_>, pad: &str) {
+        match leaf {
+            CommonLeafStmtRef::Let { name, ty, expr } => {
+                let sname = glsl_safe_ident(name);
+                if let BlockType::Scalar(st) = ty {
+                    self.var_types.insert(name.to_owned(), st);
+                }
+                let gty = glsl_block_type(ty);
+                let rhs = self.emit_expr_as(expr, scalar_of(ty));
+                let _ = writeln!(out, "{pad}{gty} {sname} = {rhs};");
+            }
+            CommonLeafStmtRef::LocalArray { name, elem_ty, len } => {
+                let sname = glsl_safe_ident(name);
+                let gty = glsl_scalar_type(elem_ty);
+                self.buf_elem_tys.insert(name.to_owned(), elem_ty);
+                let _ = writeln!(out, "{pad}{gty} {sname}[{len}];");
+            }
+            CommonLeafStmtRef::Assign { name, expr } => {
+                let sname = glsl_safe_ident(name);
+                let target = self.var_types.get(name).copied();
+                let rhs = self.emit_expr_as(expr, target);
+                let _ = writeln!(out, "{pad}{sname} = {rhs};");
+            }
+            CommonLeafStmtRef::Store {
+                buf,
+                elem_ty,
+                index,
+                value,
+                ..
+            } => self.emit_scalar_store(out, buf, elem_ty, index, value, pad),
+            CommonLeafStmtRef::AtomicRmw {
+                dst,
+                buf,
+                elem_ty,
+                index,
+                value,
+                op,
+                ..
+            } => self.emit_atomic_rmw(out, dst, buf, elem_ty, index, value, op, pad),
+            CommonLeafStmtRef::VecStore(vs) => self.emit_vec_store(out, vs, pad),
+            CommonLeafStmtRef::Comment(c) => {
+                let _ = writeln!(out, "{pad}// {c}");
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "Directly prints every BlockStmt variant to Vulkan GLSL 4.60."
+        reason = "Emits GLSL 4.60 code for all BlockStmt variants."
     )]
     fn emit_block_stmts(&mut self, out: &mut String, stmts: &[BlockStmt], indent: usize) {
         let pad = "    ".repeat(indent);
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.emit_common_leaf(out, leaf, &pad);
+                continue;
+            }
             match stmt {
-                BlockStmt::Let { name, ty, expr } => {
-                    let sname = glsl_safe_ident(name);
-                    if let BlockType::Scalar(st) = ty {
-                        self.var_types.insert(name.clone(), *st);
-                    }
-                    let gty = glsl_block_type(*ty);
-                    let rhs = self.emit_expr_as(expr, scalar_of(*ty));
-                    let _ = writeln!(out, "{pad}{gty} {sname} = {rhs};");
-                }
-                BlockStmt::LocalArray { name, elem_ty, len } => {
-                    let sname = glsl_safe_ident(name);
-                    let gty = glsl_scalar_type(*elem_ty);
-                    self.buf_elem_tys.insert(name.clone(), *elem_ty);
-                    let _ = writeln!(out, "{pad}{gty} {sname}[{len}];");
-                }
-                BlockStmt::Assign { name, expr } => {
-                    let sname = glsl_safe_ident(name);
-                    let target = self.var_types.get(name).copied();
-                    let rhs = self.emit_expr_as(expr, target);
-                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
-                }
-                BlockStmt::Store {
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    ..
-                } => {
-                    self.emit_scalar_store(out, buf, *elem_ty, index, value, &pad);
-                }
-                BlockStmt::AtomicRmw {
-                    dst,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    op,
-                    ..
-                } => {
-                    self.emit_atomic_rmw(
-                        out,
-                        dst.as_deref(),
-                        buf,
-                        *elem_ty,
-                        index,
-                        value,
-                        *op,
-                        &pad,
-                    );
-                }
-                BlockStmt::VecStore(vs) => {
-                    self.emit_vec_store(out, vs, &pad);
-                }
                 BlockStmt::UniformEarlyReturn { cond } => {
                     let c = self.emit_expr(cond);
                     let _ = writeln!(out, "{pad}if ({c}) return;");
@@ -874,74 +873,19 @@ impl VulkanPrinter {
                 BlockStmt::ComptimeIf { .. } | BlockStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
                 }
-                BlockStmt::Comment(c) => {
-                    let _ = writeln!(out, "{pad}// {c}");
-                }
+                _ => unreachable!("handled by as_common_leaf"),
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Directly prints every LaneStmt variant to Vulkan GLSL 4.60."
-    )]
     fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
         let pad = "    ".repeat(indent);
         for stmt in stmts {
+            if let Some(leaf) = stmt.as_common_leaf() {
+                self.emit_common_leaf(out, leaf, &pad);
+                continue;
+            }
             match stmt {
-                LaneStmt::Let { name, ty, expr } => {
-                    let sname = glsl_safe_ident(name);
-                    if let BlockType::Scalar(st) = ty {
-                        self.var_types.insert(name.clone(), *st);
-                    }
-                    let gty = glsl_block_type(*ty);
-                    let rhs = self.emit_expr_as(expr, scalar_of(*ty));
-                    let _ = writeln!(out, "{pad}{gty} {sname} = {rhs};");
-                }
-                LaneStmt::LocalArray { name, elem_ty, len } => {
-                    let sname = glsl_safe_ident(name);
-                    let gty = glsl_scalar_type(*elem_ty);
-                    self.buf_elem_tys.insert(name.clone(), *elem_ty);
-                    let _ = writeln!(out, "{pad}{gty} {sname}[{len}];");
-                }
-                LaneStmt::Assign { name, expr } => {
-                    let sname = glsl_safe_ident(name);
-                    let target = self.var_types.get(name).copied();
-                    let rhs = self.emit_expr_as(expr, target);
-                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
-                }
-                LaneStmt::Store {
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    ..
-                } => {
-                    self.emit_scalar_store(out, buf, *elem_ty, index, value, &pad);
-                }
-                LaneStmt::AtomicRmw {
-                    dst,
-                    buf,
-                    elem_ty,
-                    index,
-                    value,
-                    op,
-                    ..
-                } => {
-                    self.emit_atomic_rmw(
-                        out,
-                        dst.as_deref(),
-                        buf,
-                        *elem_ty,
-                        index,
-                        value,
-                        *op,
-                        &pad,
-                    );
-                }
-                LaneStmt::VecStore(vs) => {
-                    self.emit_vec_store(out, vs, &pad);
-                }
                 LaneStmt::If {
                     cond,
                     then_body,
@@ -991,9 +935,7 @@ impl VulkanPrinter {
                 LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {
                     let _ = writeln!(out, "{pad}// [unreachable: comptime specialized by Pass 0]");
                 }
-                LaneStmt::Comment(c) => {
-                    let _ = writeln!(out, "{pad}// {c}");
-                }
+                _ => unreachable!("handled by as_common_leaf"),
             }
         }
     }
@@ -1821,30 +1763,6 @@ const fn scalar_of(ty: BlockType) -> Option<ScalarType> {
     match ty {
         BlockType::Scalar(s) => Some(s),
         _ => None,
-    }
-}
-
-const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
-    match op {
-        BlockBinaryOp::Add => "+",
-        BlockBinaryOp::Sub => "-",
-        BlockBinaryOp::Mul => "*",
-        BlockBinaryOp::Div => "/",
-        BlockBinaryOp::Rem => "%",
-        BlockBinaryOp::BitAnd => "&",
-        BlockBinaryOp::BitOr => "|",
-        BlockBinaryOp::BitXor => "^",
-        BlockBinaryOp::Shl => "<<",
-        BlockBinaryOp::Shr => ">>",
-        BlockBinaryOp::Eq => "==",
-        BlockBinaryOp::Ne => "!=",
-        BlockBinaryOp::Lt => "<",
-        BlockBinaryOp::Le => "<=",
-        BlockBinaryOp::Gt => ">",
-        BlockBinaryOp::Ge => ">=",
-        BlockBinaryOp::And => "&&",
-        BlockBinaryOp::Or => "||",
-        BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => "",
     }
 }
 

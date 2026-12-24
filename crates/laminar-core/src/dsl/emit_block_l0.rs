@@ -10,8 +10,9 @@ use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
         AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
-        BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep, FragStoreOp, LaneStmt,
-        MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, SwizzleMode, TileMmaCompute,
+        BlockType, BlockUnaryOp, CodecConvertOp, CommonLeafStmtRef, CopyTileOp, ForStep,
+        FragStoreOp, LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType,
+        SwizzleMode, TileMmaCompute,
     },
     spec::QuantEncoding,
 };
@@ -501,15 +502,11 @@ impl L0Printer {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Directly prints every LaneStmt variant to OpenCL-C 2.0."
-    )]
-    fn emit_lane_stmt(&self, out: &mut String, stmt: &LaneStmt, ind: &str) {
-        match stmt {
-            LaneStmt::Let { name, ty, expr } => {
+    fn emit_common_leaf(&self, out: &mut String, leaf: CommonLeafStmtRef<'_>, ind: &str) {
+        match leaf {
+            CommonLeafStmtRef::Let { name, ty, expr } => {
                 let ty_s = match ty {
-                    BlockType::Scalar(s) => ocl_block_scalar_ty(*s),
+                    BlockType::Scalar(s) => ocl_block_scalar_ty(s),
                     _ => "float",
                 };
                 let _ = writeln!(
@@ -519,15 +516,15 @@ impl L0Printer {
                     self.emit_expr(expr)
                 );
             }
-            LaneStmt::LocalArray { name, elem_ty, len } => {
+            CommonLeafStmtRef::LocalArray { name, elem_ty, len } => {
                 let _ = writeln!(
                     out,
                     "{ind}{} {}[{len}];",
-                    ocl_block_scalar_ty(*elem_ty),
+                    ocl_block_scalar_ty(elem_ty),
                     l0_safe_ident(name)
                 );
             }
-            LaneStmt::Assign { name, expr } => {
+            CommonLeafStmtRef::Assign { name, expr } => {
                 let _ = writeln!(
                     out,
                     "{ind}{} = {};",
@@ -535,7 +532,7 @@ impl L0Printer {
                     self.emit_expr(expr)
                 );
             }
-            LaneStmt::Store {
+            CommonLeafStmtRef::Store {
                 buf, index, value, ..
             } => {
                 let _ = writeln!(
@@ -546,7 +543,7 @@ impl L0Printer {
                     self.emit_expr(value)
                 );
             }
-            LaneStmt::AtomicRmw {
+            CommonLeafStmtRef::AtomicRmw {
                 dst,
                 space,
                 buf,
@@ -554,19 +551,17 @@ impl L0Printer {
                 index,
                 value,
                 op,
-            } => {
-                self.emit_atomic_rmw(
-                    out,
-                    dst.as_deref(),
-                    *space,
-                    buf,
-                    *elem_ty,
-                    index,
-                    value,
-                    *op,
-                    ind,
-                );
-            }
+            } => self.emit_atomic_rmw(out, dst, space, buf, elem_ty, index, value, op, ind),
+            CommonLeafStmtRef::VecStore(_) | CommonLeafStmtRef::Comment(_) => {}
+        }
+    }
+
+    fn emit_lane_stmt(&self, out: &mut String, stmt: &LaneStmt, ind: &str) {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            self.emit_common_leaf(out, leaf, ind);
+            return;
+        }
+        match stmt {
             LaneStmt::If {
                 cond,
                 then_body,
@@ -612,10 +607,8 @@ impl L0Printer {
                 }
                 let _ = writeln!(out, "{ind}}}");
             }
-            LaneStmt::VecStore(_)
-            | LaneStmt::ComptimeIf { .. }
-            | LaneStmt::ComptimeFor { .. }
-            | LaneStmt::Comment(_) => {}
+            LaneStmt::ComptimeIf { .. } | LaneStmt::ComptimeFor { .. } => {}
+            _ => unreachable!("handled by as_common_leaf"),
         }
     }
 
@@ -673,70 +666,14 @@ impl L0Printer {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Formats all CTA-level BlockIr statements including tree/subgroup reductions into OpenCL-C 2.0."
+        reason = "Emits OpenCL-C code for all BlockStmt variants."
     )]
     fn emit_block_stmt(&self, out: &mut String, stmt: &BlockStmt, ind: &str) {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            self.emit_common_leaf(out, leaf, ind);
+            return;
+        }
         match stmt {
-            BlockStmt::Let { name, ty, expr } => {
-                let ty_s = match ty {
-                    BlockType::Scalar(s) => ocl_block_scalar_ty(*s),
-                    _ => "float",
-                };
-                let _ = writeln!(
-                    out,
-                    "{ind}{ty_s} {} = {};",
-                    l0_safe_ident(name),
-                    self.emit_expr(expr)
-                );
-            }
-            BlockStmt::LocalArray { name, elem_ty, len } => {
-                let _ = writeln!(
-                    out,
-                    "{ind}{} {}[{len}];",
-                    ocl_block_scalar_ty(*elem_ty),
-                    l0_safe_ident(name)
-                );
-            }
-            BlockStmt::Assign { name, expr } => {
-                let _ = writeln!(
-                    out,
-                    "{ind}{} = {};",
-                    l0_safe_ident(name),
-                    self.emit_expr(expr)
-                );
-            }
-            BlockStmt::Store {
-                buf, index, value, ..
-            } => {
-                let _ = writeln!(
-                    out,
-                    "{ind}{}[{}] = {};",
-                    l0_safe_ident(buf),
-                    self.emit_expr(index),
-                    self.emit_expr(value)
-                );
-            }
-            BlockStmt::AtomicRmw {
-                dst,
-                space,
-                buf,
-                elem_ty,
-                index,
-                value,
-                op,
-            } => {
-                self.emit_atomic_rmw(
-                    out,
-                    dst.as_deref(),
-                    *space,
-                    buf,
-                    *elem_ty,
-                    index,
-                    value,
-                    *op,
-                    ind,
-                );
-            }
             BlockStmt::UniformEarlyReturn { cond } => {
                 let _ = writeln!(out, "{ind}if ({}) return;", self.emit_expr(cond));
             }
@@ -944,10 +881,15 @@ impl L0Printer {
             }
             BlockStmt::AsyncCopy(_)
             | BlockStmt::Pdl(_)
-            | BlockStmt::VecStore(_)
             | BlockStmt::ComptimeIf { .. }
-            | BlockStmt::ComptimeFor { .. }
-            | BlockStmt::Comment(_) => {}
+            | BlockStmt::ComptimeFor { .. } => {}
+            BlockStmt::Let { .. }
+            | BlockStmt::LocalArray { .. }
+            | BlockStmt::Assign { .. }
+            | BlockStmt::Store { .. }
+            | BlockStmt::VecStore(_)
+            | BlockStmt::AtomicRmw { .. }
+            | BlockStmt::Comment(_) => unreachable!("handled by as_common_leaf"),
         }
     }
 

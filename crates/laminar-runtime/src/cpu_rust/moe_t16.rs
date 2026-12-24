@@ -4,7 +4,7 @@
 use anyhow::ensure;
 use laminar_core::dsl::{T16_INV_RMS_F32, T16_STATE_BITS, t16_decode_i8};
 
-use super::{RustCpuRuntime, RustCpuScalar, read_bf16, read_f32, read_u32, write_bf16};
+use super::{RustCpuRuntime, RustCpuScalar, read_u32};
 
 fn t16_dot_rot_f32(
     x_rot: &[f32],
@@ -64,71 +64,43 @@ impl RustCpuRuntime {
         if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
             return Ok(());
         }
-        let n_chunks = hidden_dim / 256;
-        let row_bytes = n_chunks * 16 * (k_bits as usize);
+        let row_bytes = (hidden_dim / 256) * 16 * (k_bits as usize);
         let row_scale_bytes = (hidden_dim >> group_shift) * 2;
         let (ins, outs) = bufs.split_at_mut(10);
-        let x: &[u8] = ins[0];
-        let unique_expert_ids: &[u8] = ins[1];
-        let csr_offsets: &[u8] = ins[2];
-        let sorted_tok_slot: &[u8] = ins[3];
         let num_unique = read_u32(ins[4], 0) as usize;
-        let w_gate_q: &[u8] = ins[5];
-        let w_gate_s: &[u8] = ins[6];
-        let w_up_q: &[u8] = ins[7];
-        let w_up_s: &[u8] = ins[8];
-        let expert_hidden: &mut [u8] = outs[0];
-        let mut rx_all = vec![0.0_f32; num_tokens * hidden_dim];
-        for t in 0..num_tokens {
-            for ch in 0..n_chunks {
-                let mut buf = [0.0_f32; 256];
-                for (i, slot) in buf.iter_mut().enumerate() {
-                    *slot = read_bf16(x, t * hidden_dim + ch * 256 + i);
-                }
-                if !pre_rotated {
-                    Self::fwht256_in_place_f32(&mut buf);
-                }
-                rx_all[t * hidden_dim + ch * 256..t * hidden_dim + (ch + 1) * 256]
-                    .copy_from_slice(&buf);
-            }
-        }
-        for u in 0..num_unique {
-            let e = read_u32(unique_expert_ids, u) as usize;
-            let start = read_u32(csr_offsets, u) as usize;
-            let end = read_u32(csr_offsets, u + 1) as usize;
-            for p in start..end {
-                let ts = read_u32(sorted_tok_slot, p) as usize;
-                let rx = &rx_all[(ts / topk) * hidden_dim..(ts / topk + 1) * hidden_dim];
-                for n in 0..inter_dim {
-                    let erow = e * inter_dim + n;
-                    let mut ag = t16_dot_rot_f32(
+        let rx_all = Self::prepare_fwht256_rows_f32(ins[0], num_tokens, hidden_dim, pre_rotated);
+        Self::run_moe_gate_up_csr_f32(
+            ins[1],
+            ins[2],
+            ins[3],
+            num_unique,
+            topk,
+            inter_dim,
+            swiglu_limit,
+            outs[0],
+            |t, e, n| {
+                let rx = &rx_all[t * hidden_dim..(t + 1) * hidden_dim];
+                let erow = e * inter_dim + n;
+                (
+                    t16_dot_rot_f32(
                         rx,
-                        &w_gate_q[erow * row_bytes..(erow + 1) * row_bytes],
-                        &w_gate_s[erow * row_scale_bytes..(erow + 1) * row_scale_bytes],
+                        &ins[5][erow * row_bytes..(erow + 1) * row_bytes],
+                        &ins[6][erow * row_scale_bytes..(erow + 1) * row_scale_bytes],
                         hidden_dim,
                         k_bits,
                         group_shift,
-                    );
-                    let mut au = t16_dot_rot_f32(
+                    ),
+                    t16_dot_rot_f32(
                         rx,
-                        &w_up_q[erow * row_bytes..(erow + 1) * row_bytes],
-                        &w_up_s[erow * row_scale_bytes..(erow + 1) * row_scale_bytes],
+                        &ins[7][erow * row_bytes..(erow + 1) * row_bytes],
+                        &ins[8][erow * row_scale_bytes..(erow + 1) * row_scale_bytes],
                         hidden_dim,
                         k_bits,
                         group_shift,
-                    );
-                    if swiglu_limit > 0.0 {
-                        ag = ag.min(swiglu_limit);
-                        au = au.clamp(-swiglu_limit, swiglu_limit);
-                    }
-                    write_bf16(
-                        expert_hidden,
-                        ts * inter_dim + n,
-                        (ag / (1.0 + (-ag).exp())) * au,
-                    );
-                }
-            }
-        }
+                    ),
+                )
+            },
+        );
         Ok(())
     }
 
@@ -150,57 +122,34 @@ impl RustCpuRuntime {
         if num_tokens == 0 || topk == 0 || latent_dim == 0 || hidden_dim == 0 {
             return Ok(());
         }
-        let n_chunks = hidden_dim / 256;
-        let row_bytes = n_chunks * 16 * (k_bits as usize);
+        let row_bytes = (hidden_dim / 256) * 16 * (k_bits as usize);
         let row_scale_bytes = (hidden_dim >> group_shift) * 2;
         let (ins, outs) = bufs.split_at_mut(9);
-        let expert_hidden: &[u8] = ins[0];
-        let topk_weights: &[u8] = ins[1];
-        let unique_expert_ids: &[u8] = ins[2];
-        let csr_offsets: &[u8] = ins[3];
-        let sorted_tok_slot: &[u8] = ins[4];
         let num_unique = read_u32(ins[5], 0) as usize;
-        let w2_q: &[u8] = ins[6];
-        let w2_s: &[u8] = ins[7];
-        let latent_out: &mut [u8] = outs[0];
-        let mut totals = vec![0.0_f32; num_tokens * latent_dim];
-        for u in 0..num_unique {
-            let e = read_u32(unique_expert_ids, u) as usize;
-            let start = read_u32(csr_offsets, u) as usize;
-            let end = read_u32(csr_offsets, u + 1) as usize;
-            for p in start..end {
-                let ts = read_u32(sorted_tok_slot, p) as usize;
-                let tok_idx = ts / topk;
-                let wt = read_f32(topk_weights, ts);
-                let mut h_rot = vec![0.0_f32; hidden_dim];
-                for ch in 0..n_chunks {
-                    let mut buf = [0.0_f32; 256];
-                    for (i, slot) in buf.iter_mut().enumerate() {
-                        *slot = read_bf16(expert_hidden, ts * hidden_dim + ch * 256 + i);
-                    }
-                    if !pre_rotated {
-                        Self::fwht256_in_place_f32(&mut buf);
-                    }
-                    h_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
-                }
-                for d in 0..latent_dim {
-                    let erow = e * latent_dim + d;
-                    let acc = t16_dot_rot_f32(
-                        &h_rot,
-                        &w2_q[erow * row_bytes..(erow + 1) * row_bytes],
-                        &w2_s[erow * row_scale_bytes..(erow + 1) * row_scale_bytes],
-                        hidden_dim,
-                        k_bits,
-                        group_shift,
-                    );
-                    totals[tok_idx * latent_dim + d] =
-                        acc.mul_add(wt, totals[tok_idx * latent_dim + d]);
-                }
-            }
-        }
-        for (i, &v) in totals.iter().enumerate() {
-            write_bf16(latent_out, i, v);
-        }
+        let h_rot =
+            Self::prepare_fwht256_rows_f32(ins[0], num_tokens * topk, hidden_dim, pre_rotated);
+        Self::run_moe_w2_combine_csr_f32(
+            ins[1],
+            ins[2],
+            ins[3],
+            ins[4],
+            num_unique,
+            num_tokens,
+            topk,
+            latent_dim,
+            outs[0],
+            |ts, e, d| {
+                let erow = e * latent_dim + d;
+                t16_dot_rot_f32(
+                    &h_rot[ts * hidden_dim..(ts + 1) * hidden_dim],
+                    &ins[6][erow * row_bytes..(erow + 1) * row_bytes],
+                    &ins[7][erow * row_scale_bytes..(erow + 1) * row_scale_bytes],
+                    hidden_dim,
+                    k_bits,
+                    group_shift,
+                )
+            },
+        );
         Ok(())
     }
 }

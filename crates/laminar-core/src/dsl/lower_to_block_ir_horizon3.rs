@@ -677,9 +677,9 @@ pub(crate) fn build_gqa_splitk_bf16_nvfp4(
                         "s_o",
                         var("oi"),
                         fma(
+                            var("pw"),
+                            load_bf16("kv_v", var("kv_base") + var("d").to_u64()),
                             load_shared_f32("s_o", var("oi"), AccessScope::DisjointPerLane),
-                            var("alpha"),
-                            var("pw") * load_bf16("kv_v", var("kv_base") + var("d").to_u64()),
                         ),
                         AccessScope::DisjointPerLane,
                     ),

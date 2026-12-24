@@ -3,9 +3,9 @@
 use crate::dsl::{epilogue_expr::NormWeightMode, eval_block_ir::EvalScalar, spec::QuantEncoding};
 
 use super::{
-    bf16_to_f64, bytes_to_f32, bytes_to_u16, bytes_to_u32, copy_bytes_to_f32, copy_bytes_to_u16,
-    f16_to_f64, f32_to_bytes, f64_to_bf16, f64_to_f16, f64_to_fp8_e4m3, fp8_e4m3_to_f64,
-    run_f64_block_ir, silu_f64, softplus_f64, u16_to_bytes, u32_to_bytes,
+    bf16_to_f64, bytes_to_f32, bytes_to_i32, bytes_to_u16, bytes_to_u32, copy_bytes_to_f32,
+    copy_bytes_to_u16, f16_to_f64, f32_to_bytes, f64_to_bf16, f64_to_f16, f64_to_fp8_e4m3,
+    fp8_e4m3_to_f64, run_f64_block_ir, softplus_f64, u16_to_bytes, u32_to_bytes,
 };
 
 /// Pure `f64` reference for `laminar_rmsnorm_bf16` across all [`NormWeightMode`] variants:
@@ -494,33 +494,30 @@ pub fn ref_mamba2_conv1d_silu(
     let state_len = kernel_size - 1;
     assert_eq!(conv_w.len(), channels * kernel_size);
     assert_eq!(conv_state_init.len(), channels * state_len);
-    let mut state_f64: Vec<f64> = conv_state_init.iter().map(|&v| f64::from(v)).collect();
-    let mut out_y = vec![0u16; n_toks * channels];
-
-    for c in 0..channels {
-        let bias = if has_bias { f64::from(conv_b[c]) } else { 0.0 };
-        let st_base = c * state_len;
-        let w_base = c * kernel_size;
-        for t in 0..n_toks {
-            let x_t = bf16_to_f64(x_in[t * in_stride + in_offset + c]);
-            let mut acc = bias;
-            for k in 0..state_len {
-                acc += state_f64[st_base + k] * f64::from(conv_w[w_base + k]);
-            }
-            acc += x_t * f64::from(conv_w[w_base + state_len]);
-            if state_len > 0 {
-                for k in 0..(state_len - 1) {
-                    state_f64[st_base + k] = state_f64[st_base + k + 1];
-                }
-                state_f64[st_base + state_len - 1] = x_t;
-            }
-            out_y[t * channels + c] = f64_to_bf16(silu_f64(acc));
-        }
-    }
-
+    let mut xb = u16_to_bytes(x_in);
+    let mut wb = f32_to_bytes(conv_w);
+    let mut bb = if conv_b.is_empty() {
+        vec![0u8; channels.max(1) * 4]
+    } else {
+        f32_to_bytes(conv_b)
+    };
+    let mut sb = f32_to_bytes(conv_state_init);
+    let mut ob = vec![0u8; n_toks * channels * 2];
+    run_f64_block_ir(
+        "laminar_mamba2_conv1d_silu",
+        &mut [&mut xb, &mut wb, &mut bb, &mut sb, &mut ob],
+        &[
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(channels as u32),
+            EvalScalar::U32(kernel_size as u32),
+            EvalScalar::U32(in_stride as u32),
+            EvalScalar::U32(in_offset as u32),
+            EvalScalar::U32(u32::from(has_bias)),
+        ],
+    );
     Mamba2Conv1dOutput {
-        out_y,
-        conv_state: state_f64.into_iter().map(|v| v as f32).collect(),
+        out_y: bytes_to_u16(&ob),
+        conv_state: bytes_to_f32(&sb),
     }
 }
 
@@ -558,48 +555,43 @@ pub fn ref_mamba2_ssd_scan(
     dt_max: f64,
 ) -> Mamba2SsdScanOutput {
     assert!(n_groups > 0 && n_heads.is_multiple_of(n_groups));
-    let heads_per_group = n_heads / n_groups;
     let d_inner = n_heads * head_dim;
     let ng_ds = n_groups * d_state;
-    let x_bc_stride = d_inner + 2 * ng_ds;
-    assert_eq!(x_bc.len(), n_toks * x_bc_stride);
+    assert_eq!(x_bc.len(), n_toks * (d_inner + 2 * ng_ds));
     assert_eq!(ssm_state_init.len(), n_heads * head_dim * d_state);
-
-    let mut state_f64: Vec<f64> = ssm_state_init.iter().map(|&v| f64::from(v)).collect();
-    let mut y_out = vec![0u16; n_toks * d_inner];
-
-    for h in 0..n_heads {
-        let g = h / heads_per_group;
-        let bias_h = f64::from(dt_bias[h]);
-        let aneg_h = f64::from(a_neg[h]);
-        let dskip_h = f64::from(d_skip[h]);
-        for t in 0..n_toks {
-            let dt_raw = bf16_to_f64(dt_in[t * dt_stride + dt_offset + h]) + bias_h;
-            let dt = softplus_f64(dt_raw).clamp(dt_min, dt_max);
-            let da = (dt * aneg_h).exp();
-            let xbc_row = t * x_bc_stride;
-            let b_base = xbc_row + d_inner + g * d_state;
-            let c_base = b_base + ng_ds;
-            for p in 0..head_dim {
-                let x_val = bf16_to_f64(x_bc[xbc_row + h * head_dim + p]);
-                let dtx = dt * x_val;
-                let st_base = (h * head_dim + p) * d_state;
-                let mut acc = 0.0_f64;
-                for s in 0..d_state {
-                    let b_val = bf16_to_f64(x_bc[b_base + s]);
-                    let c_val = bf16_to_f64(x_bc[c_base + s]);
-                    let ns = state_f64[st_base + s] * da + dtx * b_val;
-                    state_f64[st_base + s] = ns;
-                    acc += ns * c_val;
-                }
-                y_out[t * d_inner + h * head_dim + p] = f64_to_bf16(acc + dskip_h * x_val);
-            }
-        }
-    }
-
+    let mut xb = u16_to_bytes(x_bc);
+    let mut dtb = u16_to_bytes(dt_in);
+    let mut dt_bias_b = f32_to_bytes(dt_bias);
+    let mut ab = f32_to_bytes(a_neg);
+    let mut db = f32_to_bytes(d_skip);
+    let mut sb = f32_to_bytes(ssm_state_init);
+    let mut ob = vec![0u8; n_toks * d_inner * 2];
+    run_f64_block_ir(
+        "laminar_mamba2_ssd_scan",
+        &mut [
+            &mut xb,
+            &mut dtb,
+            &mut dt_bias_b,
+            &mut ab,
+            &mut db,
+            &mut sb,
+            &mut ob,
+        ],
+        &[
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_heads as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::U32(d_state as u32),
+            EvalScalar::U32(n_groups as u32),
+            EvalScalar::U32(dt_stride as u32),
+            EvalScalar::U32(dt_offset as u32),
+            EvalScalar::F64(dt_min),
+            EvalScalar::F64(dt_max),
+        ],
+    );
     Mamba2SsdScanOutput {
-        y_out,
-        ssm_state: state_f64.into_iter().map(|v| v as f32).collect(),
+        y_out: bytes_to_u16(&ob),
+        ssm_state: bytes_to_f32(&sb),
     }
 }
 
@@ -623,27 +615,23 @@ pub fn ref_mamba_rmsnorm_gated_bf16(
     let d_inner = n_groups * group_size;
     assert_eq!(y.len(), n_toks * d_inner);
     assert_eq!(w.len(), d_inner);
-    let mut out = vec![0u16; n_toks * d_inner];
-
-    for t in 0..n_toks {
-        for g in 0..n_groups {
-            let y_base = t * d_inner + g * group_size;
-            let z_base = t * gate_stride + gate_offset + g * group_size;
-            let w_base = g * group_size;
-            let mut gated = vec![0.0_f64; group_size];
-            let mut ss = 0.0_f64;
-            for i in 0..group_size {
-                let gv = bf16_to_f64(y[y_base + i]) * silu_f64(bf16_to_f64(z_in[z_base + i]));
-                gated[i] = gv;
-                ss += gv * gv;
-            }
-            let inv_rms = 1.0 / (ss / (group_size as f64) + eps).sqrt();
-            for i in 0..group_size {
-                out[y_base + i] = f64_to_bf16(gated[i] * inv_rms * f64::from(w[w_base + i]));
-            }
-        }
-    }
-    out
+    let mut yb = u16_to_bytes(y);
+    let mut zb = u16_to_bytes(z_in);
+    let mut wb = f32_to_bytes(w);
+    let mut ob = vec![0u8; n_toks * d_inner * 2];
+    run_f64_block_ir(
+        "laminar_mamba_rmsnorm_gated_bf16",
+        &mut [&mut yb, &mut zb, &mut wb, &mut ob],
+        &[
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_groups as u32),
+            EvalScalar::U32(group_size as u32),
+            EvalScalar::U32(gate_stride as u32),
+            EvalScalar::U32(gate_offset as u32),
+            EvalScalar::F64(eps),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_layernorm_bf16`:
@@ -1089,24 +1077,18 @@ pub fn ref_topk_f32_i32(
     top_k: usize,
     index_offset: i32,
 ) -> Vec<i32> {
-    let k_cap = top_k.min(512);
-    let mut out = vec![-1_i32; n_rows * top_k];
-    for r in 0..n_rows {
-        let row = &scores[r * score_stride..r * score_stride + len];
-        let mut valid: Vec<(usize, f32)> = row
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, v)| v.is_finite())
-            .map(|(i, v)| (i, if v == 0.0 { 0.0 } else { v }))
-            .collect();
-        valid.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let keep = k_cap.min(valid.len());
-        let mut picks: Vec<usize> = valid[..keep].iter().map(|&(i, _)| i).collect();
-        picks.sort_unstable();
-        for (j, &idx) in picks.iter().enumerate() {
-            out[r * top_k + j] = i32::try_from(idx).unwrap_or(i32::MAX) + index_offset;
-        }
-    }
-    out
+    let mut sb = f32_to_bytes(scores);
+    let mut ob = vec![0u8; n_rows * top_k * 4];
+    run_f64_block_ir(
+        "laminar_topk_f32_i32",
+        &mut [&mut sb, &mut ob],
+        &[
+            EvalScalar::U32(n_rows as u32),
+            EvalScalar::U32(len as u32),
+            EvalScalar::U32(score_stride as u32),
+            EvalScalar::U32(top_k as u32),
+            EvalScalar::U32(index_offset.cast_unsigned()),
+        ],
+    );
+    bytes_to_i32(&ob)
 }
