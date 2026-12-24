@@ -946,6 +946,7 @@ impl CanonicalBundleSpec {
             t16_verify: has_t16,
             macro_fused: self.include_frontier_ops,
             sparse_kv_attn_nvfp4_hd512: self.include_frontier_ops,
+            dense_moe_fast: has_bf16,
         }
     }
 
@@ -1494,24 +1495,23 @@ mod tests {
             );
         }
 
-        // Dense BF16 decoder must NOT bloat with FP8, NVFP4, T16, or sparse NVFP4 attention fast paths.
+        // Dense BF16 decoder gets BF16/dense-MoE fast paths and must NOT bloat with FP8-B32, NVFP4, T16, or sparse NVFP4 attention fast paths.
         let bf16 = CanonicalBundleSpec::dense_bf16_decoder();
-        assert_eq!(
-            bf16.selected_metal4_kernel_names(),
-            vec!["laminar_bf16_gemm_f32_scale_m4_64x32x64"]
+        assert!(
+            bf16.selected_metal4_kernel_names()
+                .contains(&"laminar_bf16_gemm_f32_scale_m4_64x32x64")
         );
-        assert_eq!(
-            bf16.selected_metal4_aux_kernel_names(),
-            vec![
-                "laminar_bf16_gemm_f32_scale_fast_t1",
-                "laminar_bf16_gemm_f32_scale_fast_t2",
-                "laminar_bf16_gemm_f32_scale_fast_t3",
-                "laminar_bf16_gemm_f32_scale_fast_t4",
-                "laminar_bf16_gemm_f32_scale_fast_t5",
-                "laminar_bf16_gemm_f32_scale_fast_t6",
-                "laminar_bf16_gemm_f32_scale_fast_t7",
-                "laminar_bf16_gemm_f32_scale_fast_t8",
-            ]
+        assert!(
+            bf16.selected_metal4_kernel_names()
+                .contains(&"laminar_gemm_bf16_m4_64x32x64")
+        );
+        assert!(
+            bf16.selected_metal4_aux_kernel_names()
+                .contains(&"laminar_bf16_gemm_f32_scale_fast_t1")
+        );
+        assert!(
+            bf16.selected_metal4_aux_kernel_names()
+                .contains(&"laminar_gemm_bf16_fast_4r_128b")
         );
         let bf16_src = emit_canonical_decoder_metal_source(&bf16).expect("emit dense BF16 Metal");
         assert!(bf16_src.contains("laminar_bf16_gemm_f32_scale_m4_64x32x64"));

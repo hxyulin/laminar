@@ -17,6 +17,7 @@ use crate::dsl::{
 
 mod metal4;
 mod metal4_attn;
+mod metal4_dense_moe;
 mod metal4_gemm;
 mod metal4_macro_fused;
 mod metal4_t16_prefill;
@@ -307,6 +308,8 @@ pub(super) fn sanitize_ident(name: &str) -> String {
 fn emit_e4m3_h256_lut(out: &mut String) {
     out.push_str(
         "// 512-byte constant-cache FP8 E4M3 -> FP16 LUT (exact superset of E4M3, 0-ULP bit-exact vs ALU).\n\
+         #ifndef LAMINAR_E4M3_H256_DEFINED\n\
+         #define LAMINAR_E4M3_H256_DEFINED\n\
          constant half kLaminarE4m3H256[256] = {\n",
     );
     for b in 0u16..256u16 {
@@ -326,7 +329,7 @@ fn emit_e4m3_h256_lut(out: &mut String) {
             out.push(' ');
         }
     }
-    out.push_str("};\n\n");
+    out.push_str("};\n#endif\n\n");
 }
 
 #[expect(

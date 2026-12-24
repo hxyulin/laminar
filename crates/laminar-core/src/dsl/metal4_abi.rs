@@ -47,6 +47,17 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     // Shared-KV NVFP4 MQA FlashAttention (hd=512, 32Q & 64Q) (2)
     "laminar_sparse_kv_attn_32q_m4_nvfp4_hd512",
     "laminar_sparse_kv_attn_64q_m4_nvfp4_hd512",
+    // Dense BF16, FP8-B128, Strided BMM, and CSR INT4-G128 MoE Metal 4 Neural Accelerator GEMMs (10)
+    "laminar_gemm_bf16_m4_16x32x64",
+    "laminar_gemm_bf16_m4_64x32x64",
+    "laminar_gemm_bf16_m4_128x64x64",
+    "laminar_gemm_fp8_b128_m4_16x32x64",
+    "laminar_gemm_fp8_b128_m4_64x32x64",
+    "laminar_gemm_fp8_b128_m4_128x64x64",
+    "laminar_bmm_strided_bf16_m4_16x32x64",
+    "laminar_bmm_strided_bf16_m4_64x32x64",
+    "laminar_moe_int4_g128_gu_csr_m4",
+    "laminar_moe_int4_g128_dn_csr_m4",
 ];
 
 /// Canonical names of the 51 MSL 3.1+ companion / fast-path kernels paired with the Metal 4
@@ -173,6 +184,32 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     // Macro-Fused mHC Post+Pre+RMSNorm & WKV Norm+RoPE+NVFP4 SWA (2)
     "laminar_mhc_post_and_pre_rmsnorm_hc4_bf16",
     "laminar_wkv_norm_rope_swa_nvfp4_hd512",
+    // Dense BF16, FP8-B128, Strided BMM, and INT4-G128 MoE zero-TGEMEM M=1..8 companions (25)
+    "laminar_gemm_bf16_fast_1r_128b",
+    "laminar_gemm_bf16_fast_2r_128b",
+    "laminar_gemm_bf16_fast_4r_128b",
+    "laminar_gemm_bf16_fast_coop_1r",
+    "laminar_gemm_bf16_fast_t2",
+    "laminar_gemm_bf16_fast_t3",
+    "laminar_gemm_bf16_fast_t4",
+    "laminar_gemm_bf16_fast_t5",
+    "laminar_gemm_bf16_fast_t6",
+    "laminar_gemm_bf16_fast_t7",
+    "laminar_gemm_bf16_fast_t8",
+    "laminar_gemm_fp8_b128_fast_2r_u4",
+    "laminar_gemm_fp8_b128_fast_4r_u4",
+    "laminar_gemm_fp8_b128_fast_t2",
+    "laminar_gemm_fp8_b128_fast_t3",
+    "laminar_gemm_fp8_b128_fast_t4",
+    "laminar_gemm_fp8_b128_fast_t5",
+    "laminar_gemm_fp8_b128_fast_t6",
+    "laminar_gemm_fp8_b128_fast_t7",
+    "laminar_gemm_fp8_b128_fast_t8",
+    "laminar_bmm_strided_bf16_fast_2r",
+    "laminar_moe_int4_g128_gu_fast_2r_u2",
+    "laminar_moe_int4_g128_dn_fast_2r_u2",
+    "laminar_moe_int4_g128_gu_csr_fast_u2",
+    "laminar_moe_int4_g128_dn_csr_fast_u2",
 ];
 
 /// Feature toggles selecting which Apple10 Metal 4 and MSL 3.1+ fast-path families are emitted
@@ -209,6 +246,9 @@ pub struct Metal4FastPathFlags {
     /// Shared-KV NVFP4 MQA FlashAttention (`hd=512`, `32Q` and `64Q` tiles, with optional fused
     /// inverse tail RoPE epilogue).
     pub sparse_kv_attn_nvfp4_hd512: bool,
+    /// Zero-TGEMEM `M=1..8` GEMV/MoE + Metal 4 `matmul2d` prefill fast paths for Dense BF16,
+    /// FP8-B128, Strided BF16 BMM, and INT4-G128 MoE.
+    pub dense_moe_fast: bool,
 }
 
 impl Metal4FastPathFlags {
@@ -226,6 +266,7 @@ impl Metal4FastPathFlags {
             t16_verify: true,
             macro_fused: true,
             sparse_kv_attn_nvfp4_hd512: true,
+            dense_moe_fast: true,
         }
     }
 
@@ -241,7 +282,8 @@ impl Metal4FastPathFlags {
             || self.t16_prefill
             || self.t16_verify
             || self.macro_fused
-            || self.sparse_kv_attn_nvfp4_hd512)
+            || self.sparse_kv_attn_nvfp4_hd512
+            || self.dense_moe_fast)
     }
 
     /// Returns the ordered list of Metal 4 (`mpp::tensor_ops::matmul2d`) kernel names selected.
@@ -300,6 +342,20 @@ impl Metal4FastPathFlags {
             names.extend_from_slice(&[
                 "laminar_sparse_kv_attn_32q_m4_nvfp4_hd512",
                 "laminar_sparse_kv_attn_64q_m4_nvfp4_hd512",
+            ]);
+        }
+        if self.dense_moe_fast {
+            names.extend_from_slice(&[
+                "laminar_gemm_bf16_m4_16x32x64",
+                "laminar_gemm_bf16_m4_64x32x64",
+                "laminar_gemm_bf16_m4_128x64x64",
+                "laminar_gemm_fp8_b128_m4_16x32x64",
+                "laminar_gemm_fp8_b128_m4_64x32x64",
+                "laminar_gemm_fp8_b128_m4_128x64x64",
+                "laminar_bmm_strided_bf16_m4_16x32x64",
+                "laminar_bmm_strided_bf16_m4_64x32x64",
+                "laminar_moe_int4_g128_gu_csr_m4",
+                "laminar_moe_int4_g128_dn_csr_m4",
             ]);
         }
         names
@@ -454,6 +510,35 @@ impl Metal4FastPathFlags {
             names.extend_from_slice(&[
                 "laminar_mhc_post_and_pre_rmsnorm_hc4_bf16",
                 "laminar_wkv_norm_rope_swa_nvfp4_hd512",
+            ]);
+        }
+        if self.dense_moe_fast {
+            names.extend_from_slice(&[
+                "laminar_gemm_bf16_fast_1r_128b",
+                "laminar_gemm_bf16_fast_2r_128b",
+                "laminar_gemm_bf16_fast_4r_128b",
+                "laminar_gemm_bf16_fast_coop_1r",
+                "laminar_gemm_bf16_fast_t2",
+                "laminar_gemm_bf16_fast_t3",
+                "laminar_gemm_bf16_fast_t4",
+                "laminar_gemm_bf16_fast_t5",
+                "laminar_gemm_bf16_fast_t6",
+                "laminar_gemm_bf16_fast_t7",
+                "laminar_gemm_bf16_fast_t8",
+                "laminar_gemm_fp8_b128_fast_2r_u4",
+                "laminar_gemm_fp8_b128_fast_4r_u4",
+                "laminar_gemm_fp8_b128_fast_t2",
+                "laminar_gemm_fp8_b128_fast_t3",
+                "laminar_gemm_fp8_b128_fast_t4",
+                "laminar_gemm_fp8_b128_fast_t5",
+                "laminar_gemm_fp8_b128_fast_t6",
+                "laminar_gemm_fp8_b128_fast_t7",
+                "laminar_gemm_fp8_b128_fast_t8",
+                "laminar_bmm_strided_bf16_fast_2r",
+                "laminar_moe_int4_g128_gu_fast_2r_u2",
+                "laminar_moe_int4_g128_dn_fast_2r_u2",
+                "laminar_moe_int4_g128_gu_csr_fast_u2",
+                "laminar_moe_int4_g128_dn_csr_fast_u2",
             ]);
         }
         names
