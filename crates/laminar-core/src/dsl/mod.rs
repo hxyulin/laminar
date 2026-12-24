@@ -143,14 +143,6 @@ pub mod tactic;
 pub mod tiled_gemm_ir;
 pub mod tune;
 pub mod utility_ir;
-#[cfg(feature = "vision")]
-pub mod vision;
-#[cfg(all(feature = "vision", feature = "backend-cpu-cpp"))]
-pub mod vision_cpu;
-#[cfg(all(feature = "vision", feature = "backend-level-zero"))]
-pub mod vision_l0;
-#[cfg(feature = "vision")]
-pub mod vision_l0_cnn;
 
 use serde::{Deserialize, Serialize};
 
@@ -195,7 +187,9 @@ pub use codec_proofs::{
 };
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 #[cfg(feature = "backend-cpu-cpp")]
-pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
+pub use cpu_microkernels::{
+    CpuMmaShape, cpu_mma_shape, pack_weights_oihw_to_cpu_vnni_oc16_ic4, resolve_cpu_mma,
+};
 pub use dflash_ir::{DflashOp, DflashSpec};
 #[cfg(feature = "backend-cpu-cpp")]
 pub use emit_block_cpu::{emit_block_kernel_cpu, scalar_kernel_cpu_grid_exprs};
@@ -345,36 +339,6 @@ pub use tune::{
     TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
 };
 pub use utility_ir::{UtilityOp, UtilitySpec};
-#[cfg(feature = "vision")]
-pub use vision::{
-    VisionDType, VisionKernelSpec, VisionLayout, emit_vision_vulkan,
-    emit_vision_vulkan_with_layout, f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw,
-    is_winograd_fsv16_eligible, nchw_to_fsv16, nchw_to_nhwc_pad4, nhwc_pad4_to_nchw,
-    pack_weights_oihw_to_fsv16, pack_weights_oihw_to_nhwc_v4, pack_weights_oihw_to_oc4,
-    pack_weights_oihw_to_winograd_fsv16, reference_bgr_to_nv12_f64,
-    reference_bilinear_upsample_add_f64, reference_conv2d_fused_f64,
-    reference_dsnt2d_soft_argmax_f64, reference_gap_gmp_mlp_f64,
-    reference_warp_projective_crop_f64,
-};
-#[cfg(all(feature = "vision", feature = "backend-cpu-cpp"))]
-pub use vision_cpu::{
-    CpuVisionOpKind, LaminarCpuOp, emit_cpu_vision_library, pack_weights_oihw_to_cpu_f32_oc8,
-    pack_weights_oihw_to_cpu_vnni_oc16_ic4,
-};
-#[cfg(all(feature = "vision", feature = "backend-level-zero"))]
-pub use vision_l0::{
-    emit_l0_bayer_rg8_to_nv12, emit_l0_warp_projective_crop_bayer_rg8, emit_level_zero_vision,
-    l0_bayer_rg8_to_nv12_dispatch_dims, l0_warp_projective_crop_bayer_rg8_dispatch_dims,
-    level_zero_dispatch_dims, reference_bayer_rg8_to_bgr,
-};
-#[cfg(feature = "vision")]
-pub use vision_l0_cnn::{
-    L0Activation, L0ResidualMode, L0VisionSpec, emit_level_zero_cnn, level_zero_cnn_dispatch_dims,
-    pack_nchw_i8_to_dp4a_isv64, pack_nchw_u8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16,
-    pack_weights_oihw_to_dp4a_osv16_isv64, pack_weights_oihw_to_osv16_isv16,
-    reference_bgr_letterbox_stem_f64, reference_c2psa_attn_pe_f64, reference_conv2d_dp4a_i8_f64,
-    reference_conv2d_l0_f64, reference_dwconv3x3_f64, reference_sppf_maxpool5x5_f64,
-};
 
 /// Canonical symbol names emitted by [`emit_dosa_indexer_cuda_source`] and
 /// [`emit_dosa_indexer_metal_source`].

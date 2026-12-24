@@ -23,21 +23,17 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, bail, ensure};
-use laminar_core::{
-    dsl::{
-        L0Activation, L0ResidualMode, L0VisionSpec, VisionDType, VisionKernelSpec,
-        emit_l0_bayer_rg8_to_nv12, emit_l0_warp_projective_crop_bayer_rg8, emit_level_zero_cnn,
-        emit_level_zero_vision, f32_to_f16_bits, l0_bayer_rg8_to_nv12_dispatch_dims,
-        l0_warp_projective_crop_bayer_rg8_dispatch_dims, level_zero_cnn_dispatch_dims,
-        level_zero_dispatch_dims, nchw_to_fsv16, pack_weights_oihw_to_dp4a_osv16_isv64,
-        pack_weights_oihw_to_fsv16, pack_weights_oihw_to_osv16_isv16, reference_bayer_rg8_to_bgr,
-    },
-    target::TargetSpec,
-};
+use laminar_core::target::TargetSpec;
 
 use crate::{
-    LevelZeroArg, LevelZeroBuffer, LevelZeroExternalMemory, LevelZeroGraph, LevelZeroKernel,
-    LevelZeroRuntime,
+    L0Activation, L0ResidualMode, L0VisionSpec, LevelZeroArg, LevelZeroBuffer,
+    LevelZeroExternalMemory, LevelZeroGraph, LevelZeroKernel, LevelZeroRuntime, VisionDType,
+    VisionKernelSpec, emit_l0_bayer_rg8_to_nv12, emit_l0_warp_projective_crop_bayer_rg8,
+    emit_level_zero_cnn, emit_level_zero_vision, f32_to_f16_bits,
+    l0_bayer_rg8_to_nv12_dispatch_dims, l0_warp_projective_crop_bayer_rg8_dispatch_dims,
+    level_zero_cnn_dispatch_dims, level_zero_dispatch_dims, nchw_to_fsv16,
+    pack_weights_oihw_to_dp4a_osv16_isv64, pack_weights_oihw_to_fsv16,
+    pack_weights_oihw_to_osv16_isv16, reference_bayer_rg8_to_bgr,
     vision_onnx_l0::{OnnxGraph, parse_onnx_file},
 };
 
@@ -7195,7 +7191,7 @@ mod tests {
             .collect();
         let (y, uv) = sess.convert(&bgr).expect("convert");
         let (ref_y, ref_uv) =
-            laminar_core::dsl::reference_bgr_to_nv12_f64(&bgr, w, h, w * 3, w).expect("ref nv12");
+            crate::reference_bgr_to_nv12_f64(&bgr, w, h, w * 3, w).expect("ref nv12");
         assert_eq!(y.len(), ref_y.len());
         assert_eq!(uv.len(), ref_uv.len());
         let max_y = y
@@ -7227,8 +7223,7 @@ mod tests {
         let (y, uv) = sess.convert(&bayer).expect("convert bayer");
         let ref_bgr = reference_bayer_rg8_to_bgr(&bayer, w, h);
         let (ref_y, ref_uv) =
-            laminar_core::dsl::reference_bgr_to_nv12_f64(&ref_bgr, w, h, w * 3, w)
-                .expect("ref nv12");
+            crate::reference_bgr_to_nv12_f64(&ref_bgr, w, h, w * 3, w).expect("ref nv12");
         assert_eq!(y.len(), ref_y.len());
         assert_eq!(uv.len(), ref_uv.len());
         let max_y = y

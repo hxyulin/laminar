@@ -11,20 +11,17 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use laminar_core::{
-    dsl::{
-        VisionDType, VisionKernelSpec, VisionLayout, emit_vision_vulkan_with_layout,
-        f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw, is_winograd_fsv16_eligible, nchw_to_fsv16,
-        nchw_to_nhwc_pad4, nhwc_pad4_to_nchw, pack_weights_oihw_to_fsv16,
-        pack_weights_oihw_to_nhwc_v4, pack_weights_oihw_to_oc4,
-        pack_weights_oihw_to_winograd_fsv16, reference_bgr_to_nv12_f64,
-        reference_bilinear_upsample_add_f64, reference_conv2d_fused_f64,
-        reference_dsnt2d_soft_argmax_f64, reference_gap_gmp_mlp_f64,
-    },
-    target::TargetSpec,
-};
+use laminar_core::target::TargetSpec;
 use laminar_runtime::{
     VulkanBuffer, VulkanPipeline, VulkanRuntime, compile_glsl_to_spirv, validate_spirv,
+};
+use laminar_vision::{
+    VisionDType, VisionKernelSpec, VisionLayout, emit_vision_vulkan_with_layout, f16_bits_to_f32,
+    f32_to_f16_bits, fsv16_to_nchw, is_winograd_fsv16_eligible, nchw_to_fsv16, nchw_to_nhwc_pad4,
+    nhwc_pad4_to_nchw, pack_weights_oihw_to_fsv16, pack_weights_oihw_to_nhwc_v4,
+    pack_weights_oihw_to_oc4, pack_weights_oihw_to_winograd_fsv16, reference_bgr_to_nv12_f64,
+    reference_bilinear_upsample_add_f64, reference_conv2d_fused_f64,
+    reference_dsnt2d_soft_argmax_f64, reference_gap_gmp_mlp_f64,
 };
 
 fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {

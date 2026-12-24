@@ -8,6 +8,8 @@
 
 use std::fmt::Write as _;
 
+use anyhow::ensure;
+
 use crate::dsl::{MmaInst, QuantEncoding, TargetArch};
 
 /// Resolved microkernel tile geometry `(mr, nr, k_step)` for a CPU [`MmaInst`].
@@ -298,7 +300,7 @@ struct HybridTopology {
 /// threads), pinned strictly to physical cores (P-cores first, then E-cores), with brief spinning,
 /// C++20 `atomic::wait` futex idle sleep, zero-wakeup multi-op `run_graph` via sense-reversing
 /// `SpinBarrier`, and clean thread join in `~KernelHybridPool()`.
-pub(crate) const CPU_KERNEL_HYBRID_POOL_CPP: &str = r"struct LaminarCpuBundleOp {
+pub const CPU_KERNEL_HYBRID_POOL_CPP: &str = r"struct LaminarCpuBundleOp {
     void (*fn)(const void*);
     const void* args;
     int32_t use_ecores;
@@ -935,7 +937,7 @@ pub const CPU_SIMD_DOT_CPP: &str = r"#define LAMINAR_HAS_SIMD_DOT 1
 
 /// Register-blocked CPU `Mr x Nr x K` microkernel atoms (FP32 FMA, 4-row GEMV, and zero-spill
 /// inline-asm AVX-VNNI `u8 x i8 -> i32`).
-pub(crate) const CPU_MMA_MICROKERNELS_CPP: &str = r#"// ============================================================================
+pub const CPU_MMA_MICROKERNELS_CPP: &str = r#"// ============================================================================
 // Laminar CPU Microkernel Atoms (CpuMma):
 //   - gemv_dot4_f32            : 4-row FMA GEMV reusing x in registers (4x fewer x loads)
 //   - gemm_micro_f32_4x16      : AVX2+FMA   Mr=4 x Nr=16 (8 YMM acc, 2x K-unrolled)
@@ -1981,6 +1983,49 @@ pub fn emit_cpu_hybrid_and_microkernels(out: &mut String) {
     let _ = writeln!(out, "{CPU_KERNEL_HYBRID_POOL_CPP}");
     let _ = writeln!(out, "{CPU_VNNI_SPATIAL_ASM_CPP}");
     let _ = writeln!(out, "{CPU_MMA_MICROKERNELS_CPP}");
+}
+
+/// Packs OIHW `[out_ch, in_ch, kh, kw]` `i8` weights into AVX-VNNI `dpbusd` layout
+/// `[ceil(out_ch/16), kh, kw, ceil(in_ch/4), 2 (oc_half8), 8 (oc_lane), 4 (ic_sub)]` (`i8`).
+pub fn pack_weights_oihw_to_cpu_vnni_oc16_ic4(
+    weights_i8: &[i8],
+    out_ch: usize,
+    in_ch: usize,
+    kernel_size: usize,
+) -> anyhow::Result<Vec<i8>> {
+    let kk = kernel_size * kernel_size;
+    ensure!(
+        weights_i8.len() == out_ch * in_ch * kk,
+        "cpu_vnni_oc16_ic4 weight len mismatch: got {}, expected {}",
+        weights_i8.len(),
+        out_ch * in_ch * kk
+    );
+    let oc16 = out_ch.div_ceil(16);
+    let ic4 = in_ch.div_ceil(4);
+    let mut out = vec![0i8; oc16 * kk * ic4 * 64];
+    for ob in 0..oc16 {
+        for k in 0..kk {
+            for ig in 0..ic4 {
+                let dst = ((ob * kk + k) * ic4 + ig) * 64;
+                for half in 0..2 {
+                    for ol in 0..8 {
+                        let oc = ob * 16 + half * 8 + ol;
+                        if oc >= out_ch {
+                            continue;
+                        }
+                        for sub in 0..4 {
+                            let ic = ig * 4 + sub;
+                            if ic < in_ch {
+                                out[dst + half * 32 + ol * 4 + sub] =
+                                    weights_i8[(oc * in_ch + ic) * kk + k];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

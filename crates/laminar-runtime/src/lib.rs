@@ -18,8 +18,6 @@ pub mod cuda;
 pub mod dlpack;
 pub mod dynlib;
 pub mod ffi;
-#[cfg(feature = "level-zero")]
-pub mod level_zero;
 pub mod metal;
 #[cfg(feature = "autotune")]
 pub mod metal_tools;
@@ -29,12 +27,6 @@ pub mod perf_ledger;
 pub mod rocm;
 #[cfg(feature = "verify")]
 pub mod verify;
-#[cfg(feature = "level-zero")]
-pub mod vision_onnx_l0;
-#[cfg(feature = "vision-cpu")]
-pub mod vision_session_cpu;
-#[cfg(feature = "level-zero")]
-pub mod vision_session_l0;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 #[cfg(feature = "wgpu")]
@@ -84,13 +76,6 @@ pub use dlpack::{
     DLDataType, DLDevice, DLDeviceType, DLManagedTensor, DLTensor, consume_dlpack_cpu,
     into_dlpack_cpu,
 };
-#[cfg(feature = "level-zero")]
-pub use level_zero::{
-    LevelZeroArg, LevelZeroBuffer, LevelZeroDeviceInfo, LevelZeroExternalMemory,
-    LevelZeroExternalMemoryProperties, LevelZeroGraph, LevelZeroGraphBuilder,
-    LevelZeroImmediateList, LevelZeroKernel, LevelZeroModule, LevelZeroRuntime,
-    compile_opencl_cached, compile_opencl_to_spirv, find_opencl_spirv_compiler,
-};
 pub use metal::{
     MetalBuffer, MetalFnConstant, MetalLanguageVersion, MetalLibrary, MetalPipeline,
     MetalPipelineOptions, MetalPipelineStats, MetalRuntime,
@@ -125,24 +110,6 @@ pub use verify::{
     VerifyBackend, VerifyCaseResult, VerifyConfig, VerifyContract, VerifyInputSuite, VerifyReport,
     VerifySuiteFilter, VerifyTarget, evaluate_output_contract, fill_qnan_canary,
     pack_with_qnan_canary, verify_canonical_contracts, verify_qnan_canary_intact,
-};
-#[cfg(feature = "level-zero")]
-pub use vision_onnx_l0::{
-    OnnxGraph, OnnxNode, OnnxTensor, YoloHeadKind, YoloL0Executor, YoloL0GraphStats,
-    compile_yolo_onnx_l0, parse_onnx_bytes, parse_onnx_file,
-};
-#[cfg(feature = "vision-cpu")]
-pub use vision_session_cpu::{
-    CpuVisionIsaInfo, KeypointRefinerCpuConfig, KeypointRefinerCpuSession, KeypointRefinerCpuStats,
-    ProposalFpnCpuConfig, ProposalFpnCpuSession, ProposalFpnCpuStats,
-};
-#[cfg(feature = "level-zero")]
-pub use vision_session_l0::{
-    BayerRg8ToNv12L0Session, BgrToNv12L0Session, KeypointHeadKind, KeypointRefinerL0Config,
-    KeypointRefinerL0Session, KeypointRefinerL0Stats, KeypointRefinerOutput, Nv12DmabufTarget,
-    ProposalFpnL0Config, ProposalFpnL0Session, ProposalFpnL0Stats, ProposalFpnOutput,
-    ProposalFpnPrecision, UnifiedVisionL0Config, UnifiedVisionL0Session, UnifiedVisionL0Stats,
-    UnifiedVisionOutput,
 };
 #[cfg(feature = "vulkan")]
 pub use vulkan::{

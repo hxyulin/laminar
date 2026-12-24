@@ -17,16 +17,14 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use laminar_core::{
-    dsl::{
-        L0Activation, L0ResidualMode, L0VisionSpec, VisionDType, emit_level_zero_cnn,
-        f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw, level_zero_cnn_dispatch_dims,
-        nchw_to_fsv16, pack_nchw_i8_to_dp4a_isv64, pack_weights_oihw_to_dp4a_osv16_isv64,
-        pack_weights_oihw_to_osv16_isv16, reference_conv2d_dp4a_i8_f64,
-    },
-    target::TargetSpec,
+use laminar_core::target::TargetSpec;
+use laminar_vision::{
+    L0Activation, L0ResidualMode, L0VisionSpec, LevelZeroArg, LevelZeroRuntime, VisionDType,
+    compile_yolo_onnx_l0, emit_level_zero_cnn, f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw,
+    level_zero_cnn_dispatch_dims, nchw_to_fsv16, pack_nchw_i8_to_dp4a_isv64,
+    pack_weights_oihw_to_dp4a_osv16_isv64, pack_weights_oihw_to_osv16_isv16,
+    reference_conv2d_dp4a_i8_f64,
 };
-use laminar_runtime::{LevelZeroArg, LevelZeroRuntime, compile_yolo_onnx_l0};
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     #[expect(clippy::cast_sign_loss, reason = "p is clamped to [0.0, 1.0]")]

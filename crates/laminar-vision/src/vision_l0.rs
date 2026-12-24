@@ -7,14 +7,15 @@
 
 use std::fmt::Write as _;
 
-use crate::{
+use laminar_core::{
     dsl::{
         EmittedKernelSource, TargetArch, emit_level_zero, emit_level_zero_conv2d_fsv16,
         level_zero_conv2d_fsv16_dispatch,
-        vision::{VisionDType, VisionKernelSpec},
     },
     target::TargetSpec,
 };
+
+use crate::vision::{VisionDType, VisionKernelSpec};
 
 /// Returns `(group_count [gx, gy, gz], group_size [lx, ly, lz])` for dispatching a Level Zero
 /// `fsv16` vision kernel at runtime batch size `batch`.
@@ -261,7 +262,7 @@ fn emit_l0_conv2d_fsv16_via_contract(
              }}\n\
          }}"
     );
-    let prog = crate::lang::parse_lam_single(&lam)?;
+    let prog = laminar_core::lang::parse_lam_single(&lam)?;
     emit_level_zero_conv2d_fsv16(&prog, target, accumulate_f32)
 }
 
@@ -341,7 +342,7 @@ fn emit_l0_bilinear_upsample_add_fsv16_via_scalar_kernel(
         in_w - 1,
         out_w - 1,
     );
-    let prog = crate::lang::parse_lam_single(&lam)?;
+    let prog = laminar_core::lang::parse_lam_single(&lam)?;
     let mut emitted = emit_level_zero(&prog, target)?;
     emitted.launch_grid = [rows_per_batch as u32, 1, 1];
     emitted.launch_block = [16, 1, 1];
@@ -349,7 +350,7 @@ fn emit_l0_bilinear_upsample_add_fsv16_via_scalar_kernel(
 }
 
 /// Lowers 2D DSNT soft-argmax over `fsv16` heatmaps from declarative `.lam` `ScalarKernel` via
-/// [`crate::dsl::emit_level_zero`] (hardware `sub_group_reduce_*`).
+/// [`laminar_core::dsl::emit_level_zero`] (hardware `sub_group_reduce_*`).
 fn emit_l0_dsnt2d_fsv16_via_scalar_kernel(
     target: &TargetSpec,
     entry: &str,
@@ -402,8 +403,8 @@ fn emit_l0_dsnt2d_fsv16_via_scalar_kernel(
              }}\n\
          }}"
     );
-    let prog = crate::lang::parse_lam_single(&lam)?;
-    let mut emitted = crate::dsl::emit_level_zero(&prog, target)?;
+    let prog = laminar_core::lang::parse_lam_single(&lam)?;
+    let mut emitted = laminar_core::dsl::emit_level_zero(&prog, target)?;
     emitted.launch_grid = [num_keypoints as u32, 1, 1];
     emitted.launch_block = [16, 1, 1];
     Ok(emitted)

@@ -2,25 +2,19 @@
 //! `libze_loader.so.1` + `clang`/`llvm-spirv` are present, and verifies OpenCL-C lowering +
 //! FP64 oracles everywhere).
 
-use laminar_core::{
-    dsl::{
-        L0Activation, L0ResidualMode, L0VisionSpec, VisionDType, VisionKernelSpec,
-        emit_l0_warp_projective_crop_bayer_rg8, emit_level_zero_cnn, emit_level_zero_vision,
-        f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw,
-        l0_warp_projective_crop_bayer_rg8_dispatch_dims, level_zero_cnn_dispatch_dims,
-        level_zero_dispatch_dims, nchw_to_fsv16, pack_nchw_i8_to_dp4a_isv64,
-        pack_weights_dw3x3_to_fsv16, pack_weights_oihw_to_dp4a_osv16_isv64,
-        pack_weights_oihw_to_fsv16, pack_weights_oihw_to_osv16_isv16, reference_bayer_rg8_to_bgr,
-        reference_bgr_to_nv12_f64, reference_bilinear_upsample_add_f64,
-        reference_c2psa_attn_pe_f64, reference_conv2d_dp4a_i8_f64, reference_conv2d_fused_f64,
-        reference_conv2d_l0_f64, reference_dsnt2d_soft_argmax_f64, reference_dwconv3x3_f64,
-        reference_gap_gmp_mlp_f64, reference_sppf_maxpool5x5_f64,
-        reference_warp_projective_crop_f64,
-    },
-    target::TargetSpec,
-};
-use laminar_runtime::{
-    LevelZeroArg, LevelZeroRuntime, compile_opencl_cached, find_opencl_spirv_compiler,
+use laminar_core::target::TargetSpec;
+use laminar_vision::{
+    L0Activation, L0ResidualMode, L0VisionSpec, LevelZeroArg, LevelZeroRuntime, VisionDType,
+    VisionKernelSpec, compile_opencl_cached, emit_l0_warp_projective_crop_bayer_rg8,
+    emit_level_zero_cnn, emit_level_zero_vision, f16_bits_to_f32, f32_to_f16_bits,
+    find_opencl_spirv_compiler, fsv16_to_nchw, l0_warp_projective_crop_bayer_rg8_dispatch_dims,
+    level_zero_cnn_dispatch_dims, level_zero_dispatch_dims, nchw_to_fsv16,
+    pack_nchw_i8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16, pack_weights_oihw_to_dp4a_osv16_isv64,
+    pack_weights_oihw_to_fsv16, pack_weights_oihw_to_osv16_isv16, reference_bayer_rg8_to_bgr,
+    reference_bgr_to_nv12_f64, reference_bilinear_upsample_add_f64, reference_c2psa_attn_pe_f64,
+    reference_conv2d_dp4a_i8_f64, reference_conv2d_fused_f64, reference_conv2d_l0_f64,
+    reference_dsnt2d_soft_argmax_f64, reference_dwconv3x3_f64, reference_gap_gmp_mlp_f64,
+    reference_sppf_maxpool5x5_f64, reference_warp_projective_crop_f64,
 };
 
 fn det_vec_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -1017,7 +1011,7 @@ fn vision_level_zero_large_cnn_and_dp4a_parity_live_when_available() {
 fn vision_level_zero_sessions_real_onnx_live_when_available() {
     use std::path::PathBuf;
 
-    use laminar_runtime::{BgrToNv12L0Session, KeypointRefinerL0Config, KeypointRefinerL0Session};
+    use laminar_vision::{BgrToNv12L0Session, KeypointRefinerL0Config, KeypointRefinerL0Session};
 
     if !LevelZeroRuntime::is_available() || find_opencl_spirv_compiler().is_none() {
         eprintln!("skipping live Level Zero session test: Level Zero or compiler unavailable");
@@ -1467,10 +1461,8 @@ fn vision_level_zero_bayer_peak_extract_and_dmabuf_live_when_available() {
 fn level_zero_declarative_vision_lam_parity_and_bench() {
     use std::time::Instant;
 
-    use laminar_core::dsl::{
-        emit_level_zero, level_zero_contract_conv2d_dispatch,
-        pack_weights_oihw_to_cpu_vnni_oc16_ic4,
-    };
+    use laminar_core::dsl::{emit_level_zero, level_zero_contract_conv2d_dispatch};
+    use laminar_vision::pack_weights_oihw_to_cpu_vnni_oc16_ic4;
 
     if !LevelZeroRuntime::is_available() {
         eprintln!("Level Zero runtime unavailable on this host; skipping.");

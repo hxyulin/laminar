@@ -286,7 +286,7 @@ fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
     clippy::too_many_lines,
     reason = "Dispatches all KernelBody variants into C++20 SIMD codegen."
 )]
-pub(crate) fn emit_cpu_program_body(
+pub fn emit_cpu_program_body(
     src: &mut String,
     entry_symbol: &str,
     program: &KernelProgram,

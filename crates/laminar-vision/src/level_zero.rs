@@ -23,7 +23,7 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{cache::KernelCache, dynlib::DynLib};
+use laminar_runtime::{cache::KernelCache, dynlib::DynLib};
 
 // ============================================================================
 // Raw Level Zero 1.x C ABI Types & Constants (64-bit LP64, v1.16.1 verified)

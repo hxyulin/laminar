@@ -19,14 +19,13 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, ensure};
-use laminar_core::dsl::{
-    CpuVisionOpKind, LaminarCpuOp, VisionDType, VisionKernelSpec, emit_cpu_vision_library,
-    pack_weights_oihw_to_cpu_f32_oc8, pack_weights_oihw_to_cpu_vnni_oc16_ic4,
-};
+use laminar_runtime::{CompiledCpuKernel, CpuSimdRuntime, KernelCache};
 
 use crate::{
-    CompiledCpuKernel, CpuSimdRuntime, KernelCache, KeypointHeadKind, KeypointRefinerL0Config,
-    KeypointRefinerOutput, ProposalFpnOutput, ProposalFpnPrecision,
+    CpuVisionOpKind, KeypointHeadKind, KeypointRefinerL0Config, KeypointRefinerOutput,
+    LaminarCpuOp, ProposalFpnOutput, ProposalFpnPrecision, VisionDType, VisionKernelSpec,
+    emit_cpu_vision_library, pack_weights_oihw_to_cpu_f32_oc8,
+    pack_weights_oihw_to_cpu_vnni_oc16_ic4,
     vision_onnx_l0::parse_onnx_file,
     vision_session_l0::{
         FpnOp, FpnParsedGraph, ParsedOp, TensorShape, calibrate_fpn_tensor_max_nchw,
@@ -1791,7 +1790,7 @@ impl KeypointRefinerCpuSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use laminar_core::dsl::{
+    use crate::{
         L0Activation, L0ResidualMode, reference_bgr_letterbox_stem_f64, reference_conv2d_l0_f64,
     };
 

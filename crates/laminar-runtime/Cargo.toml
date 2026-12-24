@@ -16,19 +16,16 @@ default = [
     "autotune",
     "graph",
     "verify",
-    "vision-cpu",
-    "level-zero",
     "vulkan",
     "laminar-core/backend-cuda",
     "laminar-core/backend-rocm",
     "laminar-core/backend-metal",
+    "laminar-core/backend-cpu-cpp",
 ]
 rocm = ["laminar-core/backend-rocm"]
 autotune = ["laminar-core/graph"]
 graph = ["laminar-core/graph"]
 verify = ["laminar-core/reference-eval"]
-level-zero = ["laminar-core/backend-level-zero", "laminar-core/vision"]
-vision-cpu = ["level-zero", "laminar-core/backend-cpu-cpp", "laminar-core/vision"]
 vulkan = ["dep:ash", "laminar-core/backend-vulkan"]
 wgpu = ["dep:wgpu", "dep:pollster", "laminar-core/backend-wgsl", "laminar-core/backend-webgl"]
 
@@ -41,28 +38,8 @@ name = "verify_contracts_tests"
 required-features = ["verify"]
 
 [[test]]
-name = "level_zero_vision_tests"
-required-features = ["level-zero"]
-
-[[test]]
-name = "vulkan_vision_tests"
-required-features = ["vulkan"]
-
-[[test]]
 name = "wgpu_runtime_tests"
 required-features = ["wgpu"]
-
-[[example]]
-name = "bench_yolo_nuc"
-required-features = ["level-zero"]
-
-[[example]]
-name = "bench_vision_vulkan"
-required-features = ["vulkan"]
-
-[[example]]
-name = "bench_showdown_nuc"
-required-features = ["level-zero", "vulkan"]
 
 [dependencies]
 anyhow.workspace = true
