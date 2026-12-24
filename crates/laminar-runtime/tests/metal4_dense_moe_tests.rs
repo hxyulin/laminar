@@ -406,6 +406,12 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
         };
 
         check_bmm(
+            "laminar_bmm_strided_bf16_fast_m1_2r_128b",
+            1,
+            [(n as u32).div_ceil(8), h as u32, 1],
+            &mut rng,
+        );
+        check_bmm(
             "laminar_bmm_strided_bf16_fast_2r",
             6,
             [(n as u32).div_ceil(8), h as u32, 1],
@@ -661,7 +667,7 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
             for (entry, grid) in [
                 (
                     "laminar_moe_int4_g128_gu_csr_fast_u2",
-                    [(id as u32).div_ceil(4), nu, 1],
+                    [(id as u32).div_ceil(8), nu, 1],
                 ),
                 (
                     "laminar_moe_int4_g128_gu_csr_m4",
@@ -691,7 +697,7 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
             for (entry, grid) in [
                 (
                     "laminar_moe_int4_g128_dn_csr_fast_u2",
-                    [(hd as u32).div_ceil(4), nu, 1],
+                    [(hd as u32).div_ceil(8), nu, 1],
                 ),
                 (
                     "laminar_moe_int4_g128_dn_csr_m4",
@@ -919,6 +925,24 @@ fn metal4_hy41_ops_fast_paths_fp64_parity() {
         .expect("mla_fast_1q");
         let got = read_bf16_f64(&out_buf, n_tokens * n_heads * v_dim);
         assert_bf16_close("mla_fast_1q", &got, &expected, 1.5e-2, 1.5e-2);
+
+        let out_split4 = rt
+            .alloc_buffer(n_tokens * n_heads * v_dim * 2)
+            .expect("out_split4");
+        let pipe_s4 = rt
+            .library_pipeline(&lib, "laminar_mla_sparse_kv_share_attn_sink_fast_split4")
+            .expect("mla_fast_split4");
+        rt.dispatch_device_buffers(
+            &pipe_s4,
+            &[&q_buf, &kv_buf, &idx_buf, &sk_buf, &out_split4],
+            as_bytes(&p),
+            [n_heads as u32, n_tokens as u32, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("mla_fast_split4");
+        let got_s4 = read_bf16_f64(&out_split4, n_tokens * n_heads * v_dim);
+        assert_bf16_close("mla_fast_split4", &got_s4, &expected, 1.5e-2, 1.5e-2);
     }
 
     // 2. FP32-output MoE Router GEMM (coop_1r, t2..t8, m4_16x32x64, m4_64x32x64)

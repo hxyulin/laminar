@@ -557,6 +557,42 @@ kernel void laminar_gemm_fp8_b128_fast_4r_u4(
     laminar_dm::fp8_b128_gemv_u4_impl<4u>(x, w, s, y, p, tgid, sg, lane);
 }
 
+// --- Strided Batched BF16 BMM M=1 Vectorized 2r 128-bit ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_bmm_strided_bf16_fast_m1_2r_128b(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant laminar_dm::BmmStridedParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint n0 = tgid.x * 8u + sg * 2u;
+    uint h = tgid.y;
+    if (n0 >= p.n || h >= p.h) return;
+    uint k8 = p.k >> 3u;
+    uint r0 = n0;
+    uint r1 = min(n0 + 1u, p.n - 1u);
+    device const bfloat4* x4 = (device const bfloat4*)(x + ulong(h) * ulong(p.sx));
+    device const bfloat4* w0 = (device const bfloat4*)(w + (ulong(h) * ulong(p.n) + ulong(r0)) * ulong(p.k));
+    device const bfloat4* w1 = (device const bfloat4*)(w + (ulong(h) * ulong(p.n) + ulong(r1)) * ulong(p.k));
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint i = lane; i < k8; i += 32u) {
+        float4 xa = float4(x4[i * 2u]);
+        float4 xb = float4(x4[i * 2u + 1u]);
+        a0 += dot(xa, float4(w0[i * 2u])) + dot(xb, float4(w0[i * 2u + 1u]));
+        a1 += dot(xa, float4(w1[i * 2u])) + dot(xb, float4(w1[i * 2u + 1u]));
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (lane == 0u) {
+        ulong yb = ulong(h) * ulong(p.sy);
+        y[yb + ulong(r0)] = bfloat(a0);
+        if (n0 + 1u < p.n) y[yb + ulong(r1)] = bfloat(a1);
+    }
+}
+
 // --- Strided Batched BF16 BMM M=2..8 Vectorized 2r ---
 [[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_bmm_strided_bf16_fast_2r(
@@ -730,7 +766,7 @@ kernel void laminar_moe_int4_g128_dn_fast_2r_u2(
     }
 }
 
-// --- INT4-G128 MoE Vectorized CSR8 (M=2..159 GU & DN, up to 8 tokens/pass per weight read) ---
+// --- INT4-G128 MoE Vectorized CSR 2r x 8-token (M=2..512 GU & DN, halves TGs & activation reads) ---
 [[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_moe_int4_g128_gu_csr_fast_u2(
     device const bfloat* x [[buffer(0)]],
@@ -749,52 +785,71 @@ kernel void laminar_moe_int4_g128_gu_csr_fast_u2(
     uint u = tgid.y;
     if (u >= num_u[0]) return;
     uint lo = offs[u], hi = offs[u + 1u];
-    uint col = tgid.x * 4u + sg;
-    if (lo >= hi || col >= p.inter_dim) return;
+    uint c0 = tgid.x * 8u + sg * 2u;
+    if (lo >= hi || c0 >= p.inter_dim) return;
     uint eid = uniq[u];
     if (eid >= p.num_experts) return;
+    bool ok1 = (c0 + 1u) < p.inter_dim;
+    uint c1 = ok1 ? (c0 + 1u) : c0;
     uint kw2 = p.hidden_dim >> 4u;
     ulong kw = ulong(p.hidden_dim >> 3u);
     uint kg = (p.hidden_dim + 127u) >> 7u;
     ulong two_i = ulong(p.inter_dim) * 2ul;
-    ulong gr = ulong(eid) * two_i + ulong(col);
-    ulong ur = gr + ulong(p.inter_dim);
-    device const uint2* gw = (device const uint2*)(gu_p + gr * kw);
-    device const uint2* uw = (device const uint2*)(gu_p + ur * kw);
-    device const bfloat* gs = gu_s + gr * ulong(kg);
-    device const bfloat* us = gu_s + ur * ulong(kg);
+    ulong gr0 = ulong(eid) * two_i + ulong(c0);
+    ulong gr1 = ulong(eid) * two_i + ulong(c1);
+    ulong ur0 = gr0 + ulong(p.inter_dim);
+    ulong ur1 = gr1 + ulong(p.inter_dim);
+    device const uint2* gw0 = (device const uint2*)(gu_p + gr0 * kw);
+    device const uint2* gw1 = (device const uint2*)(gu_p + gr1 * kw);
+    device const uint2* uw0 = (device const uint2*)(gu_p + ur0 * kw);
+    device const uint2* uw1 = (device const uint2*)(gu_p + ur1 * kw);
+    device const bfloat* gs0 = gu_s + gr0 * ulong(kg);
+    device const bfloat* gs1 = gu_s + gr1 * ulong(kg);
+    device const bfloat* us0 = gu_s + ur0 * ulong(kg);
+    device const bfloat* us1 = gu_s + ur1 * ulong(kg);
     for (uint ti = lo; ti < hi; ti += 8u) {
         uint cnt = min(8u, hi - ti);
         uint s_arr[8];
         ulong x_off[8];
-        float ga[8], ua[8];
+        float ga0[8], ua0[8], ga1[8], ua1[8];
         for (uint k = 0u; k < cnt; ++k) {
             uint s = srt[ti + k];
             s_arr[k] = s;
             x_off[k] = ulong(s / p.topk) * ulong(p.hidden_dim);
-            ga[k] = 0.0f;
-            ua[k] = 0.0f;
+            ga0[k] = 0.0f;
+            ua0[k] = 0.0f;
+            ga1[k] = 0.0f;
+            ua1[k] = 0.0f;
         }
         for (uint wi = lane; wi < kw2; wi += 32u) {
             uint grp = wi >> 3u;
-            uint2 g2 = gw[wi];
-            uint2 u2 = uw[wi];
-            float gsc = float(gs[grp]);
-            float usc = float(us[grp]);
+            uint2 g2a = gw0[wi];
+            uint2 u2a = uw0[wi];
+            uint2 g2b = gw1[wi];
+            uint2 u2b = uw1[wi];
+            float gsca = float(gs0[grp]);
+            float usca = float(us0[grp]);
+            float gscb = float(gs1[grp]);
+            float uscb = float(us1[grp]);
             for (uint k = 0u; k < cnt; ++k) {
                 device const bfloat4* x4 = (device const bfloat4*)(x + x_off[k]);
                 float4 a0 = float4(x4[wi * 4u + 0u]), a1 = float4(x4[wi * 4u + 1u]);
                 float4 a2 = float4(x4[wi * 4u + 2u]), a3 = float4(x4[wi * 4u + 3u]);
-                ga[k] = fma(laminar_dm::q4_sym_dot(g2.x, a0, a1) + laminar_dm::q4_sym_dot(g2.y, a2, a3), gsc, ga[k]);
-                ua[k] = fma(laminar_dm::q4_sym_dot(u2.x, a0, a1) + laminar_dm::q4_sym_dot(u2.y, a2, a3), usc, ua[k]);
+                ga0[k] = fma(laminar_dm::q4_sym_dot(g2a.x, a0, a1) + laminar_dm::q4_sym_dot(g2a.y, a2, a3), gsca, ga0[k]);
+                ua0[k] = fma(laminar_dm::q4_sym_dot(u2a.x, a0, a1) + laminar_dm::q4_sym_dot(u2a.y, a2, a3), usca, ua0[k]);
+                ga1[k] = fma(laminar_dm::q4_sym_dot(g2b.x, a0, a1) + laminar_dm::q4_sym_dot(g2b.y, a2, a3), gscb, ga1[k]);
+                ua1[k] = fma(laminar_dm::q4_sym_dot(u2b.x, a0, a1) + laminar_dm::q4_sym_dot(u2b.y, a2, a3), uscb, ua1[k]);
             }
         }
         for (uint k = 0u; k < cnt; ++k) {
-            float gv = simd_sum(ga[k]);
-            float uv = simd_sum(ua[k]);
+            float gv0 = simd_sum(ga0[k]);
+            float uv0 = simd_sum(ua0[k]);
+            float gv1 = simd_sum(ga1[k]);
+            float uv1 = simd_sum(ua1[k]);
             if (lane == 0u) {
-                y[ulong(s_arr[k]) * ulong(p.inter_dim) + ulong(col)] =
-                    bfloat(laminar_dm::swiglu_act(gv, uv, p.swiglu_limit));
+                ulong ob = ulong(s_arr[k]) * ulong(p.inter_dim);
+                y[ob + ulong(c0)] = bfloat(laminar_dm::swiglu_act(gv0, uv0, p.swiglu_limit));
+                if (ok1) y[ob + ulong(c1)] = bfloat(laminar_dm::swiglu_act(gv1, uv1, p.swiglu_limit));
             }
         }
     }
@@ -818,38 +873,52 @@ kernel void laminar_moe_int4_g128_dn_csr_fast_u2(
     uint u = tgid.y;
     if (u >= num_u[0]) return;
     uint lo = offs[u], hi = offs[u + 1u];
-    uint col = tgid.x * 4u + sg;
-    if (lo >= hi || col >= p.hidden_dim) return;
+    uint c0 = tgid.x * 8u + sg * 2u;
+    if (lo >= hi || c0 >= p.hidden_dim) return;
     uint eid = uniq[u];
     if (eid >= p.num_experts) return;
+    bool ok1 = (c0 + 1u) < p.hidden_dim;
+    uint c1 = ok1 ? (c0 + 1u) : c0;
     uint kw2 = p.inter_dim >> 4u;
     ulong kw = ulong(p.inter_dim >> 3u);
     uint kg = (p.inter_dim + 127u) >> 7u;
-    ulong dr = ulong(eid) * ulong(p.hidden_dim) + ulong(col);
-    device const uint2* dw = (device const uint2*)(dn_p + dr * kw);
-    device const bfloat* ds = dn_s + dr * ulong(kg);
+    ulong dr0 = ulong(eid) * ulong(p.hidden_dim) + ulong(c0);
+    ulong dr1 = ulong(eid) * ulong(p.hidden_dim) + ulong(c1);
+    device const uint2* dw0 = (device const uint2*)(dn_p + dr0 * kw);
+    device const uint2* dw1 = (device const uint2*)(dn_p + dr1 * kw);
+    device const bfloat* ds0 = dn_s + dr0 * ulong(kg);
+    device const bfloat* ds1 = dn_s + dr1 * ulong(kg);
     for (uint ti = lo; ti < hi; ti += 8u) {
         uint cnt = min(8u, hi - ti);
         uint s_arr[8];
-        float acc[8];
+        float a0[8], a1[8];
         for (uint k = 0u; k < cnt; ++k) {
             s_arr[k] = srt[ti + k];
-            acc[k] = 0.0f;
+            a0[k] = 0.0f;
+            a1[k] = 0.0f;
         }
         for (uint wi = lane; wi < kw2; wi += 32u) {
             uint grp = wi >> 3u;
-            uint2 d2 = dw[wi];
-            float dsc = float(ds[grp]);
+            uint2 d2a = dw0[wi];
+            uint2 d2b = dw1[wi];
+            float dsca = float(ds0[grp]);
+            float dscb = float(ds1[grp]);
             for (uint k = 0u; k < cnt; ++k) {
                 device const bfloat4* h4 = (device const bfloat4*)(h + ulong(s_arr[k]) * ulong(p.inter_dim));
-                float4 a0 = float4(h4[wi * 4u + 0u]), a1 = float4(h4[wi * 4u + 1u]);
-                float4 a2 = float4(h4[wi * 4u + 2u]), a3 = float4(h4[wi * 4u + 3u]);
-                acc[k] = fma(laminar_dm::q4_sym_dot(d2.x, a0, a1) + laminar_dm::q4_sym_dot(d2.y, a2, a3), dsc, acc[k]);
+                float4 x0 = float4(h4[wi * 4u + 0u]), x1 = float4(h4[wi * 4u + 1u]);
+                float4 x2 = float4(h4[wi * 4u + 2u]), x3 = float4(h4[wi * 4u + 3u]);
+                a0[k] = fma(laminar_dm::q4_sym_dot(d2a.x, x0, x1) + laminar_dm::q4_sym_dot(d2a.y, x2, x3), dsca, a0[k]);
+                a1[k] = fma(laminar_dm::q4_sym_dot(d2b.x, x0, x1) + laminar_dm::q4_sym_dot(d2b.y, x2, x3), dscb, a1[k]);
             }
         }
         for (uint k = 0u; k < cnt; ++k) {
-            float v = simd_sum(acc[k]);
-            if (lane == 0u) y[ulong(s_arr[k]) * ulong(p.hidden_dim) + ulong(col)] = bfloat(v);
+            float v0 = simd_sum(a0[k]);
+            float v1 = simd_sum(a1[k]);
+            if (lane == 0u) {
+                ulong ob = ulong(s_arr[k]) * ulong(p.hidden_dim);
+                y[ob + ulong(c0)] = bfloat(v0);
+                if (ok1) y[ob + ulong(c1)] = bfloat(v1);
+            }
         }
     }
 }

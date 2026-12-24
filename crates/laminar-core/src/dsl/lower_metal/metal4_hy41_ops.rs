@@ -214,6 +214,114 @@ kernel void laminar_mla_sparse_kv_share_attn_sink_fast_1q(
     o4[lane * 4u + 3u] = bfloat4(a3 * inv);
 }
 
+// --- 4-SG Split-K-in-CTA Shared-KV Sparse MLA Attention (qk_dim=576, v_dim=512, 1 merge barrier) ---
+// Launches [n_heads, n_tokens, 1] TGs (64 TGs for 64h / 32 TGs for 32h -> 100% 40-core fill at M=1!).
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_mla_sparse_kv_share_attn_sink_fast_split4(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* kv_cache [[buffer(1)]],
+    device const int* topk_indices [[buffer(2)]],
+    device const float* attn_sink [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant laminar_hy::MlaSparseKvShareParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.n_tokens) return;
+
+    ulong qb = (ulong(t) * ulong(p.n_heads) + ulong(h)) * 576ul;
+    device const bfloat4* q4 = (device const bfloat4*)(q + qb);
+    device const bfloat2* qr = (device const bfloat2*)(q + qb + 512ul);
+    float4 qv0 = float4(q4[lane * 4u + 0u]);
+    float4 qv1 = float4(q4[lane * 4u + 1u]);
+    float4 qv2 = float4(q4[lane * 4u + 2u]);
+    float4 qv3 = float4(q4[lane * 4u + 3u]);
+    float2 qvr = float2(qr[lane]);
+
+    float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float max_s = -1.0e30f;
+    float sum_e = 0.0f;
+    uint valid = 0u;
+    uint max_pos = p.q_pos0 + t;
+    device const int* idx_row = topk_indices + ulong(t) * ulong(p.topk);
+    float sc_log2 = p.softmax_scale * 1.44269504f;
+
+    for (uint j = sg; j < p.topk; j += 4u) {
+        int raw = idx_row[j];
+        if (raw < 0 || uint(raw) >= p.kv_len || (p.causal != 0u && uint(raw) > max_pos)) continue;
+        valid++;
+        ulong kvb = ulong(uint(raw)) * 576ul;
+        device const bfloat4* k4 = (device const bfloat4*)(kv_cache + kvb);
+        device const bfloat2* kr = (device const bfloat2*)(kv_cache + kvb + 512ul);
+        float4 kv0 = float4(k4[lane * 4u + 0u]);
+        float4 kv1 = float4(k4[lane * 4u + 1u]);
+        float4 kv2 = float4(k4[lane * 4u + 2u]);
+        float4 kv3 = float4(k4[lane * 4u + 3u]);
+        float2 kvr = float2(kr[lane]);
+
+        float pd = dot(qv0, kv0) + dot(qv1, kv1) + dot(qv2, kv2) + dot(qv3, kv3) + dot(qvr, kvr);
+        float score = simd_sum(pd) * sc_log2;
+        float nm = max(max_s, score);
+        bool rescale = (nm > max_s) && (sum_e > 0.0f);
+        float alpha = rescale ? fast::exp2(max_s - nm) : 1.0f;
+        float prob = (nm > max_s) ? 1.0f : fast::exp2(score - nm);
+        sum_e = rescale ? fma(sum_e, alpha, prob) : (sum_e + prob);
+        max_s = nm;
+        a0 = fma(prob, kv0, a0 * alpha);
+        a1 = fma(prob, kv1, a1 * alpha);
+        a2 = fma(prob, kv2, a2 * alpha);
+        a3 = fma(prob, kv3, a3 * alpha);
+    }
+
+    threadgroup float s_m[4];
+    threadgroup float s_l[4];
+    threadgroup uint  s_v[4];
+    threadgroup float4 s_a[4][128];
+    if (lane == 0u) {
+        s_m[sg] = max_s;
+        s_l[sg] = sum_e;
+        s_v[sg] = valid;
+    }
+    s_a[sg][lane * 4u + 0u] = a0;
+    s_a[sg][lane * 4u + 1u] = a1;
+    s_a[sg][lane * 4u + 2u] = a2;
+    s_a[sg][lane * 4u + 3u] = a3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint tot_v = s_v[0] + s_v[1] + s_v[2] + s_v[3];
+        float sk = attn_sink[h] * 1.44269504f;
+        float mf = sk;
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            if (s_v[s] > 0u) mf = max(mf, s_m[s]);
+        }
+        float denom = fast::exp2(sk - mf);
+        float4 o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            if (s_v[s] > 0u) {
+                float w = fast::exp2(s_m[s] - mf);
+                denom = fma(s_l[s], w, denom);
+                o0 = fma(s_a[s][lane * 4u + 0u], w, o0);
+                o1 = fma(s_a[s][lane * 4u + 1u], w, o1);
+                o2 = fma(s_a[s][lane * 4u + 2u], w, o2);
+                o3 = fma(s_a[s][lane * 4u + 3u], w, o3);
+            }
+        }
+        float inv = (tot_v > 0u) ? (1.0f / denom) : 0.0f;
+        ulong ob = (ulong(t) * ulong(p.n_heads) + ulong(h)) * 512ul;
+        device bfloat4* out4 = (device bfloat4*)(out + ob);
+        out4[lane * 4u + 0u] = bfloat4(o0 * inv);
+        out4[lane * 4u + 1u] = bfloat4(o1 * inv);
+        out4[lane * 4u + 2u] = bfloat4(o2 * inv);
+        out4[lane * 4u + 3u] = bfloat4(o3 * inv);
+    }
+}
+
 // --- Cooperative M=1 FP32-Output MoE Router GEMV ---
 [[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_moe_router_gemm_fast_coop_1r(
