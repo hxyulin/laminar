@@ -1,10 +1,48 @@
 #[doc("Canonical ModelOpt W4A16_NVFP4 embedding lookup with optional weightless RMSNorm.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_embed_nvfp4_bf16 {
-    utility_desc(
-        op = embed_quant,
-    );
+kernel laminar_embed_nvfp4_bf16(
+    meta token_ids: u32,
+    weight w_u8: u8,
+    weight sc_u8: u8,
+    out y: bf16,
+    param gs2: f32,
+    param eps: f32,
+    param hidden: u32,
+    param n_toks: u32,
+    param apply_norm: u32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= n_toks) { return; }
+        let tok: u64 = u64(token_ids[u64(row)]);
+        let w_base: u64 = tok * u64(hidden >> 1u);
+        let s_base: u64 = tok * u64(hidden >> 4u);
+        let y_base: u64 = u64(row) * u64(hidden);
+        let ss: f32 = 0.0;
+        lane_for c in tid_x() * 2u..hidden step 512u {
+            let v0: f32 = quant_read<nvfp4>(w_u8, sc_u8, w_base, s_base, c >> 4u, hidden >> 4u, c & 15u, outer_scale = gs2, predicated = false, label = "embed_nvfp4_e0");
+            let v1: f32 = quant_read<nvfp4>(w_u8, sc_u8, w_base, s_base, c >> 4u, hidden >> 4u, c + 1u & 15u, outer_scale = gs2, predicated = false, label = "embed_nvfp4_e1");
+            y[y_base + u64(c)] = f32_to_bf16(v0);
+            y[y_base + u64(c + 1u)] = f32_to_bf16(v1);
+            ss = fma(v1, v1, fma(v0, v0, ss));
+        }
+        if_uniform (apply_norm != 0u) {
+            let total_ss: f32 = block_reduce_sum(ss, s_red, 256);
+            let inv: f32 = rsqrt(total_ss / f32(hidden) + eps);
+            lane_for c in tid_x()..hidden step 256u {
+                let idx: u64 = y_base + u64(c);
+                let yv: f32 = bf16_to_f32(y[idx]);
+                y[idx] = f32_to_bf16(yv * inv);
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical dense BF16 GEMV/GEMM (M=1 GEMV + 16-row Split-K Tensor Core GEMM).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -22,19 +60,92 @@ kernel laminar_gemm_bf16 {
 }
 
 #[doc("Canonical small-N dense BF16 GEMM (BM=2, BN=4, 8-warp K-reduction).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_gemm_bf16_small_n {
-    tiled_gemm(
-        m = 16,
-        n = 256,
-        k = 6656,
-        tile = (2, 4, 256),
-        weight = bf16,
-        act = bf16,
-        out = bf16,
-        u32_dims = true,
-    );
+kernel laminar_gemm_bf16_small_n(
+    act x: bf16,
+    weight w: bf16,
+    out y: bf16,
+    param m: u32,
+    param n: u32,
+    param k: u32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let n0: u32 = bid_x() * 4u;
+        let m0: u32 = bid_y() * 2u;
+        if_uniform (n0 >= n || m0 >= m) { return; }
+        let x0_base: u64 = u64(m0) * u64(k);
+        let x1_base: u64 = u64(min(m0 + 1u, m - 1u)) * u64(k);
+        let w0_base: u64 = u64(min(n0 + 0u, n - 1u)) * u64(k);
+        let w1_base: u64 = u64(min(n0 + 1u, n - 1u)) * u64(k);
+        let w2_base: u64 = u64(min(n0 + 2u, n - 1u)) * u64(k);
+        let w3_base: u64 = u64(min(n0 + 3u, n - 1u)) * u64(k);
+        let a00: f32 = 0.0;
+        let a01: f32 = 0.0;
+        let a02: f32 = 0.0;
+        let a03: f32 = 0.0;
+        let a10: f32 = 0.0;
+        let a11: f32 = 0.0;
+        let a12: f32 = 0.0;
+        let a13: f32 = 0.0;
+        lane_for c in tid_x()..k step bdim_x() {
+            let xv0: f32 = bf16_to_f32(x[x0_base + u64(c)]);
+            let xv1: f32 = bf16_to_f32(x[x1_base + u64(c)]);
+            let wv0: f32 = bf16_to_f32(w[w0_base + u64(c)]);
+            a00 = fma(xv0, wv0, a00);
+            a10 = fma(xv1, wv0, a10);
+            let wv1: f32 = bf16_to_f32(w[w1_base + u64(c)]);
+            a01 = fma(xv0, wv1, a01);
+            a11 = fma(xv1, wv1, a11);
+            let wv2: f32 = bf16_to_f32(w[w2_base + u64(c)]);
+            a02 = fma(xv0, wv2, a02);
+            a12 = fma(xv1, wv2, a12);
+            let wv3: f32 = bf16_to_f32(w[w3_base + u64(c)]);
+            a03 = fma(xv0, wv3, a03);
+            a13 = fma(xv1, wv3, a13);
+        }
+        let tot00: f32 = block_reduce_sum(a00, s_red, 256, true);
+        let tot01: f32 = block_reduce_sum(a01, s_red, 256, true);
+        let tot02: f32 = block_reduce_sum(a02, s_red, 256, true);
+        let tot03: f32 = block_reduce_sum(a03, s_red, 256, true);
+        let tot10: f32 = block_reduce_sum(a10, s_red, 256, true);
+        let tot11: f32 = block_reduce_sum(a11, s_red, 256, true);
+        let tot12: f32 = block_reduce_sum(a12, s_red, 256, true);
+        let tot13: f32 = block_reduce_sum(a13, s_red, 256, true);
+        lane_if (tid_x() == 0u) {
+            lane_if (m0 + 0u < m && n0 + 0u < n) {
+                y[u64(m0 + 0u) * u64(n) + u64(n0 + 0u)] = f32_to_bf16(tot00);
+            }
+            lane_if (m0 + 0u < m && n0 + 1u < n) {
+                y[u64(m0 + 0u) * u64(n) + u64(n0 + 1u)] = f32_to_bf16(tot01);
+            }
+            lane_if (m0 + 0u < m && n0 + 2u < n) {
+                y[u64(m0 + 0u) * u64(n) + u64(n0 + 2u)] = f32_to_bf16(tot02);
+            }
+            lane_if (m0 + 0u < m && n0 + 3u < n) {
+                y[u64(m0 + 0u) * u64(n) + u64(n0 + 3u)] = f32_to_bf16(tot03);
+            }
+            lane_if (m0 + 1u < m && n0 + 0u < n) {
+                y[u64(m0 + 1u) * u64(n) + u64(n0 + 0u)] = f32_to_bf16(tot10);
+            }
+            lane_if (m0 + 1u < m && n0 + 1u < n) {
+                y[u64(m0 + 1u) * u64(n) + u64(n0 + 1u)] = f32_to_bf16(tot11);
+            }
+            lane_if (m0 + 1u < m && n0 + 2u < n) {
+                y[u64(m0 + 1u) * u64(n) + u64(n0 + 2u)] = f32_to_bf16(tot12);
+            }
+            lane_if (m0 + 1u < m && n0 + 3u < n) {
+                y[u64(m0 + 1u) * u64(n) + u64(n0 + 3u)] = f32_to_bf16(tot13);
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        grid: [64, 8, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical block-32x32 FP8 E4M3 + UE8M0 W8A16 GEMV/GEMM.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]

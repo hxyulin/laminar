@@ -334,7 +334,7 @@ fn build_synthetic_metal_launch(
     ctx: &CostContext,
 ) -> anyhow::Result<Option<MetalSyntheticLaunch>> {
     match &program.body {
-        KernelBody::BlockKernel(bk) => {
+        KernelBody::BlockKernel(bk) if bk.scalar_source().is_none() => {
             let width = bk.launch.block_dim[0].max(256) as usize;
             let rows = ctx.batch.max(4);
             let total_elems = (rows * width).max(4096);
@@ -428,7 +428,10 @@ fn build_synthetic_metal_launch(
                 check_bytes: out_bytes.min(64 * 1024),
             }))
         }
-        KernelBody::ScalarKernel(sk) => {
+        KernelBody::BlockKernel(bk) => {
+            let sk = bk
+                .scalar_source()
+                .expect("checked scalar_source is_some above");
             let width = sk.static_width().unwrap_or(2048);
             let rows = ctx.batch.max(4);
             let groups = 4usize;
@@ -1064,7 +1067,7 @@ fn metal_autotune_candidates(
                 }
             }
         }
-        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
+        KernelBody::BlockKernel(_) => {
             for &threads in &[64u32, 128, 256] {
                 for &vb in &[8u32, 16] {
                     if out.len() >= cfg.top_k {
@@ -1465,7 +1468,6 @@ fn metal_output_is_f32(prog: &KernelProgram) -> bool {
         KernelBody::TiledGemmDesc(tg) => tg.out_enc == QuantEncoding::F32,
         KernelBody::Scan(sc) => sc.output_encoding() == QuantEncoding::F32,
         KernelBody::AttentionDesc(a) => a.output_encoding() == QuantEncoding::F32,
-        KernelBody::DflashDesc(d) => d.output_encoding() == QuantEncoding::F32,
         KernelBody::UtilityDesc(u) => u.output_encoding() == QuantEncoding::F32,
         KernelBody::MoeDesc(m) => m.output_encoding() == QuantEncoding::F32,
         KernelBody::BlockKernel(bk) => bk
@@ -1474,19 +1476,6 @@ fn metal_output_is_f32(prog: &KernelProgram) -> bool {
             .filter(|arg| !arg.read_only)
             .last()
             .is_some_and(|arg| arg.encoding == QuantEncoding::F32),
-        KernelBody::ScalarKernel(sk) => sk
-            .params
-            .iter()
-            .rev()
-            .find_map(|p| match p {
-                TileParam::Buffer {
-                    encoding,
-                    read_only,
-                    ..
-                } if !*read_only => Some(*encoding == QuantEncoding::F32),
-                _ => None,
-            })
-            .unwrap_or(false),
         KernelBody::Custom(_) => false,
     }
 }

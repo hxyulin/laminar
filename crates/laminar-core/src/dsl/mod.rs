@@ -21,7 +21,6 @@ pub mod codec_proofs;
 pub mod contract_ir;
 #[cfg(feature = "backend-cpu-cpp")]
 pub mod cpu_microkernels;
-pub mod dflash_ir;
 pub(crate) mod emit_block_common;
 #[cfg(feature = "backend-cpu-cpp")]
 pub mod emit_block_cpu;
@@ -101,14 +100,12 @@ mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_to_block_ir;
 mod lower_to_block_ir_contract;
 mod lower_to_block_ir_epilogue;
-mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_frontier_ext;
 pub mod lower_to_block_ir_horizon2;
 pub mod lower_to_block_ir_horizon3;
 mod lower_to_block_ir_phase2b;
 mod lower_to_block_ir_phase3;
 mod lower_to_block_ir_phase4;
-mod lower_to_block_ir_phase4_sample;
 mod lower_to_block_ir_scan;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_turboquant_cuda;
@@ -193,7 +190,6 @@ pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 pub use cpu_microkernels::{
     CpuMmaShape, cpu_mma_shape, pack_weights_oihw_to_cpu_vnni_oc16_ic4, resolve_cpu_mma,
 };
-pub use dflash_ir::{DflashOp, DflashSpec};
 #[cfg(feature = "backend-cpu-cpp")]
 pub use emit_block_cpu::{emit_block_kernel_cpu, scalar_kernel_cpu_grid_exprs};
 #[cfg(feature = "backend-cuda")]
@@ -1455,14 +1451,19 @@ mod tests {
             KernelProgram {
                 name: "test_rope_qknorm_kv_write".to_owned(),
                 entry_symbol: None,
-                body: KernelBody::ScalarKernel(ScalarKernelSpec::rope_qknorm_kv_write(
-                    256,
-                    64,
-                    10_000_000.0,
-                    true,
-                    true,
-                    QuantEncoding::Fp8E4m3,
-                )),
+                body: KernelBody::from_scalar_spec(
+                    "test_rope_qknorm_kv_write",
+                    ScalarKernelSpec::rope_qknorm_kv_write(
+                        256,
+                        64,
+                        10_000_000.0,
+                        true,
+                        true,
+                        QuantEncoding::Fp8E4m3,
+                    ),
+                    &base_sched,
+                )
+                .expect("desugar test_rope_qknorm_kv_write"),
                 schedule: base_sched,
                 epilogue: Vec::new(),
                 tune_space: None,

@@ -205,6 +205,7 @@ fn build_tiled_bf16_gemm_kernel(
                 guard: None,
             }),
         ],
+        scalar_source: None,
     }
 }
 

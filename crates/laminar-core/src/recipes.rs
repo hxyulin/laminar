@@ -42,7 +42,7 @@ impl RecipeOpKind {
             KernelBody::TiledGemmDesc(_) => Self::TiledGemm,
             KernelBody::AttentionDesc(_) => Self::AttentionDecode,
             KernelBody::MoeDesc(_) => Self::MoeCombine,
-            KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => Self::TileProgram,
+            KernelBody::BlockKernel(_) => Self::TileProgram,
             KernelBody::Contract(_) => Self::Contract,
             KernelBody::Scan(_) => Self::Scan,
             _ => Self::Other,
@@ -213,13 +213,14 @@ const fn default_schema_version() -> u32 {
 
 fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
     match *body {
-        KernelBody::ScalarKernel(ref s) => {
-            let w = s.static_width().unwrap_or(0);
-            (1, w, w)
-        }
         KernelBody::BlockKernel(ref bk) => {
-            let t = bk.launch.block_dim[0] as usize;
-            (1, t, t)
+            if let Some(s) = bk.scalar_source() {
+                let w = s.static_width().unwrap_or(0);
+                (1, w, w)
+            } else {
+                let t = bk.launch.block_dim[0] as usize;
+                (1, t, t)
+            }
         }
         KernelBody::Contract(ref c) => match c.geometry {
             ContractGeometry::DenseGemv { m, k } => (1, m, k),

@@ -62,14 +62,61 @@ kernel laminar_gqa_attn_nvfp4_splitk_batched {
 }
 
 #[doc("Canonical Split-K GQA attention log-sum-exp reduction with optional sigmoid output gate.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_gqa_attn_splitk_reduce {
-    attention_desc(
-        op = splitk_reduce,
-        kv_enc = bf16,
-        output_gate = sigmoid_gate,
-    );
+kernel laminar_gqa_attn_splitk_reduce(
+    act part_o: f32,
+    act part_ml: f32,
+    act gate: bf16,
+    out out_y: bf16,
+    param n_toks: u32,
+    param n_q: u32,
+    param head_dim: u32,
+    param n_splits: u32,
+    param use_gate: u32,
+) {
+    block {
+        let qh: u32 = bid_x();
+        let t: u32 = bid_y();
+        if_uniform (qh >= n_q || t >= n_toks) { return; }
+        let base_slot: u64 = (u64(t) * u64(n_q) + u64(qh)) * u64(n_splits);
+        let m_max: f32 = -1.0000000150474662e30;
+        for_uniform sp_m in 0u..n_splits {
+            let l_sp_m: f32 = part_ml[(base_slot + u64(sp_m)) * 2u64 + 1u64];
+            let m_sp_m: f32 = part_ml[(base_slot + u64(sp_m)) * 2u64 + 0u64];
+            m_max = select(l_sp_m > 0.0, max(m_max, m_sp_m), m_max);
+        }
+        let l_tot: f32 = 0.0;
+        for_uniform sp_l in 0u..n_splits {
+            let l_sp_l: f32 = part_ml[(base_slot + u64(sp_l)) * 2u64 + 1u64];
+            let m_sp_l: f32 = part_ml[(base_slot + u64(sp_l)) * 2u64 + 0u64];
+            let w_l: f32 = select(l_sp_l > 0.0, exp(m_sp_l - m_max), 0.0);
+            l_tot = fma(l_sp_l, w_l, l_tot);
+        }
+        let inv_l: f32 = select(l_tot > 0.0, 1.0 / l_tot, 0.0);
+        let q_off: u64 = (u64(t) * u64(n_q) + u64(qh)) * u64(head_dim);
+        lane_for d in tid_x()..head_dim step bdim_x() {
+            let o_tot: f32 = 0.0;
+            lane_for sp_o in 0u..n_splits {
+                let l_sp_o: f32 = part_ml[(base_slot + u64(sp_o)) * 2u64 + 1u64];
+                lane_if (l_sp_o > 0.0) {
+                    let w_o: f32 = exp(part_ml[(base_slot + u64(sp_o)) * 2u64 + 0u64] - m_max);
+                    let po_idx: u64 = (base_slot + u64(sp_o)) * u64(head_dim) + u64(d);
+                    o_tot = fma(part_o[po_idx], w_o, o_tot);
+                }
+            }
+            let res: f32 = o_tot * inv_l;
+            lane_if (use_gate != 0u) {
+                res = res * sigmoid(bf16_to_f32(gate[q_off + u64(d)]));
+            }
+            out_y[q_off + u64(d)] = f32_to_bf16(res);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [32, 1, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical DFlash-2 hybrid context-SWA + bidirectional block GQA attention.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -82,14 +129,82 @@ kernel laminar_dflash_attn_bf16 {
 }
 
 #[doc("Canonical causal / sliding-window GQA attention over BF16 KV cache with learned per-head attention sink logit and optional logit softcap.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_gqa_attn_sink_bf16 {
-    attention_desc(
-        op = gqa_attn_sink,
-        kv_enc = bf16,
-        mask = sliding_window,
-    );
+kernel laminar_gqa_attn_sink_bf16(
+    act q: bf16,
+    state(const) k_cache: bf16,
+    state(const) v_cache: bf16,
+    weight sinks: f32,
+    out out: bf16,
+    param pos0: u32,
+    param n_toks: u32,
+    param n_q_heads: u32,
+    param n_kv_heads: u32,
+    param head_dim: u32,
+    param kv_cap: u32,
+    param window: u32,
+    param is_ring: u32,
+    param scale: f32,
+    param softcap: f32,
+) {
+    block {
+        shared s_q: [f32; 256];
+        shared s_acc: [f32; 256];
+        shared s_red: [f32; 128];
+
+        let qh: u32 = bid_x();
+        let t: u32 = bid_y();
+        if_uniform (qh >= n_q_heads || t >= n_toks) { return; }
+        let gqa: u32 = n_q_heads / n_kv_heads;
+        let kvh: u32 = qh / gqa;
+        let q_pos: u32 = pos0 + t;
+        let end_pos: u32 = q_pos + 1u;
+        let start_pos: u32 = select(window > 0u && end_pos > window, end_pos - window, 0u);
+        let q_base: u64 = (u64(t) * u64(n_q_heads) + u64(qh)) * u64(head_dim);
+        lane_for d in tid_x()..head_dim step 128u {
+            store<f32>(shared, s_q, d, bf16_to_f32(q[q_base + u64(d)]), scope = disjoint);
+            store<f32>(shared, s_acc, d, 0.0, scope = disjoint);
+        }
+        sync(cta, shared);
+        let m_run: f32 = sinks[u64(qh)];
+        let l_run: f32 = 1.0;
+        for_uniform kv_pos in start_pos..end_pos {
+            let slot: u32 = select(is_ring != 0u, kv_pos % kv_cap, kv_pos);
+            let kv_base: u64 = (u64(slot) * u64(n_kv_heads) + u64(kvh)) * u64(head_dim);
+            let pdot: f32 = 0.0;
+            lane_for d in tid_x()..head_dim step 128u {
+                pdot = fma(load<f32>(shared, s_q, d, scope = disjoint), bf16_to_f32(k_cache[kv_base + u64(d)]), pdot);
+            }
+            let dot: f32 = block_reduce_sum(pdot, s_red, 128, true);
+            let raw_logit: f32 = dot * scale;
+            let logit: f32 = select(softcap > 0.0, softcap * tanh(raw_logit / softcap), raw_logit);
+            let m_new: f32 = max(m_run, logit);
+            let need_rescale: bool = m_new > m_run;
+            let alpha: f32 = select(need_rescale, fast_exp2((m_run - m_new) * 1.4426950216293335), 1.0);
+            let prob: f32 = select(need_rescale, 1.0, fast_exp2((logit - m_new) * 1.4426950216293335));
+            l_run = select(need_rescale, fma(l_run, alpha, prob), l_run + prob);
+            m_run = m_new;
+            if_uniform (need_rescale) {
+                lane_for d in tid_x()..head_dim step 128u {
+                    store<f32>(shared, s_acc, d, load<f32>(shared, s_acc, d, scope = disjoint) * alpha, scope = disjoint);
+                }
+            }
+            lane_for d in tid_x()..head_dim step 128u {
+                let vv: f32 = bf16_to_f32(v_cache[kv_base + u64(d)]);
+                store<f32>(shared, s_acc, d, fma(prob, vv, load<f32>(shared, s_acc, d, scope = disjoint)), scope = disjoint);
+            }
+        }
+        let inv_l: f32 = 1.0 / l_run;
+        lane_for d in tid_x()..head_dim step 128u {
+            out[q_base + u64(d)] = f32_to_bf16(load<f32>(shared, s_acc, d, scope = disjoint) * inv_l);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [32, 1, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical sparse indirect shared-KV (K == V) attention with -1 sentinel skip and per-head attention sink.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -112,13 +227,47 @@ kernel laminar_sparse_kv_attn_sink_nvfp4 {
 }
 
 #[doc("Canonical sparse indexer scoring: scores[t, s] = sum_h relu(dot(q[t, h], k[s])) * weights[t, h].")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_indexer_score_bf16 {
-    attention_desc(
-        op = indexer_score,
-        kv_enc = bf16,
-    );
+kernel laminar_indexer_score_bf16(
+    act q: bf16,
+    act k: bf16,
+    act weights: f32,
+    out scores_out: f32,
+    param n_tokens: u32,
+    param n_heads: u32,
+    param head_dim: u32,
+    param kv_len: u32,
+) {
+    block {
+        shared s_red: [f32; 128];
+
+        let s: u32 = bid_x();
+        let t: u32 = bid_y();
+        if_uniform (s >= kv_len || t >= n_tokens) { return; }
+        let k_base: u64 = u64(s) * u64(head_dim);
+        let w_row_base: u64 = u64(t) * u64(n_heads);
+        let q_tok_base: u64 = w_row_base * u64(head_dim);
+        let total: f32 = 0.0;
+        for_uniform h in 0u..n_heads {
+            let q_base: u64 = q_tok_base + u64(h) * u64(head_dim);
+            let pdot: f32 = 0.0;
+            lane_for d in tid_x()..head_dim step 128u {
+                pdot = fma(bf16_to_f32(q[q_base + u64(d)]), bf16_to_f32(k[k_base + u64(d)]), pdot);
+            }
+            let dot: f32 = block_reduce_sum(pdot, s_red, 128, true);
+            let w_th: f32 = weights[w_row_base + u64(h)];
+            total = fma(max(dot, 0.0), w_th, total);
+        }
+        lane_if (tid_x() == 0u) {
+            scores_out[u64(t) * u64(kv_len) + u64(s)] = total;
+        } else {
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical compressed sparse indexer FP32 gated group-pooling: values = W_v @ k, gates = W_g @ k + pos_bias, pooled = RMSNorm(sum_r values[r] * softmax_r(gates)[r]).")]
 kernel laminar_compressed_indexer_key_pool_f32(

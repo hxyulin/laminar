@@ -754,6 +754,7 @@ mod tests {
                     BlockStmt::Sync(SyncOp::cta_shared()),
                 ],
             }],
+            scalar_source: None,
         };
 
         let opt = optimize_block_kernel(&mut kernel);
@@ -822,6 +823,7 @@ mod tests {
                 }),
                 BlockStmt::Sync(SyncOp::cta_shared()),
             ],
+            scalar_source: None,
         };
 
         let opt = optimize_block_kernel(&mut kernel);

@@ -278,25 +278,28 @@ fn test_live_cpu_simd_fused_elementwise_and_layernorm() {
     let prog = KernelProgram {
         name: "test_fused_silu_scale".to_owned(),
         entry_symbol: None,
-        body: KernelBody::ScalarKernel(laminar_core::dsl::ScalarKernelSpec::from_pointwise(
-            2,
-            &[
-                PointwiseStep {
-                    op: PointwiseOp::Add,
-                    args: vec![0, 1],
-                },
-                PointwiseStep {
-                    op: PointwiseOp::Silu,
-                    args: vec![2],
-                },
-                PointwiseStep {
-                    op: PointwiseOp::Scale(2.0),
-                    args: vec![3],
-                },
-            ],
-            &[2],
-            QuantEncoding::F32,
-        )),
+        body: KernelBody::from_scalar_spec_default(
+            "test_fused_silu_scale",
+            laminar_core::dsl::ScalarKernelSpec::from_pointwise(
+                2,
+                &[
+                    PointwiseStep {
+                        op: PointwiseOp::Add,
+                        args: vec![0, 1],
+                    },
+                    PointwiseStep {
+                        op: PointwiseOp::Silu,
+                        args: vec![2],
+                    },
+                    PointwiseStep {
+                        op: PointwiseOp::Scale(2.0),
+                        args: vec![3],
+                    },
+                ],
+                &[2],
+                QuantEncoding::F32,
+            ),
+        ),
         schedule: test_schedule(),
         epilogue: Vec::new(),
         tune_space: None,
@@ -1520,21 +1523,24 @@ fn test_live_metal_fused_elementwise_and_softmax() {
     let prog = KernelProgram {
         name: "metal_fused_add_silu".to_owned(),
         entry_symbol: None,
-        body: KernelBody::ScalarKernel(laminar_core::dsl::ScalarKernelSpec::from_pointwise(
-            2,
-            &[
-                PointwiseStep {
-                    op: PointwiseOp::Add,
-                    args: vec![0, 1],
-                },
-                PointwiseStep {
-                    op: PointwiseOp::Silu,
-                    args: vec![2],
-                },
-            ],
-            &[1],
-            QuantEncoding::F32,
-        )),
+        body: KernelBody::from_scalar_spec_default(
+            "metal_fused_add_silu",
+            laminar_core::dsl::ScalarKernelSpec::from_pointwise(
+                2,
+                &[
+                    PointwiseStep {
+                        op: PointwiseOp::Add,
+                        args: vec![0, 1],
+                    },
+                    PointwiseStep {
+                        op: PointwiseOp::Silu,
+                        args: vec![2],
+                    },
+                ],
+                &[1],
+                QuantEncoding::F32,
+            ),
+        ),
         schedule: test_schedule(),
         epilogue: Vec::new(),
         tune_space: None,
@@ -1587,10 +1593,10 @@ fn test_live_metal_fused_elementwise_and_softmax() {
     let sm_prog = KernelProgram {
         name: "metal_softmax_f32".to_owned(),
         entry_symbol: None,
-        body: KernelBody::ScalarKernel(laminar_core::dsl::ScalarKernelSpec::softmax(
-            false,
-            QuantEncoding::F32,
-        )),
+        body: KernelBody::from_scalar_spec_default(
+            "metal_softmax_f32",
+            laminar_core::dsl::ScalarKernelSpec::softmax(false, QuantEncoding::F32),
+        ),
         schedule: test_schedule(),
         epilogue: Vec::new(),
         tune_space: None,

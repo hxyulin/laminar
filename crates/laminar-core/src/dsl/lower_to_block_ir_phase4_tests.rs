@@ -9,6 +9,7 @@
 //!   WGSL, CPU, and Keel.
 
 use super::*;
+use crate::dsl::block_dsl::{load_f32, load_u32};
 use crate::dsl::{
     TargetArch,
     abi::{KernelAbi, KernelAbiParam, ScalarParam},

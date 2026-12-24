@@ -127,6 +127,7 @@ mod tests {
                 fast_body: Vec::new(),
                 tail_guard: MmaTailGuard::StaticallyFull,
             })],
+            scalar_source: None,
         }
     }
 

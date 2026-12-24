@@ -2883,23 +2883,23 @@ export norm_opt<f32, true, 3> as norm_bias_u3_f32;
         assert_eq!(m.kernels.len(), 2);
         let k_plain = &m.kernels[0];
         let k_bias = &m.kernels[1];
-        if let KernelBody::ScalarKernel(sk) = &k_plain.body {
+        if let KernelBody::BlockKernel(bk) = &k_plain.body {
             assert_eq!(
-                sk.params.len(),
+                bk.abi.params.len(),
                 3,
                 "dead `bias` buffer param must be eliminated"
             );
         } else {
-            panic!("expected ScalarKernel");
+            panic!("expected BlockKernel");
         }
-        if let KernelBody::ScalarKernel(sk) = &k_bias.body {
+        if let KernelBody::BlockKernel(bk) = &k_bias.body {
             assert_eq!(
-                sk.params.len(),
+                bk.abi.params.len(),
                 4,
                 "live `bias` buffer param must be present"
             );
         } else {
-            panic!("expected ScalarKernel");
+            panic!("expected BlockKernel");
         }
         // Verify emitted CUDA compiles cleanly without any leftover `comptime` tokens.
         for k in &m.kernels {

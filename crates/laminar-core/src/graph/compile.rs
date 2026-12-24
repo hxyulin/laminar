@@ -1274,8 +1274,11 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 transforms: Vec::new(),
             }
         }
-        KernelBody::ScalarKernel(sk) => {
-            let width = sk.static_width().unwrap_or(2048);
+        KernelBody::BlockKernel(bk) if bk.scalar_source().is_some() => {
+            let width = bk
+                .scalar_source()
+                .and_then(crate::dsl::ScalarKernelSpec::static_width)
+                .unwrap_or(2048);
             TileSchedule {
                 block_threads: 256,
                 rows_per_warp: 1,
@@ -1718,12 +1721,10 @@ fn lower_node_to_kernel(
                 if *one_plus_weight { "1pw" } else { "std" },
                 hidden
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
-                *one_plus_weight,
-                false,
-                act_enc,
-                act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::rms_norm(*one_plus_weight, false, act_enc, act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(name, body, Vec::new(), format!("RMSNorm H={hidden}")),
@@ -1743,12 +1744,10 @@ fn lower_node_to_kernel(
                 if *one_plus_weight { "1pw" } else { "std" },
                 hidden
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
-                *one_plus_weight,
-                true,
-                act_enc,
-                act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::rms_norm(*one_plus_weight, true, act_enc, act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -1776,12 +1775,10 @@ fn lower_node_to_kernel(
                 dst_enc.short_name(),
                 hidden
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
-                *one_plus_weight,
-                false,
-                act_enc,
-                dst_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::rms_norm(*one_plus_weight, false, act_enc, dst_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -1893,15 +1890,17 @@ fn lower_node_to_kernel(
             let num_kv_heads = (k_elems / (*head_dim).max(1)).max(1).min(num_q_heads);
             let rot_dim = partial_rotary_dim.unwrap_or(*head_dim).min(*head_dim);
             let name = format!("rope_kv_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}_r{rot_dim}");
-            let body =
-                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rope_qknorm_kv_write(
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::rope_qknorm_kv_write(
                     *head_dim,
                     rot_dim,
                     *rope_theta as f32,
                     false,
                     false,
                     QuantEncoding::Fp8E4m3,
-                ));
+                ),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2212,10 +2211,10 @@ fn lower_node_to_kernel(
         }
         OpKind::CrossEntropyLoss { vocab_size, .. } => {
             let name = format!("cross_entropy_fwd_v{vocab_size}");
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::cross_entropy_loss(
-                QuantEncoding::F32,
-                false,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::cross_entropy_loss(QuantEncoding::F32, false),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2229,10 +2228,10 @@ fn lower_node_to_kernel(
         }
         OpKind::CrossEntropyBwd { vocab_size, .. } => {
             let name = format!("cross_entropy_bwd_v{vocab_size}");
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::cross_entropy_loss(
-                QuantEncoding::F32,
-                true,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::cross_entropy_loss(QuantEncoding::F32, true),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2344,10 +2343,10 @@ fn lower_node_to_kernel(
                 .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
             let opw = if *one_plus_weight { "1pw" } else { "std" };
             let name = format!("rmsnorm_bwd_{opw}_h{hidden}");
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm_bwd(
-                *one_plus_weight,
-                act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::rms_norm_bwd(*one_plus_weight, act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2365,8 +2364,10 @@ fn lower_node_to_kernel(
                 .first()
                 .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
             let name = format!("silu_mul_bwd_h{hidden}");
-            let body =
-                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::silu_mul_bwd(act_enc));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::silu_mul_bwd(act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2396,14 +2397,17 @@ fn lower_node_to_kernel(
             let num_kv_heads = (k_elems / (*head_dim).max(1)).max(1).min(num_q_heads);
             let rot_dim = partial_rotary_dim.unwrap_or(*head_dim).min(*head_dim);
             let name = format!("rope_bwd_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}_r{rot_dim}");
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rope_bwd(
-                *head_dim,
-                num_q_heads,
-                num_kv_heads,
-                rot_dim,
-                *rope_theta as f32,
-                act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::rope_bwd(
+                    *head_dim,
+                    num_q_heads,
+                    num_kv_heads,
+                    rot_dim,
+                    *rope_theta as f32,
+                    act_enc,
+                ),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2465,9 +2469,10 @@ fn lower_node_to_kernel(
                 param_enc.short_name(),
                 state_enc.short_name()
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::adamw_step(
-                param_enc, state_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::adamw_step(param_enc, state_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2497,9 +2502,10 @@ fn lower_node_to_kernel(
                 "embed_v{vocab_size}_h{hidden_size}_{}",
                 weight_enc.short_name()
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::embed_lookup(
-                weight_enc, out_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::embed_lookup(weight_enc, out_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2522,7 +2528,10 @@ fn lower_node_to_kernel(
                 "embed_bwd_v{vocab_size}_h{hidden_size}_{}",
                 act_enc.short_name()
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::embed_bwd(act_enc));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::embed_bwd(act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2539,8 +2548,10 @@ fn lower_node_to_kernel(
                 block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
             });
             let name = format!("grad_clip_norm_{}", act_enc.short_name());
-            let body =
-                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::grad_clip_norm(act_enc));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::grad_clip_norm(act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2562,9 +2573,10 @@ fn lower_node_to_kernel(
             });
             let bias_tag = if *has_bias { "bias" } else { "nobias" };
             let name = format!("layer_norm_h{hidden}_{bias_tag}_{}", act_enc.short_name());
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::layer_norm(
-                *has_bias, act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::layer_norm(*has_bias, act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(name, body, Vec::new(), format!("LayerNorm H={hidden}")),
@@ -2584,9 +2596,10 @@ fn lower_node_to_kernel(
                 "layer_norm_bwd_h{hidden}_{bias_tag}_{}",
                 act_enc.short_name()
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::layer_norm_bwd(
-                *has_bias, act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::layer_norm_bwd(*has_bias, act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2613,8 +2626,10 @@ fn lower_node_to_kernel(
             });
             let tag = if backward { "bwd" } else { "fwd" };
             let name = format!("softmax_{tag}_c{cols}_{}", act_enc.short_name());
-            let body =
-                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::softmax(backward, act_enc));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::softmax(backward, act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(name, body, Vec::new(), format!("Softmax {tag} C={cols}")),
@@ -2636,12 +2651,15 @@ fn lower_node_to_kernel(
                 .join("_");
             let hash = &sha256_hex(format!("{sig}:{num_inputs}:{output_steps:?}").as_bytes())[..8];
             let name = format!("fused_pw_{}_{}", hash, act_enc.short_name());
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::from_pointwise(
-                *num_inputs,
-                steps,
-                output_steps,
-                act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::from_pointwise(
+                    *num_inputs,
+                    steps,
+                    output_steps,
+                    act_enc,
+                ),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2745,12 +2763,15 @@ fn lower_node_to_kernel(
                 hash,
                 act_enc.short_name()
             );
-            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::from_pointwise(
-                num_inputs,
-                &steps,
-                &[out_step],
-                act_enc,
-            ));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::from_pointwise(
+                    num_inputs,
+                    &steps,
+                    &[out_step],
+                    act_enc,
+                ),
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2781,11 +2802,14 @@ fn lower_node_to_kernel(
                 "hc_{dir_label}_s{streams}_h{hidden}_{}",
                 act_enc.short_name()
             );
-            let body = KernelBody::ScalarKernel(if is_down {
-                crate::dsl::ScalarKernelSpec::hc_down_mix(streams, act_enc)
-            } else {
-                crate::dsl::ScalarKernelSpec::hc_up_mix(streams, act_enc)
-            });
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                if is_down {
+                    crate::dsl::ScalarKernelSpec::hc_down_mix(streams, act_enc)
+                } else {
+                    crate::dsl::ScalarKernelSpec::hc_up_mix(streams, act_enc)
+                },
+            );
             Some((
                 name.clone(),
                 make_prog(
@@ -2800,8 +2824,10 @@ fn lower_node_to_kernel(
         OpKind::PleGate { ple_dim } => {
             let hidden = (*ple_dim).max(1);
             let name = format!("ple_gather_add_h{hidden}_{}", act_enc.short_name());
-            let body =
-                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::ple_gather_add(act_enc));
+            let body = KernelBody::from_scalar_spec_default(
+                &name,
+                crate::dsl::ScalarKernelSpec::ple_gather_add(act_enc),
+            );
             Some((
                 name.clone(),
                 make_prog(

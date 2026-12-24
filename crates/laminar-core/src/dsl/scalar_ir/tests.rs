@@ -166,8 +166,8 @@ fn scalar_kernels_roundtrip_fmt_verify_and_emit_all_backends() {
     for src in &samples {
         let prog = parse_lam_single(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
         assert!(
-            matches!(prog.body, KernelBody::ScalarKernel(_)),
-            "expected ScalarKernel for `{}`",
+            matches!(prog.body, KernelBody::BlockKernel(ref bk) if bk.scalar_source().is_some()),
+            "expected frontend-desugared BlockKernel (scalar_source) for `{}`",
             prog.name
         );
 
@@ -445,8 +445,7 @@ map i in 0..n {
 }
 }
 ";
-    let prog = parse_lam_single(bad_reduce).unwrap();
-    assert!(try_lower_to_block_ir(&prog).unwrap().is_err());
+    assert!(parse_lam_single(bad_reduce).is_err());
 
     // Writing to read-only `act` buffer is illegal.
     let bad_ro = r"
@@ -456,8 +455,7 @@ map i in 0..n {
 }
 }
 ";
-    let prog = parse_lam_single(bad_ro).unwrap();
-    assert!(try_lower_to_block_ir(&prog).unwrap().is_err());
+    assert!(parse_lam_single(bad_ro).is_err());
 
     // `grid_rows` with a warp per row would run rows past the grid.
     let grid_rows = |reduce: &str| {
@@ -465,7 +463,7 @@ map i in 0..n {
             "kernel k(act x: bf16, out y: bf16) {{ schedule {{ threads: 64{reduce} }} \
              reduce_rows r in 0..grid_rows, c in 0..64 {{ y[r, c] = x[r, c]; }} }}"
         );
-        try_lower_to_block_ir(&parse_lam_single(&src).unwrap()).unwrap()
+        parse_lam_single(&src)
     };
     assert!(grid_rows("").is_err());
     assert!(grid_rows(", reduce: warp").is_err());
@@ -479,8 +477,7 @@ map i in 0..n {
 }
 }
 ";
-    let prog = parse_lam_single(bad_2d).unwrap();
-    assert!(try_lower_to_block_ir(&prog).unwrap().is_err());
+    assert!(parse_lam_single(bad_2d).is_err());
 
     // Assigning to an immutable `let` binding is illegal.
     let bad_immut = r"
@@ -492,8 +489,7 @@ map i in 0..n {
 }
 }
 ";
-    let prog = parse_lam_single(bad_immut).unwrap();
-    assert!(try_lower_to_block_ir(&prog).unwrap().is_err());
+    assert!(parse_lam_single(bad_immut).is_err());
 
     // CTA reduction inside an inner `for` loop is illegal.
     let bad_for_reduce = r"
@@ -506,8 +502,7 @@ reduce_rows r in 0..rows, c in 0..cols {
 }
 }
 ";
-    let prog = parse_lam_single(bad_for_reduce).unwrap();
-    assert!(try_lower_to_block_ir(&prog).unwrap().is_err());
+    assert!(parse_lam_single(bad_for_reduce).is_err());
 }
 
 #[test]
@@ -516,8 +511,8 @@ fn canonical_spatial_lam_kernels_roundtrip_verify_and_emit_all_backends() {
     assert_eq!(progs.len(), 5);
     for prog in &progs {
         assert!(
-            matches!(prog.body, KernelBody::ScalarKernel(_)),
-            "spatial kernel `{}` must be a ScalarKernel",
+            matches!(prog.body, KernelBody::BlockKernel(ref bk) if bk.scalar_source().is_some()),
+            "spatial kernel `{}` must be a frontend-desugared BlockKernel",
             prog.name
         );
         let fmt1 = format_program(prog);
@@ -711,10 +706,8 @@ map idx in 0..n {
 }
 }
 ";
-    let bad_p = parse_lam_single(bad_float_bit).expect("parse bad_float_bit");
-    let err = try_lower_to_block_ir(&bad_p)
-        .unwrap()
-        .expect_err("float bitwise op must fail lowering");
+    let err = parse_lam_single(bad_float_bit)
+        .expect_err("float bitwise op must fail frontend desugaring");
     assert!(err.to_string().contains("integer operands"), "{err}");
 
     // `round_to(bf16, ...)` and `round_to(f16, ...)` round-trip, emit, and match exact codec rounding.
@@ -781,8 +774,8 @@ fn post_norm_add_rmsnorm_bf16_scalar_kernel_matches_independent_f64_oracle() {
         .find(|k| k.name == "laminar_post_norm_add_rmsnorm_bf16")
         .expect("canonical laminar_post_norm_add_rmsnorm_bf16");
     assert!(
-        matches!(prog.body, KernelBody::ScalarKernel(_)),
-        "laminar_post_norm_add_rmsnorm_bf16 should be a pure .lam ScalarKernel"
+        matches!(prog.body, KernelBody::BlockKernel(ref bk) if bk.scalar_source().is_some()),
+        "laminar_post_norm_add_rmsnorm_bf16 should be a frontend-desugared BlockKernel"
     );
     let (bk, report) = try_lower_to_block_ir(&prog).unwrap().unwrap();
     assert_eq!(report.verified_backends.len(), 4);
@@ -924,10 +917,8 @@ reduce_rows r in 0..rows, c in 0..cols {
 }
 }
 ";
-    let sp = parse_lam_single(stale_lam).expect("parse stale_lam");
-    let err = try_lower_to_block_ir(&sp)
-        .unwrap()
-        .expect_err("referencing stale col_def after store must fail");
+    let err =
+        parse_lam_single(stale_lam).expect_err("referencing stale col_def after store must fail");
     assert!(
         err.to_string().contains("mutated by an earlier pass"),
         "{err}"

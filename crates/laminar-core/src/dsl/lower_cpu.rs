@@ -201,7 +201,6 @@ fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
 
     let params: Vec<TileParam> = match &program.body {
         KernelBody::Contract(c) => c.full_cuda_params(),
-        KernelBody::ScalarKernel(s) => s.params.clone(),
         KernelBody::BlockKernel(bk) => bk
             .abi
             .params
@@ -225,7 +224,6 @@ fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
         KernelBody::AttentionDesc(a) => a.full_cuda_params(),
         KernelBody::MoeDesc(m) => m.full_cuda_params(),
         KernelBody::UtilityDesc(u) => u.full_cuda_params(),
-        KernelBody::DflashDesc(d) => d.full_cuda_params(),
         _ => return,
     };
 
@@ -294,23 +292,20 @@ pub fn emit_cpu_program_body(
 ) -> anyhow::Result<[u32; 3]> {
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
-        KernelBody::ScalarKernel(spec) => {
-            let (_kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("ScalarKernel `{entry_symbol}` failed to lower to BlockIr")
-                })??;
-            super::emit_scalar_cpu::emit_scalar_kernel_cpu(src, entry_symbol, spec, program)
-        }
-        KernelBody::BlockKernel(_) => {
+        KernelBody::BlockKernel(bk) => {
             let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
                 .ok_or_else(|| {
                 anyhow::anyhow!("BlockKernel `{entry_symbol}` failed to lower to BlockIr")
             })??;
-            entry_symbol.clone_into(&mut kernel.name);
-            let gx = format!("{}u", kernel.launch.default_grid[0].max(1));
-            let gy = format!("{}u", kernel.launch.default_grid[1].max(1));
-            let gz = format!("{}u", kernel.launch.default_grid[2].max(1));
-            super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, [&gx, &gy, &gz])
+            if let Some(spec) = bk.scalar_source() {
+                super::emit_scalar_cpu::emit_scalar_kernel_cpu(src, entry_symbol, spec, program)
+            } else {
+                entry_symbol.clone_into(&mut kernel.name);
+                let gx = format!("{}u", kernel.launch.default_grid[0].max(1));
+                let gy = format!("{}u", kernel.launch.default_grid[1].max(1));
+                let gz = format!("{}u", kernel.launch.default_grid[2].max(1));
+                super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, [&gx, &gy, &gz])
+            }
         }
         KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {
@@ -376,25 +371,6 @@ pub fn emit_cpu_program_body(
             anyhow::bail!(
                 "canonical AttentionDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
             );
-        }
-        KernelBody::DflashDesc(_) => {
-            anyhow::bail!(
-                "canonical DflashDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
-            );
-        }
-        KernelBody::UtilityDesc(u)
-            if matches!(
-                u.op,
-                crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
-                    | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
-            ) =>
-        {
-            let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
-                .ok_or_else(|| {
-                anyhow::anyhow!("UtilityDesc `{entry_symbol}` failed to lower to BlockIr")
-            })??;
-            entry_symbol.clone_into(&mut kernel.name);
-            super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, ["(k / 256u)", "rows", "1u"])
         }
         KernelBody::UtilityDesc(_) => {
             anyhow::bail!(

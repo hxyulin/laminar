@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dsl::{
-    AttentionSpec, BlockKernel, BlockStmt, ContractSpec, CustomKernelOp, DflashSpec, EpilogueOp,
-    InlineTarget, KernelAbi, KernelBody, KernelProgram, LaunchGeometry, MoeSpec, PdlMode,
-    PdlPolicy, ReduceScope, ScalarDomain, ScalarKernelSpec, ScalarStmt, ScanSpec, SharedAlloc,
-    SourceLoc, TileSchedule, TiledGemmSpec, TuneSpace, UtilitySpec,
+    AttentionSpec, BlockKernel, BlockStmt, ContractSpec, CustomKernelOp, EpilogueOp, InlineTarget,
+    KernelAbi, KernelBody, KernelProgram, LaunchGeometry, MoeSpec, PdlMode, PdlPolicy, ReduceScope,
+    ScalarDomain, ScalarKernelSpec, ScalarStmt, ScanSpec, SharedAlloc, SourceLoc, TileSchedule,
+    TiledGemmSpec, TuneSpace, UtilitySpec,
 };
 
 use super::{
@@ -31,7 +31,6 @@ enum StructuredBody {
     TiledGemm(TiledGemmSpec),
     Scan(ScanSpec),
     AttentionDesc(AttentionSpec),
-    DflashDesc(DflashSpec),
     UtilityDesc(UtilitySpec),
     MoeDesc(MoeSpec),
 }
@@ -45,7 +44,6 @@ impl StructuredBody {
             Self::TiledGemm(_) => "tiled_gemm",
             Self::Scan(_) => "scan",
             Self::AttentionDesc(_) => "attention_desc",
-            Self::DflashDesc(_) => "dflash_desc",
             Self::UtilityDesc(_) => "utility_desc",
             Self::MoeDesc(_) => "moe_desc",
         }
@@ -187,10 +185,6 @@ impl Parser {
                         kw_span,
                     )?;
                 }
-                "dflash_desc" => {
-                    let spec = self.parse_dflash_desc_block(kw_span)?;
-                    set_structured(&mut structured, StructuredBody::DflashDesc(spec), kw_span)?;
-                }
                 "utility_desc" => {
                     let spec = self.parse_utility_desc_block(kw_span)?;
                     set_structured(&mut structured, StructuredBody::UtilityDesc(spec), kw_span)?;
@@ -324,15 +318,6 @@ impl Parser {
                         .unwrap_or_else(|| apply_attr_schedule(spec.default_schedule(), &attrs));
                     (KernelBody::AttentionDesc(spec), sched)
                 }
-                StructuredBody::DflashDesc(mut spec) => {
-                    if !raw_order.is_empty() {
-                        spec.params =
-                            collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
-                    }
-                    let sched = explicit_sched
-                        .unwrap_or_else(|| apply_attr_schedule(spec.default_schedule(), &attrs));
-                    (KernelBody::DflashDesc(spec), sched)
-                }
                 StructuredBody::UtilityDesc(mut spec) => {
                     if !raw_order.is_empty() {
                         spec.params =
@@ -379,7 +364,13 @@ impl Parser {
                             attrs.occupancy.unwrap_or_default(),
                         )
                     });
-                    (KernelBody::ScalarKernel(spec), sched)
+                    let body = KernelBody::from_scalar_spec(&name, spec, &sched).map_err(|e| {
+                        ParseError::new(
+                            kernel_span,
+                            format!("failed to desugar scalar kernel `{name}` to BlockIr: {e}"),
+                        )
+                    })?;
+                    (body, sched)
                 }
                 StructuredBody::Block(abi, shared_allocs, body) => {
                     let (launch, pdl) = if let Some(lp) = block_schedule {
@@ -413,6 +404,7 @@ impl Parser {
                         pdl,
                         shared_allocs,
                         body,
+                        scalar_source: None,
                     };
                     bk.populate_pdl_readonly_from_abi();
                     let sched = block_parser::tile_schedule_from_block_kernel(&bk);

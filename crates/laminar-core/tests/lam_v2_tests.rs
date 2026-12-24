@@ -11,11 +11,10 @@ use std::collections::BTreeMap;
 
 use laminar_core::{
     dsl::{
-        BlockKernel, EvalPrecision, EvalScalar, KernelAbi, KernelBody, LaunchGeometry, ScalarType,
-        SwizzleMode,
+        BlockKernel, EvalPrecision, EvalScalar, KernelBody, ScalarType, SwizzleMode,
         block_comptime::specialize_block_kernel,
         block_passes::run_block_passes,
-        eval_block_ir, lower_scalar_kernel_to_block_ir,
+        eval_block_ir,
         scalar_codec::{bf16_to_f64, f64_to_bf16, f64_to_fp8_e4m3, fp8_e4m3_to_f64},
         stdlib::embedded_stdlib_vfs_lookup,
     },
@@ -302,17 +301,11 @@ kernel block_with_fns(
     let module = parse_lam_module(src).expect("parse inline fn module");
     assert_eq!(module.kernels.len(), 3);
 
-    // 1. Scalar `map` kernel lowered to BlockIr + verified + evaluated against FP64 oracle.
-    let KernelBody::ScalarKernel(sk_map) = &module.kernels[0].body else {
-        panic!("expected ScalarKernel for map_with_fns");
+    // 1. Scalar `map` kernel frontend-desugared to BlockIr + verified + evaluated against FP64 oracle.
+    let KernelBody::BlockKernel(bk_map_src) = &module.kernels[0].body else {
+        panic!("expected BlockKernel for map_with_fns");
     };
-    let mut bk_map = lower_scalar_kernel_to_block_ir(
-        &module.kernels[0].name,
-        KernelAbi::from_tile_params(&sk_map.params),
-        LaunchGeometry::default(),
-        sk_map,
-    )
-    .expect("lower map_with_fns to BlockIr");
+    let mut bk_map = (**bk_map_src).clone();
     run_block_passes(&mut bk_map).expect("Passes 1-4 map_with_fns");
     emit_five_backends(&bk_map);
 
@@ -340,17 +333,11 @@ kernel block_with_fns(
         assert!((got - want).abs() < 1e-4, "map[{i}]: got={got} want={want}");
     }
 
-    // 2. Scalar `reduce_rows` kernel lowered to BlockIr + verified.
-    let KernelBody::ScalarKernel(sk_red) = &module.kernels[1].body else {
-        panic!("expected ScalarKernel for reduce_with_fns");
+    // 2. Scalar `reduce_rows` kernel frontend-desugared to BlockIr + verified.
+    let KernelBody::BlockKernel(bk_red_src) = &module.kernels[1].body else {
+        panic!("expected BlockKernel for reduce_with_fns");
     };
-    let mut bk_red = lower_scalar_kernel_to_block_ir(
-        &module.kernels[1].name,
-        KernelAbi::from_tile_params(&sk_red.params),
-        LaunchGeometry::default(),
-        sk_red,
-    )
-    .expect("lower reduce_with_fns to BlockIr");
+    let mut bk_red = (**bk_red_src).clone();
     run_block_passes(&mut bk_red).expect("Passes 1-4 reduce_with_fns");
     emit_five_backends(&bk_red);
 

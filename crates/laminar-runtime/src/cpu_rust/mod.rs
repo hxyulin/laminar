@@ -611,9 +611,10 @@ impl RustCpuRuntime {
         let (kernel, _report) = laminar_core::dsl::try_lower_to_block_ir(program)
             .with_context(|| format!("kernel `{}` does not lower to BlockIr", program.name))??;
         let (auto_grid, auto_block) = match &program.body {
-            laminar_core::dsl::KernelBody::ScalarKernel(sk) => {
-                sk.resolve_launch(scalars, kernel.launch.block_dim[0])?
-            }
+            laminar_core::dsl::KernelBody::BlockKernel(bk) if bk.scalar_source().is_some() => bk
+                .scalar_source()
+                .expect("checked is_some")
+                .resolve_launch(scalars, kernel.launch.block_dim[0])?,
             _ => laminar_core::dsl::canonical_block_launch(&kernel.name, scalars)
                 .unwrap_or((kernel.launch.default_grid, kernel.launch.block_dim)),
         };

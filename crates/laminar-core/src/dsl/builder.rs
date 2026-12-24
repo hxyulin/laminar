@@ -65,13 +65,16 @@ impl KernelBuilder {
         name: impl Into<String>,
         spec: super::scalar_ir::ScalarKernelSpec,
     ) -> Self {
+        let name = name.into();
         let schedule = spec.default_schedule(PdlPolicy::disabled(), OccupancyContract::default());
+        let body = KernelBody::from_scalar_spec(&name, spec, &schedule)
+            .unwrap_or_else(|e| panic!("failed to desugar ScalarKernelSpec `{name}`: {e}"));
         Self {
             program: KernelProgram {
-                name: name.into(),
+                name,
                 description: String::new(),
                 entry_symbol: None,
-                body: KernelBody::ScalarKernel(spec),
+                body,
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -140,23 +143,6 @@ impl KernelBuilder {
                 description: String::new(),
                 entry_symbol: None,
                 body: KernelBody::AttentionDesc(spec),
-                schedule,
-                epilogue: Vec::new(),
-                tune_space: None,
-            },
-        }
-    }
-
-    /// Starts a composable [`crate::dsl::DflashSpec`] DFlash-2 kernel with a smart default schedule.
-    #[must_use]
-    pub fn dflash_desc(name: impl Into<String>, spec: crate::dsl::DflashSpec) -> Self {
-        let schedule = spec.default_schedule();
-        Self {
-            program: KernelProgram {
-                name: name.into(),
-                description: String::new(),
-                entry_symbol: None,
-                body: KernelBody::DflashDesc(spec),
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -338,21 +324,28 @@ impl KernelBuilder {
     /// Starts an RMSNorm kernel (`hidden`, `eps`) backed by a portable [`ScalarKernelSpec`].
     #[must_use]
     pub fn rms_norm(name: impl Into<String>, hidden: usize, _eps: f32) -> Self {
+        let name = name.into();
         let mut schedule = base_schedule(256);
         schedule.reduce_scope = ReduceScope::Block;
         schedule.tile_n = u32::try_from(hidden).unwrap_or(2048);
         schedule.tile_k = u32::try_from(hidden).unwrap_or(2048);
+        let body = KernelBody::from_scalar_spec(
+            &name,
+            crate::dsl::ScalarKernelSpec::rms_norm(
+                false,
+                false,
+                QuantEncoding::Bf16,
+                QuantEncoding::Bf16,
+            ),
+            &schedule,
+        )
+        .unwrap_or_else(|e| panic!("failed to desugar rms_norm `{name}`: {e}"));
         Self {
             program: KernelProgram {
-                name: name.into(),
+                name,
                 description: String::new(),
                 entry_symbol: None,
-                body: KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
-                    false,
-                    false,
-                    QuantEncoding::Bf16,
-                    QuantEncoding::Bf16,
-                )),
+                body,
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -478,16 +471,23 @@ impl KernelBuilder {
         self
     }
 
-    /// Sets `(1 + weight)` offset and fused residual add options on an RMSNorm [`ScalarKernel`](KernelBody::ScalarKernel).
+    /// Sets `(1 + weight)` offset and fused residual add options on an RMSNorm kernel.
     #[must_use]
     pub fn rms_options(mut self, one_plus_weight: bool, residual_add: bool) -> Self {
-        if matches!(self.program.body, KernelBody::ScalarKernel(_)) {
-            self.program.body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
-                one_plus_weight,
-                residual_add,
-                QuantEncoding::Bf16,
-                QuantEncoding::Bf16,
-            ));
+        if let KernelBody::BlockKernel(ref bk) = self.program.body
+            && bk.scalar_source().is_some()
+        {
+            self.program.body = KernelBody::from_scalar_spec(
+                &self.program.name,
+                crate::dsl::ScalarKernelSpec::rms_norm(
+                    one_plus_weight,
+                    residual_add,
+                    QuantEncoding::Bf16,
+                    QuantEncoding::Bf16,
+                ),
+                &self.program.schedule,
+            )
+            .unwrap_or_else(|e| panic!("failed to desugar rms_norm `{}`: {e}", self.program.name));
         }
         self
     }

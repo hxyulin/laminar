@@ -1,42 +1,508 @@
 #[doc("Canonical on-the-fly BF16 -> Four-Over-Six NVFP4 activation quantizer for Blackwell W4A4 TC GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_quant_act_nvfp4 {
-    utility_desc(
-        op = quant_act_nvfp4,
-    );
+kernel laminar_quant_act_nvfp4(
+    act x: bf16,
+    out x_u8: u8,
+    out x_sc: u8,
+    out x_outer: f32,
+    param m: u32,
+    param k: u32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= m) { return; }
+        let x_base: u64 = u64(row) * u64(k);
+        let n_blk: u32 = k >> 4u;
+        let half_k: u32 = k >> 1u;
+        let amax: f32 = 0.0;
+        lane_for c in tid_x()..k step 256u {
+            let av: f32 = abs(bf16_to_f32(x[x_base + u64(c)]));
+            amax = max(amax, av);
+        }
+        let row_amax: f32 = block_reduce_max(amax, s_red, 256);
+        let encoder: f32 = select(row_amax > 0.0, min(1536.0 / row_amax, 3.4028234663852886e38), 3.4028234663852886e38);
+        let decoder: f32 = 1.0 / encoder;
+        let outer: f32 = row_amax * 0.0006510416860692203;
+        lane_if (tid_x() == 0u) {
+            x_outer[u64(row)] = outer;
+        }
+        let enc6: f32 = encoder * 0.1666666716337204;
+        let enc4: f32 = encoder * 0.25;
+        let u8_base: u64 = u64(row) * u64(half_k);
+        let sc_base: u64 = u64(row) * u64(n_blk);
+        lane_for b in tid_x()..n_blk step 256u {
+            local blk: [f32; 16];
+            let bmax: f32 = 0.0;
+            lane_for j in 0u..16u unroll 0 {
+                let v: f32 = bf16_to_f32(x[x_base + u64(b * 16u + j)]);
+                blk[j] = v;
+                bmax = max(bmax, abs(v));
+            }
+            let sc6_b: u8 = f32_to_e4m3(min(bmax * enc6, 448.0));
+            let sc4_b: u8 = f32_to_e4m3(min(bmax * enc4, 448.0));
+            let sc6: f32 = e4m3_to_f32(sc6_b);
+            let sc4: f32 = e4m3_to_f32(sc4_b);
+            let sd6: f32 = sc6 * decoder;
+            let sd4: f32 = sc4 * decoder;
+            let inv6: f32 = select(sd6 > 0.0, min(1.0 / sd6, 3.4028234663852886e38), 3.4028234663852886e38);
+            let inv4: f32 = select(sd4 > 0.0, min(1.0 / sd4, 3.4028234663852886e38), 3.4028234663852886e38);
+            let e6: f32 = 0.0;
+            let e4: f32 = 0.0;
+            local p6: [u8; 8];
+            local p4: [u8; 8];
+            lane_for j in 0u..8u unroll 0 {
+                let x0: f32 = blk[j * 2u];
+                let x1: f32 = blk[j * 2u + 1u];
+                let a0: u8 = f32_to_e2m1(x0 * inv6);
+                let a1: u8 = f32_to_e2m1(x1 * inv6);
+                p6[j] = u8(u32(a0) | u32(a1) << 4u);
+                let d0: f32 = e2m1_to_f32(a0) * sc6 * outer - x0;
+                let d1: f32 = e2m1_to_f32(a1) * sc6 * outer - x1;
+                e6 = fma(d0, d0, fma(d1, d1, e6));
+                let b0: u8 = f32_to_e2m1(x0 * inv4);
+                let b1: u8 = f32_to_e2m1(x1 * inv4);
+                p4[j] = u8(u32(b0) | u32(b1) << 4u);
+                let q0: f32 = e2m1_to_f32(b0) * sc4 * outer - x0;
+                let q1: f32 = e2m1_to_f32(b1) * sc4 * outer - x1;
+                e4 = fma(q0, q0, fma(q1, q1, e4));
+            }
+            let use4: bool = e4 < e6;
+            x_sc[sc_base + u64(b)] = select(use4, sc4_b, sc6_b);
+            lane_for j in 0u..8u unroll 0 {
+                x_u8[u8_base + u64(b * 8u + j)] = select(use4, p4[j], p6[j]);
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical per-row dynamic FP8 E4M3 activation quantizer for Ada sm_89+ W4A8 TC GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_quant_act_fp8_e4m3 {
-    utility_desc(
-        op = quant_act_fp8_e4m3,
-    );
+kernel laminar_quant_act_fp8_e4m3(
+    act x: bf16,
+    out x_fp8: u8,
+    out x_scale: f32,
+    param m: u32,
+    param k: u32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= m) { return; }
+        let base: u64 = u64(row) * u64(k);
+        let amax: f32 = 0.0;
+        lane_for c in tid_x()..k step 256u {
+            let av: f32 = abs(bf16_to_f32(x[base + u64(c)]));
+            amax = max(amax, av);
+        }
+        let row_amax: f32 = block_reduce_max(amax, s_red, 256);
+        let sc: f32 = max(row_amax * 0.004166666883975267, 9.999999960041972e-13);
+        let inv_sc: f32 = 1.0 / sc;
+        lane_if (tid_x() == 0u) {
+            x_scale[u64(row)] = sc;
+        }
+        lane_for c in tid_x()..k step 256u {
+            let idx: u64 = base + u64(c);
+            let xv: f32 = bf16_to_f32(x[idx]);
+            x_fp8[idx] = f32_to_e4m3(xv * inv_sc);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical batched 256-point normalized Fast Walsh-Hadamard Transform (BF16 -> F32, 1 warp per 256-chunk).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_fwht256_bf16_to_f32 {
-    utility_desc(
-        op = fwht256_bf16_to_f32,
-    );
+kernel laminar_fwht256_bf16_to_f32(
+    act src: bf16,
+    out dst: f32,
+    param rows: u32,
+    param k: u32,
+) {
+    block {
+        let chunk: u32 = bid_x();
+        let row: u32 = bid_y();
+        if_uniform (row >= rows || chunk >= k >> 8u) { return; }
+        let lane: u32 = lane_id();
+        let base: u64 = u64(row) * u64(k) + u64(chunk << 8u) + u64(lane << 3u);
+        let v0: f32 = bf16_to_f32(src[base]);
+        let v1: f32 = bf16_to_f32(src[base + 1u64]);
+        let v2: f32 = bf16_to_f32(src[base + 2u64]);
+        let v3: f32 = bf16_to_f32(src[base + 3u64]);
+        let v4: f32 = bf16_to_f32(src[base + 4u64]);
+        let v5: f32 = bf16_to_f32(src[base + 5u64]);
+        let v6: f32 = bf16_to_f32(src[base + 6u64]);
+        let v7: f32 = bf16_to_f32(src[base + 7u64]);
+        let s1_a_0: f32 = v0;
+        let s1_b_1: f32 = v1;
+        v0 = s1_a_0 + s1_b_1;
+        v1 = s1_a_0 - s1_b_1;
+        let s1_a_2: f32 = v2;
+        let s1_b_3: f32 = v3;
+        v2 = s1_a_2 + s1_b_3;
+        v3 = s1_a_2 - s1_b_3;
+        let s1_a_4: f32 = v4;
+        let s1_b_5: f32 = v5;
+        v4 = s1_a_4 + s1_b_5;
+        v5 = s1_a_4 - s1_b_5;
+        let s1_a_6: f32 = v6;
+        let s1_b_7: f32 = v7;
+        v6 = s1_a_6 + s1_b_7;
+        v7 = s1_a_6 - s1_b_7;
+        let s2_a_0: f32 = v0;
+        let s2_b_2: f32 = v2;
+        v0 = s2_a_0 + s2_b_2;
+        v2 = s2_a_0 - s2_b_2;
+        let s2_a_1: f32 = v1;
+        let s2_b_3: f32 = v3;
+        v1 = s2_a_1 + s2_b_3;
+        v3 = s2_a_1 - s2_b_3;
+        let s2_a_4: f32 = v4;
+        let s2_b_6: f32 = v6;
+        v4 = s2_a_4 + s2_b_6;
+        v6 = s2_a_4 - s2_b_6;
+        let s2_a_5: f32 = v5;
+        let s2_b_7: f32 = v7;
+        v5 = s2_a_5 + s2_b_7;
+        v7 = s2_a_5 - s2_b_7;
+        let s3_a_0: f32 = v0;
+        let s3_b_4: f32 = v4;
+        v0 = s3_a_0 + s3_b_4;
+        v4 = s3_a_0 - s3_b_4;
+        let s3_a_1: f32 = v1;
+        let s3_b_5: f32 = v5;
+        v1 = s3_a_1 + s3_b_5;
+        v5 = s3_a_1 - s3_b_5;
+        let s3_a_2: f32 = v2;
+        let s3_b_6: f32 = v6;
+        v2 = s3_a_2 + s3_b_6;
+        v6 = s3_a_2 - s3_b_6;
+        let s3_a_3: f32 = v3;
+        let s3_b_7: f32 = v7;
+        v3 = s3_a_3 + s3_b_7;
+        v7 = s3_a_3 - s3_b_7;
+        let lo_1: bool = lane & 1u == 0u;
+        let o_1_0: f32 = warp_shuffle_xor(v0, 1u);
+        v0 = select(lo_1, v0 + o_1_0, o_1_0 - v0);
+        let o_1_1: f32 = warp_shuffle_xor(v1, 1u);
+        v1 = select(lo_1, v1 + o_1_1, o_1_1 - v1);
+        let o_1_2: f32 = warp_shuffle_xor(v2, 1u);
+        v2 = select(lo_1, v2 + o_1_2, o_1_2 - v2);
+        let o_1_3: f32 = warp_shuffle_xor(v3, 1u);
+        v3 = select(lo_1, v3 + o_1_3, o_1_3 - v3);
+        let o_1_4: f32 = warp_shuffle_xor(v4, 1u);
+        v4 = select(lo_1, v4 + o_1_4, o_1_4 - v4);
+        let o_1_5: f32 = warp_shuffle_xor(v5, 1u);
+        v5 = select(lo_1, v5 + o_1_5, o_1_5 - v5);
+        let o_1_6: f32 = warp_shuffle_xor(v6, 1u);
+        v6 = select(lo_1, v6 + o_1_6, o_1_6 - v6);
+        let o_1_7: f32 = warp_shuffle_xor(v7, 1u);
+        v7 = select(lo_1, v7 + o_1_7, o_1_7 - v7);
+        let lo_2: bool = lane & 2u == 0u;
+        let o_2_0: f32 = warp_shuffle_xor(v0, 2u);
+        v0 = select(lo_2, v0 + o_2_0, o_2_0 - v0);
+        let o_2_1: f32 = warp_shuffle_xor(v1, 2u);
+        v1 = select(lo_2, v1 + o_2_1, o_2_1 - v1);
+        let o_2_2: f32 = warp_shuffle_xor(v2, 2u);
+        v2 = select(lo_2, v2 + o_2_2, o_2_2 - v2);
+        let o_2_3: f32 = warp_shuffle_xor(v3, 2u);
+        v3 = select(lo_2, v3 + o_2_3, o_2_3 - v3);
+        let o_2_4: f32 = warp_shuffle_xor(v4, 2u);
+        v4 = select(lo_2, v4 + o_2_4, o_2_4 - v4);
+        let o_2_5: f32 = warp_shuffle_xor(v5, 2u);
+        v5 = select(lo_2, v5 + o_2_5, o_2_5 - v5);
+        let o_2_6: f32 = warp_shuffle_xor(v6, 2u);
+        v6 = select(lo_2, v6 + o_2_6, o_2_6 - v6);
+        let o_2_7: f32 = warp_shuffle_xor(v7, 2u);
+        v7 = select(lo_2, v7 + o_2_7, o_2_7 - v7);
+        let lo_4: bool = lane & 4u == 0u;
+        let o_4_0: f32 = warp_shuffle_xor(v0, 4u);
+        v0 = select(lo_4, v0 + o_4_0, o_4_0 - v0);
+        let o_4_1: f32 = warp_shuffle_xor(v1, 4u);
+        v1 = select(lo_4, v1 + o_4_1, o_4_1 - v1);
+        let o_4_2: f32 = warp_shuffle_xor(v2, 4u);
+        v2 = select(lo_4, v2 + o_4_2, o_4_2 - v2);
+        let o_4_3: f32 = warp_shuffle_xor(v3, 4u);
+        v3 = select(lo_4, v3 + o_4_3, o_4_3 - v3);
+        let o_4_4: f32 = warp_shuffle_xor(v4, 4u);
+        v4 = select(lo_4, v4 + o_4_4, o_4_4 - v4);
+        let o_4_5: f32 = warp_shuffle_xor(v5, 4u);
+        v5 = select(lo_4, v5 + o_4_5, o_4_5 - v5);
+        let o_4_6: f32 = warp_shuffle_xor(v6, 4u);
+        v6 = select(lo_4, v6 + o_4_6, o_4_6 - v6);
+        let o_4_7: f32 = warp_shuffle_xor(v7, 4u);
+        v7 = select(lo_4, v7 + o_4_7, o_4_7 - v7);
+        let lo_8: bool = lane & 8u == 0u;
+        let o_8_0: f32 = warp_shuffle_xor(v0, 8u);
+        v0 = select(lo_8, v0 + o_8_0, o_8_0 - v0);
+        let o_8_1: f32 = warp_shuffle_xor(v1, 8u);
+        v1 = select(lo_8, v1 + o_8_1, o_8_1 - v1);
+        let o_8_2: f32 = warp_shuffle_xor(v2, 8u);
+        v2 = select(lo_8, v2 + o_8_2, o_8_2 - v2);
+        let o_8_3: f32 = warp_shuffle_xor(v3, 8u);
+        v3 = select(lo_8, v3 + o_8_3, o_8_3 - v3);
+        let o_8_4: f32 = warp_shuffle_xor(v4, 8u);
+        v4 = select(lo_8, v4 + o_8_4, o_8_4 - v4);
+        let o_8_5: f32 = warp_shuffle_xor(v5, 8u);
+        v5 = select(lo_8, v5 + o_8_5, o_8_5 - v5);
+        let o_8_6: f32 = warp_shuffle_xor(v6, 8u);
+        v6 = select(lo_8, v6 + o_8_6, o_8_6 - v6);
+        let o_8_7: f32 = warp_shuffle_xor(v7, 8u);
+        v7 = select(lo_8, v7 + o_8_7, o_8_7 - v7);
+        let lo_16: bool = lane & 16u == 0u;
+        let o_16_0: f32 = warp_shuffle_xor(v0, 16u);
+        v0 = select(lo_16, v0 + o_16_0, o_16_0 - v0);
+        let o_16_1: f32 = warp_shuffle_xor(v1, 16u);
+        v1 = select(lo_16, v1 + o_16_1, o_16_1 - v1);
+        let o_16_2: f32 = warp_shuffle_xor(v2, 16u);
+        v2 = select(lo_16, v2 + o_16_2, o_16_2 - v2);
+        let o_16_3: f32 = warp_shuffle_xor(v3, 16u);
+        v3 = select(lo_16, v3 + o_16_3, o_16_3 - v3);
+        let o_16_4: f32 = warp_shuffle_xor(v4, 16u);
+        v4 = select(lo_16, v4 + o_16_4, o_16_4 - v4);
+        let o_16_5: f32 = warp_shuffle_xor(v5, 16u);
+        v5 = select(lo_16, v5 + o_16_5, o_16_5 - v5);
+        let o_16_6: f32 = warp_shuffle_xor(v6, 16u);
+        v6 = select(lo_16, v6 + o_16_6, o_16_6 - v6);
+        let o_16_7: f32 = warp_shuffle_xor(v7, 16u);
+        v7 = select(lo_16, v7 + o_16_7, o_16_7 - v7);
+        dst[base] = v0 * 0.0625;
+        dst[base + 1u64] = v1 * 0.0625;
+        dst[base + 2u64] = v2 * 0.0625;
+        dst[base + 3u64] = v3 * 0.0625;
+        dst[base + 4u64] = v4 * 0.0625;
+        dst[base + 5u64] = v5 * 0.0625;
+        dst[base + 6u64] = v6 * 0.0625;
+        dst[base + 7u64] = v7 * 0.0625;
+    }
+    schedule {
+        threads: 32,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical batched 256-point normalized Fast Walsh-Hadamard Transform (BF16 -> BF16, 1 warp per 256-chunk, for hoisted pre-rotated AbsVQ MoE).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_fwht256_bf16 {
-    utility_desc(
-        op = fwht256_bf16,
-    );
+kernel laminar_fwht256_bf16(
+    act src: bf16,
+    out dst: bf16,
+    param rows: u32,
+    param k: u32,
+) {
+    block {
+        let chunk: u32 = bid_x();
+        let row: u32 = bid_y();
+        if_uniform (row >= rows || chunk >= k >> 8u) { return; }
+        let lane: u32 = lane_id();
+        let base: u64 = u64(row) * u64(k) + u64(chunk << 8u) + u64(lane << 3u);
+        let v0: f32 = bf16_to_f32(src[base]);
+        let v1: f32 = bf16_to_f32(src[base + 1u64]);
+        let v2: f32 = bf16_to_f32(src[base + 2u64]);
+        let v3: f32 = bf16_to_f32(src[base + 3u64]);
+        let v4: f32 = bf16_to_f32(src[base + 4u64]);
+        let v5: f32 = bf16_to_f32(src[base + 5u64]);
+        let v6: f32 = bf16_to_f32(src[base + 6u64]);
+        let v7: f32 = bf16_to_f32(src[base + 7u64]);
+        let s1_a_0: f32 = v0;
+        let s1_b_1: f32 = v1;
+        v0 = s1_a_0 + s1_b_1;
+        v1 = s1_a_0 - s1_b_1;
+        let s1_a_2: f32 = v2;
+        let s1_b_3: f32 = v3;
+        v2 = s1_a_2 + s1_b_3;
+        v3 = s1_a_2 - s1_b_3;
+        let s1_a_4: f32 = v4;
+        let s1_b_5: f32 = v5;
+        v4 = s1_a_4 + s1_b_5;
+        v5 = s1_a_4 - s1_b_5;
+        let s1_a_6: f32 = v6;
+        let s1_b_7: f32 = v7;
+        v6 = s1_a_6 + s1_b_7;
+        v7 = s1_a_6 - s1_b_7;
+        let s2_a_0: f32 = v0;
+        let s2_b_2: f32 = v2;
+        v0 = s2_a_0 + s2_b_2;
+        v2 = s2_a_0 - s2_b_2;
+        let s2_a_1: f32 = v1;
+        let s2_b_3: f32 = v3;
+        v1 = s2_a_1 + s2_b_3;
+        v3 = s2_a_1 - s2_b_3;
+        let s2_a_4: f32 = v4;
+        let s2_b_6: f32 = v6;
+        v4 = s2_a_4 + s2_b_6;
+        v6 = s2_a_4 - s2_b_6;
+        let s2_a_5: f32 = v5;
+        let s2_b_7: f32 = v7;
+        v5 = s2_a_5 + s2_b_7;
+        v7 = s2_a_5 - s2_b_7;
+        let s3_a_0: f32 = v0;
+        let s3_b_4: f32 = v4;
+        v0 = s3_a_0 + s3_b_4;
+        v4 = s3_a_0 - s3_b_4;
+        let s3_a_1: f32 = v1;
+        let s3_b_5: f32 = v5;
+        v1 = s3_a_1 + s3_b_5;
+        v5 = s3_a_1 - s3_b_5;
+        let s3_a_2: f32 = v2;
+        let s3_b_6: f32 = v6;
+        v2 = s3_a_2 + s3_b_6;
+        v6 = s3_a_2 - s3_b_6;
+        let s3_a_3: f32 = v3;
+        let s3_b_7: f32 = v7;
+        v3 = s3_a_3 + s3_b_7;
+        v7 = s3_a_3 - s3_b_7;
+        let lo_1: bool = lane & 1u == 0u;
+        let o_1_0: f32 = warp_shuffle_xor(v0, 1u);
+        v0 = select(lo_1, v0 + o_1_0, o_1_0 - v0);
+        let o_1_1: f32 = warp_shuffle_xor(v1, 1u);
+        v1 = select(lo_1, v1 + o_1_1, o_1_1 - v1);
+        let o_1_2: f32 = warp_shuffle_xor(v2, 1u);
+        v2 = select(lo_1, v2 + o_1_2, o_1_2 - v2);
+        let o_1_3: f32 = warp_shuffle_xor(v3, 1u);
+        v3 = select(lo_1, v3 + o_1_3, o_1_3 - v3);
+        let o_1_4: f32 = warp_shuffle_xor(v4, 1u);
+        v4 = select(lo_1, v4 + o_1_4, o_1_4 - v4);
+        let o_1_5: f32 = warp_shuffle_xor(v5, 1u);
+        v5 = select(lo_1, v5 + o_1_5, o_1_5 - v5);
+        let o_1_6: f32 = warp_shuffle_xor(v6, 1u);
+        v6 = select(lo_1, v6 + o_1_6, o_1_6 - v6);
+        let o_1_7: f32 = warp_shuffle_xor(v7, 1u);
+        v7 = select(lo_1, v7 + o_1_7, o_1_7 - v7);
+        let lo_2: bool = lane & 2u == 0u;
+        let o_2_0: f32 = warp_shuffle_xor(v0, 2u);
+        v0 = select(lo_2, v0 + o_2_0, o_2_0 - v0);
+        let o_2_1: f32 = warp_shuffle_xor(v1, 2u);
+        v1 = select(lo_2, v1 + o_2_1, o_2_1 - v1);
+        let o_2_2: f32 = warp_shuffle_xor(v2, 2u);
+        v2 = select(lo_2, v2 + o_2_2, o_2_2 - v2);
+        let o_2_3: f32 = warp_shuffle_xor(v3, 2u);
+        v3 = select(lo_2, v3 + o_2_3, o_2_3 - v3);
+        let o_2_4: f32 = warp_shuffle_xor(v4, 2u);
+        v4 = select(lo_2, v4 + o_2_4, o_2_4 - v4);
+        let o_2_5: f32 = warp_shuffle_xor(v5, 2u);
+        v5 = select(lo_2, v5 + o_2_5, o_2_5 - v5);
+        let o_2_6: f32 = warp_shuffle_xor(v6, 2u);
+        v6 = select(lo_2, v6 + o_2_6, o_2_6 - v6);
+        let o_2_7: f32 = warp_shuffle_xor(v7, 2u);
+        v7 = select(lo_2, v7 + o_2_7, o_2_7 - v7);
+        let lo_4: bool = lane & 4u == 0u;
+        let o_4_0: f32 = warp_shuffle_xor(v0, 4u);
+        v0 = select(lo_4, v0 + o_4_0, o_4_0 - v0);
+        let o_4_1: f32 = warp_shuffle_xor(v1, 4u);
+        v1 = select(lo_4, v1 + o_4_1, o_4_1 - v1);
+        let o_4_2: f32 = warp_shuffle_xor(v2, 4u);
+        v2 = select(lo_4, v2 + o_4_2, o_4_2 - v2);
+        let o_4_3: f32 = warp_shuffle_xor(v3, 4u);
+        v3 = select(lo_4, v3 + o_4_3, o_4_3 - v3);
+        let o_4_4: f32 = warp_shuffle_xor(v4, 4u);
+        v4 = select(lo_4, v4 + o_4_4, o_4_4 - v4);
+        let o_4_5: f32 = warp_shuffle_xor(v5, 4u);
+        v5 = select(lo_4, v5 + o_4_5, o_4_5 - v5);
+        let o_4_6: f32 = warp_shuffle_xor(v6, 4u);
+        v6 = select(lo_4, v6 + o_4_6, o_4_6 - v6);
+        let o_4_7: f32 = warp_shuffle_xor(v7, 4u);
+        v7 = select(lo_4, v7 + o_4_7, o_4_7 - v7);
+        let lo_8: bool = lane & 8u == 0u;
+        let o_8_0: f32 = warp_shuffle_xor(v0, 8u);
+        v0 = select(lo_8, v0 + o_8_0, o_8_0 - v0);
+        let o_8_1: f32 = warp_shuffle_xor(v1, 8u);
+        v1 = select(lo_8, v1 + o_8_1, o_8_1 - v1);
+        let o_8_2: f32 = warp_shuffle_xor(v2, 8u);
+        v2 = select(lo_8, v2 + o_8_2, o_8_2 - v2);
+        let o_8_3: f32 = warp_shuffle_xor(v3, 8u);
+        v3 = select(lo_8, v3 + o_8_3, o_8_3 - v3);
+        let o_8_4: f32 = warp_shuffle_xor(v4, 8u);
+        v4 = select(lo_8, v4 + o_8_4, o_8_4 - v4);
+        let o_8_5: f32 = warp_shuffle_xor(v5, 8u);
+        v5 = select(lo_8, v5 + o_8_5, o_8_5 - v5);
+        let o_8_6: f32 = warp_shuffle_xor(v6, 8u);
+        v6 = select(lo_8, v6 + o_8_6, o_8_6 - v6);
+        let o_8_7: f32 = warp_shuffle_xor(v7, 8u);
+        v7 = select(lo_8, v7 + o_8_7, o_8_7 - v7);
+        let lo_16: bool = lane & 16u == 0u;
+        let o_16_0: f32 = warp_shuffle_xor(v0, 16u);
+        v0 = select(lo_16, v0 + o_16_0, o_16_0 - v0);
+        let o_16_1: f32 = warp_shuffle_xor(v1, 16u);
+        v1 = select(lo_16, v1 + o_16_1, o_16_1 - v1);
+        let o_16_2: f32 = warp_shuffle_xor(v2, 16u);
+        v2 = select(lo_16, v2 + o_16_2, o_16_2 - v2);
+        let o_16_3: f32 = warp_shuffle_xor(v3, 16u);
+        v3 = select(lo_16, v3 + o_16_3, o_16_3 - v3);
+        let o_16_4: f32 = warp_shuffle_xor(v4, 16u);
+        v4 = select(lo_16, v4 + o_16_4, o_16_4 - v4);
+        let o_16_5: f32 = warp_shuffle_xor(v5, 16u);
+        v5 = select(lo_16, v5 + o_16_5, o_16_5 - v5);
+        let o_16_6: f32 = warp_shuffle_xor(v6, 16u);
+        v6 = select(lo_16, v6 + o_16_6, o_16_6 - v6);
+        let o_16_7: f32 = warp_shuffle_xor(v7, 16u);
+        v7 = select(lo_16, v7 + o_16_7, o_16_7 - v7);
+        dst[base] = f32_to_bf16(v0 * 0.0625);
+        dst[base + 1u64] = f32_to_bf16(v1 * 0.0625);
+        dst[base + 2u64] = f32_to_bf16(v2 * 0.0625);
+        dst[base + 3u64] = f32_to_bf16(v3 * 0.0625);
+        dst[base + 4u64] = f32_to_bf16(v4 * 0.0625);
+        dst[base + 5u64] = f32_to_bf16(v5 * 0.0625);
+        dst[base + 6u64] = f32_to_bf16(v6 * 0.0625);
+        dst[base + 7u64] = f32_to_bf16(v7 * 0.0625);
+    }
+    schedule {
+        threads: 32,
+        min_blocks: 2,
+    }
 }
 
+
 #[doc("Canonical model-native block-16 NVFP4 (E2M1 nibbles + FP8 E4M3 scales with amax floor 6 * 2^-9) packer from BF16 rows.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_quant_pack_nvfp4_b16_bf16 {
-    utility_desc(
-        op = quant_pack_nvfp4_b16,
-    );
+kernel laminar_quant_pack_nvfp4_b16_bf16(
+    act src: bf16,
+    out dst_q: u8,
+    out dst_s: u8,
+    param n_rows: u32,
+    param dim: u32,
+) {
+    block {
+        let row: u32 = bid_x();
+        if_uniform (row >= n_rows) { return; }
+        let n_blk: u32 = dim >> 4u;
+        let src_base: u64 = u64(row) * u64(dim);
+        let q_base: u64 = u64(row) * u64(dim >> 1u);
+        let s_base: u64 = u64(row) * u64(n_blk);
+        lane_for b in tid_x()..n_blk step 64u {
+            local blk: [f32; 16];
+            let bmax: f32 = 0.01171875;
+            let blk_src: u64 = src_base + u64(b << 4u);
+            lane_for j in 0u..16u unroll 0 {
+                let v: f32 = bf16_to_f32(src[blk_src + u64(j)]);
+                blk[j] = v;
+                bmax = max(bmax, abs(v));
+            }
+            let sc_u8: u8 = f32_to_e4m3(min(bmax / 6.0, 448.0));
+            dst_s[s_base + u64(b)] = sc_u8;
+            let sc: f32 = e4m3_to_f32(sc_u8);
+            let inv_sc: f32 = select(sc > 0.0, 1.0 / sc, 0.0);
+            let blk_q: u64 = q_base + u64(b << 3u);
+            lane_for j in 0u..8u unroll 0 {
+                let x0: f32 = blk[j << 1u];
+                let x1: f32 = blk[(j << 1u) + 1u];
+                let q0: u8 = f32_to_e2m1(x0 * inv_sc);
+                let q1: u8 = f32_to_e2m1(x1 * inv_sc);
+                dst_q[blk_q + u64(j)] = u8(u32(q0) | u32(q1) << 4u);
+            }
+        }
+    }
+    schedule {
+        threads: 64,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical GPU Hybrid LDLQ NVFP4 expert slab dequant (+ optional active_list compaction) + H_256 FWHT -> f32 w_rot[rows, in_dim].")]
 #[occupancy(min_blocks = 2, max_spills = 0)]

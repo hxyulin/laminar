@@ -175,13 +175,17 @@ fn collect_lam_dir(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
 
 fn kernel_body_kind(body: &KernelBody) -> &'static str {
     match body {
-        KernelBody::ScalarKernel(_) => "scalar_kernel",
-        KernelBody::BlockKernel(_) => "block_kernel",
+        KernelBody::BlockKernel(bk) => {
+            if bk.scalar_source().is_some() {
+                "scalar_kernel"
+            } else {
+                "block_kernel"
+            }
+        }
         KernelBody::MoeDesc(_) => "moe_desc",
         KernelBody::UtilityDesc(_) => "utility_desc",
         KernelBody::TiledGemmDesc(_) => "tiled_gemm",
         KernelBody::AttentionDesc(_) => "attention_desc",
-        KernelBody::DflashDesc(_) => "dflash_desc",
         KernelBody::Scan(_) => "scan",
         KernelBody::Contract(_) => "contract",
         KernelBody::Custom(_) => "custom",

@@ -26,9 +26,9 @@ use super::{
 };
 
 use descriptors::{
-    write_attention_desc_body, write_contract_body, write_contract_header, write_dflash_desc_body,
-    write_moe_desc_body, write_params_header, write_scalar_kernel_body, write_scalar_kernel_header,
-    write_scan_body, write_tiled_gemm_desc_body, write_utility_desc_body,
+    write_attention_desc_body, write_contract_body, write_contract_header, write_moe_desc_body,
+    write_params_header, write_scalar_kernel_body, write_scalar_kernel_header, write_scan_body,
+    write_tiled_gemm_desc_body, write_utility_desc_body,
 };
 
 /// Formats a complete [`LamModule`] (`mod` + `import` + `prelude` + `type` + `kernel` + `graph` + `rewrite` items) as canonical `.lam` source.
@@ -204,19 +204,22 @@ fn write_program(out: &mut String, program: &KernelProgram) {
 
     match &program.body {
         KernelBody::BlockKernel(bk) => {
-            super::block_printer::write_block_kernel_into(out, &program.name, bk, |dst| {
-                write_epilogue_and_tune(dst, program);
-            });
-            return;
-        }
-        KernelBody::ScalarKernel(sk) => {
-            write_scalar_kernel_header(out, &program.name, sk);
-            write_scalar_kernel_body(out, sk);
-            write_defaultable_sched_and_tail(
-                out,
-                program,
-                sk.default_schedule(program.schedule.pdl, program.schedule.occupancy),
-            );
+            if let Some(sk) = bk.scalar_source() {
+                write_pdl_attr(out, program.schedule.pdl);
+                write_occupancy_attr(out, program.schedule.occupancy);
+                write_scalar_kernel_header(out, &program.name, sk);
+                write_scalar_kernel_body(out, sk);
+                write_defaultable_sched_and_tail(
+                    out,
+                    program,
+                    sk.default_schedule(program.schedule.pdl, program.schedule.occupancy),
+                );
+            } else {
+                super::block_printer::write_block_kernel_into(out, &program.name, bk, |dst| {
+                    write_epilogue_and_tune(dst, program);
+                });
+                return;
+            }
         }
         KernelBody::Contract(contract) => {
             write_contract_header(out, &program.name, contract);
@@ -241,11 +244,6 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             write_params_header(out, &program.name, &attn.params);
             write_attention_desc_body(out, attn);
             write_defaultable_sched_and_tail(out, program, attn.default_schedule());
-        }
-        KernelBody::DflashDesc(dflash) => {
-            write_params_header(out, &program.name, &dflash.params);
-            write_dflash_desc_body(out, dflash);
-            write_defaultable_sched_and_tail(out, program, dflash.default_schedule());
         }
         KernelBody::UtilityDesc(util) => {
             write_params_header(out, &program.name, &util.params);

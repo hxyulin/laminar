@@ -714,46 +714,46 @@ fn workload_for_body(
     let _ = (warps, schedule.split_k, ctx.batch);
 
     match body {
-        KernelBody::ScalarKernel(s) => {
-            let grid = s.default_grid(schedule.block_threads.max(32));
-            let ctas = u64::from(grid[0].max(1))
-                .saturating_mul(u64::from(grid[1].max(1)))
-                .saturating_mul(u64::from(grid[2].max(1)));
-            let width = s
-                .static_width()
-                .unwrap_or(schedule.tile_k.max(256) as usize) as u64;
-            let mut bytes_read = 0u64;
-            let mut bytes_written = 0u64;
-            for p in &s.params {
-                if let crate::dsl::TileParam::Buffer {
-                    encoding,
-                    read_only,
-                    ..
-                } = p
-                {
-                    let elem_bytes = (encoding.payload_bits() as u64).div_ceil(8);
-                    let row_bytes = width.saturating_mul(elem_bytes);
-                    if *read_only {
-                        bytes_read = bytes_read.saturating_add(row_bytes);
-                    } else {
-                        bytes_written = bytes_written.saturating_add(row_bytes);
+        KernelBody::BlockKernel(bk) => {
+            if let Some(s) = bk.scalar_source() {
+                let grid = s.default_grid(schedule.block_threads.max(32));
+                let ctas = u64::from(grid[0].max(1))
+                    .saturating_mul(u64::from(grid[1].max(1)))
+                    .saturating_mul(u64::from(grid[2].max(1)));
+                let width =
+                    s.static_width()
+                        .unwrap_or(schedule.tile_k.max(256) as usize) as u64;
+                let mut bytes_read = 0u64;
+                let mut bytes_written = 0u64;
+                for p in &s.params {
+                    if let crate::dsl::TileParam::Buffer {
+                        encoding,
+                        read_only,
+                        ..
+                    } = p
+                    {
+                        let elem_bytes = (encoding.payload_bits() as u64).div_ceil(8);
+                        let row_bytes = width.saturating_mul(elem_bytes);
+                        if *read_only {
+                            bytes_read = bytes_read.saturating_add(row_bytes);
+                        } else {
+                            bytes_written = bytes_written.saturating_add(row_bytes);
+                        }
                     }
                 }
+                let total_r =
+                    ctas.saturating_mul(bytes_read.max(u64::from(schedule.block_threads) * 8));
+                let total_w =
+                    ctas.saturating_mul(bytes_written.max(u64::from(schedule.block_threads) * 4));
+                return BodyWorkload {
+                    grid_dims: grid,
+                    bytes_read: total_r,
+                    bytes_written: total_w,
+                    flops: ctas.saturating_mul(width).saturating_mul(6),
+                    est_regs: schedule.occupancy.max_registers.unwrap_or(32),
+                    extra_reduce_us: if s.has_reduction() { 0.4 } else { 0.0 },
+                };
             }
-            let total_r =
-                ctas.saturating_mul(bytes_read.max(u64::from(schedule.block_threads) * 8));
-            let total_w =
-                ctas.saturating_mul(bytes_written.max(u64::from(schedule.block_threads) * 4));
-            BodyWorkload {
-                grid_dims: grid,
-                bytes_read: total_r,
-                bytes_written: total_w,
-                flops: ctas.saturating_mul(width).saturating_mul(6),
-                est_regs: schedule.occupancy.max_registers.unwrap_or(32),
-                extra_reduce_us: if s.has_reduction() { 0.4 } else { 0.0 },
-            }
-        }
-        KernelBody::BlockKernel(bk) => {
             let grid = bk.launch.default_grid;
             let ctas = u64::from(grid[0].max(1))
                 .saturating_mul(u64::from(grid[1].max(1)))
@@ -879,18 +879,6 @@ fn workload_for_body(
                 bytes_written: q_bytes.max(64),
                 flops: flops.max(64),
                 est_regs: schedule.occupancy.max_registers.unwrap_or(96),
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::DflashDesc(_d) => {
-            let b = ctx.batch.max(1) as u64;
-            let bytes = b.saturating_mul(65_536).max(64);
-            BodyWorkload {
-                grid_dims: [b as u32, 1, 1],
-                bytes_read: bytes,
-                bytes_written: (bytes / 4).max(64),
-                flops: bytes.saturating_mul(2),
-                est_regs: schedule.occupancy.max_registers.unwrap_or(48),
                 extra_reduce_us: 0.0,
             }
         }
@@ -1433,7 +1421,7 @@ fn generate_default_points(
                 }
             }
         }
-        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
+        KernelBody::BlockKernel(_) => {
             let tile_threads: Vec<i64> = if target.arch == TargetArch::Metal {
                 vec![64, 128, 256]
             } else {
@@ -1513,7 +1501,7 @@ fn generate_default_points(
                 points.push(pt);
             }
         }
-        KernelBody::DflashDesc(_) | KernelBody::UtilityDesc(_) | KernelBody::MoeDesc(_) => {
+        KernelBody::UtilityDesc(_) | KernelBody::MoeDesc(_) => {
             for &threads in &[64_i64, 128, 256] {
                 let mut pt = BTreeMap::new();
                 pt.insert("threads".to_owned(), TuneValue::Int(threads));

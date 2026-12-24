@@ -426,7 +426,7 @@ pub fn emit_level_zero(
                 emit_l0_contract(&mut src, &entry_symbol, spec, target)?
             }
         }
-        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) | KernelBody::DflashDesc(_) => {
+        KernelBody::BlockKernel(_) => {
             emit_l0_block_program(&mut src, &entry_symbol, program, target)?
         }
         KernelBody::TiledGemmDesc(spec) => {

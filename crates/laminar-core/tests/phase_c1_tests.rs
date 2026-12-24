@@ -110,9 +110,10 @@ kernel grid_rows_rmsnorm(
     let (bk0, rep0) = try_lower_to_block_ir(p0)
         .expect("scalar lowers")
         .expect("passes 4-pass");
-    let KernelBody::ScalarKernel(ref sk0) = p0.body else {
-        panic!("expected ScalarKernel");
+    let KernelBody::BlockKernel(ref bk0_body) = p0.body else {
+        panic!("expected BlockKernel");
     };
+    let sk0 = bk0_body.scalar_source().expect("expected scalar_source");
     let m = 3u32;
     let n = 5u32;
     let scalars = [EvalScalar::U32(m), EvalScalar::U32(n)];
@@ -319,9 +320,10 @@ kernel grouped_warp_norm_fp8(
         EvalScalar::U32(rows),
         EvalScalar::U32(cols),
     ];
-    let KernelBody::ScalarKernel(ref sk) = prog.body else {
-        panic!("expected ScalarKernel");
+    let KernelBody::BlockKernel(ref bk_body) = prog.body else {
+        panic!("expected BlockKernel");
     };
+    let sk = bk_body.scalar_source().expect("expected scalar_source");
     let (grid, block) = sk
         .resolve_launch_with_reduce(&scalars, bk.launch.block_dim[0], prog.schedule.reduce_scope)
         .unwrap();
@@ -553,7 +555,10 @@ fn tile_descriptors_stdlib_parse_roundtrip_and_emit_all_backends() {
     assert_eq!(programs.len(), 5);
 
     for prog in &programs {
-        assert_eq!(prog.body.kind_name(), "scalar_kernel");
+        assert_eq!(prog.body.kind_name(), "block_kernel");
+        assert!(
+            matches!(prog.body, KernelBody::BlockKernel(ref bk) if bk.scalar_source().is_some())
+        );
         let formatted = format_lam(prog);
         let reparsed = parse_lam_single(&formatted).unwrap_or_else(|e| {
             panic!(

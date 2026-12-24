@@ -1,55 +1,1154 @@
 #[doc("Canonical vectorized GPU greedy argmax over [n_rows, vocab] FP32 logits.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_argmax_f32 {
-    utility_desc(
-        op = argmax,
-    );
+kernel laminar_argmax_f32(
+    act logits: f32,
+    out out_ids: u32,
+    param n_rows: u32,
+    param vocab: u32,
+) {
+    block {
+        shared s_v: [f32; 256];
+        shared s_i: [u32; 256];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= n_rows) { return; }
+        let base: u64 = u64(row) * u64(vocab);
+        let best_v: f32 = -3.4028234663852886e38;
+        let best_i: u32 = 4294967295u;
+        lane_for i in tid_x()..vocab step 256u {
+            let v: f32 = logits[base + u64(i)];
+            lane_if (best_i == 4294967295u || (v > best_v || v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        s_v[tid_x()] = best_v;
+        s_i[tid_x()] = best_i;
+        sync(cta, shared);
+        for_uniform stride in 128u..0u shr 1 {
+            lane_if (tid_x() < stride) {
+                let oi: u32 = s_i[tid_x() + stride];
+                let ov: f32 = s_v[tid_x() + stride];
+                let ci: u32 = s_i[tid_x()];
+                let cv: f32 = s_v[tid_x()];
+                lane_if (oi != 4294967295u && (ci == 4294967295u || (ov > cv || ov == cv && oi < ci))) {
+                    s_v[tid_x()] = ov;
+                    s_i[tid_x()] = oi;
+                }
+            }
+            sync(cta, shared);
+        }
+        lane_if (tid_x() == 0u) {
+            let win: u32 = s_i[0u];
+            out_ids[u64(row)] = select(win == 4294967295u, 0u, win);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical zero-host-sync GPU top-K selection (K <= 512) over FP32 scores, sorted ascending by index with index_offset and -1 sentinel padding.")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel laminar_topk_f32_i32 {
-    utility_desc(
-        op = topk_f32_i32,
-    );
+kernel laminar_topk_f32_i32(
+    act scores: f32,
+    out topk_out: i32,
+    param n_rows: u32,
+    param len: u32,
+    param score_stride: u32,
+    param top_k: u32,
+    param index_offset: i32,
+) {
+    block {
+        shared s_hist: [u32; 2048];
+        shared s_cand_id: [u32; 512];
+        shared s_tie_cnt: [u32; 256];
+        shared s_meta: [u32; 16];
+        shared s_pos: [u32; 1];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= n_rows || top_k == 0u) { return; }
+        let k_cap: u32 = select(top_k <= 512u, top_k, 512u);
+        let row_score_base: u64 = u64(row) * u64(score_stride);
+        let row_out_base: u64 = u64(row) * u64(top_k);
+        lane_for i in tid_x()..2048u step 256u {
+            store<u32>(shared, s_hist, i, 0u, scope = disjoint);
+        }
+        lane_if (tid_x() < 16u) {
+            s_meta[tid_x()] = 0u;
+        }
+        lane_if (tid_x() == 0u) {
+            s_pos[0u] = 0u;
+        }
+        sync(cta, shared);
+        let local_valid: u32 = 0u;
+        lane_for i in tid_x()..len step 256u {
+            let v: f32 = scores[row_score_base + u64(i)];
+            lane_if (f32_bits_to_u32(v) & 2139095040u != 2139095040u) {
+                local_valid = local_valid + 1u;
+                let key: u32 = f32_to_ordered_u32(select(v == 0.0, 0.0, v));
+                atomic_add(shared, s_hist[key >> 21u], 1u);
+            }
+        }
+        s_tie_cnt[tid_x()] = local_valid;
+        sync(cta, shared);
+        lane_if (tid_x() == 0u) {
+            let tot_v: u32 = 0u;
+            lane_for i in 0u..256u {
+                tot_v = tot_v + s_tie_cnt[i];
+            }
+            s_meta[12u] = tot_v;
+        }
+        sync(cta, shared);
+        let valid_count: u32 = s_meta[12u];
+        if_uniform (valid_count == 0u) {
+            lane_for j in tid_x()..top_k step 256u {
+                topk_out[row_out_base + u64(j)] = -1i;
+            }
+        } else {
+            s_cand_id[tid_x()] = 4294967295u;
+            s_cand_id[tid_x() + 256u] = 4294967295u;
+            sync(cta, shared);
+            let keep: u32 = select(valid_count < k_cap, valid_count, k_cap);
+            if_uniform (valid_count <= k_cap) {
+                lane_for i in tid_x()..len step 256u {
+                    let v: f32 = scores[row_score_base + u64(i)];
+                    lane_if (f32_bits_to_u32(v) & 2139095040u != 2139095040u) {
+                        let pos: u32 = 0u;
+                        atomic_add(shared, s_pos[0u], 1u) -> pos;
+                        lane_if (pos < 512u) {
+                            store<u32>(shared, s_cand_id, pos, i, scope = disjoint);
+                        }
+                    }
+                }
+                sync(cta, shared);
+            } else {
+                lane_if (tid_x() == 0u) {
+                    let cum: u32 = 0u;
+                    let b1_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..2048u {
+                        lane_if (!found) {
+                            let b: u32 = 2047u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= k_cap) {
+                                b1_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    s_meta[0u] = b1_sel;
+                    s_meta[1u] = cum;
+                }
+                sync(cta, shared);
+                let b1: u32 = s_meta[0u];
+                lane_for i in tid_x()..2048u step 256u {
+                    store<u32>(shared, s_hist, i, 0u, scope = disjoint);
+                }
+                sync(cta, shared);
+                lane_for i in tid_x()..len step 256u {
+                    let v: f32 = scores[row_score_base + u64(i)];
+                    lane_if (f32_bits_to_u32(v) & 2139095040u != 2139095040u) {
+                        let key: u32 = f32_to_ordered_u32(select(v == 0.0, 0.0, v));
+                        lane_if (key >> 21u == b1) {
+                            atomic_add(shared, s_hist[key >> 10u & 2047u], 1u);
+                        }
+                    }
+                }
+                sync(cta, shared);
+                lane_if (tid_x() == 0u) {
+                    let cum: u32 = s_meta[1u];
+                    let b2_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..2048u {
+                        lane_if (!found) {
+                            let b: u32 = 2047u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= k_cap) {
+                                b2_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    s_meta[5u] = b1 << 11u | b2_sel;
+                    s_meta[6u] = cum;
+                }
+                sync(cta, shared);
+                let p2: u32 = s_meta[5u];
+                lane_for i in tid_x()..1024u step 256u {
+                    store<u32>(shared, s_hist, i, 0u, scope = disjoint);
+                }
+                sync(cta, shared);
+                lane_for i in tid_x()..len step 256u {
+                    let v: f32 = scores[row_score_base + u64(i)];
+                    lane_if (f32_bits_to_u32(v) & 2139095040u != 2139095040u) {
+                        let key: u32 = f32_to_ordered_u32(select(v == 0.0, 0.0, v));
+                        lane_if (key >> 10u == p2) {
+                            atomic_add(shared, s_hist[key & 1023u], 1u);
+                        }
+                    }
+                }
+                sync(cta, shared);
+                lane_if (tid_x() == 0u) {
+                    let cum: u32 = s_meta[6u];
+                    let b3_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..1024u {
+                        lane_if (!found) {
+                            let b: u32 = 1023u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= k_cap) {
+                                b3_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    s_meta[8u] = p2 << 10u | b3_sel;
+                    s_meta[9u] = cum;
+                    s_pos[0u] = 0u;
+                }
+                sync(cta, shared);
+                let kth_key: u32 = s_meta[8u];
+                let strict_above: u32 = s_meta[9u];
+                let tie_need: u32 = k_cap - strict_above;
+                let chunk: u32 = len + 255u >> 8u;
+                let lo: u32 = tid_x() * chunk;
+                let hi: u32 = select(lo + chunk < len, lo + chunk, len);
+                let local_ties: u32 = 0u;
+                lane_for i in lo..hi {
+                    let v: f32 = scores[row_score_base + u64(i)];
+                    lane_if (f32_bits_to_u32(v) & 2139095040u != 2139095040u) {
+                        let key: u32 = f32_to_ordered_u32(select(v == 0.0, 0.0, v));
+                        lane_if (key > kth_key) {
+                            let pos: u32 = 0u;
+                            atomic_add(shared, s_pos[0u], 1u) -> pos;
+                            lane_if (pos < strict_above) {
+                                store<u32>(shared, s_cand_id, pos, i, scope = disjoint);
+                            }
+                        } else {
+                            lane_if (key == kth_key) {
+                                local_ties = local_ties + 1u;
+                            }
+                        }
+                    }
+                }
+                s_tie_cnt[tid_x()] = local_ties;
+                sync(cta, shared);
+                lane_if (tid_x() == 0u) {
+                    let pref: u32 = 0u;
+                    lane_for i in 0u..256u {
+                        let c: u32 = s_tie_cnt[i];
+                        s_hist[i] = pref;
+                        pref = pref + c;
+                    }
+                }
+                sync(cta, shared);
+                let tie_off: u32 = s_hist[tid_x()];
+                lane_if (local_ties > 0u && tie_off < tie_need) {
+                    lane_for i in lo..hi {
+                        lane_if (tie_off < tie_need) {
+                            let v: f32 = scores[row_score_base + u64(i)];
+                            lane_if (f32_bits_to_u32(v) & 2139095040u != 2139095040u) {
+                                lane_if (f32_to_ordered_u32(select(v == 0.0, 0.0, v)) == kth_key) {
+                                    store<u32>(shared, s_cand_id, strict_above + tie_off, i, scope = disjoint);
+                                    tie_off = tie_off + 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+                sync(cta, shared);
+            }
+            for_uniform stage in 1u..10u {
+                let ks: u32 = 1u << stage;
+                for_uniform js in 1u << stage - 1u..0u shr 1 {
+                    lane_if (true) {
+                        let blk_id: u32 = tid_x() / js;
+                        let in_blk: u32 = tid_x() % js;
+                        let ix: u32 = blk_id * (js << 1u) + in_blk;
+                        let iy: u32 = ix + js;
+                        let a: u32 = load<u32>(shared, s_cand_id, ix, scope = disjoint);
+                        let b: u32 = load<u32>(shared, s_cand_id, iy, scope = disjoint);
+                        let asc: bool = ix & ks == 0u;
+                        lane_if (asc && a > b || !asc && a < b) {
+                            store<u32>(shared, s_cand_id, ix, b, scope = disjoint);
+                            store<u32>(shared, s_cand_id, iy, a, scope = disjoint);
+                        }
+                    }
+                    sync(cta, shared);
+                }
+            }
+            lane_for j in tid_x()..top_k step 256u {
+                lane_if (j < keep) {
+                    topk_out[row_out_base + u64(j)] = i32(load<u32>(shared, s_cand_id, j, scope = disjoint)) + index_offset;
+                } else {
+                    topk_out[row_out_base + u64(j)] = -1i;
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 1,
+    }
 }
+
 
 #[doc("Canonical DFlash-2 grouped 2-tap dynamic convolution across a draft block.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_dflash_conv_apply {
-    dflash_desc(
-        op = conv_apply,
-    );
+kernel laminar_dflash_conv_apply(
+    act x: bf16,
+    weight base_k: bf16,
+    act delta: bf16,
+    out y: bf16,
+    param block_len: u32,
+    param hidden: u32,
+    param group_size: u32,
+    param side: u32,
+) {
+    block {
+        let r: u32 = bid_y();
+        if_uniform (r >= block_len) { return; }
+        let c: u32 = bid_x() * 256u + tid_x();
+        lane_if (c < hidden) {
+            let num_groups: u32 = hidden / group_size;
+            let g: u32 = c / group_size;
+            let b_base: u32 = side * 2u * hidden;
+            let d_base: u32 = (r * 4u + side * 2u) * num_groups;
+            let c0: f32 = bf16_to_f32(base_k[u64(b_base + c)]) + bf16_to_f32(delta[u64(d_base + g)]);
+            let c1: f32 = bf16_to_f32(base_k[u64(b_base + hidden + c)]) + bf16_to_f32(delta[u64(d_base + num_groups + g)]);
+            let cur_off: u64 = u64(r) * u64(hidden) + u64(c);
+            let acc: f32 = c0 * bf16_to_f32(x[cur_off]);
+            lane_if (r > 0u) {
+                acc = fma(c1, bf16_to_f32(x[u64(r - 1u) * u64(hidden) + u64(c)]), acc);
+            }
+            y[cur_off] = f32_to_bf16(acc);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical DFlash-2 vocab top-K extraction from FP32 logits.")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel laminar_dflash_topk_vocab {
-    dflash_desc(
-        op = topk_vocab,
-    );
+kernel laminar_dflash_topk_vocab(
+    act logits: f32,
+    out top_ids: u32,
+    out top_vals: f32,
+    param n_rows: u32,
+    param vocab: u32,
+    param k_top: u32,
+) {
+    block {
+        shared c_val: [f32; 1024];
+        shared c_id: [u32; 1024];
+        shared s_val: [f32; 256];
+        shared s_id: [u32; 256];
+        shared s_pos: [u32; 256];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= n_rows) { return; }
+        let base: u64 = u64(row) * u64(vocab);
+        let lv0: f32 = -1.0000000150474662e30;
+        let lv1: f32 = -1.0000000150474662e30;
+        let lv2: f32 = -1.0000000150474662e30;
+        let lv3: f32 = -1.0000000150474662e30;
+        let li0: u32 = 0u;
+        let li1: u32 = 0u;
+        let li2: u32 = 0u;
+        let li3: u32 = 0u;
+        lane_for i in tid_x()..vocab step 256u {
+            let v: f32 = logits[base + u64(i)];
+            lane_if (v > lv3) {
+                lane_if (v > lv0) {
+                    lv3 = lv2;
+                    li3 = li2;
+                    lv2 = lv1;
+                    li2 = li1;
+                    lv1 = lv0;
+                    li1 = li0;
+                    lv0 = v;
+                    li0 = i;
+                } else {
+                    lane_if (v > lv1) {
+                        lv3 = lv2;
+                        li3 = li2;
+                        lv2 = lv1;
+                        li2 = li1;
+                        lv1 = v;
+                        li1 = i;
+                    } else {
+                        lane_if (v > lv2) {
+                            lv3 = lv2;
+                            li3 = li2;
+                            lv2 = v;
+                            li2 = i;
+                        } else {
+                            lv3 = v;
+                            li3 = i;
+                        }
+                    }
+                }
+            }
+        }
+        c_val[tid_x() * 4u] = lv0;
+        c_id[tid_x() * 4u] = li0;
+        c_val[tid_x() * 4u + 1u] = lv1;
+        c_id[tid_x() * 4u + 1u] = li1;
+        c_val[tid_x() * 4u + 2u] = lv2;
+        c_id[tid_x() * 4u + 2u] = li2;
+        c_val[tid_x() * 4u + 3u] = lv3;
+        c_id[tid_x() * 4u + 3u] = li3;
+        sync(cta, shared);
+        for_uniform step in 0u..k_top {
+            let best_v: f32 = -1.0000000150474662e30;
+            let best_i: u32 = 0u;
+            let best_p: u32 = 0u;
+            lane_for j in 0u..4u unroll 0 {
+                let p_i: u32 = tid_x() * 4u + j;
+                let cv: f32 = c_val[p_i];
+                let ci: u32 = c_id[p_i];
+                lane_if (cv > best_v || cv == best_v && ci < best_i) {
+                    best_v = cv;
+                    best_i = ci;
+                    best_p = p_i;
+                }
+            }
+            s_val[tid_x()] = best_v;
+            s_id[tid_x()] = best_i;
+            s_pos[tid_x()] = best_p;
+            sync(cta, shared);
+            for_uniform stride in 128u..0u shr 1 {
+                lane_if (tid_x() < stride) {
+                    let ov: f32 = s_val[tid_x() + stride];
+                    let oi: u32 = s_id[tid_x() + stride];
+                    let op: u32 = s_pos[tid_x() + stride];
+                    let cv: f32 = s_val[tid_x()];
+                    let ci: u32 = s_id[tid_x()];
+                    lane_if (ov > cv || ov == cv && oi < ci) {
+                        s_val[tid_x()] = ov;
+                        s_id[tid_x()] = oi;
+                        s_pos[tid_x()] = op;
+                    }
+                }
+                sync(cta, shared);
+            }
+            lane_if (tid_x() == 0u) {
+                let out_idx: u64 = u64(row * k_top + step);
+                top_ids[out_idx] = s_id[0u];
+                top_vals[out_idx] = s_val[0u];
+                let win_pos: u32 = s_pos[0u];
+                c_val[win_pos] = -1.0000000150474662e30;
+            }
+            sync(cta, shared);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 1,
+    }
 }
+
 
 #[doc("Canonical DFlash-2 bilinear candidate selector transition lattice scoring.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_dflash_selector_score {
-    dflash_desc(
-        op = selector_score,
-    );
+kernel laminar_dflash_selector_score(
+    meta cand_ids: u32,
+    act unary_logits: f32,
+    act h_proj: bf16,
+    weight pred_cb: bf16,
+    weight succ_cb: bf16,
+    out scores_out: f32,
+    param anchor_tok: u32,
+    param n_slots: u32,
+    param top_k: u32,
+    param rank: u32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let p_idx: u32 = bid_x();
+        let e: u32 = bid_y();
+        if_uniform (e >= n_slots || p_idx >= top_k) { return; }
+        if_uniform (e == 0u && p_idx > 0u) { return; }
+        let pred_tok: u32 = anchor_tok;
+        if_uniform (e > 0u) {
+            pred_tok = cand_ids[u64((e - 1u) * top_k + p_idx)];
+        }
+        let ph: f32 = 0.0;
+        lane_if (tid_x() < rank) {
+            ph = bf16_to_f32(pred_cb[u64(pred_tok) * u64(rank) + u64(tid_x())]) * bf16_to_f32(h_proj[u64(e) * u64(rank) + u64(tid_x())]);
+        }
+        for_uniform c in 0u..top_k {
+            let succ_tok: u32 = cand_ids[u64(e * top_k + c)];
+            let prod: f32 = 0.0;
+            lane_if (tid_x() < rank) {
+                prod = ph * bf16_to_f32(succ_cb[u64(succ_tok) * u64(rank) + u64(tid_x())]);
+            }
+            let tot: f32 = block_reduce_sum(prod, s_red, 256, true);
+            lane_if (tid_x() == 0u) {
+                scores_out[u64((e * top_k + p_idx) * top_k + c)] = unary_logits[u64(e * top_k + c)] + tot;
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        grid: [16, 1, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical DFlash-2 5-tap target hidden state packer.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_dflash_pack_taps {
-    dflash_desc(
-        op = pack_taps,
-    );
+kernel laminar_dflash_pack_taps(
+    act tap0: bf16,
+    act tap1: bf16,
+    act tap2: bf16,
+    act tap3: bf16,
+    act tap4: bf16,
+    out packed: bf16,
+    param n_toks: u32,
+    param hidden: u32,
+) {
+    block {
+        let r: u32 = bid_y();
+        if_uniform (r >= n_toks) { return; }
+        let c: u32 = bid_x() * 256u + tid_x();
+        lane_if (c < hidden) {
+            let src_off: u64 = u64(r) * u64(hidden) + u64(c);
+            let dst_base: u64 = u64(r) * (5u64 * u64(hidden)) + u64(c);
+            packed[dst_base + 0u64 * u64(hidden)] = tap0[src_off];
+            packed[dst_base + 1u64 * u64(hidden)] = tap1[src_off];
+            packed[dst_base + 2u64 * u64(hidden)] = tap2[src_off];
+            packed[dst_base + 3u64 * u64(hidden)] = tap3[src_off];
+            packed[dst_base + 4u64 * u64(hidden)] = tap4[src_off];
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
 
+
 #[doc("Canonical GPU-side exact temperature / top-k / top-p / min-p coupled rejection verify + sampling.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_sample_topkp_dflash_f32 {
-    dflash_desc(
-        op = sample_topkp_verify,
-    );
+kernel laminar_sample_topkp_dflash_f32(
+    act logits: f32,
+    meta cand_ids: u32,
+    meta draft_toks: u32,
+    act q_rows: f32,
+    act rng_u: f32,
+    out out_accept: u32,
+    out out_corr: u32,
+    out out_bonus: u32,
+    param blk_size: u32,
+    param n_slots: u32,
+    param vocab: u32,
+    param k_cand: u32,
+    param temperature: f32,
+    param top_k: u32,
+    param top_p: f32,
+    param min_p: f32,
+) {
+    block {
+        shared s_hist: [u32; 2048];
+        shared s_bin_mass: [f32; 2048];
+        shared s_cand_v: [f32; 512];
+        shared s_cand_id: [u32; 512];
+        shared s_red_v: [f32; 256];
+        shared s_red_id: [u32; 256];
+        shared s_d_ids: [u32; 32];
+        shared s_d_qs: [f32; 32];
+        shared s_meta: [u32; 16];
+        shared s_pos: [u32; 2];
+
+        let e: u32 = bid_x();
+        if_uniform (e >= blk_size) { return; }
+        let lr_base: u64 = u64(e) * u64(vocab);
+        let is_verify: bool = e < n_slots;
+        let kc: u32 = select(k_cand < 32u, k_cand, 32u);
+        lane_if (is_verify && tid_x() < kc) {
+            s_d_ids[tid_x()] = cand_ids[u64(e) * u64(k_cand) + u64(tid_x())];
+            s_d_qs[tid_x()] = q_rows[u64(e) * u64(k_cand) + u64(tid_x())];
+        }
+        let greedy: bool = temperature <= 0.0;
+        let inv_t: f32 = select(greedy, 1.0, 1.0 / max(temperature, 9.999999974752427e-7));
+        let use_topk: bool = !greedy && top_k > 0u && top_k <= 256u;
+        let use_topp: bool = !greedy && top_p > 0.0 && top_p < 1.0;
+        let need_hist: bool = use_topk || use_topp;
+        if_uniform (need_hist) {
+            lane_for i in tid_x()..2048u step 256u {
+                store<u32>(shared, s_hist, i, 0u, scope = disjoint);
+            }
+        }
+        sync(cta, shared);
+        let max_v: f32 = -9.999999680285692e37;
+        let max_id: u32 = 0u;
+        lane_for i in tid_x()..vocab step 256u {
+            let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+            lane_if (v > max_v || v == max_v && i < max_id) {
+                max_v = v;
+                max_id = i;
+            }
+            lane_if (need_hist) {
+                atomic_add(shared, s_hist[f32_to_ordered_u32(v) >> 21u], 1u);
+            }
+        }
+        s_red_v[tid_x()] = max_v;
+        s_red_id[tid_x()] = max_id;
+        sync(cta, shared);
+        for_uniform stride in 128u..0u shr 1 {
+            lane_if (tid_x() < stride) {
+                let cur_v: f32 = s_red_v[tid_x()];
+                let cur_id: u32 = s_red_id[tid_x()];
+                let ov: f32 = s_red_v[tid_x() + stride];
+                let oi: u32 = s_red_id[tid_x() + stride];
+                lane_if (ov > cur_v || ov == cur_v && oi < cur_id) {
+                    s_red_v[tid_x()] = ov;
+                    s_red_id[tid_x()] = oi;
+                }
+            }
+            sync(cta, shared);
+        }
+        let g_max_v: f32 = s_red_v[0u];
+        let g_argmax: u32 = s_red_id[0u];
+        sync(cta, shared);
+        if_uniform (greedy) {
+            lane_if (tid_x() == 0u) {
+                lane_if (is_verify) {
+                    out_accept[u64(e)] = select(g_argmax == draft_toks[u64(e)], 1u, 0u);
+                    out_corr[u64(e)] = g_argmax;
+                } else {
+                    lane_if (e == n_slots) {
+                        out_bonus[0u64] = g_argmax;
+                    }
+                }
+            }
+        } else {
+            let u_acc: f32 = rng_u[u64(e * 2u)];
+            let u_samp: f32 = rng_u[u64(e * 2u + 1u)];
+            let smem_n_cand: u32 = 0u;
+            let smem_k_cap: u32 = 0u;
+            let do_smem_finish: bool = false;
+            if_uniform (use_topk) {
+                lane_if (tid_x() == 0u) {
+                    let cum: u32 = 0u;
+                    let b1_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..2048u {
+                        lane_if (!found) {
+                            let b: u32 = 2047u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= top_k) {
+                                b1_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    let c_b1: u32 = s_hist[b1_sel];
+                    s_meta[0u] = b1_sel;
+                    s_meta[1u] = cum;
+                    s_meta[2u] = cum + c_b1;
+                    s_pos[0u] = 0u;
+                    s_pos[1u] = 0u;
+                }
+                sync(cta, shared);
+                let b1: u32 = s_meta[0u];
+                let c_up_to_b1: u32 = s_meta[2u];
+                if_uniform (c_up_to_b1 <= 512u) {
+                    lane_for i in tid_x()..512u step 256u {
+                        store<f32>(shared, s_cand_v, i, -9.999999680285692e37, scope = disjoint);
+                        store<u32>(shared, s_cand_id, i, 4294967295u, scope = disjoint);
+                    }
+                    sync(cta, shared);
+                    lane_for i in tid_x()..vocab step 256u {
+                        let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                        lane_if (f32_to_ordered_u32(v) >> 21u >= b1) {
+                            let pos: u32 = 0u;
+                            atomic_add(shared, s_pos[0u], 1u) -> pos;
+                            lane_if (pos < 512u) {
+                                store<f32>(shared, s_cand_v, pos, v, scope = disjoint);
+                                store<u32>(shared, s_cand_id, pos, i, scope = disjoint);
+                            }
+                        }
+                    }
+                    sync(cta, shared);
+                    let n_collected: u32 = s_pos[0u];
+                    smem_n_cand = select(n_collected < 512u, n_collected, 512u);
+                    smem_k_cap = top_k;
+                    do_smem_finish = true;
+                } else {
+                    lane_for i in tid_x()..2048u step 256u {
+                        store<u32>(shared, s_hist, i, 0u, scope = disjoint);
+                    }
+                    sync(cta, shared);
+                    lane_for i in tid_x()..vocab step 256u {
+                        let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                        let key: u32 = f32_to_ordered_u32(v);
+                        lane_if (key >> 21u == b1) {
+                            atomic_add(shared, s_hist[key >> 10u & 2047u], 1u);
+                        }
+                    }
+                    sync(cta, shared);
+                    lane_if (tid_x() == 0u) {
+                        let cum: u32 = s_meta[1u];
+                        let b2_sel: u32 = 0u;
+                        let found: bool = false;
+                        lane_for bi in 0u..2048u {
+                            lane_if (!found) {
+                                let b: u32 = 2047u - bi;
+                                let c: u32 = s_hist[b];
+                                lane_if (cum + c >= top_k) {
+                                    b2_sel = b;
+                                    found = true;
+                                } else {
+                                    cum = cum + c;
+                                }
+                            }
+                        }
+                        s_meta[5u] = b1 << 11u | b2_sel;
+                        s_meta[6u] = cum;
+                    }
+                    sync(cta, shared);
+                    let p2: u32 = s_meta[5u];
+                    lane_for i in tid_x()..1024u step 256u {
+                        store<u32>(shared, s_hist, i, 0u, scope = disjoint);
+                    }
+                    sync(cta, shared);
+                    lane_for i in tid_x()..vocab step 256u {
+                        let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                        let key: u32 = f32_to_ordered_u32(v);
+                        lane_if (key >> 10u == p2) {
+                            atomic_add(shared, s_hist[key & 1023u], 1u);
+                        }
+                    }
+                    sync(cta, shared);
+                    lane_if (tid_x() == 0u) {
+                        let cum: u32 = s_meta[6u];
+                        let b3_sel: u32 = 0u;
+                        let found: bool = false;
+                        lane_for bi in 0u..1024u {
+                            lane_if (!found) {
+                                let b: u32 = 1023u - bi;
+                                let c: u32 = s_hist[b];
+                                lane_if (cum + c >= top_k) {
+                                    b3_sel = b;
+                                    found = true;
+                                } else {
+                                    cum = cum + c;
+                                }
+                            }
+                        }
+                        s_meta[8u] = p2 << 10u | b3_sel;
+                        s_meta[9u] = cum;
+                        s_pos[0u] = 0u;
+                        s_pos[1u] = 0u;
+                    }
+                    sync(cta, shared);
+                    let kth_key: u32 = s_meta[8u];
+                    let strict_above: u32 = s_meta[9u];
+                    let tie_need: u32 = top_k - strict_above;
+                    lane_for i in tid_x()..512u step 256u {
+                        store<f32>(shared, s_cand_v, i, -9.999999680285692e37, scope = disjoint);
+                        store<u32>(shared, s_cand_id, i, 4294967295u, scope = disjoint);
+                    }
+                    sync(cta, shared);
+                    lane_for i in tid_x()..vocab step 256u {
+                        let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                        let key: u32 = f32_to_ordered_u32(v);
+                        lane_if (key > kth_key) {
+                            let pos: u32 = 0u;
+                            atomic_add(shared, s_pos[0u], 1u) -> pos;
+                            lane_if (pos < 512u) {
+                                store<f32>(shared, s_cand_v, pos, v, scope = disjoint);
+                                store<u32>(shared, s_cand_id, pos, i, scope = disjoint);
+                            }
+                        } else {
+                            lane_if (key == kth_key) {
+                                let tp: u32 = 0u;
+                                atomic_add(shared, s_pos[1u], 1u) -> tp;
+                                lane_if (tp < tie_need && strict_above + tp < 512u) {
+                                    store<f32>(shared, s_cand_v, strict_above + tp, v, scope = disjoint);
+                                    store<u32>(shared, s_cand_id, strict_above + tp, i, scope = disjoint);
+                                }
+                            }
+                        }
+                    }
+                    sync(cta, shared);
+                    smem_n_cand = top_k;
+                    smem_k_cap = top_k;
+                    do_smem_finish = true;
+                }
+            } else {
+                let min_p_thresh: f32 = select(min_p > 0.0, g_max_v + log(min_p), -9.999999933815813e36);
+                if_uniform (use_topp) {
+                    lane_for i in tid_x()..2048u step 256u {
+                        store<f32>(shared, s_bin_mass, i, 0.0, scope = disjoint);
+                    }
+                    sync(cta, shared);
+                }
+                let local_sum: f32 = 0.0;
+                lane_for i in tid_x()..vocab step 256u {
+                    let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                    let w: f32 = select(v >= min_p_thresh, exp(v - g_max_v), 0.0);
+                    local_sum = local_sum + w;
+                    lane_if (use_topp && w > 0.0) {
+                        atomic_add(shared, s_bin_mass[f32_to_ordered_u32(v) >> 21u], w);
+                    }
+                }
+                s_red_v[tid_x()] = local_sum;
+                sync(cta, shared);
+                for_uniform stride in 128u..0u shr 1 {
+                    lane_if (tid_x() < stride) {
+                        s_red_v[tid_x()] = s_red_v[tid_x()] + s_red_v[tid_x() + stride];
+                    }
+                    sync(cta, shared);
+                }
+                let total_exp: f32 = max(s_red_v[0u], 1.0000000031710769e-30);
+                sync(cta, shared);
+                let topp_min_bin: u32 = 0u;
+                if_uniform (use_topp) {
+                    lane_if (tid_x() == 0u) {
+                        let cum_m: f32 = 0.0;
+                        let cum_cnt: u32 = 0u;
+                        let b_cut: u32 = 0u;
+                        let target_m: f32 = top_p * total_exp;
+                        let p_found: bool = false;
+                        lane_for bi in 0u..2048u {
+                            lane_if (!p_found) {
+                                let b: u32 = 2047u - bi;
+                                cum_m = cum_m + s_bin_mass[b];
+                                cum_cnt = cum_cnt + s_hist[b];
+                                lane_if (cum_m >= target_m) {
+                                    b_cut = b;
+                                    p_found = true;
+                                }
+                            }
+                        }
+                        s_meta[0u] = b_cut;
+                        s_meta[1u] = cum_cnt;
+                        s_meta[2u] = f32_bits_to_u32(cum_m);
+                        s_pos[0u] = 0u;
+                    }
+                    sync(cta, shared);
+                    topp_min_bin = s_meta[0u];
+                    let p_cnt: u32 = s_meta[1u];
+                    if_uniform (p_cnt <= 512u) {
+                        lane_for i in tid_x()..512u step 256u {
+                            store<f32>(shared, s_cand_v, i, -9.999999680285692e37, scope = disjoint);
+                            store<u32>(shared, s_cand_id, i, 4294967295u, scope = disjoint);
+                        }
+                        sync(cta, shared);
+                        lane_for i in tid_x()..vocab step 256u {
+                            let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                            lane_if (v >= min_p_thresh && f32_to_ordered_u32(v) >> 21u >= topp_min_bin) {
+                                let pos: u32 = 0u;
+                                atomic_add(shared, s_pos[0u], 1u) -> pos;
+                                lane_if (pos < 512u) {
+                                    store<f32>(shared, s_cand_v, pos, v, scope = disjoint);
+                                    store<u32>(shared, s_cand_id, pos, i, scope = disjoint);
+                                }
+                            }
+                        }
+                        sync(cta, shared);
+                        let n_col_p: u32 = s_pos[0u];
+                        smem_n_cand = select(n_col_p < 512u, n_col_p, 512u);
+                        smem_k_cap = 256u;
+                        do_smem_finish = true;
+                    } else {
+                        total_exp = max(u32_bits_to_f32(s_meta[2u]), 1.0000000031710769e-30);
+                        sync(cta, shared);
+                    }
+                }
+                if_uniform (!do_smem_finish) {
+                    let inv_sum: f32 = 1.0 / total_exp;
+                    lane_if (tid_x() == 0u && is_verify) {
+                        let d_tok: u32 = draft_toks[u64(e)];
+                        let vd: f32 = select(f32_bits_to_u32(logits[lr_base + u64(d_tok)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(d_tok)] * inv_t, -9.999999680285692e37);
+                        let p_draft: f32 = select(vd >= min_p_thresh && (!use_topp || f32_to_ordered_u32(vd) >> 21u >= topp_min_bin), exp(vd - g_max_v) * inv_sum, 0.0);
+                        let q_draft: f32 = 0.0;
+                        let q_found: bool = false;
+                        lane_for c in 0u..kc {
+                            lane_if (!q_found && s_d_ids[c] == d_tok) {
+                                q_draft = s_d_qs[c];
+                                q_found = true;
+                            }
+                        }
+                        out_accept[u64(e)] = select(q_draft > 0.0 && u_acc * q_draft <= p_draft, 1u, 0u);
+                        let sub_mass: f32 = 0.0;
+                        lane_for c in 0u..kc {
+                            let cid: u32 = s_d_ids[c];
+                            let dup: bool = false;
+                            lane_for p in 0u..c {
+                                lane_if (s_d_ids[p] == cid) {
+                                    dup = true;
+                                }
+                            }
+                            lane_if (!dup && cid < vocab) {
+                                let qc: f32 = 0.0;
+                                lane_for p in c..kc {
+                                    lane_if (s_d_ids[p] == cid) {
+                                        qc = qc + s_d_qs[p];
+                                    }
+                                }
+                                let vc: f32 = select(f32_bits_to_u32(logits[lr_base + u64(cid)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(cid)] * inv_t, -9.999999680285692e37);
+                                let pc: f32 = select(vc >= min_p_thresh && (!use_topp || f32_to_ordered_u32(vc) >> 21u >= topp_min_bin), exp(vc - g_max_v) * inv_sum, 0.0);
+                                sub_mass = sub_mass + min(pc, qc);
+                            }
+                        }
+                        let res_sum: f32 = max(1.0 - sub_mass, 0.0);
+                        s_meta[10u] = f32_bits_to_u32(res_sum);
+                    }
+                    sync(cta, shared);
+                    let res_zero: bool = is_verify && u32_bits_to_f32(s_meta[10u]) <= 9.999999960041972e-13;
+                    if_uniform (res_zero) {
+                        lane_if (tid_x() == 0u) {
+                            out_corr[u64(e)] = g_argmax;
+                        }
+                    } else {
+                        let chunk: u32 = vocab + 255u >> 8u;
+                        let lo: u32 = tid_x() * chunk;
+                        let hi: u32 = select(lo + chunk < vocab, lo + chunk, vocab);
+                        let chunk_mass: f32 = 0.0;
+                        lane_for i in lo..hi {
+                            let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                            chunk_mass = chunk_mass + select(v >= min_p_thresh && (!use_topp || f32_to_ordered_u32(v) >> 21u >= topp_min_bin), exp(v - g_max_v) * inv_sum, 0.0);
+                        }
+                        lane_if (is_verify) {
+                            lane_for c in 0u..kc {
+                                let cid: u32 = s_d_ids[c];
+                                lane_if (cid >= lo && cid < hi) {
+                                    let dup: bool = false;
+                                    lane_for p in 0u..c {
+                                        lane_if (s_d_ids[p] == cid) {
+                                            dup = true;
+                                        }
+                                    }
+                                    lane_if (!dup) {
+                                        let qc: f32 = 0.0;
+                                        lane_for p in c..kc {
+                                            lane_if (s_d_ids[p] == cid) {
+                                                qc = qc + s_d_qs[p];
+                                            }
+                                        }
+                                        let vc: f32 = select(f32_bits_to_u32(logits[lr_base + u64(cid)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(cid)] * inv_t, -9.999999680285692e37);
+                                        let pc: f32 = select(vc >= min_p_thresh && (!use_topp || f32_to_ordered_u32(vc) >> 21u >= topp_min_bin), exp(vc - g_max_v) * inv_sum, 0.0);
+                                        chunk_mass = chunk_mass - min(pc, qc);
+                                    }
+                                }
+                            }
+                            chunk_mass = max(chunk_mass, 0.0);
+                        }
+                        s_red_v[tid_x()] = chunk_mass;
+                        sync(cta, shared);
+                        lane_if (tid_x() == 0u) {
+                            let acc: f32 = 0.0;
+                            lane_for i in 0u..256u {
+                                acc = acc + s_red_v[i];
+                                s_red_v[i] = acc;
+                            }
+                            let target: f32 = u_samp * acc;
+                            let chosen_chunk: u32 = 255u;
+                            let c_found: bool = false;
+                            lane_for i in 0u..256u {
+                                lane_if (!c_found && target < s_red_v[i]) {
+                                    chosen_chunk = i;
+                                    c_found = true;
+                                }
+                            }
+                            let prev_mass: f32 = 0.0;
+                            lane_if (chosen_chunk > 0u) {
+                                prev_mass = s_red_v[chosen_chunk - 1u];
+                            }
+                            s_meta[11u] = chosen_chunk;
+                            s_meta[12u] = f32_bits_to_u32(max(target - prev_mass, 0.0));
+                        }
+                        sync(cta, shared);
+                        lane_if (tid_x() == s_meta[11u]) {
+                            let local_target: f32 = u32_bits_to_f32(s_meta[12u]);
+                            let acc: f32 = 0.0;
+                            let sampled: u32 = select(hi > lo, hi - 1u, g_argmax);
+                            let s_found: bool = false;
+                            lane_for i in lo..hi {
+                                lane_if (!s_found) {
+                                    let v: f32 = select(f32_bits_to_u32(logits[lr_base + u64(i)]) & 2147483647u <= 2139095040u, logits[lr_base + u64(i)] * inv_t, -9.999999680285692e37);
+                                    let pi: f32 = select(v >= min_p_thresh && (!use_topp || f32_to_ordered_u32(v) >> 21u >= topp_min_bin), exp(v - g_max_v) * inv_sum, 0.0);
+                                    lane_if (is_verify && pi > 0.0) {
+                                        let qi: f32 = 0.0;
+                                        lane_for c in 0u..kc {
+                                            lane_if (s_d_ids[c] == i) {
+                                                qi = qi + s_d_qs[c];
+                                            }
+                                        }
+                                        pi = max(pi - qi, 0.0);
+                                    }
+                                    acc = acc + pi;
+                                    lane_if (local_target < acc) {
+                                        sampled = i;
+                                        s_found = true;
+                                    }
+                                }
+                            }
+                            lane_if (is_verify) {
+                                out_corr[u64(e)] = sampled;
+                            } else {
+                                lane_if (e == n_slots) {
+                                    out_bonus[0u64] = sampled;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if_uniform (do_smem_finish) {
+                for_uniform stage in 1u..10u {
+                    let k_sz: u32 = 1u << stage;
+                    for_uniform j in 1u << stage - 1u..0u shr 1 {
+                        lane_if (true) {
+                            let blk_id: u32 = tid_x() / j;
+                            let in_blk: u32 = tid_x() % j;
+                            let ix: u32 = blk_id * (j << 1u) + in_blk;
+                            let iy: u32 = ix + j;
+                            let desc: bool = ix & k_sz == 0u;
+                            let vx: f32 = load<f32>(shared, s_cand_v, ix, scope = disjoint);
+                            let vy: f32 = load<f32>(shared, s_cand_v, iy, scope = disjoint);
+                            let idx: u32 = load<u32>(shared, s_cand_id, ix, scope = disjoint);
+                            let idy: u32 = load<u32>(shared, s_cand_id, iy, scope = disjoint);
+                            let x_gt_y: bool = vx > vy || vx == vy && idx < idy;
+                            lane_if (select(desc, !x_gt_y, x_gt_y)) {
+                                store<f32>(shared, s_cand_v, ix, vy, scope = disjoint);
+                                store<u32>(shared, s_cand_id, ix, idy, scope = disjoint);
+                                store<f32>(shared, s_cand_v, iy, vx, scope = disjoint);
+                                store<u32>(shared, s_cand_id, iy, idx, scope = disjoint);
+                            }
+                        }
+                        sync(cta, shared);
+                    }
+                }
+                let kk: u32 = select(smem_n_cand < smem_k_cap, smem_n_cand, smem_k_cap);
+                lane_if (tid_x() < 256u) {
+                    let w: f32 = 0.0;
+                    lane_if (tid_x() < kk) {
+                        let ex: f32 = exp(s_cand_v[tid_x()] - g_max_v);
+                        w = select(min_p > 0.0 && tid_x() > 0u && ex < min_p, 0.0, ex);
+                    }
+                    s_red_v[tid_x()] = w;
+                }
+                sync(cta, shared);
+                lane_if (tid_x() == 0u) {
+                    let sum_w: f32 = 0.0;
+                    lane_for j in 0u..kk {
+                        sum_w = sum_w + s_red_v[j];
+                    }
+                    let inv_w: f32 = select(sum_w > 0.0, 1.0 / sum_w, 0.0);
+                    lane_for j in 0u..kk {
+                        s_red_v[j] = s_red_v[j] * inv_w;
+                    }
+                    let kept: u32 = kk;
+                    lane_if (use_topp) {
+                        let cdf: f32 = 0.0;
+                        let cut: u32 = kk;
+                        let cut_found: bool = false;
+                        lane_for j in 0u..kk {
+                            lane_if (!cut_found) {
+                                cdf = cdf + s_red_v[j];
+                                lane_if (cdf >= top_p) {
+                                    cut = j + 1u;
+                                    cut_found = true;
+                                }
+                            }
+                        }
+                        kept = select(cut > 1u, cut, 1u);
+                        let renorm: f32 = 0.0;
+                        lane_for j in 0u..kept {
+                            renorm = renorm + s_red_v[j];
+                        }
+                        let inv_r: f32 = select(renorm > 0.0, 1.0 / renorm, 0.0);
+                        lane_for j in 0u..kept {
+                            s_red_v[j] = s_red_v[j] * inv_r;
+                        }
+                    }
+                    lane_if (is_verify) {
+                        let d_tok: u32 = draft_toks[u64(e)];
+                        let p_draft: f32 = 0.0;
+                        let pd_found: bool = false;
+                        lane_for j in 0u..kept {
+                            lane_if (!pd_found && s_cand_id[j] == d_tok) {
+                                p_draft = s_red_v[j];
+                                pd_found = true;
+                            }
+                        }
+                        let q_draft: f32 = 0.0;
+                        let qd_found: bool = false;
+                        lane_for c in 0u..kc {
+                            lane_if (!qd_found && s_d_ids[c] == d_tok) {
+                                q_draft = s_d_qs[c];
+                                qd_found = true;
+                            }
+                        }
+                        out_accept[u64(e)] = select(q_draft > 0.0 && u_acc * q_draft <= p_draft, 1u, 0u);
+                        let res_sum: f32 = 0.0;
+                        lane_for j in 0u..kept {
+                            let idj: u32 = s_cand_id[j];
+                            let qj: f32 = 0.0;
+                            lane_for c in 0u..kc {
+                                lane_if (s_d_ids[c] == idj) {
+                                    qj = qj + s_d_qs[c];
+                                }
+                            }
+                            let rv: f32 = max(s_red_v[j] - qj, 0.0);
+                            s_red_v[j] = rv;
+                            res_sum = res_sum + rv;
+                        }
+                        let corr: u32 = s_cand_id[0u];
+                        lane_if (res_sum > 9.999999960041972e-13) {
+                            let target: f32 = u_samp * res_sum;
+                            let acc: f32 = 0.0;
+                            corr = s_cand_id[kept - 1u];
+                            let c_found: bool = false;
+                            lane_for j in 0u..kept {
+                                lane_if (!c_found) {
+                                    acc = acc + s_red_v[j];
+                                    lane_if (target < acc) {
+                                        corr = s_cand_id[j];
+                                        c_found = true;
+                                    }
+                                }
+                            }
+                        }
+                        out_corr[u64(e)] = corr;
+                    } else {
+                        lane_if (e == n_slots) {
+                            let acc: f32 = 0.0;
+                            let bonus: u32 = s_cand_id[kept - 1u];
+                            let b_found: bool = false;
+                            lane_for j in 0u..kept {
+                                lane_if (!b_found) {
+                                    acc = acc + s_red_v[j];
+                                    lane_if (u_samp < acc) {
+                                        bonus = s_cand_id[j];
+                                        b_found = true;
+                                    }
+                                }
+                            }
+                            out_bonus[0u64] = bonus;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+

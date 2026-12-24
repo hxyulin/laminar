@@ -25,36 +25,263 @@ kernel laminar_add_bias_bf16(
 }
 
 #[doc("Canonical Attention-over-Residuals (AttnRes): RMSNorm(states) dot q -> softmax -> weighted sum over K stacked block states.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_attn_res_mix_bf16 {
-    utility_desc(
-        op = attn_res_mix,
-    );
+kernel laminar_attn_res_mix_bf16(
+    act states: bf16,
+    weight q: bf16,
+    weight norm_w: bf16,
+    out out: bf16,
+    param n_tokens: u32,
+    param num_states: u32,
+    param dim: u32,
+    param eps: f32,
+    param has_norm_w: u32,
+) {
+    block {
+        shared s_logits: [f32; 64];
+        shared s_weights: [f32; 64];
+        shared s_red: [f32; 256];
+
+        let tok: u32 = bid_x();
+        if_uniform (tok >= n_tokens) { return; }
+        let tok_state_base: u64 = u64(tok) * u64(num_states) * u64(dim);
+        for_uniform k in 0u..num_states {
+            let st_base: u64 = tok_state_base + u64(k) * u64(dim);
+            let ss: f32 = 0.0;
+            let dot_acc: f32 = 0.0;
+            lane_for h in tid_x()..dim step 256u {
+                let sv: f32 = bf16_to_f32(states[st_base + u64(h)]);
+                let qv: f32 = bf16_to_f32(q[u64(h)]);
+                let nw: f32 = 1.0;
+                lane_if (has_norm_w != 0u) {
+                    nw = bf16_to_f32(norm_w[u64(h)]);
+                }
+                ss = fma(sv, sv, ss);
+                dot_acc = fma(sv * nw, qv, dot_acc);
+            }
+            let total_ss: f32 = block_reduce_sum(ss, s_red, 256, true);
+            let total_dot: f32 = block_reduce_sum(dot_acc, s_red, 256, true);
+            let inv_rms: f32 = rsqrt(total_ss / f32(dim) + eps);
+            lane_if (tid_x() == 0u) {
+                s_logits[k] = total_dot * inv_rms;
+            }
+        }
+        sync(cta, shared);
+        lane_if (tid_x() == 0u) {
+            let m_max: f32 = -3.4028234663852886e38;
+            lane_for k in 0u..num_states {
+                m_max = max(m_max, s_logits[k]);
+            }
+            let w_sum: f32 = 0.0;
+            lane_for k in 0u..num_states {
+                let ex: f32 = exp(s_logits[k] - m_max);
+                s_weights[k] = ex;
+                w_sum = w_sum + ex;
+            }
+            let inv_w: f32 = 1.0 / (w_sum + 9.999999682655225e-21);
+            lane_for k in 0u..num_states {
+                s_weights[k] = s_weights[k] * inv_w;
+            }
+        }
+        sync(cta, shared);
+        let out_base: u64 = u64(tok) * u64(dim);
+        lane_for h in tid_x()..dim step 256u {
+            let acc: f32 = 0.0;
+            lane_for k in 0u..num_states {
+                let wk: f32 = s_weights[k];
+                let sv: f32 = bf16_to_f32(states[tok_state_base + u64(k) * u64(dim) + u64(h)]);
+                acc = fma(wk, sv, acc);
+            }
+            out[out_base + u64(h)] = f32_to_bf16(acc);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical Multi-stream Hyper-Connections (mHC): doubly-stochastic SxS stream mixing + branch injection.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_mhc_mix_bf16 {
-    utility_desc(
-        op = mhc_mix,
-    );
+kernel laminar_mhc_mix_bf16(
+    act streams_in: bf16,
+    act branch: bf16,
+    weight h_res: f32,
+    weight h_post: f32,
+    out streams_out: bf16,
+    param n_tokens: u32,
+    param num_streams: u32,
+    param dim: u32,
+) {
+    block {
+        let tok: u32 = bid_x();
+        let s_out: u32 = bid_y();
+        if_uniform (tok >= n_tokens || s_out >= num_streams) { return; }
+        let hp: f32 = h_post[u64(s_out)];
+        let h_res_row: u64 = u64(s_out) * u64(num_streams);
+        let tok_stream_base: u64 = u64(tok) * u64(num_streams) * u64(dim);
+        let branch_base: u64 = u64(tok) * u64(dim);
+        let out_base: u64 = tok_stream_base + u64(s_out) * u64(dim);
+        lane_for h in tid_x()..dim step 256u {
+            let acc: f32 = hp * bf16_to_f32(branch[branch_base + u64(h)]);
+            lane_for s_in in 0u..num_streams {
+                let coeff: f32 = h_res[h_res_row + u64(s_in)];
+                let sv: f32 = bf16_to_f32(streams_in[tok_stream_base + u64(s_in) * u64(dim) + u64(h)]);
+                acc = fma(coeff, sv, acc);
+            }
+            streams_out[out_base + u64(h)] = f32_to_bf16(acc);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical dynamic per-token mHC Sinkhorn projection (mixes -> pre, post, doubly-stochastic comb).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_mhc_sinkhorn_f32 {
-    utility_desc(
-        op = mhc_sinkhorn,
-    );
+kernel laminar_mhc_sinkhorn_f32(
+    act mixes: f32,
+    weight scale: f32,
+    weight base: f32,
+    out pre: f32,
+    out post: f32,
+    out comb: f32,
+    param n_tokens: u32,
+    param num_streams: u32,
+    param sinkhorn_iters: u32,
+    param eps: f32,
+) {
+    block {
+        shared s_mat: [f32; 64];
+
+        let tok: u32 = bid_x();
+        if_uniform (tok >= n_tokens) { return; }
+        let ss: u32 = num_streams * num_streams;
+        let two_s: u32 = num_streams << 1u;
+        let stride: u32 = two_s + ss;
+        let mix_base: u64 = u64(tok) * u64(stride);
+        let sc0: f32 = scale[0u64];
+        let sc1: f32 = scale[1u64];
+        let sc2: f32 = scale[2u64];
+        lane_if (tid_x() < num_streams) {
+            let p_idx: u64 = u64(tok) * u64(num_streams) + u64(tid_x());
+            let pre_in: f32 = fma(mixes[mix_base + u64(tid_x())], sc0, base[u64(tid_x())]);
+            pre[p_idx] = sigmoid(pre_in) + eps;
+            let s_tid: u64 = u64(num_streams + tid_x());
+            let post_in: f32 = fma(mixes[mix_base + s_tid], sc1, base[s_tid]);
+            post[p_idx] = 2.0 * sigmoid(post_in);
+        } else {
+        }
+        lane_if (tid_x() < ss) {
+            let c_off: u64 = u64(two_s + tid_x());
+            s_mat[tid_x()] = fma(mixes[mix_base + c_off], sc2, base[c_off]);
+        } else {
+        }
+        sync(cta, shared);
+        if_uniform (sinkhorn_iters > 0u) {
+            lane_if (tid_x() < num_streams) {
+                let row_off: u32 = tid_x() * num_streams;
+                let rmax: f32 = s_mat[row_off];
+                lane_for k in 1u..num_streams {
+                    rmax = max(rmax, s_mat[row_off + k]);
+                }
+                let rsum: f32 = 0.0;
+                lane_for k in 0u..num_streams {
+                    let ev: f32 = exp(s_mat[row_off + k] - rmax);
+                    s_mat[row_off + k] = ev;
+                    rsum = rsum + ev;
+                }
+                let inv_r: f32 = 1.0 / rsum;
+                lane_for k in 0u..num_streams {
+                    s_mat[row_off + k] = fma(s_mat[row_off + k], inv_r, eps);
+                }
+            } else {
+            }
+            sync(cta, shared);
+            lane_if (tid_x() < num_streams) {
+                let csum: f32 = 0.0;
+                lane_for j in 0u..num_streams {
+                    csum = csum + s_mat[j * num_streams + tid_x()];
+                }
+                let inv_c: f32 = 1.0 / (csum + eps);
+                lane_for j in 0u..num_streams {
+                    s_mat[j * num_streams + tid_x()] = s_mat[j * num_streams + tid_x()] * inv_c;
+                }
+            } else {
+            }
+            sync(cta, shared);
+            for_uniform it in 1u..sinkhorn_iters {
+                lane_if (tid_x() < num_streams) {
+                    let row_off: u32 = tid_x() * num_streams;
+                    let rsum: f32 = 0.0;
+                    lane_for k in 0u..num_streams {
+                        rsum = rsum + s_mat[row_off + k];
+                    }
+                    let inv_r: f32 = 1.0 / (rsum + eps);
+                    lane_for k in 0u..num_streams {
+                        s_mat[row_off + k] = s_mat[row_off + k] * inv_r;
+                    }
+                } else {
+                }
+                sync(cta, shared);
+                lane_if (tid_x() < num_streams) {
+                    let csum: f32 = 0.0;
+                    lane_for j in 0u..num_streams {
+                        csum = csum + s_mat[j * num_streams + tid_x()];
+                    }
+                    let inv_c: f32 = 1.0 / (csum + eps);
+                    lane_for j in 0u..num_streams {
+                        s_mat[j * num_streams + tid_x()] = s_mat[j * num_streams + tid_x()] * inv_c;
+                    }
+                } else {
+                }
+                sync(cta, shared);
+            }
+        }
+        lane_if (tid_x() < ss) {
+            comb[u64(tok) * u64(ss) + u64(tid_x())] = s_mat[tid_x()];
+        } else {
+        }
+    }
+    schedule {
+        threads: 64,
+        min_blocks: 2,
+    }
 }
 
+
 #[doc("Canonical dynamic per-token mHC stream pre-contraction: y[t, d] = sum_j pre[t, j] * x[t, j, d].")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_mhc_pre_bf16 {
-    utility_desc(
-        op = mhc_pre,
-    );
+kernel laminar_mhc_pre_bf16(
+    act x: bf16,
+    act pre: f32,
+    out y: bf16,
+    param n_tokens: u32,
+    param num_streams: u32,
+    param dim: u32,
+) {
+    block {
+        let tok: u32 = bid_y();
+        if_uniform (tok >= n_tokens) { return; }
+        let d: u32 = bid_x() * 256u + tid_x();
+        let pre_base: u64 = u64(tok) * u64(num_streams);
+        let x_tok_base: u64 = pre_base * u64(dim);
+        lane_if (d < dim) {
+            let acc: f32 = 0.0;
+            lane_for j in 0u..num_streams {
+                let w: f32 = pre[pre_base + u64(j)];
+                let xv: f32 = bf16_to_f32(x[x_tok_base + u64(j) * u64(dim) + u64(d)]);
+                acc = fma(w, xv, acc);
+            }
+            y[u64(tok) * u64(dim) + u64(d)] = f32_to_bf16(acc);
+        } else {
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical fused dynamic mHC stream pre-contraction + RMSNorm: y[r, c] = rmsnorm(bf16(sum_j pre[r, j] * x[r, j, c])) * w[c].")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -80,20 +307,103 @@ kernel laminar_mhc_pre_rmsnorm_bf16(
 }
 
 #[doc("Canonical dynamic per-token mHC stream post-update: out[t, k, d] = post[t, k] * branch[t, d] + sum_j comb[t, j, k] * residual[t, j, d].")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_mhc_post_bf16 {
-    utility_desc(
-        op = mhc_post,
-    );
+kernel laminar_mhc_post_bf16(
+    act residual: bf16,
+    act branch: bf16,
+    act post: f32,
+    act comb: f32,
+    out out: bf16,
+    param n_tokens: u32,
+    param num_streams: u32,
+    param dim: u32,
+) {
+    block {
+        let k: u32 = bid_y();
+        let tok: u32 = bid_z();
+        if_uniform (k >= num_streams || tok >= n_tokens) { return; }
+        let d: u32 = bid_x() * 256u + tid_x();
+        let s64: u64 = u64(num_streams);
+        let dim64: u64 = u64(dim);
+        let tok_s: u64 = u64(tok) * s64;
+        let post_k: f32 = post[tok_s + u64(k)];
+        let comb_base: u64 = tok_s * s64 + u64(k);
+        let res_tok_base: u64 = tok_s * dim64;
+        let branch_base: u64 = u64(tok) * dim64;
+        let out_base: u64 = res_tok_base + u64(k) * dim64;
+        lane_if (d < dim) {
+            let acc: f32 = post_k * bf16_to_f32(branch[branch_base + u64(d)]);
+            lane_for j in 0u..num_streams {
+                let c_jk: f32 = comb[comb_base + u64(j) * s64];
+                let rv: f32 = bf16_to_f32(residual[res_tok_base + u64(j) * dim64 + u64(d)]);
+                acc = fma(c_jk, rv, acc);
+            }
+            out[out_base + u64(d)] = f32_to_bf16(acc);
+        } else {
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
 
+
 #[doc("Canonical multi-stream gated residual injection: out[t, s, d] = h[t, s, d] + gate(h, key, qk_weight) * value[t, d].")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_gated_stream_inject_bf16 {
-    utility_desc(
-        op = gated_stream_inject,
-    );
+kernel laminar_gated_stream_inject_bf16(
+    act h: bf16,
+    act key: bf16,
+    act value: bf16,
+    weight qk_weight: bf16,
+    out out: bf16,
+    param n_tokens: u32,
+    param num_streams: u32,
+    param dim: u32,
+    param eps: f32,
+    param clamp_min: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let tok: u32 = bid_x();
+        let s: u32 = bid_y();
+        if_uniform (tok >= n_tokens || s >= num_streams) { return; }
+        let dim64: u64 = u64(dim);
+        let hs_base: u64 = (u64(tok) * u64(num_streams) + u64(s)) * dim64;
+        let val_base: u64 = u64(tok) * dim64;
+        let w_base: u64 = u64(s) * dim64;
+        let sum_h2: f32 = 0.0;
+        let sum_k2: f32 = 0.0;
+        let sum_dot: f32 = 0.0;
+        lane_for d in tid_x()..dim step 256u {
+            let hv: f32 = bf16_to_f32(h[hs_base + u64(d)]);
+            let kv: f32 = bf16_to_f32(key[hs_base + u64(d)]);
+            let wv: f32 = bf16_to_f32(qk_weight[w_base + u64(d)]);
+            sum_h2 = fma(hv, hv, sum_h2);
+            sum_k2 = fma(kv, kv, sum_k2);
+            sum_dot = fma(hv * wv, kv, sum_dot);
+        }
+        let tot_h2: f32 = block_reduce_sum(sum_h2, s_red, 256, true);
+        let tot_k2: f32 = block_reduce_sum(sum_k2, s_red, 256, true);
+        let tot_dot: f32 = block_reduce_sum(sum_dot, s_red, 256, true);
+        let dim_f: f32 = f32(dim);
+        let inv_d: f32 = 1.0 / dim_f;
+        let rstd_h: f32 = rsqrt(fma(tot_h2, inv_d, eps));
+        let rstd_k: f32 = rsqrt(fma(tot_k2, inv_d, eps));
+        let dot: f32 = tot_dot * (rstd_h * rstd_k) * rsqrt(dim_f);
+        let mag: f32 = sqrt(max(abs(dot), clamp_min));
+        let gate: f32 = sigmoid(select(dot < 0.0, -mag, mag));
+        lane_for d in tid_x()..dim step 256u {
+            let hv: f32 = bf16_to_f32(h[hs_base + u64(d)]);
+            let vv: f32 = bf16_to_f32(value[val_base + u64(d)]);
+            out[hs_base + u64(d)] = f32_to_bf16(fma(gate, vv, hv));
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical Identity Hyper-Connection (iHC) pre-mix & post-gate: FP32 unweighted RMSNorm on flattened [N, S*D], mixes = fn @ flat * inv_rms, pre/post sigmoids, out[t, d] = sum_s pre[t, s] * streams[t, s, d].")]
 kernel laminar_ihc_pre_mix_bf16(

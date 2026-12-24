@@ -443,7 +443,6 @@ impl KernelProgram {
     #[must_use]
     pub fn kernel_abi(&self) -> Option<KernelAbi> {
         match &self.body {
-            KernelBody::ScalarKernel(s) => Some(KernelAbi::from_tile_params(&s.params)),
             KernelBody::BlockKernel(bk) => Some(bk.abi.clone()),
             KernelBody::Contract(c) => Some(KernelAbi::from_tile_params(&c.full_cuda_params())),
             KernelBody::TiledGemmDesc(g) => {
@@ -453,7 +452,6 @@ impl KernelProgram {
             KernelBody::AttentionDesc(a) => {
                 Some(KernelAbi::from_tile_params(&a.full_cuda_params()))
             }
-            KernelBody::DflashDesc(d) => Some(KernelAbi::from_tile_params(&d.full_cuda_params())),
             KernelBody::UtilityDesc(u) => Some(KernelAbi::from_tile_params(&u.full_cuda_params())),
             KernelBody::MoeDesc(m) => Some(KernelAbi::from_tile_params(&m.full_cuda_params())),
             KernelBody::Custom(c) => Some(KernelAbi::from_custom(c)),

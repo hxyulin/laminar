@@ -1004,8 +1004,13 @@ mod tests {
             .collect();
         assert_eq!(
             tiled.len(),
-            22,
-            "expected all 22 canonical NVFP4 + BF16 GEMV/GEMM kernels to use TiledGemmDesc"
+            21,
+            "expected all 21 canonical hardware-fast-path NVFP4 + BF16 GEMV/GEMM kernels to use TiledGemmDesc"
+        );
+        assert!(
+            progs.iter().any(|p| p.name == "laminar_gemm_bf16_small_n"
+                && matches!(p.body, crate::dsl::KernelBody::BlockKernel(_))),
+            "laminar_gemm_bf16_small_n should be a pure .lam BlockKernel"
         );
 
         let mut seen_fusions = std::collections::BTreeSet::new();

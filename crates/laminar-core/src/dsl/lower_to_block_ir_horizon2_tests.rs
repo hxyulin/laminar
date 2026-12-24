@@ -44,7 +44,7 @@ use crate::dsl::{
         fp8_e4m3_to_f64,
     },
     schedule::PdlPolicy,
-    spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding},
+    spec::{ArgRole, KernelArgSpec, KernelProgram, MemLayout, QuantEncoding},
     stdlib::embedded_program,
 };
 use std::collections::BTreeSet;
@@ -264,6 +264,7 @@ fn make_mma_test_kernel(
             fast_body: Vec::new(),
             tail_guard: MmaTailGuard::StaticallyFull,
         })],
+        scalar_source: None,
     }
 }
 
@@ -671,11 +672,21 @@ fn eval_moe_nvfp4_and_pe_gate_up_and_w2_combine_parity() {
 
 #[test]
 fn eval_reusable_moe_expert_w1_act_nvfp4_with_block_quant_access() {
-    let prog = load_stdlib("laminar_moe_nvfp4_w1_relu2");
-    let abi = prog.kernel_abi().unwrap();
-    let KernelBody::MoeDesc(spec) = &prog.body else {
-        panic!("expected MoeDesc");
+    let spec = MoeSpec {
+        op: crate::dsl::moe_ir::MoeOp::ExpertW1Act,
+        weight_enc: MoeWeightEnc::Nvfp4,
+        act_enc: QuantEncoding::Bf16,
+        out_enc: QuantEncoding::Bf16,
+        activation: MoeActivation::Relu2,
+        router_mode: crate::dsl::moe_ir::MoeRouterMode::SigmoidBias,
+        batch_mode: crate::dsl::moe_ir::MoeBatchMode::TokenParallel,
+        num_experts: 128,
+        top_k: 4,
+        hidden_dim: 2048,
+        intermediate_dim: 1024,
+        params: Vec::new(),
     };
+    let abi = KernelAbi::from_tile_params(&spec.full_cuda_params());
     let mut kernel = build_moe_expert_w1_act(
         "test_moe_nvfp4_w1_relu2",
         abi,
@@ -685,7 +696,7 @@ fn eval_reusable_moe_expert_w1_act_nvfp4_with_block_quant_access() {
             min_blocks_per_sm: 2,
             cluster_size: 0,
         },
-        spec,
+        &spec,
     );
     let report = run_block_passes(&mut kernel).expect("w1_act passes");
     assert!(report.checked_quant_accesses >= 1);

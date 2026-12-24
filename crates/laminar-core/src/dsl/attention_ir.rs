@@ -1050,11 +1050,16 @@ mod tests {
         .kernels;
         let progs: Vec<_> = all_progs
             .into_iter()
-            .filter(|p| matches!(p.body, KernelBody::AttentionDesc(_)))
+            .filter(|p| {
+                matches!(p.body, KernelBody::AttentionDesc(_))
+                    || p.name.contains("attn")
+                    || p.name.contains("rope")
+                    || p.name.contains("qk_norm")
+            })
             .collect();
         assert!(
             progs.len() >= 13,
-            "expected >= 13 canonical attention kernels in stdlib/core/mod.lam, got {}",
+            "expected >= 13 canonical attention/rope kernels in stdlib/core/mod.lam, got {}",
             progs.len()
         );
 

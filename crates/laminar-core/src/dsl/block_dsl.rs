@@ -1303,6 +1303,7 @@ pub fn mk_kernel(
         pdl: PdlPolicy::disabled(),
         shared_allocs,
         body,
+        scalar_source: None,
     }
 }
 

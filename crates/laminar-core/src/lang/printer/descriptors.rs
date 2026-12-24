@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     AttentionBatchMode, AttentionMaskKind, AttentionSpec, ContractGeometry, ContractSpec,
-    DflashSpec, IndexCond, IndexExpr, KernelArgSpec, MoeActivation, MoeBatchMode, MoeOp,
-    MoeRouterMode, MoeSpec, MoeWeightEnc, OutputFusion, OutputGateKind, PosEncKind, QkNormKind,
-    QuantEncoding, ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex,
-    ScalarKernelSpec, ScalarStmt, ScalarUnaryOp, ScanExecMode, ScanKind, ScanSpec, TileBinaryOp,
-    TileExpr, TileParam, TileReduceKind, TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, UtilitySpec,
+    IndexCond, IndexExpr, KernelArgSpec, MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode,
+    MoeSpec, MoeWeightEnc, OutputFusion, OutputGateKind, PosEncKind, QkNormKind, QuantEncoding,
+    ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex, ScalarKernelSpec,
+    ScalarStmt, ScalarUnaryOp, ScanExecMode, ScanKind, ScanSpec, TileBinaryOp, TileExpr, TileParam,
+    TileReduceKind, TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, UtilitySpec,
 };
 
 use super::{format_f64_lit, write_arg_spec};
@@ -532,27 +532,6 @@ pub(super) fn write_attention_desc_body(out: &mut String, attn: &AttentionSpec) 
         if val != def {
             let _ = writeln!(out, "        {name} = {val},");
         }
-    }
-    out.push_str("    );\n");
-}
-
-pub(super) fn write_dflash_desc_body(out: &mut String, dflash: &DflashSpec) {
-    let _ = write!(
-        out,
-        "    dflash_desc(\n        op = {},\n",
-        dflash.op.keyword()
-    );
-    if dflash.act_enc != QuantEncoding::Bf16 {
-        let _ = writeln!(out, "        act_enc = {},", dflash.act_enc);
-    }
-    if dflash.logits_enc != QuantEncoding::F32 {
-        let _ = writeln!(out, "        logits_enc = {},", dflash.logits_enc);
-    }
-    if dflash.num_taps != 5 {
-        let _ = writeln!(out, "        num_taps = {},", dflash.num_taps);
-    }
-    if dflash.max_top_k != 16 {
-        let _ = writeln!(out, "        max_top_k = {},", dflash.max_top_k);
     }
     out.push_str("    );\n");
 }

@@ -21,67 +21,511 @@ kernel laminar_moe_router_gemm_bf16_f32(
 }
 
 #[doc("Canonical MoE sigmoid + load-balancing bias top-K router (<=512 experts).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_moe_router_sigmoid_bias_topk {
-    moe_desc(
-        op = router_topk,
-    );
+kernel laminar_moe_router_sigmoid_bias_topk(
+    act logits: f32,
+    weight biases: f32,
+    out topk_ids: u32,
+    out topk_weights: f32,
+    param num_tokens: u32,
+    param num_experts: u32,
+    param topk: u32,
+    param bias_on_logits: u32,
+    param routed_scale: f32,
+) {
+    block {
+        shared tg_keys: [f32; 512];
+        shared tg_scores: [f32; 512];
+        shared tg_chosen: [u32; 16];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= num_tokens) { return; }
+        let row_base: u64 = u64(row) * u64(num_experts);
+        lane_for e in tid_x()..num_experts step 128u {
+            let l: f32 = logits[row_base + u64(e)];
+            let sc: f32 = sigmoid(l);
+            let b: f32 = biases[u64(e)];
+            store<f32>(shared, tg_scores, e, sc, scope = disjoint);
+            store<f32>(shared, tg_keys, e, select(bias_on_logits != 0u, l + b, sc + b), scope = disjoint);
+        }
+        sync(cta, shared);
+        lane_if (tid_x() == 0u) {
+            let w_sum: f32 = 0.0;
+            lane_for k in 0u..topk {
+                let best_key: f32 = -3.4028234663852886e38;
+                let best_e: u32 = 0u;
+                lane_for e in 0u..num_experts {
+                    let kv: f32 = tg_keys[e];
+                    lane_if (kv > best_key) {
+                        best_key = kv;
+                        best_e = e;
+                    }
+                }
+                tg_chosen[k] = best_e;
+                tg_keys[best_e] = -3.4028234663852886e38;
+                w_sum = w_sum + tg_scores[best_e];
+            }
+            let inv_sum: f32 = routed_scale / (w_sum + 9.999999682655225e-21);
+            let out_base: u64 = u64(row) * u64(topk);
+            lane_for k in 0u..topk {
+                let e: u32 = tg_chosen[k];
+                topk_ids[out_base + u64(k)] = e;
+                topk_weights[out_base + u64(k)] = tg_scores[e] * inv_sum;
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical MoE softmax top-K router (<=256 experts).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel laminar_moe_router_softmax_topk {
-    moe_desc(
-        op = router_topk,
-        router = softmax,
-        num_experts = 256,
-        top_k = 8,
-    );
+kernel laminar_moe_router_softmax_topk(
+    weight logits: bf16,
+    out topk_ids: i32,
+    out topk_weights: f32,
+    param rows: i32,
+    param num_experts: i32,
+    param top_k: i32,
+    param norm_topk: i32,
+) {
+    block {
+        shared tg_p: [f32; 256];
+        shared tg_chosen: [i32; 16];
+        shared tg_ws: [f32; 16];
+
+        let r: i32 = i32(bid_x());
+        if_uniform (r >= rows) { return; }
+        let row_base: u64 = u64(r) * u64(num_experts);
+        lane_for e in i32(tid_x())..num_experts step 256i {
+            store<f32>(shared, tg_p, e, bf16_to_f32(logits[row_base + u64(e)]), scope = disjoint);
+        }
+        sync(cta, shared);
+        lane_if (tid_x() == 0u) {
+            let m: f32 = -3.4028234663852886e38;
+            lane_for e in 0i..num_experts {
+                m = max(m, tg_p[e]);
+            }
+            let total: f32 = 0.0;
+            lane_for e in 0i..num_experts {
+                let ex: f32 = exp(tg_p[e] - m);
+                tg_p[e] = ex;
+                total = total + ex;
+            }
+            let inv_tot: f32 = select(total > 0.0, 1.0 / total, 0.0);
+            lane_for e in 0i..num_experts {
+                tg_p[e] = tg_p[e] * inv_tot;
+            }
+            let w_sum: f32 = 0.0;
+            lane_for k in 0i..top_k {
+                let bv: f32 = -2.0;
+                let bi: i32 = 0i;
+                lane_for e in 0i..num_experts {
+                    let pv: f32 = tg_p[e];
+                    lane_if (pv > bv) {
+                        bv = pv;
+                        bi = e;
+                    }
+                }
+                tg_chosen[k] = bi;
+                tg_ws[k] = bv;
+                w_sum = w_sum + bv;
+                tg_p[bi] = -2.0;
+            }
+            let inv: f32 = select(norm_topk != 0i && w_sum > 0.0, 1.0 / w_sum, 1.0);
+            lane_for k in 0i..top_k {
+                let out_idx: i32 = r * top_k + k;
+                topk_ids[u64(out_idx)] = tg_chosen[k];
+                topk_weights[u64(out_idx)] = bf16_to_f32(f32_to_bf16(tg_ws[k] * inv));
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 0,
+    }
 }
+
 
 #[doc("Canonical dense BF16 routed expert fused Gate + Up + SwiGLU.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_moe_bf16_gate_up_swiglu {
-    moe_desc(
-        op = expert_gate_up,
-        activation = swiglu,
-    );
+kernel laminar_moe_bf16_gate_up_swiglu(
+    act x: bf16,
+    meta topk_ids: u32,
+    weight w_gate: bf16,
+    weight w_up: bf16,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param hidden_dim: u32,
+    param inter_dim: u32,
+) {
+    block {
+        let slot: u32 = bid_y();
+        let row: u32 = bid_z();
+        if_uniform (slot >= topk || row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_n: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_n < inter_dim;
+        let acc_g: f32 = 0.0;
+        let acc_u: f32 = 0.0;
+        lane_if (in_bounds) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            let erow: u64 = u64(expert_id) * u64(inter_dim) + u64(out_n);
+            let x_base: u64 = u64(row) * u64(hidden_dim);
+            let w_base: u64 = erow * u64(hidden_dim);
+            lane_for c in lane..hidden_dim step 32u {
+                let xv: f32 = bf16_to_f32(x[x_base + u64(c)]);
+                acc_g = fma(bf16_to_f32(w_gate[w_base + u64(c)]), xv, acc_g);
+                acc_u = fma(bf16_to_f32(w_up[w_base + u64(c)]), xv, acc_u);
+            }
+        }
+        acc_g = warp_reduce_sum(acc_g);
+        acc_u = warp_reduce_sum(acc_u);
+        lane_if (in_bounds && lane == 0u) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            expert_hidden[slot_idx * u64(inter_dim) + u64(out_n)] = f32_to_bf16(silu(acc_g) * acc_u);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [1024, 10, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical dense BF16 routed expert W2 + weighted combine.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_moe_bf16_down_combine {
-    moe_desc(
-        op = expert_down_combine,
-    );
+kernel laminar_moe_bf16_down_combine(
+    act expert_hidden: bf16,
+    meta topk_ids: u32,
+    meta topk_weights: f32,
+    weight w2: bf16,
+    out latent_out: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_d: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_d < latent_dim;
+        let tot: f32 = 0.0;
+        for_uniform slot in 0u..topk {
+            let acc: f32 = 0.0;
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                let erow: u64 = u64(expert_id) * u64(latent_dim) + u64(out_d);
+                let h_base: u64 = slot_idx * u64(hidden_dim);
+                let w_base: u64 = erow * u64(hidden_dim);
+                lane_for c in lane..hidden_dim step 32u {
+                    acc = fma(bf16_to_f32(w2[w_base + u64(c)]), bf16_to_f32(expert_hidden[h_base + u64(c)]), acc);
+                }
+            }
+            acc = warp_reduce_sum(acc);
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                tot = fma(acc, topk_weights[slot_idx], tot);
+            }
+        }
+        lane_if (in_bounds && lane == 0u) {
+            latent_out[u64(row) * u64(latent_dim) + u64(out_d)] = f32_to_bf16(tot);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [192, 1, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical dense BF16 routed expert W1 + unclamped ReLU^2.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_moe_bf16_w1_relu2 {
-    moe_desc(
-        op = expert_w1_act,
-        activation = relu2,
-    );
+kernel laminar_moe_bf16_w1_relu2(
+    act latent_in: bf16,
+    meta topk_ids: u32,
+    weight w1: bf16,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+) {
+    block {
+        let slot: u32 = bid_y();
+        let row: u32 = bid_z();
+        if_uniform (slot >= topk || row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_n: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_n < hidden_dim;
+        let acc: f32 = 0.0;
+        lane_if (in_bounds) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            let erow: u64 = u64(expert_id) * u64(hidden_dim) + u64(out_n);
+            let x_base: u64 = u64(row) * u64(latent_dim);
+            let w_base: u64 = erow * u64(latent_dim);
+            lane_for c in lane..latent_dim step 32u {
+                acc = fma(bf16_to_f32(w1[w_base + u64(c)]), bf16_to_f32(latent_in[x_base + u64(c)]), acc);
+            }
+        }
+        acc = warp_reduce_sum(acc);
+        lane_if (in_bounds && lane == 0u) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let r: f32 = max(acc, 0.0);
+            expert_hidden[slot_idx * u64(hidden_dim) + u64(out_n)] = f32_to_bf16(r * r);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical unified grouped Top-K MoE router (softmax / sigmoid / sqrtsoftplus, optional bias, n_group + topk_group, renorm, scaling).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_moe_router_group_topk {
-    moe_desc(
-        op = router_topk,
-        router = group_topk,
-        top_k = 8,
-    );
+kernel laminar_moe_router_group_topk(
+    act logits: f32,
+    weight bias: f32,
+    out topk_ids: u32,
+    out topk_weights: f32,
+    param n_tokens: u32,
+    param num_experts: u32,
+    param top_k: u32,
+    param n_group: u32,
+    param topk_group: u32,
+    param scoring_mode: u32,
+    param has_bias: u32,
+    param renorm: u32,
+    param routed_scaling_factor: f32,
+) {
+    block {
+        shared s_scores: [f32; 512];
+        shared s_sel: [f32; 512];
+        shared s_grp: [f32; 64];
+        shared s_grp_ok: [u32; 64];
+        shared s_red: [f32; 256];
+
+        let tok: u32 = bid_x();
+        if_uniform (tok >= n_tokens) { return; }
+        let row_base: u64 = u64(tok) * u64(num_experts);
+        if_uniform (scoring_mode == 0u) {
+            let lmax: f32 = -3.4028234663852886e38;
+            lane_for e in tid_x()..num_experts step 256u {
+                let lv: f32 = logits[row_base + u64(e)];
+                lmax = max(lmax, lv);
+            }
+            let row_max: f32 = block_reduce_max(lmax, s_red, 256, true);
+            let lsum: f32 = 0.0;
+            lane_for e in tid_x()..num_experts step 256u {
+                let lv: f32 = logits[row_base + u64(e)];
+                let ex: f32 = exp(lv - row_max);
+                store<f32>(shared, s_scores, e, ex, scope = disjoint);
+                lsum = lsum + ex;
+            }
+            let row_sum: f32 = block_reduce_sum(lsum, s_red, 256, true);
+            let inv_sum: f32 = 1.0 / (row_sum + 9.999999682655225e-21);
+            lane_for e in tid_x()..num_experts step 256u {
+                store<f32>(shared, s_scores, e, load<f32>(shared, s_scores, e, scope = disjoint) * inv_sum, scope = disjoint);
+            }
+        } else {
+            lane_for e in tid_x()..num_experts step 256u {
+                let lv: f32 = logits[row_base + u64(e)];
+                let sc: f32 = 0.0;
+                lane_if (scoring_mode == 1u) {
+                    sc = sigmoid(lv);
+                } else {
+                    let sp: f32 = select(lv > 20.0, lv, log(1.0 + exp(lv)));
+                    sc = sqrt(max(sp, 0.0));
+                }
+                store<f32>(shared, s_scores, e, sc, scope = disjoint);
+            }
+        }
+        lane_for e in tid_x()..num_experts step 256u {
+            let sel: f32 = load<f32>(shared, s_scores, e, scope = disjoint);
+            lane_if (has_bias != 0u) {
+                sel = sel + bias[u64(e)];
+            }
+            store<f32>(shared, s_sel, e, sel, scope = disjoint);
+        }
+        sync(cta, shared);
+        lane_if (tid_x() == 0u) {
+            lane_if (n_group > 1u && topk_group < n_group) {
+                let gs: u32 = num_experts / n_group;
+                lane_for g in 0u..n_group {
+                    let b1: f32 = -1.0000000150474662e30;
+                    let b2: f32 = -1.0000000150474662e30;
+                    let g_base: u32 = g * gs;
+                    lane_for j in 0u..gs {
+                        let sv: f32 = s_sel[g_base + j];
+                        lane_if (sv > b1) {
+                            b2 = b1;
+                            b1 = sv;
+                        } else {
+                            lane_if (sv > b2) {
+                                b2 = sv;
+                            }
+                        }
+                    }
+                    s_grp[g] = select(gs >= 2u, b1 + b2, b1);
+                    s_grp_ok[g] = 0u;
+                }
+                lane_for gk in 0u..topk_group {
+                    let best_gv: f32 = -3.4028234663852886e38;
+                    let best_gi: u32 = 0u;
+                    lane_for g in 0u..n_group {
+                        lane_if (s_grp_ok[g] == 0u) {
+                            let gv: f32 = s_grp[g];
+                            lane_if (gv > best_gv) {
+                                best_gv = gv;
+                                best_gi = g;
+                            }
+                        }
+                    }
+                    s_grp_ok[best_gi] = 1u;
+                }
+                lane_for e in 0u..num_experts {
+                    lane_if (s_grp_ok[e / gs] == 0u) {
+                        s_sel[e] = -1.0000000150474662e30;
+                    }
+                }
+            }
+            let out_base: u64 = u64(tok) * u64(top_k);
+            let w_sum: f32 = 0.0;
+            lane_for k in 0u..top_k {
+                let best_v: f32 = -3.4028234663852886e38;
+                let best_e: u32 = 0u;
+                lane_for e in 0u..num_experts {
+                    let sv: f32 = s_sel[e];
+                    lane_if (sv > best_v) {
+                        best_v = sv;
+                        best_e = e;
+                    }
+                }
+                let w_val: f32 = s_scores[best_e];
+                s_sel[best_e] = -1.0000000150474662e30;
+                store<u32>(global, topk_ids, out_base + u64(k), best_e, scope = single_thread);
+                store<f32>(global, topk_weights, out_base + u64(k), w_val, scope = single_thread);
+                w_sum = w_sum + w_val;
+            }
+            let scale: f32 = select(renorm != 0u, routed_scaling_factor / (w_sum + 9.999999682655225e-21), routed_scaling_factor);
+            lane_for k in 0u..top_k {
+                let w_idx: u64 = out_base + u64(k);
+                let cur_w: f32 = topk_weights[w_idx];
+                store<f32>(global, topk_weights, w_idx, cur_w * scale, scope = single_thread);
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
 
+
 #[doc("Canonical single-CTA deterministic GPU unique-expert CSR grouping (<=512 experts, skips >=num_experts / u32::MAX masked slots).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_moe_csr_group_u32 {
-    moe_desc(
-        op = expert_csr_group,
-    );
+kernel laminar_moe_csr_group_u32(
+    meta topk_ids: u32,
+    out unique_expert_ids: u32,
+    out csr_offsets: u32,
+    out sorted_tok_slot: u32,
+    out num_unique_out: u32,
+    param total_slots: u32,
+    param num_experts: u32,
+) {
+    block {
+        shared s_counts: [u32; 512];
+        shared s_offsets: [u32; 512];
+        shared s_num_unique: [u32; 1];
+
+        let n_exp: u32 = select(num_experts <= 512u, num_experts, 512u);
+        s_counts[tid_x()] = 0u;
+        s_counts[tid_x() + 256u] = 0u;
+        sync(cta, shared);
+        lane_for i in tid_x()..total_slots step 256u {
+            let e: u32 = topk_ids[u64(i)];
+            lane_if (e < n_exp) {
+                atomic_add(shared, s_counts[e], 1u);
+            }
+        }
+        sync(cta, shared);
+        lane_if (tid_x() == 0u) {
+            let u: u32 = 0u;
+            let off: u32 = 0u;
+            lane_for e in 0u..n_exp {
+                let c: u32 = s_counts[e];
+                lane_if (c > 0u) {
+                    unique_expert_ids[u64(u)] = e;
+                    csr_offsets[u64(u)] = off;
+                    s_offsets[e] = off;
+                    u = u + 1u;
+                    off = off + c;
+                }
+            }
+            csr_offsets[u64(u)] = off;
+            num_unique_out[0u64] = u;
+            s_num_unique[0u] = u;
+        }
+        sync(cta, shared);
+        if_uniform (total_slots <= 1024u) {
+            lane_if (tid_x() == 0u) {
+                lane_for i in 0u..total_slots {
+                    let e: u32 = topk_ids[u64(i)];
+                    lane_if (e < n_exp) {
+                        let pos: u32 = s_offsets[e];
+                        s_offsets[e] = pos + 1u;
+                        sorted_tok_slot[u64(pos)] = i;
+                    }
+                }
+            }
+            sync(cta, shared);
+        } else {
+            lane_for i in tid_x()..total_slots step 256u {
+                let e: u32 = topk_ids[u64(i)];
+                lane_if (e < n_exp) {
+                    let pos: u32 = 0u;
+                    atomic_add(shared, s_offsets[e], 1u) -> pos;
+                    sorted_tok_slot[u64(pos)] = i;
+                }
+            }
+            sync(cta, shared);
+            let nu: u32 = s_num_unique[0u];
+            lane_for u in tid_x()..nu step 256u {
+                let lo: u32 = csr_offsets[u64(u)];
+                let hi: u32 = csr_offsets[u64(u + 1u)];
+                lane_if (hi > lo + 1u) {
+                    lane_for a in lo + 1u..hi {
+                        let key: u32 = sorted_tok_slot[u64(a)];
+                        let b: u32 = a;
+                        let done: bool = false;
+                        lane_for st in 0u..a - lo {
+                            lane_if (!done) {
+                                let prev: u32 = sorted_tok_slot[u64(b - 1u)];
+                                lane_if (prev > key) {
+                                    sorted_tok_slot[u64(b)] = prev;
+                                    b = b - 1u;
+                                } else {
+                                    done = true;
+                                }
+                            }
+                        }
+                        sorted_tok_slot[u64(b)] = key;
+                    }
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical fused grouped MoE symmetric packed INT4 group-128 gate + up + clipped SwiGLU reading stacked 3D gate_up_packed [E, 2*I, K/8] u32 + scales [E, 2*I, K/128] bf16.")]
 kernel laminar_moe_int4_g128_gate_up_swiglu_bf16(
@@ -231,15 +675,460 @@ kernel laminar_moe_int4_g128_down_combine_bf16(
 }
 
 
-#[doc("Canonical routed expert W1 + {Act} ({W}).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel moe_w1_act<comptime W: ident, comptime Act: ident> {
-    moe_desc(
-        op = expert_w1_act,
-        weight = W,
-        activation = Act,
-    );
+#[doc("Canonical routed expert W1 + clamped_relu2 (mxfp4).")]
+kernel laminar_moe_mxfp4_w1_act(
+    act latent_in: bf16,
+    meta topk_ids: u32,
+    weight w1_q: u8,
+    weight w1_s: u8,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param clamp_scale: f32,
+    param inv_clamp_scale: f32,
+) {
+    block {
+        let slot: u32 = bid_y();
+        let row: u32 = bid_z();
+        if_uniform (slot >= topk || row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_n: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_n < hidden_dim;
+        let acc: f32 = 0.0;
+        lane_if (in_bounds) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            let erow: u64 = u64(expert_id) * u64(hidden_dim) + u64(out_n);
+            let x_base: u64 = u64(row) * u64(latent_dim);
+            let n_blk: u32 = latent_dim >> 5u;
+            let wq_base: u64 = erow * u64(latent_dim >> 1u);
+            let ws_base: u64 = erow * u64(n_blk);
+            lane_for b in lane..n_blk step 32u {
+                let sc: f32 = ue8m0_to_f32(w1_s[ws_base + u64(b)]);
+                let sub: f32 = 0.0;
+                let sub_xb: u64 = x_base + (u64(b) << 5u64);
+                let sub_qb: u64 = wq_base + (u64(b) << 4u64);
+                lane_for sub_j in 0u..16u unroll 16 {
+                    let sub_pk: u32 = u32(w1_q[sub_qb + u64(sub_j)]);
+                    let sub_xi: u64 = sub_xb + (u64(sub_j) << 1u64);
+                    sub = fma(e2m1_to_f32(sub_pk & 15u), bf16_to_f32(latent_in[sub_xi]), sub);
+                    sub = fma(e2m1_to_f32(sub_pk >> 4u & 15u), bf16_to_f32(latent_in[sub_xi + 1u64]), sub);
+                }
+                acc = fma(sub, sc, acc);
+            }
+        }
+        acc = warp_reduce_sum(acc);
+        lane_if (in_bounds && lane == 0u) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let cv: f32 = bf16_to_f32(f32_to_bf16(clamp_scale * tanh(min(max(acc * inv_clamp_scale, -10.0), 10.0))));
+            let r: f32 = max(cv, 0.0);
+            expert_hidden[slot_idx * u64(hidden_dim) + u64(out_n)] = f32_to_bf16(r * r);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
 }
+
+
+#[doc("Canonical routed expert W1 + clamped_relu2 (nvfp4).")]
+kernel laminar_moe_nvfp4_w1_act(
+    act latent_in: bf16,
+    meta topk_ids: u32,
+    weight w1_q: u8,
+    weight w1_s: u8,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param global_scale: f32,
+    param clamp_scale: f32,
+    param inv_clamp_scale: f32,
+) {
+    block {
+        let slot: u32 = bid_y();
+        let row: u32 = bid_z();
+        if_uniform (slot >= topk || row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_n: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_n < hidden_dim;
+        let acc: f32 = 0.0;
+        lane_if (in_bounds) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            let erow: u64 = u64(expert_id) * u64(hidden_dim) + u64(out_n);
+            let x_base: u64 = u64(row) * u64(latent_dim);
+            let n_blk: u32 = latent_dim >> 4u;
+            let wq_base: u64 = erow * u64(latent_dim >> 1u);
+            let ws_base: u64 = erow * u64(n_blk);
+            lane_for b in lane..n_blk step 32u {
+                let sc: f32 = e4m3_to_f32(w1_s[ws_base + u64(b)]);
+                let sub: f32 = 0.0;
+                let sub_xb: u64 = x_base + (u64(b) << 4u64);
+                let sub_qb: u64 = wq_base + (u64(b) << 3u64);
+                lane_for sub_j in 0u..8u unroll 8 {
+                    let sub_pk: u32 = u32(w1_q[sub_qb + u64(sub_j)]);
+                    let sub_xi: u64 = sub_xb + (u64(sub_j) << 1u64);
+                    sub = fma(e2m1_to_f32(sub_pk & 15u), bf16_to_f32(latent_in[sub_xi]), sub);
+                    sub = fma(e2m1_to_f32(sub_pk >> 4u & 15u), bf16_to_f32(latent_in[sub_xi + 1u64]), sub);
+                }
+                acc = fma(sub, sc, acc);
+            }
+        }
+        acc = warp_reduce_sum(acc);
+        lane_if (in_bounds && lane == 0u) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            acc = acc * global_scale;
+            let cv: f32 = bf16_to_f32(f32_to_bf16(clamp_scale * tanh(min(max(acc * inv_clamp_scale, -10.0), 10.0))));
+            let r: f32 = max(cv, 0.0);
+            expert_hidden[slot_idx * u64(hidden_dim) + u64(out_n)] = f32_to_bf16(r * r);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical routed expert W1 + relu2 (nvfp4).")]
+kernel laminar_moe_nvfp4_w1_relu2(
+    act latent_in: bf16,
+    meta topk_ids: u32,
+    weight w1_q: u8,
+    weight w1_s: u8,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param global_scale: f32,
+) {
+    block {
+        let slot: u32 = bid_y();
+        let row: u32 = bid_z();
+        if_uniform (slot >= topk || row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_n: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_n < hidden_dim;
+        let acc: f32 = 0.0;
+        lane_if (in_bounds) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            let erow: u64 = u64(expert_id) * u64(hidden_dim) + u64(out_n);
+            let x_base: u64 = u64(row) * u64(latent_dim);
+            let n_blk: u32 = latent_dim >> 4u;
+            let wq_base: u64 = erow * u64(latent_dim >> 1u);
+            let ws_base: u64 = erow * u64(n_blk);
+            lane_for b in lane..n_blk step 32u {
+                let sc: f32 = e4m3_to_f32(w1_s[ws_base + u64(b)]);
+                let sub: f32 = 0.0;
+                let sub_xb: u64 = x_base + (u64(b) << 4u64);
+                let sub_qb: u64 = wq_base + (u64(b) << 3u64);
+                lane_for sub_j in 0u..8u unroll 8 {
+                    let sub_pk: u32 = u32(w1_q[sub_qb + u64(sub_j)]);
+                    let sub_xi: u64 = sub_xb + (u64(sub_j) << 1u64);
+                    sub = fma(e2m1_to_f32(sub_pk & 15u), bf16_to_f32(latent_in[sub_xi]), sub);
+                    sub = fma(e2m1_to_f32(sub_pk >> 4u & 15u), bf16_to_f32(latent_in[sub_xi + 1u64]), sub);
+                }
+                acc = fma(sub, sc, acc);
+            }
+        }
+        acc = warp_reduce_sum(acc);
+        lane_if (in_bounds && lane == 0u) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            acc = acc * global_scale;
+            let r: f32 = max(acc, 0.0);
+            expert_hidden[slot_idx * u64(hidden_dim) + u64(out_n)] = f32_to_bf16(r * r);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical routed expert Gate + Up + swiglu (nvfp4, csr=false).")]
+kernel laminar_moe_nvfp4_gate_up_swiglu(
+    act x: bf16,
+    meta topk_ids: u32,
+    weight w_gate_q: u8,
+    weight w_gate_s: u8,
+    weight w_up_q: u8,
+    weight w_up_s: u8,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param hidden_dim: u32,
+    param inter_dim: u32,
+    param gs2_gate: f32,
+    param gs2_up: f32,
+) {
+    block {
+        let slot: u32 = bid_y();
+        let row: u32 = bid_z();
+        if_uniform (slot >= topk || row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_n: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_n < inter_dim;
+        let acc_g: f32 = 0.0;
+        let acc_u: f32 = 0.0;
+        lane_if (in_bounds) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            let erow: u64 = u64(expert_id) * u64(inter_dim) + u64(out_n);
+            let x_base: u64 = u64(row) * u64(hidden_dim);
+            let n_blk: u32 = hidden_dim >> 4u;
+            let wq_base: u64 = erow * u64(hidden_dim >> 1u);
+            let ws_base: u64 = erow * u64(n_blk);
+            lane_for b in lane..n_blk step 32u {
+                let scg: f32 = e4m3_to_f32(w_gate_s[ws_base + u64(b)]);
+                let scu: f32 = e4m3_to_f32(w_up_s[ws_base + u64(b)]);
+                let sub_g: f32 = 0.0;
+                let sub_u: f32 = 0.0;
+                let xb: u64 = x_base + (u64(b) << 4u64);
+                let qb: u64 = wq_base + (u64(b) << 3u64);
+                lane_for j in 0u..8u unroll 8 {
+                    let xi: u64 = xb + (u64(j) << 1u64);
+                    let xv0: f32 = bf16_to_f32(x[xi]);
+                    let xv1: f32 = bf16_to_f32(x[xi + 1u64]);
+                    let bg: u32 = u32(w_gate_q[qb + u64(j)]);
+                    let bu: u32 = u32(w_up_q[qb + u64(j)]);
+                    sub_g = fma(e2m1_to_f32(bg & 15u), xv0, sub_g);
+                    sub_g = fma(e2m1_to_f32(bg >> 4u & 15u), xv1, sub_g);
+                    sub_u = fma(e2m1_to_f32(bu & 15u), xv0, sub_u);
+                    sub_u = fma(e2m1_to_f32(bu >> 4u & 15u), xv1, sub_u);
+                }
+                acc_g = fma(sub_g, scg, acc_g);
+                acc_u = fma(sub_u, scu, acc_u);
+            }
+        }
+        acc_g = warp_reduce_sum(acc_g);
+        acc_u = warp_reduce_sum(acc_u);
+        lane_if (in_bounds && lane == 0u) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            acc_g = acc_g * gs2_gate;
+            acc_u = acc_u * gs2_up;
+            expert_hidden[slot_idx * u64(inter_dim) + u64(out_n)] = f32_to_bf16(silu(acc_g) * acc_u);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [1024, 10, 1],
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical routed expert W2 + weighted combine (nvfp4, csr=false).")]
+kernel laminar_moe_nvfp4_w2_combine(
+    act expert_hidden: bf16,
+    meta topk_ids: u32,
+    meta topk_weights: f32,
+    weight w2_q: u8,
+    weight w2_s: u8,
+    out latent_out: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param global_scale: f32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_d: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_d < latent_dim;
+        let tot: f32 = 0.0;
+        for_uniform slot in 0u..topk {
+            let acc: f32 = 0.0;
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                let erow: u64 = u64(expert_id) * u64(latent_dim) + u64(out_d);
+                let h_base: u64 = slot_idx * u64(hidden_dim);
+                let n_blk: u32 = hidden_dim >> 4u;
+                let wq_base: u64 = erow * u64(hidden_dim >> 1u);
+                let ws_base: u64 = erow * u64(n_blk);
+                lane_for b in lane..n_blk step 32u {
+                    let sc: f32 = e4m3_to_f32(w2_s[ws_base + u64(b)]);
+                    let sub: f32 = 0.0;
+                    let sub_xb: u64 = h_base + (u64(b) << 4u64);
+                    let sub_qb: u64 = wq_base + (u64(b) << 3u64);
+                    lane_for sub_j in 0u..8u unroll 8 {
+                        let sub_pk: u32 = u32(w2_q[sub_qb + u64(sub_j)]);
+                        let sub_xi: u64 = sub_xb + (u64(sub_j) << 1u64);
+                        sub = fma(e2m1_to_f32(sub_pk & 15u), bf16_to_f32(expert_hidden[sub_xi]), sub);
+                        sub = fma(e2m1_to_f32(sub_pk >> 4u & 15u), bf16_to_f32(expert_hidden[sub_xi + 1u64]), sub);
+                    }
+                    acc = fma(sub, sc, acc);
+                }
+            }
+            acc = warp_reduce_sum(acc);
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                tot = fma(acc, topk_weights[slot_idx] * global_scale, tot);
+            }
+        }
+        lane_if (in_bounds && lane == 0u) {
+            latent_out[u64(row) * u64(latent_dim) + u64(out_d)] = f32_to_bf16(tot);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [192, 1, 1],
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical routed expert Gate + Up + clamped_swiglu (nvfp4_pe, csr=false).")]
+kernel laminar_moe_nvfp4_pe_gate_up_swiglu(
+    act x: bf16,
+    meta topk_ids: u32,
+    weight w_gate_q: u8,
+    weight w_gate_s: u8,
+    weight w_gate_gs2: f32,
+    weight w_up_q: u8,
+    weight w_up_s: u8,
+    weight w_up_gs2: f32,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param hidden_dim: u32,
+    param inter_dim: u32,
+    param swiglu_limit: f32,
+) {
+    block {
+        let slot: u32 = bid_y();
+        let row: u32 = bid_z();
+        if_uniform (slot >= topk || row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_n: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_n < inter_dim;
+        let acc_g: f32 = 0.0;
+        let acc_u: f32 = 0.0;
+        lane_if (in_bounds) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            let erow: u64 = u64(expert_id) * u64(inter_dim) + u64(out_n);
+            let x_base: u64 = u64(row) * u64(hidden_dim);
+            let n_blk: u32 = hidden_dim >> 4u;
+            let wq_base: u64 = erow * u64(hidden_dim >> 1u);
+            let ws_base: u64 = erow * u64(n_blk);
+            lane_for b in lane..n_blk step 32u {
+                let scg: f32 = e4m3_to_f32(w_gate_s[ws_base + u64(b)]);
+                let scu: f32 = e4m3_to_f32(w_up_s[ws_base + u64(b)]);
+                let sub_g: f32 = 0.0;
+                let sub_u: f32 = 0.0;
+                let xb: u64 = x_base + (u64(b) << 4u64);
+                let qb: u64 = wq_base + (u64(b) << 3u64);
+                lane_for j in 0u..8u unroll 8 {
+                    let xi: u64 = xb + (u64(j) << 1u64);
+                    let xv0: f32 = bf16_to_f32(x[xi]);
+                    let xv1: f32 = bf16_to_f32(x[xi + 1u64]);
+                    let bg: u32 = u32(w_gate_q[qb + u64(j)]);
+                    let bu: u32 = u32(w_up_q[qb + u64(j)]);
+                    sub_g = fma(e2m1_to_f32(bg & 15u), xv0, sub_g);
+                    sub_g = fma(e2m1_to_f32(bg >> 4u & 15u), xv1, sub_g);
+                    sub_u = fma(e2m1_to_f32(bu & 15u), xv0, sub_u);
+                    sub_u = fma(e2m1_to_f32(bu >> 4u & 15u), xv1, sub_u);
+                }
+                acc_g = fma(sub_g, scg, acc_g);
+                acc_u = fma(sub_u, scu, acc_u);
+            }
+        }
+        acc_g = warp_reduce_sum(acc_g);
+        acc_u = warp_reduce_sum(acc_u);
+        lane_if (in_bounds && lane == 0u) {
+            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+            let expert_id: u32 = topk_ids[slot_idx];
+            acc_g = acc_g * w_gate_gs2[u64(expert_id)];
+            acc_u = acc_u * w_up_gs2[u64(expert_id)];
+            lane_if (swiglu_limit > 0.0) {
+                acc_g = min(acc_g, swiglu_limit);
+                acc_u = min(max(acc_u, -swiglu_limit), swiglu_limit);
+            }
+            expert_hidden[slot_idx * u64(inter_dim) + u64(out_n)] = f32_to_bf16(silu(acc_g) * acc_u);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [1024, 10, 1],
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical routed expert W2 + weighted combine (nvfp4_pe, csr=false).")]
+kernel laminar_moe_nvfp4_pe_w2_combine(
+    act expert_hidden: bf16,
+    meta topk_ids: u32,
+    meta topk_weights: f32,
+    weight w2_q: u8,
+    weight w2_s: u8,
+    weight w_gs2: f32,
+    out latent_out: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= num_tokens) { return; }
+        let lane: u32 = lane_id();
+        let out_d: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = out_d < latent_dim;
+        let tot: f32 = 0.0;
+        for_uniform slot in 0u..topk {
+            let acc: f32 = 0.0;
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                let erow: u64 = u64(expert_id) * u64(latent_dim) + u64(out_d);
+                let h_base: u64 = slot_idx * u64(hidden_dim);
+                let n_blk: u32 = hidden_dim >> 4u;
+                let wq_base: u64 = erow * u64(hidden_dim >> 1u);
+                let ws_base: u64 = erow * u64(n_blk);
+                lane_for b in lane..n_blk step 32u {
+                    let sc: f32 = e4m3_to_f32(w2_s[ws_base + u64(b)]);
+                    let sub: f32 = 0.0;
+                    let sub_xb: u64 = h_base + (u64(b) << 4u64);
+                    let sub_qb: u64 = wq_base + (u64(b) << 3u64);
+                    lane_for sub_j in 0u..8u unroll 8 {
+                        let sub_pk: u32 = u32(w2_q[sub_qb + u64(sub_j)]);
+                        let sub_xi: u64 = sub_xb + (u64(sub_j) << 1u64);
+                        sub = fma(e2m1_to_f32(sub_pk & 15u), bf16_to_f32(expert_hidden[sub_xi]), sub);
+                        sub = fma(e2m1_to_f32(sub_pk >> 4u & 15u), bf16_to_f32(expert_hidden[sub_xi + 1u64]), sub);
+                    }
+                    acc = fma(sub, sc, acc);
+                }
+            }
+            acc = warp_reduce_sum(acc);
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                tot = fma(acc, topk_weights[slot_idx] * w_gs2[u64(expert_id)], tot);
+            }
+        }
+        lane_if (in_bounds && lane == 0u) {
+            latent_out[u64(row) * u64(latent_dim) + u64(out_d)] = f32_to_bf16(tot);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [192, 1, 1],
+        min_blocks: 2,
+    }
+}
+
 
 #[doc("Canonical routed expert Gate + Up + {Act} ({W}, csr={IsCsr}).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -266,19 +1155,12 @@ kernel moe_down_combine<comptime W: ident, comptime IsCsr: bool = false> {
     );
 }
 
-export moe_w1_act<mxfp4, clamped_relu2> as laminar_moe_mxfp4_w1_act;
+export moe_gate_up<nvfp4_pe, clamped_swiglu, true> as laminar_moe_nvfp4_pe_gate_up_swiglu_csr;
 
-export moe_w1_act<nvfp4, clamped_relu2> as laminar_moe_nvfp4_w1_act;
-
-export moe_w1_act<nvfp4, relu2> as laminar_moe_nvfp4_w1_relu2;
-
-export moe_gate_up<nvfp4, swiglu> as laminar_moe_nvfp4_gate_up_swiglu;
-
-export moe_down_combine<nvfp4> as laminar_moe_nvfp4_w2_combine;
+export moe_down_combine<nvfp4_pe, true> as laminar_moe_nvfp4_pe_w2_combine_csr;
 
 for comptime (W, Slug) in [
     (mxfp4, "mxfp4"),
-    (nvfp4_pe, "nvfp4_pe"),
     (absvq_4d256, "absvq4d256"),
     (absvq_4096, "absvq4096"),
     (absvq_8d256, "absvq8d256"),

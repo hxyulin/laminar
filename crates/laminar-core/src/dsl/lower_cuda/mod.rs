@@ -364,8 +364,8 @@ fn emit_cuda_body(
     }
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
-        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
-            unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
+        KernelBody::BlockKernel(_) => {
+            unreachable!("BlockKernel is always lowered via try_lower_to_block_ir")
         }
         KernelBody::Contract(c) => super::lower_contract_cuda::emit_contract_cuda(
             src,
@@ -403,12 +403,6 @@ fn emit_cuda_body(
             is_sm89,
             pdl_enabled,
         ),
-        KernelBody::DflashDesc(d) => {
-            unreachable!(
-                "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
-                d.op
-            )
-        }
         KernelBody::UtilityDesc(u) => super::lower_utility_cuda::emit_utility_desc_cuda(
             src,
             entry_symbol,

@@ -44,13 +44,16 @@ pub fn emit_block_kernel_cpu(
             KernelAbiParam::Buffer(arg) => {
                 let cty = cpu_buf_storage_type(arg.encoding);
                 let const_q = if arg.read_only { "const " } else { "" };
-                sig_params.push(format!("{const_q}{cty}* {}", cpp_safe_ident(&arg.name)));
+                sig_params.push(format!(
+                    "[[maybe_unused]] {const_q}{cty}* {}",
+                    cpp_safe_ident(&arg.name)
+                ));
             }
             KernelAbiParam::Scalar(s) => {
                 scalar_vars.insert(s.name.clone());
                 var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
                 sig_params.push(format!(
-                    "{} {}",
+                    "[[maybe_unused]] {} {}",
                     cpu_scalar_param_type(s.encoding),
                     cpp_safe_ident(&s.name)
                 ));

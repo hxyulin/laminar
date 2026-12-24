@@ -681,17 +681,18 @@ impl KernelStdlib {
 fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let category = match &program.body {
-        KernelBody::ScalarKernel(_) => {
-            tags.push("scalar_kernel".to_owned());
-            if program.name.contains("norm") {
-                "norm"
+        KernelBody::BlockKernel(bk) => {
+            if bk.scalar_source().is_some() {
+                tags.push("scalar_kernel".to_owned());
+                if program.name.contains("norm") {
+                    "norm"
+                } else {
+                    "elementwise"
+                }
             } else {
-                "elementwise"
+                tags.push("block_kernel".to_owned());
+                "block"
             }
-        }
-        KernelBody::BlockKernel(_) => {
-            tags.push("block_kernel".to_owned());
-            "block"
         }
         KernelBody::Contract(c) => {
             tags.push("contract".to_owned());
@@ -716,10 +717,6 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         KernelBody::AttentionDesc(_) => {
             tags.push("attention_desc".to_owned());
             "attention"
-        }
-        KernelBody::DflashDesc(_) => {
-            tags.push("dflash_desc".to_owned());
-            "dflash"
         }
         KernelBody::UtilityDesc(_) => {
             tags.push("utility_desc".to_owned());

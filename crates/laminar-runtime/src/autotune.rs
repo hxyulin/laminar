@@ -525,16 +525,6 @@ impl GpuParityOracle {
             _ => 8u64,
         };
         let declared_outputs: std::collections::BTreeSet<String> = match &prog.body {
-            KernelBody::ScalarKernel(sk) => sk
-                .params
-                .iter()
-                .filter_map(|p| match p {
-                    laminar_core::dsl::TileParam::Buffer {
-                        name, read_only, ..
-                    } if !*read_only => Some(name.clone()),
-                    _ => None,
-                })
-                .collect(),
             KernelBody::BlockKernel(bk) => bk
                 .abi
                 .buffers()
@@ -572,16 +562,6 @@ impl GpuParityOracle {
                 })
                 .collect(),
             KernelBody::AttentionDesc(a) => a
-                .full_cuda_params()
-                .into_iter()
-                .filter_map(|p| match p {
-                    laminar_core::dsl::TileParam::Buffer {
-                        name, read_only, ..
-                    } if !read_only => Some(name),
-                    _ => None,
-                })
-                .collect(),
-            KernelBody::DflashDesc(d) => d
                 .full_cuda_params()
                 .into_iter()
                 .filter_map(|p| match p {
@@ -873,11 +853,6 @@ pub(crate) fn resolve_scalar_usize(
             "batch" | "n_toks" | "num_tokens" => ctx.batch.max(1),
             _ => 1,
         },
-        KernelBody::DflashDesc(d) => match lower.as_str() {
-            "top_k" | "k_top" | "k_cand" => d.max_top_k.min(8),
-            "n_rows" | "n_toks" | "block_len" | "blk_size" => ctx.batch.max(1),
-            _ => 1,
-        },
         KernelBody::UtilityDesc(_) => match lower.as_str() {
             "n_rows" | "n_toks" | "m" => ctx.batch.max(1),
             _ => 1,
@@ -912,28 +887,31 @@ pub(crate) fn resolve_scalar_usize(
             }
         }
         KernelBody::BlockKernel(bk) => {
-            let w = bk.launch.block_dim[0].max(256) as usize;
-            match lower.as_str() {
-                "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" | "k_dim" | "k_words" => w,
-                "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(1),
-                "n_elems" | "num_elems" | "count" | "total" => (ctx.batch.max(4) * w).max(4096),
-                _ => 1,
-            }
-        }
-        KernelBody::ScalarKernel(sk) => {
-            let w = sk.static_width().unwrap_or(3072);
-            match lower.as_str() {
-                "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" | "group_size"
-                | "weight_len" => w,
-                "rows" | "m" | "num_rows" | "num_tokens" | "total_groups" => ctx.batch.max(1),
-                "streams" | "num_streams" | "hc_count" | "groups" | "num_groups" | "heads"
-                | "num_heads" => 4,
-                "flags" => 15,
-                "n_elems" | "num_elems" | "count" | "total" | "total_elems" => {
-                    (ctx.batch.max(4) * w).max(4096)
+            if let Some(sk) = bk.scalar_source() {
+                let w = sk.static_width().unwrap_or(3072);
+                match lower.as_str() {
+                    "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" | "group_size"
+                    | "weight_len" => w,
+                    "rows" | "m" | "num_rows" | "num_tokens" | "total_groups" => ctx.batch.max(1),
+                    "streams" | "num_streams" | "hc_count" | "groups" | "num_groups" | "heads"
+                    | "num_heads" => 4,
+                    "flags" => 15,
+                    "n_elems" | "num_elems" | "count" | "total" | "total_elems" => {
+                        (ctx.batch.max(4) * w).max(4096)
+                    }
+                    "inter" | "intermediate" => 1152,
+                    _ => 1,
                 }
-                "inter" | "intermediate" => 1152,
-                _ => 1,
+            } else {
+                let w = bk.launch.block_dim[0].max(256) as usize;
+                match lower.as_str() {
+                    "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" | "k_dim" | "k_words" => {
+                        w
+                    }
+                    "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(1),
+                    "n_elems" | "num_elems" | "count" | "total" => (ctx.batch.max(4) * w).max(4096),
+                    _ => 1,
+                }
             }
         }
         KernelBody::Contract(c) => match c.geometry {

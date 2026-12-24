@@ -1476,9 +1476,22 @@ pub struct BlockKernel {
     pub shared_allocs: Vec<SharedAlloc>,
     /// Ordered top-level CTA-uniform statement body.
     pub body: Vec<BlockStmt>,
+    /// Optional original `.lam` `map` / `reduce_rows` sugar retained strictly for lossless
+    /// `laminar fmt --check` round-tripping, schedule-aware re-lowering during autotuning,
+    /// and native multi-threaded C++20 SIMD CPU emission (`laminar-vision`).
+    ///
+    /// All GPU/JIT/oracle backends execute `body` directly as standard `BlockIr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scalar_source: Option<Box<crate::dsl::scalar_ir::ScalarKernelSpec>>,
 }
 
 impl BlockKernel {
+    /// Returns the original `.lam` `map` / `reduce_rows` sugar if this `BlockKernel` was
+    /// desugared from scalar syntax in the frontend.
+    #[must_use]
+    pub fn scalar_source(&self) -> Option<&crate::dsl::scalar_ir::ScalarKernelSpec> {
+        self.scalar_source.as_deref()
+    }
     /// Total CTA shared-memory footprint in bytes across all declared [`SharedAlloc`]s
     /// (max end offset across all allocations).
     #[must_use]

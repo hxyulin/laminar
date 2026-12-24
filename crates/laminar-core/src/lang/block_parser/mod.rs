@@ -532,6 +532,7 @@ impl<'a> BlockParser<'a> {
             pdl,
             shared_allocs: std::mem::take(&mut self.shared_allocs),
             body,
+            scalar_source: None,
         };
         kernel.populate_pdl_readonly_from_abi();
         Ok(kernel)

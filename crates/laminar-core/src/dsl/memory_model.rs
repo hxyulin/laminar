@@ -346,14 +346,13 @@ pub fn verify_program_memory_model(
     use crate::dsl::KernelBody;
 
     match &program.body {
-        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
+        KernelBody::BlockKernel(_) => {
             // Verified by all 4 BlockIr passes (including Pass 2 barrier synthesis & Pass 4 SMEM epochs).
             Ok(())
         }
         KernelBody::Contract(_)
         | KernelBody::Scan(_)
         | KernelBody::AttentionDesc(_)
-        | KernelBody::DflashDesc(_)
         | KernelBody::UtilityDesc(_)
         | KernelBody::MoeDesc(_) => {
             // Register-resident contractions, scans, and barrier-verified attention/dflash/utility/MoE descriptors.

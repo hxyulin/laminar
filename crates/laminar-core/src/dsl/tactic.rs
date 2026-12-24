@@ -343,7 +343,7 @@ impl KernelContract {
         format_lam_file(&progs)
     }
 
-    /// Populates rich hardware-aware optimization tactics for [`KernelBody::ScalarKernel`] and
+    /// Populates rich hardware-aware optimization tactics for [`KernelBody::BlockKernel`] and
     /// [`KernelBody::Contract`] (as well as structured decode/GEMM kernels) tailored to `target`.
     ///
     /// Preserves any already-registered tactics and appends the auto-generated tactics so
@@ -379,7 +379,7 @@ impl KernelContract {
         }];
 
         match &baseline.body {
-            KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
+            KernelBody::BlockKernel(_) => {
                 if target.arch == TargetArch::Metal {
                     let vec16 = KernelBuilder::from_program(clean.clone())
                         .vec_bytes(16)
@@ -700,8 +700,7 @@ impl KernelContract {
         let effective_tactics: Vec<KernelTactic> = if self.tactics.is_empty() {
             if matches!(
                 self.baseline.body,
-                KernelBody::ScalarKernel(_)
-                    | KernelBody::BlockKernel(_)
+                KernelBody::BlockKernel(_)
                     | KernelBody::Contract(_)
                     | KernelBody::TiledGemmDesc(_)
                     | KernelBody::Scan(_)

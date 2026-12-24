@@ -48,8 +48,8 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         });
     }
     let launch_grid = match &program.body {
-        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
-            unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
+        KernelBody::BlockKernel(_) => {
+            unreachable!("BlockKernel is always lowered via try_lower_to_block_ir")
         }
         KernelBody::Contract(c) => {
             unreachable!(
@@ -69,12 +69,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         KernelBody::Scan(s) => emit_scan_vulkan(&mut src, s, program),
         KernelBody::AttentionDesc(a) => {
             crate::dsl::lower_canonical_vulkan::emit_attention_desc_vulkan(&mut src, a)
-        }
-        KernelBody::DflashDesc(d) => {
-            unreachable!(
-                "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
-                d.op
-            )
         }
         KernelBody::UtilityDesc(u) => {
             crate::dsl::lower_canonical_vulkan::emit_utility_desc_vulkan(&mut src, u)

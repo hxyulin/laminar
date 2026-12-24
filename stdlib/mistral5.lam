@@ -1,10 +1,32 @@
 #[doc("Mistral 5 embedding lookup initializing all wide residual streams in FP32 (declarative UtilitySpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_embed_wide_init {
-    utility_desc(
-        op = embed_wide_init,
-    );
+kernel ml5_embed_wide_init(
+    weight embed_table: bf16,
+    meta token_ids: u32,
+    out streams: f32,
+    param num_tokens: u32,
+    param dim: u32,
+    param num_streams: u32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= num_tokens) { return; }
+        let col: u32 = bid_x() * bdim_x() + tid_x();
+        lane_if (col < dim) {
+            let tok: u32 = token_ids[u64(row)];
+            let val: f32 = bf16_to_f32(embed_table[u64(tok) * u64(dim) + u64(col)]);
+            let base: u64 = u64(row) * u64(num_streams) * u64(dim) + u64(col);
+            lane_for s in 0u..num_streams {
+                streams[base + u64(s) * u64(dim)] = val;
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        grid: [12, 1, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Mistral 5 wide residual stream fused optional write + 1 or 2 read-mix RMSNorms (declarative ScalarKernel, single-pass register-resident float4 at dim=3072).")]
 #[occupancy(min_blocks = 1, max_spills = 0)]
@@ -276,15 +298,82 @@ kernel ml5_dsa_idx_k_norm_append(
 }
 
 #[doc("Mistral 5 exact GPU top-k selection via 32-bit monotonic ordered-float binary search + compaction (declarative AttentionSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_indexer_topk {
-    attention_desc(
-        op = dsa_indexer_topk,
-        kv_enc = bf16,
-        num_q_heads = 4,
-        num_kv_heads = 1,
-    );
+kernel ml5_dsa_indexer_topk(
+    act scores: f32,
+    out topk_indices: u32,
+    param num_tokens: u32,
+    param start_pos: u32,
+    param topk: u32,
+    param score_stride: u32,
+) {
+    block {
+        shared sh_cnt: [u32; 256];
+        shared out_cursor: [u32; 1];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= num_tokens) { return; }
+        let n_keys: u32 = start_pos + row + 1u;
+        if_uniform (n_keys <= topk) { return; }
+        let row_score_base: u64 = u64(row) * u64(score_stride);
+        let out_base: u64 = u64(row) * u64(topk);
+        let lo: u32 = 0u;
+        let hi: u32 = 4294967295u;
+        for_uniform step in 0u..32u {
+            if_uniform (lo < hi) {
+                let mid: u32 = lo + (hi - lo >> 1u) + 1u;
+                let local_c: u32 = 0u;
+                lane_for k in tid_x()..n_keys step 256u {
+                    lane_if (f32_to_ordered_u32(scores[row_score_base + u64(k)]) >= mid) {
+                        local_c = local_c + 1u;
+                    }
+                }
+                sh_cnt[tid_x()] = local_c;
+                sync(cta, shared);
+                for_uniform stride in 128u..0u shr 1 {
+                    lane_if (tid_x() < stride) {
+                        sh_cnt[tid_x()] = sh_cnt[tid_x()] + sh_cnt[tid_x() + stride];
+                    }
+                    sync(cta, shared);
+                }
+                let total: u32 = sh_cnt[0u];
+                sync(cta, shared);
+                if_uniform (total >= topk) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1u;
+                }
+            }
+        }
+        lane_if (tid_x() == 0u) {
+            out_cursor[0u] = 0u;
+        }
+        sync(cta, shared);
+        lane_for k in tid_x()..n_keys step 256u {
+            lane_if (f32_to_ordered_u32(scores[row_score_base + u64(k)]) > lo) {
+                let pos: u32 = 0u;
+                atomic_add(shared, out_cursor[0u], 1u) -> pos;
+                lane_if (pos < topk) {
+                    topk_indices[out_base + u64(pos)] = k;
+                }
+            }
+        }
+        sync(cta, shared);
+        lane_for k in tid_x()..n_keys step 256u {
+            lane_if (f32_to_ordered_u32(scores[row_score_base + u64(k)]) == lo) {
+                let pos: u32 = 0u;
+                atomic_add(shared, out_cursor[0u], 1u) -> pos;
+                lane_if (pos < topk) {
+                    topk_indices[out_base + u64(pos)] = k;
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Mistral 5 in-place clamped squared-ReLU activation on BF16 tensor (declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -436,15 +525,365 @@ kernel ml5_dsa_kv_gather_nvfp4(
 }
 
 #[doc("Mistral 5 DSA lightning indexer K LayerNorm + block-32 symmetric INT4 scaled cache append (declarative AttentionSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_idx_k_norm_append_int4 {
-    attention_desc(
-        op = dsa_idx_k_norm_append,
-        kv_enc = int4_g32,
-        num_q_heads = 4,
-        num_kv_heads = 1,
-    );
+kernel ml5_dsa_idx_k_norm_append_int4(
+    act kw: bf16,
+    weight k_norm_w: bf16,
+    weight k_norm_b: bf16,
+    state idx_k_q: u8,
+    state idx_k_s: f16,
+    param num_tokens: u32,
+    param start_pos: u32,
+    param idx_dim: u32,
+    param kw_stride: u32,
+    param eps: f32,
+) {
+    block {
+        shared s_red: [f32; 128];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= num_tokens) { return; }
+        let xv: f32 = bf16_to_f32(kw[u64(row) * u64(kw_stride) + u64(tid_x())]);
+        let tot_sum: f32 = block_reduce_sum(xv, s_red, 128, true);
+        let mean_v: f32 = tot_sum * 0.0078125;
+        let diff_v: f32 = xv - mean_v;
+        let tot_sq: f32 = block_reduce_sum(diff_v * diff_v, s_red, 128, true);
+        let inv_std: f32 = rsqrt(tot_sq * 0.0078125 + eps);
+        let yv: f32 = fma(diff_v * inv_std, bf16_to_f32(k_norm_w[u64(tid_x())]), bf16_to_f32(k_norm_b[u64(tid_x())]));
+        let amax: f32 = warp_reduce_max(abs(yv));
+        let sc_h: f16 = f32_to_f16(max(amax * 0.1428571492433548, 9.999999960041972e-13));
+        let sc: f32 = f16_to_f32(sc_h);
+        let dst_pos: u64 = u64(start_pos) + u64(row);
+        lane_if (lane_id() == 0u) {
+            idx_k_s[dst_pos * 4u64 + u64(warp_id())] = sc_h;
+        }
+        let q_u: u32 = u32(min(max(round_even(yv / sc), -7.0), 7.0) + 8.0);
+        let peer: u32 = warp_shuffle_xor(q_u, 1u);
+        lane_if (tid_x() & 1u == 0u) {
+            idx_k_q[dst_pos * 64u64 + u64(tid_x() >> 1u)] = q_u & 15u | (peer & 15u) << 4u;
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
 }
+
+
+#[doc("Mistral 5 DSA KV cache append (bf16, MQA single KV head, head_dim = 256).")]
+kernel ml5_dsa_kv_append(
+    act qkv: bf16,
+    state k_cache: bf16,
+    state v_cache: bf16,
+    param num_tokens: u32,
+    param start_pos: u32,
+    param head_dim: u32,
+    param qkv_stride: u32,
+    param k_offset: u32,
+    param v_offset: u32,
+) {
+    block {
+        let t: u32 = bid_y();
+        if_uniform (t >= num_tokens) { return; }
+        let d: u32 = bid_x() * bdim_x() + tid_x();
+        lane_if (d < head_dim) {
+            let src: u64 = u64(t) * u64(qkv_stride);
+            let dst: u64 = u64(start_pos + t) * u64(head_dim) + u64(d);
+            k_cache[dst] = qkv[src + u64(k_offset) + u64(d)];
+            v_cache[dst] = qkv[src + u64(v_offset) + u64(d)];
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Mistral 5 DSA KV cache append (nvfp4, MQA single KV head, head_dim = 256).")]
+kernel ml5_dsa_kv_append_nvfp4(
+    act qkv: bf16,
+    state k_q: u8,
+    state k_s: f16,
+    state v_q: u8,
+    state v_s: f16,
+    param num_tokens: u32,
+    param start_pos: u32,
+    param head_dim: u32,
+    param qkv_stride: u32,
+    param k_offset: u32,
+    param v_offset: u32,
+) {
+    block {
+        let tok: u32 = bid_x();
+        let is_v: u32 = bid_y();
+        if_uniform (tok >= num_tokens) { return; }
+        let src_off: u64 = u64(tok) * u64(qkv_stride) + u64(select(is_v == 0u, k_offset, v_offset)) + u64(lane_id()) * 8u64;
+        local vals: [f32; 8];
+        let am: f32 = 0.0;
+        lane_for i in 0u..8u unroll 8 {
+            let fv: f32 = bf16_to_f32(qkv[src_off + u64(i)]);
+            vals[i] = fv;
+            am = max(am, abs(fv));
+        }
+        let am_peer: f32 = warp_shuffle_xor(am, 1u);
+        am = max(am, am_peer);
+        let sc_h: f16 = f32_to_f16(am * 0.1666666716337204);
+        let sc: f32 = f16_to_f32(sc_h);
+        let inv_sc: f32 = select(sc > 9.999999960041972e-13, 1.0 / sc, 0.0);
+        let pos: u64 = u64(start_pos + tok);
+        if_uniform (is_v == 0u) {
+            lane_for j in 0u..4u unroll 4 {
+                let v_lo: f32 = vals[j * 2u];
+                let v_hi: f32 = vals[j * 2u + 1u];
+                let n_lo: u32 = f32_to_e2m1(v_lo * inv_sc);
+                let n_hi: u32 = f32_to_e2m1(v_hi * inv_sc);
+                k_q[pos * 128u64 + u64(lane_id()) * 4u64 + u64(j)] = n_lo | n_hi << 4u;
+            }
+            lane_if (lane_id() & 1u == 0u) {
+                k_s[pos * 16u64 + u64(lane_id() >> 1u)] = sc_h;
+            }
+        } else {
+            lane_for j in 0u..4u unroll 4 {
+                let v_lo: f32 = vals[j * 2u];
+                let v_hi: f32 = vals[j * 2u + 1u];
+                let n_lo: u32 = f32_to_e2m1(v_lo * inv_sc);
+                let n_hi: u32 = f32_to_e2m1(v_hi * inv_sc);
+                v_q[pos * 128u64 + u64(lane_id()) * 4u64 + u64(j)] = n_lo | n_hi << 4u;
+            }
+            lane_if (lane_id() & 1u == 0u) {
+                v_s[pos * 16u64 + u64(lane_id() >> 1u)] = sc_h;
+            }
+        }
+    }
+    schedule {
+        threads: 32,
+        grid: [1, 2, 1],
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Mistral 5 DSA lightning indexer causal score computation (bf16, declarative AttentionSpec).")]
+kernel ml5_dsa_indexer_scores(
+    act q_idx: bf16,
+    act kw: bf16,
+    act idx_k_cache: bf16,
+    out scores: f32,
+    param num_tokens: u32,
+    param start_pos: u32,
+    param idx_heads: u32,
+    param idx_dim: u32,
+    param kw_stride: u32,
+    param score_stride: u32,
+    param weights_scale: f32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= num_tokens) { return; }
+        let q_pos: u32 = start_pos + row;
+        let k_pos: u32 = bid_x() * 4u + warp_id();
+        let k_lt_q: bool = k_pos < q_pos;
+        let k0: f32 = 0.0;
+        let k1: f32 = 0.0;
+        let k2: f32 = 0.0;
+        let k3: f32 = 0.0;
+        lane_if (k_lt_q) {
+            let kc_base: u64 = u64(k_pos) * 128u64 + u64(lane_id()) * 4u64;
+            k0 = bf16_to_f32(idx_k_cache[kc_base]);
+            k1 = bf16_to_f32(idx_k_cache[kc_base + 1u64]);
+            k2 = bf16_to_f32(idx_k_cache[kc_base + 2u64]);
+            k3 = bf16_to_f32(idx_k_cache[kc_base + 3u64]);
+        }
+        let qr_base: u64 = u64(row) * 512u64;
+        let wr_base: u64 = u64(row) * u64(kw_stride) + 128u64;
+        let total: f32 = 0.0;
+        for_uniform h in 0u..4u {
+            let partial: f32 = 0.0;
+            lane_if (k_lt_q) {
+                let qb: u64 = qr_base + u64(h) * 128u64 + u64(lane_id()) * 4u64;
+                let q0: f32 = bf16_to_f32(q_idx[qb]);
+                let q1: f32 = bf16_to_f32(q_idx[qb + 1u64]);
+                let q2: f32 = bf16_to_f32(q_idx[qb + 2u64]);
+                let q3: f32 = bf16_to_f32(q_idx[qb + 3u64]);
+                let p: f32 = q3 * k3;
+                p = fma(q2, k2, p);
+                p = fma(q1, k1, p);
+                p = fma(q0, k0, p);
+                partial = p;
+            }
+            let dot: f32 = warp_reduce_sum(partial);
+            lane_if (k_lt_q) {
+                let w: f32 = bf16_to_f32(kw[wr_base + u64(h)]) * weights_scale;
+                total = fma(w, max(dot, 0.0), total);
+            }
+        }
+        lane_if (lane_id() == 0u) {
+            lane_if (k_pos == q_pos) {
+                scores[u64(row) * u64(score_stride) + u64(k_pos)] = 3.4028230607370965e38;
+            } else {
+                lane_if (k_lt_q) {
+                    scores[u64(row) * u64(score_stride) + u64(k_pos)] = total;
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [512, 1, 1],
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Mistral 5 DSA lightning indexer causal score computation (fp8_e4m3, declarative AttentionSpec).")]
+kernel ml5_dsa_indexer_scores_fp8(
+    act q_idx: bf16,
+    act kw: bf16,
+    act idx_k_q: u8,
+    act idx_k_s: f32,
+    out scores: f32,
+    param num_tokens: u32,
+    param start_pos: u32,
+    param idx_heads: u32,
+    param idx_dim: u32,
+    param kw_stride: u32,
+    param score_stride: u32,
+    param weights_scale: f32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= num_tokens) { return; }
+        let q_pos: u32 = start_pos + row;
+        let k_pos: u32 = bid_x() * 4u + warp_id();
+        let k_lt_q: bool = k_pos < q_pos;
+        let k0: f32 = 0.0;
+        let k1: f32 = 0.0;
+        let k2: f32 = 0.0;
+        let k3: f32 = 0.0;
+        lane_if (k_lt_q) {
+            let kc_base: u64 = u64(k_pos) * 128u64 + u64(lane_id()) * 4u64;
+            let ks: f32 = idx_k_s[u64(k_pos)];
+            k0 = e4m3_to_f32(idx_k_q[kc_base]) * ks;
+            k1 = e4m3_to_f32(idx_k_q[kc_base + 1u64]) * ks;
+            k2 = e4m3_to_f32(idx_k_q[kc_base + 2u64]) * ks;
+            k3 = e4m3_to_f32(idx_k_q[kc_base + 3u64]) * ks;
+        }
+        let qr_base: u64 = u64(row) * 512u64;
+        let wr_base: u64 = u64(row) * u64(kw_stride) + 128u64;
+        let total: f32 = 0.0;
+        for_uniform h in 0u..4u {
+            let partial: f32 = 0.0;
+            lane_if (k_lt_q) {
+                let qb: u64 = qr_base + u64(h) * 128u64 + u64(lane_id()) * 4u64;
+                let q0: f32 = bf16_to_f32(q_idx[qb]);
+                let q1: f32 = bf16_to_f32(q_idx[qb + 1u64]);
+                let q2: f32 = bf16_to_f32(q_idx[qb + 2u64]);
+                let q3: f32 = bf16_to_f32(q_idx[qb + 3u64]);
+                let p: f32 = q3 * k3;
+                p = fma(q2, k2, p);
+                p = fma(q1, k1, p);
+                p = fma(q0, k0, p);
+                partial = p;
+            }
+            let dot: f32 = warp_reduce_sum(partial);
+            lane_if (k_lt_q) {
+                let w: f32 = bf16_to_f32(kw[wr_base + u64(h)]) * weights_scale;
+                total = fma(w, max(dot, 0.0), total);
+            }
+        }
+        lane_if (lane_id() == 0u) {
+            lane_if (k_pos == q_pos) {
+                scores[u64(row) * u64(score_stride) + u64(k_pos)] = 3.4028230607370965e38;
+            } else {
+                lane_if (k_lt_q) {
+                    scores[u64(row) * u64(score_stride) + u64(k_pos)] = total;
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [512, 1, 1],
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Mistral 5 DSA lightning indexer causal score computation (int4_g32, declarative AttentionSpec).")]
+kernel ml5_dsa_indexer_scores_int4(
+    act q_idx: bf16,
+    act kw: bf16,
+    act idx_k_q: u8,
+    act idx_k_s: f16,
+    out scores: f32,
+    param num_tokens: u32,
+    param start_pos: u32,
+    param idx_heads: u32,
+    param idx_dim: u32,
+    param kw_stride: u32,
+    param score_stride: u32,
+    param weights_scale: f32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= num_tokens) { return; }
+        let q_pos: u32 = start_pos + row;
+        let k_pos: u32 = bid_x() * 4u + warp_id();
+        let k_lt_q: bool = k_pos < q_pos;
+        let k0: f32 = 0.0;
+        let k1: f32 = 0.0;
+        let k2: f32 = 0.0;
+        let k3: f32 = 0.0;
+        lane_if (k_lt_q) {
+            let kc_base: u64 = u64(k_pos) * 64u64 + u64(lane_id()) * 2u64;
+            let b0: u32 = u32(idx_k_q[kc_base]);
+            let b1: u32 = u32(idx_k_q[kc_base + 1u64]);
+            let ks: f32 = f16_to_f32(idx_k_s[u64(k_pos) * 4u64 + u64(lane_id() >> 3u)]);
+            k0 = f32(i32(b0 & 15u) - 8i) * ks;
+            k1 = f32(i32(b0 >> 4u & 15u) - 8i) * ks;
+            k2 = f32(i32(b1 & 15u) - 8i) * ks;
+            k3 = f32(i32(b1 >> 4u & 15u) - 8i) * ks;
+        }
+        let qr_base: u64 = u64(row) * 512u64;
+        let wr_base: u64 = u64(row) * u64(kw_stride) + 128u64;
+        let total: f32 = 0.0;
+        for_uniform h in 0u..4u {
+            let partial: f32 = 0.0;
+            lane_if (k_lt_q) {
+                let qb: u64 = qr_base + u64(h) * 128u64 + u64(lane_id()) * 4u64;
+                let q0: f32 = bf16_to_f32(q_idx[qb]);
+                let q1: f32 = bf16_to_f32(q_idx[qb + 1u64]);
+                let q2: f32 = bf16_to_f32(q_idx[qb + 2u64]);
+                let q3: f32 = bf16_to_f32(q_idx[qb + 3u64]);
+                let p: f32 = q3 * k3;
+                p = fma(q2, k2, p);
+                p = fma(q1, k1, p);
+                p = fma(q0, k0, p);
+                partial = p;
+            }
+            let dot: f32 = warp_reduce_sum(partial);
+            lane_if (k_lt_q) {
+                let w: f32 = bf16_to_f32(kw[wr_base + u64(h)]) * weights_scale;
+                total = fma(w, max(dot, 0.0), total);
+            }
+        }
+        lane_if (lane_id() == 0u) {
+            lane_if (k_pos == q_pos) {
+                scores[u64(row) * u64(score_stride) + u64(k_pos)] = 3.4028230607370965e38;
+            } else {
+                lane_if (k_lt_q) {
+                    scores[u64(row) * u64(score_stride) + u64(k_pos)] = total;
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [512, 1, 1],
+        min_blocks: 2,
+    }
+}
+
 
 #[doc("Mistral 5 strided {W} {Kind} -> {Out} (declarative strided TiledGemmSpec).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -466,29 +905,6 @@ kernel ml5_strided_gemm_tmpl<
         act = bf16,
         out = Out,
         strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 DSA KV cache append ({KvEnc}, MQA single KV head, head_dim = 256).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_kv_append_tmpl<KvEnc: dtype> {
-    attention_desc(
-        op = dsa_kv_append,
-        kv_enc = KvEnc,
-        head_dim = 256,
-        num_q_heads = 16,
-        num_kv_heads = 1,
-    );
-}
-
-#[doc("Mistral 5 DSA lightning indexer causal score computation ({KvEnc}, declarative AttentionSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_indexer_scores_tmpl<KvEnc: dtype> {
-    attention_desc(
-        op = dsa_indexer_scores,
-        kv_enc = KvEnc,
-        num_q_heads = 4,
-        num_kv_heads = 1,
     );
 }
 
@@ -570,18 +986,6 @@ for comptime (W, Slug) in [
     export ml5_strided_gemm_tmpl<W, bf16, 1, 1, 4, 256, "GEMV"> as "ml5_gemv_{Slug}";
     export ml5_strided_gemm_tmpl<W, f32, 8, 8, 4, 256, "GEMV"> as "ml5_gemv_{Slug}_f32";
     export ml5_strided_gemm_tmpl<W, bf16, 32, 32, 32, 32, "GEMM"> as "ml5_gemm_{Slug}";
-}
-
-for comptime (Slug, KvEnc) in [("ml5_dsa_kv_append", bf16), ("ml5_dsa_kv_append_nvfp4", nvfp4)] {
-    export ml5_dsa_kv_append_tmpl<KvEnc> as "{Slug}";
-}
-
-for comptime (Slug, KvEnc) in [
-    ("ml5_dsa_indexer_scores", bf16),
-    ("ml5_dsa_indexer_scores_fp8", fp8_e4m3),
-    ("ml5_dsa_indexer_scores_int4", int4_g32),
-] {
-    export ml5_dsa_indexer_scores_tmpl<KvEnc> as "{Slug}";
 }
 
 for comptime (Slug, KvEnc) in [("ml5_dsa_mqa_attention", bf16), ("ml5_dsa_mqa_attention_nvfp4", nvfp4)] {

@@ -71,6 +71,7 @@ mod unit {
             pdl: PdlPolicy::disabled(),
             shared_allocs: vec![SharedAlloc::new("s_buf", ScalarType::F32, 256, 0)],
             body: Vec::new(),
+            scalar_source: None,
         };
         k.populate_pdl_readonly_from_abi();
         k
@@ -312,6 +313,7 @@ mod unit {
                 },
                 BlockStmt::Pdl(PdlOp::Wait),
             ],
+            scalar_source: None,
         };
         run_block_passes(&mut good_ro).expect("read-only PDL kernel early return is exempt");
 

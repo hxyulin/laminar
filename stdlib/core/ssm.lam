@@ -1,39 +1,345 @@
 #[doc("Canonical multi-token Mamba-2 strided causal depthwise Conv1D + SiLU with in-place F32 conv_state.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_mamba2_conv1d_silu {
-    utility_desc(
-        op = mamba2_conv1d_silu,
-    );
+kernel laminar_mamba2_conv1d_silu(
+    act x_in: bf16,
+    weight conv_w: f32,
+    weight conv_b: f32,
+    state conv_state: f32,
+    out out_y: bf16,
+    param n_toks: u32,
+    param channels: u32,
+    param kernel_size: u32,
+    param in_stride: u32,
+    param in_offset: u32,
+    param has_bias: u32,
+) {
+    block {
+        if_uniform (n_toks == 0u || kernel_size == 0u) { return; }
+        lane_if (bid_x() * 256u + tid_x() < channels) {
+            let c: u32 = bid_x() * 256u + tid_x();
+            let bias: f32 = 0.0;
+            lane_if (has_bias != 0u) {
+                bias = conv_b[u64(c)];
+            }
+            lane_if (kernel_size == 4u) {
+                let st_base: u64 = u64(c) * 3u64;
+                let w_base: u64 = u64(c) * 4u64;
+                let s0: f32 = conv_state[st_base];
+                let s1: f32 = conv_state[st_base + 1u64];
+                let s2: f32 = conv_state[st_base + 2u64];
+                let w0: f32 = conv_w[w_base];
+                let w1: f32 = conv_w[w_base + 1u64];
+                let w2: f32 = conv_w[w_base + 2u64];
+                let w3: f32 = conv_w[w_base + 3u64];
+                lane_for t in 0u..n_toks {
+                    let x_t: f32 = bf16_to_f32(x_in[u64(t) * u64(in_stride) + u64(in_offset) + u64(c)]);
+                    let acc: f32 = fma(x_t, w3, bias);
+                    acc = fma(s2, w2, acc);
+                    acc = fma(s1, w1, acc);
+                    acc = fma(s0, w0, acc);
+                    s0 = s1;
+                    s1 = s2;
+                    s2 = x_t;
+                    out_y[u64(t) * u64(channels) + u64(c)] = f32_to_bf16(silu(acc));
+                }
+                conv_state[st_base] = s0;
+                conv_state[st_base + 1u64] = s1;
+                conv_state[st_base + 2u64] = s2;
+            } else {
+                let state_len: u32 = kernel_size - 1u;
+                let st_base: u64 = u64(c) * u64(state_len);
+                let w_base: u64 = u64(c) * u64(kernel_size);
+                lane_for t in 0u..n_toks {
+                    let x_t: f32 = bf16_to_f32(x_in[u64(t) * u64(in_stride) + u64(in_offset) + u64(c)]);
+                    let acc: f32 = bias;
+                    lane_for k in 0u..state_len {
+                        acc = fma(conv_state[st_base + u64(k)], conv_w[w_base + u64(k)], acc);
+                    }
+                    acc = fma(x_t, conv_w[w_base + u64(state_len)], acc);
+                    lane_if (state_len > 0u) {
+                        let shift_end: u32 = state_len - 1u;
+                        lane_for k in 0u..shift_end {
+                            conv_state[st_base + u64(k)] = conv_state[st_base + u64(k) + 1u64];
+                        }
+                        conv_state[st_base + u64(shift_end)] = x_t;
+                    }
+                    out_y[u64(t) * u64(channels) + u64(c)] = f32_to_bf16(silu(acc));
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        grid: [24, 1, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical multi-token Mamba-2 grouped SSD state-space scan with in-place F32 ssm_state.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_mamba2_ssd_scan {
-    utility_desc(
-        op = mamba2_ssd_scan,
-    );
+kernel laminar_mamba2_ssd_scan(
+    act x_bc: bf16,
+    act dt_in: bf16,
+    weight dt_bias: f32,
+    weight a_neg: f32,
+    weight d_skip: f32,
+    state ssm_state: f32,
+    out y_out: bf16,
+    param n_toks: u32,
+    param n_heads: u32,
+    param head_dim: u32,
+    param d_state: u32,
+    param n_groups: u32,
+    param dt_stride: u32,
+    param dt_offset: u32,
+    param dt_min: f32,
+    param dt_max: f32,
+) {
+    block {
+        let h: u32 = bid_y();
+        if_uniform (h >= n_heads || n_toks == 0u || head_dim == 0u || d_state == 0u || n_groups == 0u) { return; }
+        let lane: u32 = lane_id();
+        let p_idx: u32 = bid_x() * 4u + warp_id();
+        let is_active: bool = p_idx < head_dim;
+        let heads_per_group: u32 = n_heads / n_groups;
+        let g: u32 = h / heads_per_group;
+        let d_inner: u32 = n_heads * head_dim;
+        let ng_ds: u32 = n_groups * d_state;
+        let x_bc_stride: u32 = d_inner + 2u * ng_ds;
+        let bias_h: f32 = dt_bias[u64(h)];
+        let aneg_h: f32 = a_neg[u64(h)];
+        let dskip_h: f32 = d_skip[u64(h)];
+        let hp_off: u64 = select(is_active, u64(h) * u64(head_dim) + u64(p_idx), 0u64);
+        let st_base: u64 = hp_off * u64(d_state);
+        if_uniform (d_state == 128u) {
+            let st0: f32 = 0.0;
+            let st1: f32 = 0.0;
+            let st2: f32 = 0.0;
+            let st3: f32 = 0.0;
+            lane_if (is_active) {
+                st0 = ssm_state[st_base + u64(lane)];
+                st1 = ssm_state[st_base + u64(lane + 32u)];
+                st2 = ssm_state[st_base + u64(lane + 64u)];
+                st3 = ssm_state[st_base + u64(lane + 96u)];
+            }
+            for_uniform t in 0u..n_toks {
+                let raw: f32 = bf16_to_f32(dt_in[u64(t) * u64(dt_stride) + u64(dt_offset) + u64(h)]) + bias_h;
+                let sp: f32 = select(raw > 20.0, raw, select(raw < -20.0, exp(raw), log(1.0 + exp(raw))));
+                let dt: f32 = min(max(sp, dt_min), dt_max);
+                let dA: f32 = exp(dt * aneg_h);
+                let xbc_row: u64 = u64(t) * u64(x_bc_stride);
+                let b_base: u64 = xbc_row + u64(d_inner) + u64(g) * 128u64;
+                let c_base: u64 = b_base + u64(ng_ds);
+                let x_val: f32 = 0.0;
+                let dot_p: f32 = 0.0;
+                lane_if (is_active) {
+                    x_val = bf16_to_f32(x_bc[xbc_row + hp_off]);
+                    let dtx: f32 = dt * x_val;
+                    st0 = fma(st0, dA, dtx * bf16_to_f32(x_bc[b_base + u64(lane)]));
+                    st1 = fma(st1, dA, dtx * bf16_to_f32(x_bc[b_base + u64(lane + 32u)]));
+                    st2 = fma(st2, dA, dtx * bf16_to_f32(x_bc[b_base + u64(lane + 64u)]));
+                    st3 = fma(st3, dA, dtx * bf16_to_f32(x_bc[b_base + u64(lane + 96u)]));
+                    dot_p = st0 * bf16_to_f32(x_bc[c_base + u64(lane)]);
+                    dot_p = fma(st1, bf16_to_f32(x_bc[c_base + u64(lane + 32u)]), dot_p);
+                    dot_p = fma(st2, bf16_to_f32(x_bc[c_base + u64(lane + 64u)]), dot_p);
+                    dot_p = fma(st3, bf16_to_f32(x_bc[c_base + u64(lane + 96u)]), dot_p);
+                }
+                let sum_y: f32 = warp_reduce_sum(dot_p);
+                lane_if (is_active && lane == 0u) {
+                    y_out[u64(t) * u64(d_inner) + hp_off] = f32_to_bf16(fma(dskip_h, x_val, sum_y));
+                }
+            }
+            lane_if (is_active) {
+                ssm_state[st_base + u64(lane)] = st0;
+                ssm_state[st_base + u64(lane + 32u)] = st1;
+                ssm_state[st_base + u64(lane + 64u)] = st2;
+                ssm_state[st_base + u64(lane + 96u)] = st3;
+            }
+        } else {
+            for_uniform t in 0u..n_toks {
+                let raw: f32 = bf16_to_f32(dt_in[u64(t) * u64(dt_stride) + u64(dt_offset) + u64(h)]) + bias_h;
+                let sp: f32 = select(raw > 20.0, raw, select(raw < -20.0, exp(raw), log(1.0 + exp(raw))));
+                let dt: f32 = min(max(sp, dt_min), dt_max);
+                let dA: f32 = exp(dt * aneg_h);
+                let xbc_row: u64 = u64(t) * u64(x_bc_stride);
+                let b_base: u64 = xbc_row + u64(d_inner) + u64(g) * u64(d_state);
+                let c_base: u64 = b_base + u64(ng_ds);
+                let x_val: f32 = 0.0;
+                let dot_p: f32 = 0.0;
+                lane_if (is_active) {
+                    x_val = bf16_to_f32(x_bc[xbc_row + hp_off]);
+                    let dtx: f32 = dt * x_val;
+                    lane_for s in lane..d_state step 32u {
+                        let ns: f32 = fma(ssm_state[st_base + u64(s)], dA, dtx * bf16_to_f32(x_bc[b_base + u64(s)]));
+                        ssm_state[st_base + u64(s)] = ns;
+                        dot_p = fma(ns, bf16_to_f32(x_bc[c_base + u64(s)]), dot_p);
+                    }
+                }
+                let sum_y: f32 = warp_reduce_sum(dot_p);
+                lane_if (is_active && lane == 0u) {
+                    y_out[u64(t) * u64(d_inner) + hp_off] = f32_to_bf16(fma(dskip_h, x_val, sum_y));
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [16, 64, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical multi-token Mamba-2 gated per-group RMSNorm (norm_before_gate = false).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_mamba_rmsnorm_gated_bf16 {
-    utility_desc(
-        op = mamba_rmsnorm_gated,
-    );
+kernel laminar_mamba_rmsnorm_gated_bf16(
+    act y: bf16,
+    act z_in: bf16,
+    weight w: f32,
+    out out_y: bf16,
+    param n_toks: u32,
+    param n_groups: u32,
+    param group_size: u32,
+    param gate_stride: u32,
+    param gate_offset: u32,
+    param eps: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let g: u32 = bid_x();
+        let t: u32 = bid_y();
+        if_uniform (g >= n_groups || t >= n_toks || group_size == 0u) { return; }
+        let d_inner: u32 = n_groups * group_size;
+        let y_base: u64 = u64(t) * u64(d_inner) + u64(g) * u64(group_size);
+        let z_base: u64 = u64(t) * u64(gate_stride) + u64(gate_offset) + u64(g) * u64(group_size);
+        let w_base: u64 = u64(g) * u64(group_size);
+        let ss: f32 = 0.0;
+        lane_for i in tid_x()..group_size step 256u {
+            let gv: f32 = bf16_to_f32(y[y_base + u64(i)]) * silu(bf16_to_f32(z_in[z_base + u64(i)]));
+            ss = fma(gv, gv, ss);
+        }
+        let total_ss: f32 = block_reduce_sum(ss, s_red, 256);
+        let inv_rms: f32 = rsqrt(total_ss / f32(group_size) + eps);
+        lane_for i2 in tid_x()..group_size step 256u {
+            let gv2: f32 = bf16_to_f32(y[y_base + u64(i2)]) * silu(bf16_to_f32(z_in[z_base + u64(i2)]));
+            out_y[y_base + u64(i2)] = f32_to_bf16(gv2 * inv_rms * w[w_base + u64(i2)]);
+        }
+    }
+    schedule {
+        threads: 256,
+        grid: [8, 1, 1],
+        min_blocks: 2,
+    }
 }
+
 
 #[doc("Canonical causal depthwise short Conv1D over rolling shift state with optional bias and SiLU.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_conv1d_short_bf16 {
-    utility_desc(
-        op = conv1d_short,
-    );
+kernel laminar_conv1d_short_bf16(
+    act x: bf16,
+    weight conv_w: f32,
+    weight conv_b: f32,
+    state conv_state: f32,
+    out y: bf16,
+    param n_tokens: u32,
+    param channels: u32,
+    param k_size: u32,
+    param has_bias: u32,
+    param apply_silu: u32,
+) {
+    block {
+        if_uniform (n_tokens == 0u || k_size == 0u) { return; }
+        let state_len: u32 = k_size - 1u;
+        lane_if (bid_x() * 256u + tid_x() < channels) {
+            let c: u32 = bid_x() * 256u + tid_x();
+            let bias: f32 = 0.0;
+            lane_if (has_bias != 0u) {
+                bias = conv_b[u64(c)];
+            }
+            let st_base: u64 = u64(c) * u64(state_len);
+            let w_base: u64 = u64(c) * u64(k_size);
+            lane_for t in 0u..n_tokens {
+                let io_idx: u64 = u64(t) * u64(channels) + u64(c);
+                let xt: f32 = bf16_to_f32(x[io_idx]);
+                let acc: f32 = bias;
+                lane_for k in 0u..state_len {
+                    acc = fma(conv_state[st_base + u64(k)], conv_w[w_base + u64(k)], acc);
+                }
+                acc = fma(xt, conv_w[w_base + u64(state_len)], acc);
+                lane_if (state_len > 0u) {
+                    let shift_end: u32 = state_len - 1u;
+                    lane_for k in 0u..shift_end {
+                        conv_state[st_base + u64(k)] = conv_state[st_base + u64(k) + 1u64];
+                    }
+                    conv_state[st_base + u64(shift_end)] = xt;
+                }
+                let out_val: f32 = select(apply_silu != 0u, silu(acc), acc);
+                y[io_idx] = f32_to_bf16(out_val);
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
 
+
 #[doc("Canonical Gated Delta-Rule / KDA / GDN linear-attention recurrence (scalar or per-key-dim vector decay).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel laminar_delta_rule_step_bf16 {
-    utility_desc(
-        op = delta_rule_step,
-    );
+kernel laminar_delta_rule_step_bf16(
+    act q: bf16,
+    act k: bf16,
+    act v: bf16,
+    act decay: f32,
+    act beta: f32,
+    state state: f32,
+    out y: bf16,
+    param n_tokens: u32,
+    param n_heads: u32,
+    param k_dim: u32,
+    param v_dim: u32,
+    param vector_decay: u32,
+) {
+    block {
+        let h: u32 = bid_x();
+        if_uniform (h >= n_heads) { return; }
+        let head_state_base: u64 = u64(h) * u64(k_dim) * u64(v_dim);
+        for_uniform t in 0u..n_tokens {
+            let th: u64 = u64(t) * u64(n_heads) + u64(h);
+            let qk_base: u64 = th * u64(k_dim);
+            let v_base: u64 = th * u64(v_dim);
+            let beta_t: f32 = beta[th];
+            lane_for j in tid_x()..v_dim step 256u {
+                let v_pred: f32 = 0.0;
+                lane_for d in 0u..k_dim {
+                    let s_idx: u64 = head_state_base + u64(d) * u64(v_dim) + u64(j);
+                    let g: f32 = 1.0;
+                    lane_if (vector_decay != 0u) {
+                        g = decay[qk_base + u64(d)];
+                    } else {
+                        g = decay[th];
+                    }
+                    let s_dec: f32 = state[s_idx] * g;
+                    state[s_idx] = s_dec;
+                    let kd: f32 = bf16_to_f32(k[qk_base + u64(d)]);
+                    v_pred = fma(s_dec, kd, v_pred);
+                }
+                let vj: f32 = bf16_to_f32(v[v_base + u64(j)]);
+                let delta: f32 = beta_t * (vj - v_pred);
+                let y_acc: f32 = 0.0;
+                lane_for d in 0u..k_dim {
+                    let s_idx: u64 = head_state_base + u64(d) * u64(v_dim) + u64(j);
+                    let kd: f32 = bf16_to_f32(k[qk_base + u64(d)]);
+                    let qd: f32 = bf16_to_f32(q[qk_base + u64(d)]);
+                    let s_new: f32 = fma(kd, delta, state[s_idx]);
+                    state[s_idx] = s_new;
+                    y_acc = fma(s_new, qd, y_acc);
+                }
+                y[v_base + u64(j)] = f32_to_bf16(y_acc);
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
 }
+

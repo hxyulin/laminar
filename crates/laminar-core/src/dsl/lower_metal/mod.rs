@@ -248,8 +248,8 @@ fn emit_metal_body(
     }
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
-        KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
-            unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
+        KernelBody::BlockKernel(_) => {
+            unreachable!("BlockKernel is always lowered via try_lower_to_block_ir")
         }
         KernelBody::Contract(c) => {
             unreachable!(
@@ -265,12 +265,6 @@ fn emit_metal_body(
         }
         KernelBody::AttentionDesc(a) => {
             super::lower_attention_metal::emit_attention_desc_metal(src, entry_symbol, a, program)
-        }
-        KernelBody::DflashDesc(d) => {
-            unreachable!(
-                "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
-                d.op
-            )
         }
         KernelBody::UtilityDesc(u) => {
             super::lower_utility_metal::emit_utility_desc_metal(src, entry_symbol, u)

@@ -15,7 +15,6 @@ use crate::{
         EmittedKernelSource,
         attention_ir::AttentionSpec,
         contract_ir::ContractSpec,
-        dflash_ir::DflashSpec,
         epilogue::EpilogueOp,
         ext::CustomKernelOp,
         moe_ir::MoeSpec,
@@ -326,11 +325,9 @@ pub struct KernelArgSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KernelBody {
-    /// First-class inline `.lam` scalar kernel (`map` / `reduce_rows`) lowered directly to
-    /// 4-pass-verified [`BlockIr`](super::block_ir) for CUDA, Metal, Vulkan, Keel, CPU, and FP64 oracle.
-    ScalarKernel(super::scalar_ir::ScalarKernelSpec),
-    /// Direct declarative `.lam` `block { ... }` kernel authored directly in typed [`BlockIr`](super::block_ir)
-    /// and verified by all 4 deterministic `BlockIr` passes across every backend.
+    /// Unified typed `BlockIr` kernel — authored directly via `.lam` `block { ... }` or
+    /// frontend-desugared from `.lam` `map` / `reduce_rows` syntax, verified by all 4
+    /// deterministic `BlockIr` passes across every backend and `eval_block_ir`.
     BlockKernel(Box<super::block_ir::BlockKernel>),
     /// Composable Contraction IR (`DenseGemv`, `GroupedMoeGateUp`, `GroupedMoeDownCombine`, `TiledGemm`)
     /// with pluggable [`crate::dsl::codec::FormatCodec`] and shared [`crate::dsl::epilogue_expr::TileExpr`] epilogue DAG.
@@ -345,9 +342,6 @@ pub enum KernelBody {
     /// `DsaKvAppend`, `MqaAttn`) lowering to zero-spill CUDA Tensor Core FlashDecoding and
     /// Apple Metal 4.0 Neural Accelerator / MSL 3.1 kernels.
     AttentionDesc(AttentionSpec),
-    /// Composable DFlash-2 speculative draft & GPU-side coupled sampling IR (`ConvApply`,
-    /// `TopkVocab`, `SelectorScore`, `PackTaps`, `SampleTopkpVerify`).
-    DflashDesc(DflashSpec),
     /// Composable Decoder Utility & Dynamic Quantization IR (`EmbedQuant`, `Argmax`,
     /// `QuantActNvfp4`, `QuantActFp8E4m3`).
     UtilityDesc(UtilitySpec),
@@ -360,17 +354,66 @@ pub enum KernelBody {
 }
 
 impl KernelBody {
+    /// Desugars a `.lam` `map` / `reduce_rows` [`ScalarKernelSpec`](super::scalar_ir::ScalarKernelSpec)
+    /// directly into a [`KernelBody::BlockKernel`] in the frontend.
+    ///
+    /// # Errors
+    /// Returns an error if `spec` fails validation or lowering to `BlockIr`.
+    pub fn from_scalar_spec(
+        name: &str,
+        spec: super::scalar_ir::ScalarKernelSpec,
+        schedule: &TileSchedule,
+    ) -> anyhow::Result<Self> {
+        let abi = super::abi::KernelAbi::from_tile_params(&spec.params);
+        let min_threads = if schedule.reduce_scope == super::schedule::ReduceScope::Warp {
+            32
+        } else {
+            16
+        };
+        let block_threads = schedule.block_threads.max(min_threads);
+        let default_grid = spec.default_grid_with_reduce(block_threads, schedule.reduce_scope);
+        let cluster_size = match schedule.reduce_scope {
+            super::schedule::ReduceScope::Cluster { size } => u32::from(size),
+            _ => 0,
+        };
+        let launch = super::block_ir::LaunchGeometry {
+            block_dim: [block_threads, 1, 1],
+            default_grid,
+            min_blocks_per_sm: schedule.occupancy.min_blocks_per_sm,
+            cluster_size,
+        };
+        let mut bk = super::scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule(
+            name, abi, launch, &spec, schedule,
+        )?;
+        bk.scalar_source = Some(Box::new(spec));
+        Ok(Self::BlockKernel(Box::new(bk)))
+    }
+
+    /// Desugars a statically valid [`ScalarKernelSpec`](super::scalar_ir::ScalarKernelSpec) into
+    /// a [`KernelBody::BlockKernel`] using its default schedule.
+    ///
+    /// # Panics
+    /// Panics if `spec` fails validation or `BlockIr` lowering; use [`Self::from_scalar_spec`]
+    /// for user-supplied `.lam` sources.
+    #[must_use]
+    pub fn from_scalar_spec_default(name: &str, spec: super::scalar_ir::ScalarKernelSpec) -> Self {
+        let sched = spec.default_schedule(
+            super::schedule::PdlPolicy::disabled(),
+            super::schedule::OccupancyContract::default(),
+        );
+        Self::from_scalar_spec(name, spec, &sched)
+            .unwrap_or_else(|e| panic!("failed to desugar ScalarKernelSpec `{name}`: {e}"))
+    }
+
     /// Short lowercase operator family name.
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
         match self {
-            Self::ScalarKernel(_) => "scalar_kernel",
             Self::BlockKernel(_) => "block_kernel",
             Self::Contract(_) => "contract",
             Self::TiledGemmDesc(_) => "tiled_gemm_desc",
             Self::Scan(_) => "scan",
             Self::AttentionDesc(_) => "attention_desc",
-            Self::DflashDesc(_) => "dflash_desc",
             Self::UtilityDesc(_) => "utility_desc",
             Self::MoeDesc(_) => "moe_desc",
             Self::Custom(_) => "custom",
@@ -381,17 +424,19 @@ impl KernelBody {
     #[must_use]
     pub fn primary_encoding(&self) -> QuantEncoding {
         match self {
-            Self::ScalarKernel(s) => s.primary_encoding(),
-            Self::BlockKernel(bk) => bk
-                .abi
-                .buffers()
-                .next()
-                .map_or(QuantEncoding::F32, |b| b.encoding),
+            Self::BlockKernel(bk) => bk.scalar_source().map_or_else(
+                || {
+                    bk.abi
+                        .buffers()
+                        .next()
+                        .map_or(QuantEncoding::F32, |b| b.encoding)
+                },
+                super::scalar_ir::ScalarKernelSpec::primary_encoding,
+            ),
             Self::Contract(c) => c.weight_enc,
             Self::TiledGemmDesc(g) => g.weight_enc,
             Self::Scan(s) => s.primary_encoding(),
             Self::AttentionDesc(a) => a.primary_encoding(),
-            Self::DflashDesc(d) => d.primary_encoding(),
             Self::UtilityDesc(u) => u.primary_encoding(),
             Self::MoeDesc(m) => m.primary_encoding(),
             Self::Custom(custom) => custom.primary_encoding(),
@@ -441,19 +486,6 @@ impl KernelProgram {
             "kernel program name must not be empty"
         );
         self.schedule.validate_structural(&self.body)?;
-        if let KernelBody::ScalarKernel(spec) = &self.body {
-            let abi = self
-                .kernel_abi()
-                .ok_or_else(|| anyhow::anyhow!("scalar kernel `{}` missing ABI", self.name))?;
-            let launch = super::lower_to_block_ir::launch_from_program(self);
-            let _ = super::scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule(
-                &self.name,
-                abi,
-                launch,
-                spec,
-                &self.schedule,
-            )?;
-        }
         if matches!(self.body, KernelBody::BlockKernel(_))
             && let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(self)
         {
@@ -498,11 +530,12 @@ impl KernelProgram {
     pub fn read_only_param_names(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match &self.body {
-            KernelBody::ScalarKernel(s) => {
-                out.extend(s.read_only_param_names());
-            }
             KernelBody::BlockKernel(bk) => {
-                out.extend(bk.pdl_readonly_buffers.iter().cloned());
+                if let Some(s) = bk.scalar_source() {
+                    out.extend(s.read_only_param_names());
+                } else {
+                    out.extend(bk.pdl_readonly_buffers.iter().cloned());
+                }
             }
             KernelBody::Contract(c) => {
                 out.extend(c.read_only_param_names());
@@ -515,9 +548,6 @@ impl KernelProgram {
             }
             KernelBody::AttentionDesc(a) => {
                 out.extend(a.read_only_param_names());
-            }
-            KernelBody::DflashDesc(d) => {
-                out.extend(d.read_only_param_names());
             }
             KernelBody::UtilityDesc(u) => {
                 out.extend(u.read_only_param_names());

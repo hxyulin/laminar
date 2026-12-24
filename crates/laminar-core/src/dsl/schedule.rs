@@ -785,17 +785,19 @@ impl TileSchedule {
             KernelBody::Scan(s) => s.estimated_smem_bytes(),
             KernelBody::TiledGemmDesc(g) => g.estimated_smem_bytes(),
             KernelBody::AttentionDesc(a) => a.estimated_smem_bytes(),
-            KernelBody::DflashDesc(d) => d.estimated_smem_bytes(),
             KernelBody::UtilityDesc(u) => u.estimated_smem_bytes(),
             KernelBody::MoeDesc(m) => m.estimated_smem_bytes(),
-            KernelBody::ScalarKernel(s) => {
-                if s.has_reduction() {
-                    (self.block_threads as usize) * 4
+            KernelBody::BlockKernel(bk) => {
+                if let Some(s) = bk.scalar_source() {
+                    if s.has_reduction() {
+                        (self.block_threads as usize) * 4
+                    } else {
+                        0
+                    }
                 } else {
-                    0
+                    bk.total_shared_bytes()
                 }
             }
-            KernelBody::BlockKernel(bk) => bk.total_shared_bytes(),
             KernelBody::Custom(custom) => custom.smem_bytes,
         };
         estimated.max(self.occupancy.max_dynamic_smem)
@@ -1710,11 +1712,6 @@ impl TileSchedule {
                 .estimated_smem_bytes_for_arch(arch)
                 .max(self.occupancy.max_dynamic_smem);
         }
-        if let KernelBody::DflashDesc(d) = body {
-            return d
-                .estimated_smem_bytes_for_arch(arch)
-                .max(self.occupancy.max_dynamic_smem);
-        }
         if let KernelBody::UtilityDesc(u) = body {
             return u
                 .estimated_smem_bytes_for_arch(arch)
@@ -1751,10 +1748,10 @@ impl TileSchedule {
 
 fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
     match body {
-        KernelBody::ScalarKernel(s) => {
-            s.validate()?;
-        }
         KernelBody::BlockKernel(bk) => {
+            if let Some(s) = bk.scalar_source() {
+                s.validate()?;
+            }
             ensure!(
                 !bk.name.trim().is_empty(),
                 "BlockKernel name must not be empty"
@@ -1776,9 +1773,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::AttentionDesc(attn) => {
             attn.validate()?;
-        }
-        KernelBody::DflashDesc(dflash) => {
-            dflash.validate()?;
         }
         KernelBody::UtilityDesc(util) => {
             util.validate()?;

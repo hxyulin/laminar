@@ -8,31 +8,31 @@
 use crate::dsl::{
     abi::{KernelAbi, KernelAbiParam},
     attention_ir::{AttentionBatchMode, AttentionOp, QkNormKind},
-    block_dsl::{
-        assign, bdim_x, bid_x, bid_y, block_reduce_max, block_reduce_sum, early_return_if, f32_lit,
-        fma, grid_stride_for, i32_lit, l_add_assign, l_assign, l_fma_assign, l_for, l_for_u32,
-        l_for_u32_unroll, l_if, l_let_bool, l_let_f32, l_let_i32, l_let_u8, l_let_u32, l_let_u64,
-        l_local_array, l_store_bf16, l_store_bf16_raw, l_store_f32, l_store_i32, l_store_local,
-        l_store_shared_f32, l_store_shared_i32, l_store_shared_u32, l_store_u8, l_store_u32,
-        l_when, lane_for, lane_pred, let_f32, let_i32, let_u32, let_u64, load_bf16, load_bf16_raw,
-        load_f32, load_local_f32, load_local_u8, load_shared_f32, load_shared_i32, load_shared_u32,
-        load_u32, mk_kernel, select, store_shared_f32, store_shared_u32, sync_cta, tid_x, u32_lit,
-        u64_lit, uniform_for_shr, uniform_for_u32, uniform_if, uniform_when, var,
-    },
     block_ir::{
-        AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
-        BlockQuantAccess, BlockStmt, BlockType, ForStep, LaneStmt, LaunchGeometry, MemSpace,
-        MmaTailGuard, PdlOp, QuantDecodeMode, ScalarType, SharedAlloc, SyncOp, VecLoadStore,
+        AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockStmt,
+        BlockType, LaneStmt, LaunchGeometry, MemSpace, MmaTailGuard, PdlOp, ScalarType,
+        SharedAlloc, SyncOp, VecLoadStore,
     },
     block_passes::{BlockPassError, BlockPassReport, run_block_passes},
-    dflash_ir::{DflashOp, DflashSpec},
-    memory_model::AccessScope,
-    moe_ir::{MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
+    moe_ir::{MoeBatchMode, MoeOp, MoeRouterMode, MoeWeightEnc},
     schedule::{BindAxis, ReduceScope, ScheduleTransform, StageCopyKind, VectorizeProofHint},
     spec::{KernelBody, KernelProgram, QuantEncoding},
     tiled_gemm_ir::TiledGemmSwizzle,
-    utility_ir::{UtilityOp, UtilitySpec},
+    utility_ir::UtilityOp,
 };
+
+/// Resolves a migrated legacy descriptor directly from its canonical pure-`.lam` `BlockKernel`
+/// definition in `stdlib/core/*.lam` / `stdlib/mistral5.lam` (single source of truth, zero
+/// duplicated Rust builder code, 100% backward compatibility for JSON / Python SDK / FFI callers).
+fn lookup_migrated_block_kernel(canonical_name: &str, sym: &str) -> Option<BlockKernel> {
+    let prog = super::stdlib::embedded_program(canonical_name)?;
+    if let KernelBody::BlockKernel(bk) = prog.body {
+        let mut k = *bk;
+        sym.clone_into(&mut k.name);
+        return Some(k);
+    }
+    None
+}
 
 /// Canonical kernel names lowered end-to-end through `BlockIr` in Phase 1 (14 kernels).
 pub const BLOCK_IR_PHASE1_KERNEL_NAMES: [&str; 14] = [
@@ -277,190 +277,138 @@ pub fn try_lower_to_block_ir(
 
     let mut kernel = match &program.body {
         KernelBody::BlockKernel(bk) => {
-            let mut k = (**bk).clone();
-            sym.clone_into(&mut k.name);
-            if k.launch.block_dim[1] == 1 && k.launch.block_dim[2] == 1 {
-                k.launch.block_dim[0] = program.schedule.block_threads.max(32);
-            }
-            k.launch.min_blocks_per_sm = program.schedule.occupancy.min_blocks_per_sm;
-            k.pdl = program.schedule.pdl;
-            k.launch.cluster_size = match program.schedule.reduce_scope {
-                ReduceScope::Cluster { size } => u32::from(size),
-                _ => 0,
-            };
-            if super::block_comptime::has_unspecialized_comptime(&k) {
-                match super::block_comptime::specialize_block_kernel(
-                    &k,
-                    &std::collections::BTreeMap::new(),
+            if let Some(spec) = bk.scalar_source() {
+                match super::scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule(
+                    sym,
+                    abi,
+                    launch,
+                    spec,
+                    &program.schedule,
                 ) {
-                    Ok(spec_k) => k = spec_k,
+                    Ok(k) => k,
                     Err(e) => return Some(Err(e)),
                 }
-            }
-            k
-        }
-        KernelBody::ScalarKernel(spec) => {
-            match super::scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule(
-                sym,
-                abi,
-                launch,
-                spec,
-                &program.schedule,
-            ) {
-                Ok(k) => k,
-                Err(e) => return Some(Err(e)),
+            } else {
+                let mut k = (**bk).clone();
+                sym.clone_into(&mut k.name);
+                if k.launch.block_dim[1] == 1 && k.launch.block_dim[2] == 1 {
+                    k.launch.block_dim[0] = program.schedule.block_threads.max(32);
+                }
+                k.launch.min_blocks_per_sm = program.schedule.occupancy.min_blocks_per_sm;
+                k.pdl = program.schedule.pdl;
+                k.launch.cluster_size = match program.schedule.reduce_scope {
+                    ReduceScope::Cluster { size } => u32::from(size),
+                    _ => 0,
+                };
+                if super::block_comptime::has_unspecialized_comptime(&k) {
+                    match super::block_comptime::specialize_block_kernel(
+                        &k,
+                        &std::collections::BTreeMap::new(),
+                    ) {
+                        Ok(spec_k) => k = spec_k,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                k
             }
         }
         KernelBody::UtilityDesc(u) if u.params.is_empty() => match u.op {
             UtilityOp::EmbedQuant if u.out_enc == QuantEncoding::Bf16 => {
-                build_embed_nvfp4_bf16(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_embed_nvfp4_bf16", sym)?
             }
             UtilityOp::Argmax if u.in_enc == QuantEncoding::F32 => {
-                build_argmax_f32(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_argmax_f32", sym)?
+            }
+            UtilityOp::TopkF32I32
+                if u.in_enc == QuantEncoding::F32 && u.out_enc == QuantEncoding::I32 =>
+            {
+                lookup_migrated_block_kernel("laminar_topk_f32_i32", sym)?
             }
             UtilityOp::QuantActNvfp4 if u.in_enc == QuantEncoding::Bf16 => {
-                build_quant_act_nvfp4(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_quant_act_nvfp4", sym)?
             }
             UtilityOp::QuantActFp8E4m3 if u.in_enc == QuantEncoding::Bf16 => {
-                build_quant_act_fp8_e4m3(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_quant_act_fp8_e4m3", sym)?
             }
             UtilityOp::Fwht256Bf16ToF32 => {
-                super::lower_to_block_ir_frontier::build_fwht256(sym, abi, launch, false)
+                lookup_migrated_block_kernel("laminar_fwht256_bf16_to_f32", sym)?
             }
-            UtilityOp::Fwht256Bf16 => {
-                super::lower_to_block_ir_frontier::build_fwht256(sym, abi, launch, true)
-            }
+            UtilityOp::Fwht256Bf16 => lookup_migrated_block_kernel("laminar_fwht256_bf16", sym)?,
             UtilityOp::AttnResMix if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier::build_attn_res_mix_bf16(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_attn_res_mix_bf16", sym)?
             }
             UtilityOp::MhcMix if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier::build_mhc_mix_bf16(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_mhc_mix_bf16", sym)?
             }
             UtilityOp::Conv1dShort if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier::build_conv1d_short_bf16(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_conv1d_short_bf16", sym)?
             }
             UtilityOp::DeltaRuleStep if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier::build_delta_rule_step_bf16(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_delta_rule_step_bf16", sym)?
             }
             UtilityOp::MhcSinkhorn if u.in_enc == QuantEncoding::F32 => {
-                super::lower_to_block_ir_frontier_ext::build_mhc_sinkhorn_f32(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_mhc_sinkhorn_f32", sym)?
             }
             UtilityOp::MhcPre if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier_ext::build_mhc_pre_bf16(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_mhc_pre_bf16", sym)?
             }
             UtilityOp::MhcPost if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier_ext::build_mhc_post_bf16(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_mhc_post_bf16", sym)?
             }
             UtilityOp::GatedStreamInject if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier_ext::build_gated_stream_inject_bf16(
-                    sym, abi, launch,
-                )
+                lookup_migrated_block_kernel("laminar_gated_stream_inject_bf16", sym)?
+            }
+            UtilityOp::Mamba2Conv1dSilu if u.in_enc == QuantEncoding::Bf16 => {
+                lookup_migrated_block_kernel("laminar_mamba2_conv1d_silu", sym)?
+            }
+            UtilityOp::Mamba2SsdScan if u.in_enc == QuantEncoding::Bf16 => {
+                lookup_migrated_block_kernel("laminar_mamba2_ssd_scan", sym)?
+            }
+            UtilityOp::MambaRmsnormGated if u.in_enc == QuantEncoding::Bf16 => {
+                lookup_migrated_block_kernel("laminar_mamba_rmsnorm_gated_bf16", sym)?
+            }
+            UtilityOp::QuantPackNvfp4B16 if u.in_enc == QuantEncoding::Bf16 => {
+                lookup_migrated_block_kernel("laminar_quant_pack_nvfp4_b16_bf16", sym)?
+            }
+            UtilityOp::EmbedWideInit
+                if u.in_enc == QuantEncoding::Bf16 && u.out_enc == QuantEncoding::F32 =>
+            {
+                lookup_migrated_block_kernel("ml5_embed_wide_init", sym)?
             }
             UtilityOp::GemmFp8B32Ue8m0 if u.in_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier_ext::build_gemm_fp8_b32_ue8m0_bf16(
                     sym, abi, launch,
                 )
             }
-            UtilityOp::Mamba2Conv1dSilu if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_phase3::build_mamba2_conv1d_silu(sym, abi, launch)
-            }
-            UtilityOp::Mamba2SsdScan if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_phase3::build_mamba2_ssd_scan(sym, abi, launch)
-            }
-            UtilityOp::MambaRmsnormGated if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_phase3::build_mamba_rmsnorm_gated(sym, abi, launch)
-            }
-            UtilityOp::QuantPackNvfp4B16 if u.in_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier_ext::build_quant_pack_nvfp4_b16_bf16(
-                    sym, abi, launch,
-                )
-            }
-            UtilityOp::EmbedWideInit
-                if u.in_enc == QuantEncoding::Bf16 && u.out_enc == QuantEncoding::F32 =>
-            {
-                super::lower_to_block_ir_phase4::build_embed_wide_init(sym, abi, launch)
-            }
             UtilityOp::QuantActInt8 if u.in_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_phase4::build_quant_act_int8(sym, abi, launch)
-            }
-            UtilityOp::TopkF32I32
-                if u.in_enc == QuantEncoding::F32 && u.out_enc == QuantEncoding::I32 =>
-            {
-                super::lower_to_block_ir_phase4::build_topk_f32_i32(sym, abi, launch)
-            }
-            _ => return None,
-        },
-        KernelBody::DflashDesc(d) if d.params.is_empty() => match d.op {
-            DflashOp::ConvApply if d.act_enc == QuantEncoding::Bf16 => {
-                build_dflash_conv_apply(sym, abi, launch)
-            }
-            DflashOp::PackTaps if d.act_enc == QuantEncoding::Bf16 => {
-                build_dflash_pack_taps(sym, abi, launch, d)
-            }
-            DflashOp::SelectorScore
-                if d.act_enc == QuantEncoding::Bf16 && d.logits_enc == QuantEncoding::F32 =>
-            {
-                build_dflash_selector_score(sym, abi, launch, d)
-            }
-            DflashOp::TopkVocab if d.logits_enc == QuantEncoding::F32 => {
-                build_dflash_topk_vocab(sym, abi, launch)
-            }
-            DflashOp::SampleTopkpVerify if d.logits_enc == QuantEncoding::F32 => {
-                super::lower_to_block_ir_phase4_sample::build_sample_topkp_verify(sym, abi, launch)
             }
             _ => return None,
         },
         KernelBody::MoeDesc(m) if m.params.is_empty() => match m.op {
             MoeOp::RouterTopK => match m.router_mode {
-                MoeRouterMode::SigmoidBias => build_moe_router_sigmoid_bias(sym, abi, launch, m),
-                MoeRouterMode::Softmax => build_moe_router_softmax(sym, abi, launch),
+                MoeRouterMode::SigmoidBias => {
+                    lookup_migrated_block_kernel("laminar_moe_router_sigmoid_bias_topk", sym)?
+                }
+                MoeRouterMode::Softmax => {
+                    lookup_migrated_block_kernel("laminar_moe_router_softmax_topk", sym)?
+                }
                 MoeRouterMode::GroupTopk => {
-                    super::lower_to_block_ir_frontier::build_moe_router_group_topk(sym, abi, launch)
+                    lookup_migrated_block_kernel("laminar_moe_router_group_topk", sym)?
                 }
                 MoeRouterMode::Softmax256 => return None,
             },
             MoeOp::ExpertCsrGroup => {
-                super::lower_to_block_ir_phase4::build_expert_csr_group(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_moe_csr_group_u32", sym)?
             }
             MoeOp::ExpertGroup => {
                 super::lower_to_block_ir_phase4::build_expert_group(sym, abi, launch)
-            }
-            MoeOp::ExpertW1Act
-                if m.batch_mode == MoeBatchMode::TokenParallel
-                    && matches!(
-                        m.weight_enc,
-                        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4
-                    ) =>
-            {
-                super::lower_to_block_ir_horizon3::build_moe_expert_w1_act_horizon3(
-                    sym, abi, launch, m,
-                )
-            }
-            MoeOp::ExpertGateUp
-                if m.batch_mode == MoeBatchMode::TokenParallel
-                    && matches!(
-                        m.weight_enc,
-                        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe
-                    ) =>
-            {
-                super::lower_to_block_ir_horizon2::build_moe_expert_gate_up(sym, abi, launch, m)
             }
             MoeOp::ExpertGateUp
                 if m.batch_mode == MoeBatchMode::TokenParallel
                     && m.weight_enc == MoeWeightEnc::Mxfp4 =>
             {
                 super::lower_to_block_ir_horizon3::build_moe_expert_gate_up_mxfp4(
-                    sym, abi, launch, m,
-                )
-            }
-            MoeOp::ExpertDownCombine
-                if m.batch_mode == MoeBatchMode::TokenParallel
-                    && matches!(
-                        m.weight_enc,
-                        MoeWeightEnc::Bf16 | MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe
-                    ) =>
-            {
-                super::lower_to_block_ir_horizon2::build_moe_expert_down_combine(
                     sym, abi, launch, m,
                 )
             }
@@ -475,15 +423,17 @@ pub fn try_lower_to_block_ir(
             _ => return None,
         },
         KernelBody::AttentionDesc(a) if a.params.is_empty() => match a.op {
-            AttentionOp::SplitkReduce => build_gqa_attn_splitk_reduce(sym, abi, launch),
+            AttentionOp::SplitkReduce => {
+                lookup_migrated_block_kernel("laminar_gqa_attn_splitk_reduce", sym)?
+            }
             AttentionOp::QkNormKvAppend if a.kv_enc == QuantEncoding::Nvfp4 => {
                 if a.qk_norm == QkNormKind::Weightless {
-                    build_qk_norm_kv_append_nvfp4(
-                        sym,
-                        abi,
-                        launch,
-                        a.batch_mode == AttentionBatchMode::BatchedIndirect,
-                    )
+                    let cname = if a.batch_mode == AttentionBatchMode::BatchedIndirect {
+                        "laminar_qk_norm_kv_append_nvfp4_batched"
+                    } else {
+                        "laminar_qk_norm_kv_append_nvfp4"
+                    };
+                    lookup_migrated_block_kernel(cname, sym)?
                 } else {
                     super::lower_to_block_ir_phase3::build_qk_norm_kv_append_nvfp4_general(
                         sym, abi, launch, a,
@@ -501,13 +451,38 @@ pub fn try_lower_to_block_ir(
                 )
             }
             AttentionOp::DflashQkNormKvAppend => {
-                super::lower_to_block_ir_phase2b::build_dflash_qk_norm_kv_append(sym, abi, launch)
+                lookup_migrated_block_kernel("laminar_dflash_qk_norm_rope_kv_append", sym)?
             }
             AttentionOp::DsaKvAppend => {
-                super::lower_to_block_ir_phase2b::build_dsa_kv_append(sym, abi, launch, a.kv_enc)
+                let cname = if a.kv_enc == QuantEncoding::Nvfp4 {
+                    "ml5_dsa_kv_append_nvfp4"
+                } else {
+                    "ml5_dsa_kv_append"
+                };
+                lookup_migrated_block_kernel(cname, sym)?
             }
             AttentionOp::DsaIdxKNormAppend => {
-                super::lower_to_block_ir_phase2b::build_dsa_idx_k_norm_append(sym, abi, launch)
+                lookup_migrated_block_kernel("ml5_dsa_idx_k_norm_append_int4", sym)?
+            }
+            AttentionOp::GqaAttnSink if a.kv_enc == QuantEncoding::Bf16 => {
+                lookup_migrated_block_kernel("laminar_gqa_attn_sink_bf16", sym)?
+            }
+            AttentionOp::RopeInterleavedPartial if a.kv_enc == QuantEncoding::Bf16 => {
+                lookup_migrated_block_kernel("laminar_rope_interleaved_partial_bf16", sym)?
+            }
+            AttentionOp::IndexerScore if a.kv_enc == QuantEncoding::Bf16 => {
+                lookup_migrated_block_kernel("laminar_indexer_score_bf16", sym)?
+            }
+            AttentionOp::DsaIndexerScores => {
+                let cname = match a.kv_enc {
+                    QuantEncoding::Fp8E4m3 => "ml5_dsa_indexer_scores_fp8",
+                    QuantEncoding::Int4G32 => "ml5_dsa_indexer_scores_int4",
+                    _ => "ml5_dsa_indexer_scores",
+                };
+                lookup_migrated_block_kernel(cname, sym)?
+            }
+            AttentionOp::DsaIndexerTopk => {
+                lookup_migrated_block_kernel("ml5_dsa_indexer_topk", sym)?
             }
             AttentionOp::GqaAttn if a.kv_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_horizon3::build_gqa_attn_bf16(sym, abi, launch, a)
@@ -536,14 +511,6 @@ pub fn try_lower_to_block_ir(
             AttentionOp::DflashBlockAttn if a.kv_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_horizon3::build_dflash_block_attn(sym, abi, launch)
             }
-            AttentionOp::GqaAttnSink if a.kv_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier::build_gqa_attn_sink_bf16(sym, abi, launch)
-            }
-            AttentionOp::RopeInterleavedPartial if a.kv_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier_ext::build_rope_interleaved_partial_bf16(
-                    sym, abi, launch,
-                )
-            }
             AttentionOp::SparseKvAttnSink if a.kv_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier_ext::build_sparse_kv_attn_sink_bf16(
                     sym, abi, launch,
@@ -554,23 +521,12 @@ pub fn try_lower_to_block_ir(
                     sym, abi, launch,
                 )
             }
-            AttentionOp::IndexerScore if a.kv_enc == QuantEncoding::Bf16 => {
-                super::lower_to_block_ir_frontier_ext::build_indexer_score_bf16(sym, abi, launch)
-            }
-            AttentionOp::DsaIndexerScores => {
-                super::lower_to_block_ir_phase4::build_dsa_indexer_scores(
-                    sym, abi, launch, a.kv_enc,
-                )
-            }
-            AttentionOp::DsaIndexerTopk => {
-                super::lower_to_block_ir_phase4::build_dsa_indexer_topk(sym, abi, launch)
-            }
             _ => return None,
         },
         KernelBody::TiledGemmDesc(g) if g.extra_params.is_empty() && g.epilogue.is_none() => {
             if g.is_u32_bf16() {
                 if g.bm <= 4 && g.bn <= 8 {
-                    super::lower_to_block_ir_phase2b::build_gemm_bf16_small_n(sym, abi, launch)
+                    lookup_migrated_block_kernel("laminar_gemm_bf16_small_n", sym)?
                 } else {
                     super::lower_to_block_ir_horizon3::build_gemm_bf16_u32(sym, abi, launch)
                 }
@@ -1379,10 +1335,6 @@ fn program_entry_symbol(program: &KernelProgram) -> &str {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Derives default grid and block launch geometry across all declarative IR variants."
-)]
 pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
     let sched = &program.schedule;
     let cluster_size = match sched.reduce_scope {
@@ -1390,33 +1342,10 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         _ => 0,
     };
     let default_grid = match &program.body {
-        KernelBody::DflashDesc(d) if d.op == DflashOp::SelectorScore => [d.max_top_k as u32, 1, 1],
-        KernelBody::UtilityDesc(UtilitySpec {
-            op: UtilityOp::EmbedWideInit,
-            ..
-        }) => [12, 1, 1],
-        KernelBody::UtilityDesc(UtilitySpec {
-            op: UtilityOp::Mamba2Conv1dSilu,
-            ..
-        }) => [24, 1, 1],
-        KernelBody::UtilityDesc(UtilitySpec {
-            op: UtilityOp::Mamba2SsdScan,
-            ..
-        }) => [16, 64, 1],
-        KernelBody::UtilityDesc(UtilitySpec {
-            op: UtilityOp::MambaRmsnormGated,
-            ..
-        }) => [8, 1, 1],
-        KernelBody::AttentionDesc(a) if a.op == AttentionOp::DsaIndexerScores => [512, 1, 1],
         KernelBody::AttentionDesc(a) if a.op == AttentionOp::SplitkReduce => {
             [a.num_q_heads as u32, 1, 1]
         }
-        KernelBody::AttentionDesc(a)
-            if matches!(
-                a.op,
-                AttentionOp::QkNormKvAppend | AttentionOp::DflashQkNormKvAppend
-            ) =>
-        {
+        KernelBody::AttentionDesc(a) if a.op == AttentionOp::QkNormKvAppend => {
             [(a.num_q_heads + a.num_kv_heads) as u32, 1, 1]
         }
         KernelBody::AttentionDesc(a) if a.op == AttentionOp::DsaKvAppend => {
@@ -1462,15 +1391,21 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
             1,
             1,
         ],
-        KernelBody::ScalarKernel(spec) => {
-            let min_threads = if sched.reduce_scope == ReduceScope::Warp {
-                32
+        KernelBody::BlockKernel(bk) => {
+            if let Some(spec) = bk.scalar_source() {
+                let min_threads = if sched.reduce_scope == ReduceScope::Warp {
+                    32
+                } else {
+                    16
+                };
+                spec.default_grid_with_reduce(
+                    sched.block_threads.max(min_threads),
+                    sched.reduce_scope,
+                )
             } else {
-                16
-            };
-            spec.default_grid_with_reduce(sched.block_threads.max(min_threads), sched.reduce_scope)
+                bk.launch.default_grid
+            }
         }
-        KernelBody::BlockKernel(bk) => bk.launch.default_grid,
         _ => [1, 1, 1],
     };
     let block_threads = match &program.body {
@@ -1482,7 +1417,9 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         {
             128
         }
-        KernelBody::ScalarKernel(_) if sched.reduce_scope != ReduceScope::Warp => {
+        KernelBody::BlockKernel(bk)
+            if bk.scalar_source().is_some() && sched.reduce_scope != ReduceScope::Warp =>
+        {
             sched.block_threads.max(16)
         }
         _ => sched.block_threads.max(32),
@@ -1493,1647 +1430,6 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         min_blocks_per_sm: sched.occupancy.min_blocks_per_sm,
         cluster_size: u32::from(cluster_size),
     }
-}
-
-// ============================================================================
-// 5. laminar_embed_nvfp4_bf16 (uses verified BlockQuantAccess!)
-// ============================================================================
-
-fn build_embed_nvfp4_bf16(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let quant_elem = |elem_offset: u32| {
-        let c_expr = if elem_offset == 0 {
-            var("c")
-        } else {
-            var("c") + u32_lit(elem_offset)
-        };
-        BlockExpr::QuantRead(Box::new(BlockQuantAccess {
-            label: format!("embed_nvfp4_e{elem_offset}"),
-            format: QuantEncoding::Nvfp4,
-            data_buf: "w_u8".to_owned(),
-            scale_buf: "sc_u8".to_owned(),
-            outer_scale: Some(Box::new(var("gs2"))),
-            data_base: Box::new(var("w_base")),
-            scale_base: Box::new(var("s_base")),
-            block_index: Box::new(var("c") >> u32_lit(4)),
-            n_blocks: Box::new(var("hidden") >> u32_lit(4)),
-            elem_in_block: Box::new(c_expr & u32_lit(15)),
-            decode_mode: QuantDecodeMode::LutF32,
-            predicated: false,
-        }))
-    };
-
-    let body = vec![
-        let_u32("row", bid_x()),
-        early_return_if(var("row").ge(var("n_toks"))),
-        let_u64("tok", load_u32("token_ids", var("row").to_u64()).to_u64()),
-        let_u64(
-            "w_base",
-            var("tok") * (var("hidden") >> u32_lit(1)).to_u64(),
-        ),
-        let_u64(
-            "s_base",
-            var("tok") * (var("hidden") >> u32_lit(4)).to_u64(),
-        ),
-        let_u64("y_base", var("row").to_u64() * var("hidden").to_u64()),
-        let_f32("ss", f32_lit(0.0)),
-        grid_stride_for(
-            "c",
-            tid_x() * u32_lit(2),
-            var("hidden"),
-            u32_lit(threads * 2),
-            vec![
-                l_let_f32("v0", quant_elem(0)),
-                l_let_f32("v1", quant_elem(1)),
-                l_store_bf16("y", var("y_base") + var("c").to_u64(), var("v0")),
-                l_store_bf16(
-                    "y",
-                    var("y_base") + (var("c") + u32_lit(1)).to_u64(),
-                    var("v1"),
-                ),
-                l_assign(
-                    "ss",
-                    fma(var("v1"), var("v1"), fma(var("v0"), var("v0"), var("ss"))),
-                ),
-            ],
-        ),
-        uniform_when(
-            var("apply_norm").ne_val(u32_lit(0)),
-            vec![
-                block_reduce_sum("total_ss", var("ss"), "s_red", threads, false),
-                let_f32(
-                    "inv",
-                    (var("total_ss") / var("hidden").to_f32() + var("eps")).rsqrt(),
-                ),
-                grid_stride_for(
-                    "c",
-                    tid_x(),
-                    var("hidden"),
-                    u32_lit(threads),
-                    vec![
-                        l_let_u64("idx", var("y_base") + var("c").to_u64()),
-                        l_let_f32("yv", load_bf16("y", var("idx"))),
-                        l_store_bf16("y", var("idx"), var("yv") * var("inv")),
-                    ],
-                ),
-            ],
-        ),
-    ];
-
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![SharedAlloc::new(
-            "s_red",
-            ScalarType::F32,
-            threads as usize,
-            0,
-        )],
-        body,
-    )
-}
-
-// ============================================================================
-// 6. laminar_argmax_f32
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes exact deterministic lowest-index tie-breaking argmax with tree reduction."
-)]
-fn build_argmax_f32(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let sent_idx = u32_lit(u32::MAX);
-
-    let body = vec![
-        let_u32("row", bid_x()),
-        early_return_if(var("row").ge(var("n_rows"))),
-        let_u64("base", var("row").to_u64() * var("vocab").to_u64()),
-        let_f32("best_v", f32_lit(-3.402_823_5e38)),
-        let_u32("best_i", sent_idx.clone()),
-        grid_stride_for(
-            "i",
-            tid_x(),
-            var("vocab"),
-            u32_lit(threads),
-            vec![
-                l_let_f32("v", load_f32("logits", var("base") + var("i").to_u64())),
-                l_when(
-                    var("best_i")
-                        .eq_val(sent_idx.clone())
-                        .or(var("v").gt(var("best_v")).or(var("v")
-                            .eq_val(var("best_v"))
-                            .and(var("i").lt(var("best_i"))))),
-                    vec![l_assign("best_v", var("v")), l_assign("best_i", var("i"))],
-                ),
-            ],
-        ),
-        store_shared_f32("s_v", tid_x(), var("best_v"), AccessScope::DisjointPerLane),
-        store_shared_u32("s_i", tid_x(), var("best_i"), AccessScope::DisjointPerLane),
-        sync_cta(),
-        uniform_for_shr(
-            "stride",
-            u32_lit(threads / 2),
-            u32_lit(0),
-            1,
-            vec![
-                lane_pred(
-                    tid_x().lt(var("stride")),
-                    vec![
-                        l_let_u32(
-                            "oi",
-                            load_shared_u32(
-                                "s_i",
-                                tid_x() + var("stride"),
-                                AccessScope::DisjointPerLane,
-                            ),
-                        ),
-                        l_let_f32(
-                            "ov",
-                            load_shared_f32(
-                                "s_v",
-                                tid_x() + var("stride"),
-                                AccessScope::DisjointPerLane,
-                            ),
-                        ),
-                        l_let_u32(
-                            "ci",
-                            load_shared_u32("s_i", tid_x(), AccessScope::DisjointPerLane),
-                        ),
-                        l_let_f32(
-                            "cv",
-                            load_shared_f32("s_v", tid_x(), AccessScope::DisjointPerLane),
-                        ),
-                        l_when(
-                            var("oi").ne_val(sent_idx.clone()).and(
-                                var("ci").eq_val(sent_idx.clone()).or(var("ov")
-                                    .gt(var("cv"))
-                                    .or(var("ov").eq_val(var("cv")).and(var("oi").lt(var("ci"))))),
-                            ),
-                            vec![
-                                l_store_shared_f32(
-                                    "s_v",
-                                    tid_x(),
-                                    var("ov"),
-                                    AccessScope::DisjointPerLane,
-                                ),
-                                l_store_shared_u32(
-                                    "s_i",
-                                    tid_x(),
-                                    var("oi"),
-                                    AccessScope::DisjointPerLane,
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-                // Trailing barrier inside UniformFor prevents WAR race across iterations!
-                sync_cta(),
-            ],
-        ),
-        lane_pred(
-            tid_x().eq_val(u32_lit(0)),
-            vec![
-                l_let_u32(
-                    "win",
-                    load_shared_u32("s_i", u32_lit(0), AccessScope::SingleThread),
-                ),
-                l_store_u32(
-                    "out_ids",
-                    var("row").to_u64(),
-                    select(var("win").eq_val(sent_idx), u32_lit(0), var("win")),
-                ),
-            ],
-        ),
-    ];
-
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![
-            SharedAlloc::new("s_v", ScalarType::F32, threads as usize, 0),
-            SharedAlloc::new(
-                "s_i",
-                ScalarType::U32,
-                threads as usize,
-                (threads as usize) * 4,
-            ),
-        ],
-        body,
-    )
-}
-
-// ============================================================================
-// 7. laminar_quant_act_nvfp4 (Four-Over-Six NVFP4 Activation Quantizer)
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes exact Four-Over-Six NVFP4 dynamic activation quantization across 16-element blocks."
-)]
-fn build_quant_act_nvfp4(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let fmax = f32_lit(3.402_823_5e38);
-    let pack_nibbles =
-        |lo: &str, hi: &str| (var(lo).to_u32() | (var(hi).to_u32() << u32_lit(4))).to_u8();
-
-    let body = vec![
-        let_u32("row", bid_x()),
-        early_return_if(var("row").ge(var("m"))),
-        let_u64("x_base", var("row").to_u64() * var("k").to_u64()),
-        let_u32("n_blk", var("k") >> u32_lit(4)),
-        let_u32("half_k", var("k") >> u32_lit(1)),
-        let_f32("amax", f32_lit(0.0)),
-        grid_stride_for(
-            "c",
-            tid_x(),
-            var("k"),
-            u32_lit(threads),
-            vec![
-                l_let_f32(
-                    "av",
-                    load_bf16("x", var("x_base") + var("c").to_u64()).abs(),
-                ),
-                l_assign("amax", var("amax").max(var("av"))),
-            ],
-        ),
-        block_reduce_max("row_amax", var("amax"), "s_red", threads, false),
-        let_f32(
-            "encoder",
-            select(
-                var("row_amax").gt(f32_lit(0.0)),
-                (f32_lit(1536.0) / var("row_amax")).min(fmax.clone()),
-                fmax.clone(),
-            ),
-        ),
-        let_f32("decoder", f32_lit(1.0) / var("encoder")),
-        let_f32("outer", var("row_amax") * f32_lit(1.0 / 1536.0)),
-        lane_pred(
-            tid_x().eq_val(u32_lit(0)),
-            vec![l_store_f32("x_outer", var("row").to_u64(), var("outer"))],
-        ),
-        let_f32("enc6", var("encoder") * f32_lit(1.0 / 6.0)),
-        let_f32("enc4", var("encoder") * f32_lit(0.25)),
-        let_u64("u8_base", var("row").to_u64() * var("half_k").to_u64()),
-        let_u64("sc_base", var("row").to_u64() * var("n_blk").to_u64()),
-        grid_stride_for(
-            "b",
-            tid_x(),
-            var("n_blk"),
-            u32_lit(threads),
-            vec![
-                l_local_array("blk", ScalarType::F32, 16),
-                l_let_f32("bmax", f32_lit(0.0)),
-                l_for_u32_unroll(
-                    "j",
-                    u32_lit(0),
-                    u32_lit(16),
-                    u32_lit(1),
-                    0,
-                    vec![
-                        l_let_f32(
-                            "v",
-                            load_bf16(
-                                "x",
-                                var("x_base") + (var("b") * u32_lit(16) + var("j")).to_u64(),
-                            ),
-                        ),
-                        l_store_local("blk", ScalarType::F32, var("j"), var("v")),
-                        l_assign("bmax", var("bmax").max(var("v").abs())),
-                    ],
-                ),
-                l_let_u8(
-                    "sc6_b",
-                    (var("bmax") * var("enc6"))
-                        .min(f32_lit(448.0))
-                        .f32_to_e4m3(),
-                ),
-                l_let_u8(
-                    "sc4_b",
-                    (var("bmax") * var("enc4"))
-                        .min(f32_lit(448.0))
-                        .f32_to_e4m3(),
-                ),
-                l_let_f32("sc6", var("sc6_b").e4m3_to_f32()),
-                l_let_f32("sc4", var("sc4_b").e4m3_to_f32()),
-                l_let_f32("sd6", var("sc6") * var("decoder")),
-                l_let_f32("sd4", var("sc4") * var("decoder")),
-                l_let_f32(
-                    "inv6",
-                    select(
-                        var("sd6").gt(f32_lit(0.0)),
-                        (f32_lit(1.0) / var("sd6")).min(fmax.clone()),
-                        fmax.clone(),
-                    ),
-                ),
-                l_let_f32(
-                    "inv4",
-                    select(
-                        var("sd4").gt(f32_lit(0.0)),
-                        (f32_lit(1.0) / var("sd4")).min(fmax.clone()),
-                        fmax,
-                    ),
-                ),
-                l_let_f32("e6", f32_lit(0.0)),
-                l_let_f32("e4", f32_lit(0.0)),
-                l_local_array("p6", ScalarType::U8, 8),
-                l_local_array("p4", ScalarType::U8, 8),
-                l_for_u32_unroll(
-                    "j",
-                    u32_lit(0),
-                    u32_lit(8),
-                    u32_lit(1),
-                    0,
-                    vec![
-                        l_let_f32("x0", load_local_f32("blk", var("j") * u32_lit(2))),
-                        l_let_f32(
-                            "x1",
-                            load_local_f32("blk", var("j") * u32_lit(2) + u32_lit(1)),
-                        ),
-                        l_let_u8("a0", (var("x0") * var("inv6")).f32_to_e2m1()),
-                        l_let_u8("a1", (var("x1") * var("inv6")).f32_to_e2m1()),
-                        l_store_local("p6", ScalarType::U8, var("j"), pack_nibbles("a0", "a1")),
-                        l_let_f32(
-                            "d0",
-                            var("a0").e2m1_to_f32() * var("sc6") * var("outer") - var("x0"),
-                        ),
-                        l_let_f32(
-                            "d1",
-                            var("a1").e2m1_to_f32() * var("sc6") * var("outer") - var("x1"),
-                        ),
-                        l_assign(
-                            "e6",
-                            fma(var("d0"), var("d0"), fma(var("d1"), var("d1"), var("e6"))),
-                        ),
-                        l_let_u8("b0", (var("x0") * var("inv4")).f32_to_e2m1()),
-                        l_let_u8("b1", (var("x1") * var("inv4")).f32_to_e2m1()),
-                        l_store_local("p4", ScalarType::U8, var("j"), pack_nibbles("b0", "b1")),
-                        l_let_f32(
-                            "q0",
-                            var("b0").e2m1_to_f32() * var("sc4") * var("outer") - var("x0"),
-                        ),
-                        l_let_f32(
-                            "q1",
-                            var("b1").e2m1_to_f32() * var("sc4") * var("outer") - var("x1"),
-                        ),
-                        l_assign(
-                            "e4",
-                            fma(var("q0"), var("q0"), fma(var("q1"), var("q1"), var("e4"))),
-                        ),
-                    ],
-                ),
-                l_let_bool("use4", var("e4").lt(var("e6"))),
-                l_store_u8(
-                    "x_sc",
-                    var("sc_base") + var("b").to_u64(),
-                    select(var("use4"), var("sc4_b"), var("sc6_b")),
-                ),
-                l_for_u32_unroll(
-                    "j",
-                    u32_lit(0),
-                    u32_lit(8),
-                    u32_lit(1),
-                    0,
-                    vec![l_store_u8(
-                        "x_u8",
-                        var("u8_base") + (var("b") * u32_lit(8) + var("j")).to_u64(),
-                        select(
-                            var("use4"),
-                            load_local_u8("p4", var("j")),
-                            load_local_u8("p6", var("j")),
-                        ),
-                    )],
-                ),
-            ],
-        ),
-    ];
-
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![SharedAlloc::new(
-            "s_red",
-            ScalarType::F32,
-            threads as usize,
-            0,
-        )],
-        body,
-    )
-}
-
-// ============================================================================
-// 8. laminar_quant_act_fp8_e4m3
-// ============================================================================
-
-fn build_quant_act_fp8_e4m3(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let body = vec![
-        let_u32("row", bid_x()),
-        early_return_if(var("row").ge(var("m"))),
-        let_u64("base", var("row").to_u64() * var("k").to_u64()),
-        let_f32("amax", f32_lit(0.0)),
-        grid_stride_for(
-            "c",
-            tid_x(),
-            var("k"),
-            u32_lit(threads),
-            vec![
-                l_let_f32("av", load_bf16("x", var("base") + var("c").to_u64()).abs()),
-                l_assign("amax", var("amax").max(var("av"))),
-            ],
-        ),
-        block_reduce_max("row_amax", var("amax"), "s_red", threads, false),
-        let_f32(
-            "sc",
-            (var("row_amax") * f32_lit(1.0 / 240.0)).max(f32_lit(1e-12)),
-        ),
-        let_f32("inv_sc", f32_lit(1.0) / var("sc")),
-        lane_pred(
-            tid_x().eq_val(u32_lit(0)),
-            vec![l_store_f32("x_scale", var("row").to_u64(), var("sc"))],
-        ),
-        grid_stride_for(
-            "c",
-            tid_x(),
-            var("k"),
-            u32_lit(threads),
-            vec![
-                l_let_u64("idx", var("base") + var("c").to_u64()),
-                l_let_f32("xv", load_bf16("x", var("idx"))),
-                l_store_u8(
-                    "x_fp8",
-                    var("idx"),
-                    (var("xv") * var("inv_sc")).f32_to_e4m3(),
-                ),
-            ],
-        ),
-    ];
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![SharedAlloc::new(
-            "s_red",
-            ScalarType::F32,
-            threads as usize,
-            0,
-        )],
-        body,
-    )
-}
-
-// ============================================================================
-// 9. laminar_dflash_conv_apply
-// ============================================================================
-
-fn build_dflash_conv_apply(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let body = vec![
-        let_u32("r", bid_y()),
-        early_return_if(var("r").ge(var("block_len"))),
-        let_u32("c", bid_x() * u32_lit(threads) + tid_x()),
-        lane_pred(
-            var("c").lt(var("hidden")),
-            vec![
-                l_let_u32("num_groups", var("hidden") / var("group_size")),
-                l_let_u32("g", var("c") / var("group_size")),
-                l_let_u32("b_base", var("side") * u32_lit(2) * var("hidden")),
-                l_let_u32(
-                    "d_base",
-                    (var("r") * u32_lit(4) + var("side") * u32_lit(2)) * var("num_groups"),
-                ),
-                l_let_f32(
-                    "c0",
-                    load_bf16("base_k", (var("b_base") + var("c")).to_u64())
-                        + load_bf16("delta", (var("d_base") + var("g")).to_u64()),
-                ),
-                l_let_f32(
-                    "c1",
-                    load_bf16(
-                        "base_k",
-                        (var("b_base") + var("hidden") + var("c")).to_u64(),
-                    ) + load_bf16(
-                        "delta",
-                        (var("d_base") + var("num_groups") + var("g")).to_u64(),
-                    ),
-                ),
-                l_let_u64(
-                    "cur_off",
-                    var("r").to_u64() * var("hidden").to_u64() + var("c").to_u64(),
-                ),
-                l_let_f32("acc", var("c0") * load_bf16("x", var("cur_off"))),
-                l_when(
-                    var("r").gt(u32_lit(0)),
-                    vec![l_fma_assign(
-                        "acc",
-                        var("c1"),
-                        load_bf16(
-                            "x",
-                            (var("r") - u32_lit(1)).to_u64() * var("hidden").to_u64()
-                                + var("c").to_u64(),
-                        ),
-                    )],
-                ),
-                l_store_bf16("y", var("cur_off"), var("acc")),
-            ],
-        ),
-    ];
-    mk_kernel(name, abi, launch, Vec::new(), body)
-}
-
-// ============================================================================
-// 10. laminar_dflash_pack_taps
-// ============================================================================
-
-fn build_dflash_pack_taps(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-    spec: &DflashSpec,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let n_taps = spec.num_taps as u32;
-    let mut lane_body = vec![
-        l_let_u64(
-            "src_off",
-            var("r").to_u64() * var("hidden").to_u64() + var("c").to_u64(),
-        ),
-        l_let_u64(
-            "dst_base",
-            var("r").to_u64() * (u64_lit(u64::from(n_taps)) * var("hidden").to_u64())
-                + var("c").to_u64(),
-        ),
-    ];
-    for i in 0..spec.num_taps {
-        lane_body.push(l_store_bf16_raw(
-            "packed",
-            var("dst_base") + u64_lit(i as u64) * var("hidden").to_u64(),
-            load_bf16_raw(format!("tap{i}"), var("src_off")),
-        ));
-    }
-    let body = vec![
-        let_u32("r", bid_y()),
-        early_return_if(var("r").ge(var("n_toks"))),
-        let_u32("c", bid_x() * u32_lit(threads) + tid_x()),
-        lane_pred(var("c").lt(var("hidden")), lane_body),
-    ];
-    mk_kernel(name, abi, launch, Vec::new(), body)
-}
-
-// ============================================================================
-// 11. laminar_dflash_selector_score
-// ============================================================================
-
-fn build_dflash_selector_score(
-    name: &str,
-    abi: KernelAbi,
-    mut launch: LaunchGeometry,
-    spec: &DflashSpec,
-) -> BlockKernel {
-    launch.default_grid = [spec.max_top_k as u32, 1, 1];
-    let threads = launch.block_dim[0];
-    let body = vec![
-        let_u32("p_idx", bid_x()),
-        let_u32("e", bid_y()),
-        early_return_if(
-            var("e")
-                .ge(var("n_slots"))
-                .or(var("p_idx").ge(var("top_k"))),
-        ),
-        early_return_if(var("e").eq_val(u32_lit(0)).and(var("p_idx").gt(u32_lit(0)))),
-        let_u32("pred_tok", var("anchor_tok")),
-        uniform_when(
-            var("e").gt(u32_lit(0)),
-            vec![assign(
-                "pred_tok",
-                load_u32(
-                    "cand_ids",
-                    ((var("e") - u32_lit(1)) * var("top_k") + var("p_idx")).to_u64(),
-                ),
-            )],
-        ),
-        let_f32("ph", f32_lit(0.0)),
-        lane_pred(
-            tid_x().lt(var("rank")),
-            vec![l_assign(
-                "ph",
-                load_bf16(
-                    "pred_cb",
-                    var("pred_tok").to_u64() * var("rank").to_u64() + tid_x().to_u64(),
-                ) * load_bf16(
-                    "h_proj",
-                    var("e").to_u64() * var("rank").to_u64() + tid_x().to_u64(),
-                ),
-            )],
-        ),
-        uniform_for_u32(
-            "c",
-            u32_lit(0),
-            var("top_k"),
-            u32_lit(1),
-            vec![
-                let_u32(
-                    "succ_tok",
-                    load_u32("cand_ids", (var("e") * var("top_k") + var("c")).to_u64()),
-                ),
-                let_f32("prod", f32_lit(0.0)),
-                lane_pred(
-                    tid_x().lt(var("rank")),
-                    vec![l_assign(
-                        "prod",
-                        var("ph")
-                            * load_bf16(
-                                "succ_cb",
-                                var("succ_tok").to_u64() * var("rank").to_u64() + tid_x().to_u64(),
-                            ),
-                    )],
-                ),
-                // Pass 2 automatically upgrades trailing_barrier = true inside UniformFor!
-                block_reduce_sum("tot", var("prod"), "s_red", threads, false),
-                lane_pred(
-                    tid_x().eq_val(u32_lit(0)),
-                    vec![l_store_f32(
-                        "scores_out",
-                        ((var("e") * var("top_k") + var("p_idx")) * var("top_k") + var("c"))
-                            .to_u64(),
-                        load_f32(
-                            "unary_logits",
-                            (var("e") * var("top_k") + var("c")).to_u64(),
-                        ) + var("tot"),
-                    )],
-                ),
-            ],
-        ),
-    ];
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![SharedAlloc::new(
-            "s_red",
-            ScalarType::F32,
-            threads as usize,
-            0,
-        )],
-        body,
-    )
-}
-
-// ============================================================================
-// 12. laminar_dflash_topk_vocab
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes 1-pass per-thread top-4 -> 1024-candidate shared-memory top-K vocab extraction with exact tie breaking."
-)]
-fn build_dflash_topk_vocab(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let neg_inf = f32_lit(-1.0e30);
-    let mut body = vec![
-        let_u32("row", bid_x()),
-        early_return_if(var("row").ge(var("n_rows"))),
-        let_u64("base", var("row").to_u64() * var("vocab").to_u64()),
-    ];
-    for k in 0..4 {
-        body.push(let_f32(format!("lv{k}"), neg_inf.clone()));
-    }
-    for k in 0..4 {
-        body.push(let_u32(format!("li{k}"), u32_lit(0)));
-    }
-    body.push(grid_stride_for(
-        "i",
-        tid_x(),
-        var("vocab"),
-        u32_lit(threads),
-        vec![
-            l_let_f32("v", load_f32("logits", var("base") + var("i").to_u64())),
-            l_when(
-                var("v").gt(var("lv3")),
-                vec![l_if(
-                    var("v").gt(var("lv0")),
-                    vec![
-                        l_assign("lv3", var("lv2")),
-                        l_assign("li3", var("li2")),
-                        l_assign("lv2", var("lv1")),
-                        l_assign("li2", var("li1")),
-                        l_assign("lv1", var("lv0")),
-                        l_assign("li1", var("li0")),
-                        l_assign("lv0", var("v")),
-                        l_assign("li0", var("i")),
-                    ],
-                    vec![l_if(
-                        var("v").gt(var("lv1")),
-                        vec![
-                            l_assign("lv3", var("lv2")),
-                            l_assign("li3", var("li2")),
-                            l_assign("lv2", var("lv1")),
-                            l_assign("li2", var("li1")),
-                            l_assign("lv1", var("v")),
-                            l_assign("li1", var("i")),
-                        ],
-                        vec![l_if(
-                            var("v").gt(var("lv2")),
-                            vec![
-                                l_assign("lv3", var("lv2")),
-                                l_assign("li3", var("li2")),
-                                l_assign("lv2", var("v")),
-                                l_assign("li2", var("i")),
-                            ],
-                            vec![l_assign("lv3", var("v")), l_assign("li3", var("i"))],
-                        )],
-                    )],
-                )],
-            ),
-        ],
-    ));
-    for k in 0u32..4 {
-        let slot = if k == 0 {
-            tid_x() * u32_lit(4)
-        } else {
-            tid_x() * u32_lit(4) + u32_lit(k)
-        };
-        body.push(store_shared_f32(
-            "c_val",
-            slot.clone(),
-            var(format!("lv{k}")),
-            AccessScope::DisjointPerLane,
-        ));
-        body.push(store_shared_u32(
-            "c_id",
-            slot,
-            var(format!("li{k}")),
-            AccessScope::DisjointPerLane,
-        ));
-    }
-    body.extend([
-        sync_cta(),
-        uniform_for_u32(
-            "step",
-            u32_lit(0),
-            var("k_top"),
-            u32_lit(1),
-            vec![
-                let_f32("best_v", neg_inf.clone()),
-                let_u32("best_i", u32_lit(0)),
-                let_u32("best_p", u32_lit(0)),
-                BlockStmt::LaneFor {
-                    var: "j".to_owned(),
-                    ty: ScalarType::U32,
-                    start: u32_lit(0),
-                    end: u32_lit(4),
-                    step: ForStep::Add(u32_lit(1)),
-                    unroll: Some(0),
-                    body: vec![
-                        l_let_u32("p_i", tid_x() * u32_lit(4) + var("j")),
-                        l_let_f32(
-                            "cv",
-                            load_shared_f32("c_val", var("p_i"), AccessScope::DisjointPerLane),
-                        ),
-                        l_let_u32(
-                            "ci",
-                            load_shared_u32("c_id", var("p_i"), AccessScope::DisjointPerLane),
-                        ),
-                        l_when(
-                            var("cv").gt(var("best_v")).or(var("cv")
-                                .eq_val(var("best_v"))
-                                .and(var("ci").lt(var("best_i")))),
-                            vec![
-                                l_assign("best_v", var("cv")),
-                                l_assign("best_i", var("ci")),
-                                l_assign("best_p", var("p_i")),
-                            ],
-                        ),
-                    ],
-                },
-                store_shared_f32(
-                    "s_val",
-                    tid_x(),
-                    var("best_v"),
-                    AccessScope::DisjointPerLane,
-                ),
-                store_shared_u32("s_id", tid_x(), var("best_i"), AccessScope::DisjointPerLane),
-                store_shared_u32(
-                    "s_pos",
-                    tid_x(),
-                    var("best_p"),
-                    AccessScope::DisjointPerLane,
-                ),
-                sync_cta(),
-                uniform_for_shr(
-                    "stride",
-                    u32_lit(threads / 2),
-                    u32_lit(0),
-                    1,
-                    vec![
-                        lane_pred(
-                            tid_x().lt(var("stride")),
-                            vec![
-                                l_let_f32(
-                                    "ov",
-                                    load_shared_f32(
-                                        "s_val",
-                                        tid_x() + var("stride"),
-                                        AccessScope::DisjointPerLane,
-                                    ),
-                                ),
-                                l_let_u32(
-                                    "oi",
-                                    load_shared_u32(
-                                        "s_id",
-                                        tid_x() + var("stride"),
-                                        AccessScope::DisjointPerLane,
-                                    ),
-                                ),
-                                l_let_u32(
-                                    "op",
-                                    load_shared_u32(
-                                        "s_pos",
-                                        tid_x() + var("stride"),
-                                        AccessScope::DisjointPerLane,
-                                    ),
-                                ),
-                                l_let_f32(
-                                    "cv",
-                                    load_shared_f32("s_val", tid_x(), AccessScope::DisjointPerLane),
-                                ),
-                                l_let_u32(
-                                    "ci",
-                                    load_shared_u32("s_id", tid_x(), AccessScope::DisjointPerLane),
-                                ),
-                                l_when(
-                                    var("ov").gt(var("cv")).or(var("ov")
-                                        .eq_val(var("cv"))
-                                        .and(var("oi").lt(var("ci")))),
-                                    vec![
-                                        l_store_shared_f32(
-                                            "s_val",
-                                            tid_x(),
-                                            var("ov"),
-                                            AccessScope::DisjointPerLane,
-                                        ),
-                                        l_store_shared_u32(
-                                            "s_id",
-                                            tid_x(),
-                                            var("oi"),
-                                            AccessScope::DisjointPerLane,
-                                        ),
-                                        l_store_shared_u32(
-                                            "s_pos",
-                                            tid_x(),
-                                            var("op"),
-                                            AccessScope::DisjointPerLane,
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        sync_cta(),
-                    ],
-                ),
-                lane_pred(
-                    tid_x().eq_val(u32_lit(0)),
-                    vec![
-                        l_let_u64(
-                            "out_idx",
-                            (var("row") * var("k_top") + var("step")).to_u64(),
-                        ),
-                        l_store_u32(
-                            "top_ids",
-                            var("out_idx"),
-                            load_shared_u32("s_id", u32_lit(0), AccessScope::SingleThread),
-                        ),
-                        l_store_f32(
-                            "top_vals",
-                            var("out_idx"),
-                            load_shared_f32("s_val", u32_lit(0), AccessScope::SingleThread),
-                        ),
-                        l_let_u32(
-                            "win_pos",
-                            load_shared_u32("s_pos", u32_lit(0), AccessScope::SingleThread),
-                        ),
-                        l_store_shared_f32(
-                            "c_val",
-                            var("win_pos"),
-                            neg_inf,
-                            AccessScope::SingleThread,
-                        ),
-                    ],
-                ),
-                sync_cta(),
-            ],
-        ),
-    ]);
-
-    let n = threads as usize;
-    let c_len = n * 4;
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![
-            SharedAlloc::new("c_val", ScalarType::F32, c_len, 0),
-            SharedAlloc::new("c_id", ScalarType::U32, c_len, c_len * 4),
-            SharedAlloc::new("s_val", ScalarType::F32, n, c_len * 8),
-            SharedAlloc::new("s_id", ScalarType::U32, n, c_len * 8 + n * 4),
-            SharedAlloc::new("s_pos", ScalarType::U32, n, c_len * 8 + n * 8),
-        ],
-        body,
-    )
-}
-
-// ============================================================================
-// 13. laminar_moe_router_sigmoid_bias_topk
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes exact MoE sigmoid + load-balancing bias top-K router with routed_scale normalization."
-)]
-fn build_moe_router_sigmoid_bias(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-    _spec: &MoeSpec,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let neg_inf = f32_lit(-3.402_823_5e38);
-    let body = vec![
-        let_u32("row", bid_x()),
-        early_return_if(var("row").ge(var("num_tokens"))),
-        let_u64(
-            "row_base",
-            var("row").to_u64() * var("num_experts").to_u64(),
-        ),
-        grid_stride_for(
-            "e",
-            tid_x(),
-            var("num_experts"),
-            u32_lit(threads),
-            vec![
-                l_let_f32("l", load_f32("logits", var("row_base") + var("e").to_u64())),
-                l_let_f32("sc", var("l").sigmoid()),
-                l_let_f32("b", load_f32("biases", var("e").to_u64())),
-                l_store_shared_f32(
-                    "tg_scores",
-                    var("e"),
-                    var("sc"),
-                    AccessScope::DisjointPerLane,
-                ),
-                l_store_shared_f32(
-                    "tg_keys",
-                    var("e"),
-                    select(
-                        var("bias_on_logits").ne_val(u32_lit(0)),
-                        var("l") + var("b"),
-                        var("sc") + var("b"),
-                    ),
-                    AccessScope::DisjointPerLane,
-                ),
-            ],
-        ),
-        sync_cta(),
-        lane_pred(
-            tid_x().eq_val(u32_lit(0)),
-            vec![
-                l_let_f32("w_sum", f32_lit(0.0)),
-                l_for_u32(
-                    "k",
-                    u32_lit(0),
-                    var("topk"),
-                    u32_lit(1),
-                    vec![
-                        l_let_f32("best_key", neg_inf.clone()),
-                        l_let_u32("best_e", u32_lit(0)),
-                        l_for_u32(
-                            "e",
-                            u32_lit(0),
-                            var("num_experts"),
-                            u32_lit(1),
-                            vec![
-                                l_let_f32(
-                                    "kv",
-                                    load_shared_f32("tg_keys", var("e"), AccessScope::SingleThread),
-                                ),
-                                l_when(
-                                    var("kv").gt(var("best_key")),
-                                    vec![
-                                        l_assign("best_key", var("kv")),
-                                        l_assign("best_e", var("e")),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        l_store_shared_u32(
-                            "tg_chosen",
-                            var("k"),
-                            var("best_e"),
-                            AccessScope::SingleThread,
-                        ),
-                        l_store_shared_f32(
-                            "tg_keys",
-                            var("best_e"),
-                            neg_inf,
-                            AccessScope::SingleThread,
-                        ),
-                        l_add_assign(
-                            "w_sum",
-                            load_shared_f32("tg_scores", var("best_e"), AccessScope::SingleThread),
-                        ),
-                    ],
-                ),
-                l_let_f32(
-                    "inv_sum",
-                    var("routed_scale") / (var("w_sum") + f32_lit(1e-20)),
-                ),
-                l_let_u64("out_base", var("row").to_u64() * var("topk").to_u64()),
-                l_for_u32(
-                    "k",
-                    u32_lit(0),
-                    var("topk"),
-                    u32_lit(1),
-                    vec![
-                        l_let_u32(
-                            "e",
-                            load_shared_u32("tg_chosen", var("k"), AccessScope::SingleThread),
-                        ),
-                        l_store_u32("topk_ids", var("out_base") + var("k").to_u64(), var("e")),
-                        l_store_f32(
-                            "topk_weights",
-                            var("out_base") + var("k").to_u64(),
-                            load_shared_f32("tg_scores", var("e"), AccessScope::SingleThread)
-                                * var("inv_sum"),
-                        ),
-                    ],
-                ),
-            ],
-        ),
-    ];
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![
-            SharedAlloc::new("tg_keys", ScalarType::F32, 512, 0),
-            SharedAlloc::new("tg_scores", ScalarType::F32, 512, 512 * 4),
-            SharedAlloc::new("tg_chosen", ScalarType::U32, 16, 1024 * 4),
-        ],
-        body,
-    )
-}
-
-// ============================================================================
-// 14. laminar_moe_router_softmax_topk
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes exact MoE BF16 softmax top-K router with optional renormalization."
-)]
-fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let threads = launch.block_dim[0].cast_signed();
-    let neg_inf = f32_lit(-3.402_823_5e38);
-    let for_i32 = |v: &str, end: BlockExpr, b: Vec<LaneStmt>| {
-        l_for(
-            v,
-            ScalarType::I32,
-            i32_lit(0),
-            end,
-            ForStep::Add(i32_lit(1)),
-            b,
-        )
-    };
-    let body = vec![
-        let_i32("r", bid_x().to_i32()),
-        early_return_if(var("r").ge(var("rows"))),
-        let_u64("row_base", var("r").to_u64() * var("num_experts").to_u64()),
-        lane_for(
-            "e",
-            ScalarType::I32,
-            tid_x().to_i32(),
-            var("num_experts"),
-            ForStep::Add(i32_lit(threads)),
-            vec![l_store_shared_f32(
-                "tg_p",
-                var("e"),
-                load_bf16("logits", var("row_base") + var("e").to_u64()),
-                AccessScope::DisjointPerLane,
-            )],
-        ),
-        sync_cta(),
-        lane_pred(
-            tid_x().eq_val(u32_lit(0)),
-            vec![
-                l_let_f32("m", neg_inf),
-                for_i32(
-                    "e",
-                    var("num_experts"),
-                    vec![l_assign(
-                        "m",
-                        var("m").max(load_shared_f32("tg_p", var("e"), AccessScope::SingleThread)),
-                    )],
-                ),
-                l_let_f32("total", f32_lit(0.0)),
-                for_i32(
-                    "e",
-                    var("num_experts"),
-                    vec![
-                        l_let_f32(
-                            "ex",
-                            (load_shared_f32("tg_p", var("e"), AccessScope::SingleThread)
-                                - var("m"))
-                            .exp(),
-                        ),
-                        l_store_shared_f32("tg_p", var("e"), var("ex"), AccessScope::SingleThread),
-                        l_add_assign("total", var("ex")),
-                    ],
-                ),
-                l_let_f32(
-                    "inv_tot",
-                    select(
-                        var("total").gt(f32_lit(0.0)),
-                        f32_lit(1.0) / var("total"),
-                        f32_lit(0.0),
-                    ),
-                ),
-                for_i32(
-                    "e",
-                    var("num_experts"),
-                    vec![l_store_shared_f32(
-                        "tg_p",
-                        var("e"),
-                        load_shared_f32("tg_p", var("e"), AccessScope::SingleThread)
-                            * var("inv_tot"),
-                        AccessScope::SingleThread,
-                    )],
-                ),
-                l_let_f32("w_sum", f32_lit(0.0)),
-                for_i32(
-                    "k",
-                    var("top_k"),
-                    vec![
-                        l_let_f32("bv", f32_lit(-2.0)),
-                        l_let_i32("bi", i32_lit(0)),
-                        for_i32(
-                            "e",
-                            var("num_experts"),
-                            vec![
-                                l_let_f32(
-                                    "pv",
-                                    load_shared_f32("tg_p", var("e"), AccessScope::SingleThread),
-                                ),
-                                l_when(
-                                    var("pv").gt(var("bv")),
-                                    vec![l_assign("bv", var("pv")), l_assign("bi", var("e"))],
-                                ),
-                            ],
-                        ),
-                        l_store_shared_i32(
-                            "tg_chosen",
-                            var("k"),
-                            var("bi"),
-                            AccessScope::SingleThread,
-                        ),
-                        l_store_shared_f32("tg_ws", var("k"), var("bv"), AccessScope::SingleThread),
-                        l_add_assign("w_sum", var("bv")),
-                        l_store_shared_f32(
-                            "tg_p",
-                            var("bi"),
-                            f32_lit(-2.0),
-                            AccessScope::SingleThread,
-                        ),
-                    ],
-                ),
-                l_let_f32(
-                    "inv",
-                    select(
-                        var("norm_topk")
-                            .ne_val(i32_lit(0))
-                            .and(var("w_sum").gt(f32_lit(0.0))),
-                        f32_lit(1.0) / var("w_sum"),
-                        f32_lit(1.0),
-                    ),
-                ),
-                for_i32(
-                    "k",
-                    var("top_k"),
-                    vec![
-                        l_let_i32("out_idx", var("r") * var("top_k") + var("k")),
-                        l_store_i32(
-                            "topk_ids",
-                            var("out_idx").to_u64(),
-                            load_shared_i32("tg_chosen", var("k"), AccessScope::SingleThread),
-                        ),
-                        l_store_f32(
-                            "topk_weights",
-                            var("out_idx").to_u64(),
-                            (load_shared_f32("tg_ws", var("k"), AccessScope::SingleThread)
-                                * var("inv"))
-                            .f32_to_bf16()
-                            .bf16_to_f32(),
-                        ),
-                    ],
-                ),
-            ],
-        ),
-    ];
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![
-            SharedAlloc::new("tg_p", ScalarType::F32, 256, 0),
-            SharedAlloc::new("tg_chosen", ScalarType::I32, 16, 256 * 4),
-            SharedAlloc::new("tg_ws", ScalarType::F32, 16, (256 + 16) * 4),
-        ],
-        body,
-    )
-}
-
-// ============================================================================
-// 15. laminar_gqa_attn_splitk_reduce (Phase 2A)
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes exact Split-K LSE reduction with optional sigmoid output gate in BlockIr."
-)]
-fn build_gqa_attn_splitk_reduce(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
-    let ml_idx = |sp_var: &str, lane_off: u32| {
-        (var("base_slot") + var(sp_var).to_u64()) * u64_lit(2) + u64_lit(u64::from(lane_off))
-    };
-    let body = vec![
-        let_u32("qh", bid_x()),
-        let_u32("t", bid_y()),
-        early_return_if(var("qh").ge(var("n_q")).or(var("t").ge(var("n_toks")))),
-        let_u64(
-            "base_slot",
-            (var("t").to_u64() * var("n_q").to_u64() + var("qh").to_u64())
-                * var("n_splits").to_u64(),
-        ),
-        let_f32("m_max", f32_lit(-1e30)),
-        uniform_for_u32(
-            "sp_m",
-            u32_lit(0),
-            var("n_splits"),
-            u32_lit(1),
-            vec![
-                let_f32("l_sp_m", load_f32("part_ml", ml_idx("sp_m", 1))),
-                let_f32("m_sp_m", load_f32("part_ml", ml_idx("sp_m", 0))),
-                assign(
-                    "m_max",
-                    select(
-                        var("l_sp_m").gt(f32_lit(0.0)),
-                        var("m_max").max(var("m_sp_m")),
-                        var("m_max"),
-                    ),
-                ),
-            ],
-        ),
-        let_f32("l_tot", f32_lit(0.0)),
-        uniform_for_u32(
-            "sp_l",
-            u32_lit(0),
-            var("n_splits"),
-            u32_lit(1),
-            vec![
-                let_f32("l_sp_l", load_f32("part_ml", ml_idx("sp_l", 1))),
-                let_f32("m_sp_l", load_f32("part_ml", ml_idx("sp_l", 0))),
-                let_f32(
-                    "w_l",
-                    select(
-                        var("l_sp_l").gt(f32_lit(0.0)),
-                        (var("m_sp_l") - var("m_max")).exp(),
-                        f32_lit(0.0),
-                    ),
-                ),
-                assign("l_tot", fma(var("l_sp_l"), var("w_l"), var("l_tot"))),
-            ],
-        ),
-        let_f32(
-            "inv_l",
-            select(
-                var("l_tot").gt(f32_lit(0.0)),
-                f32_lit(1.0) / var("l_tot"),
-                f32_lit(0.0),
-            ),
-        ),
-        let_u64(
-            "q_off",
-            (var("t").to_u64() * var("n_q").to_u64() + var("qh").to_u64())
-                * var("head_dim").to_u64(),
-        ),
-        grid_stride_for(
-            "d",
-            tid_x(),
-            var("head_dim"),
-            bdim_x(),
-            vec![
-                l_let_f32("o_tot", f32_lit(0.0)),
-                l_for_u32(
-                    "sp_o",
-                    u32_lit(0),
-                    var("n_splits"),
-                    u32_lit(1),
-                    vec![
-                        l_let_f32("l_sp_o", load_f32("part_ml", ml_idx("sp_o", 1))),
-                        l_when(
-                            var("l_sp_o").gt(f32_lit(0.0)),
-                            vec![
-                                l_let_f32(
-                                    "w_o",
-                                    (load_f32("part_ml", ml_idx("sp_o", 0)) - var("m_max")).exp(),
-                                ),
-                                l_let_u64(
-                                    "po_idx",
-                                    (var("base_slot") + var("sp_o").to_u64())
-                                        * var("head_dim").to_u64()
-                                        + var("d").to_u64(),
-                                ),
-                                l_fma_assign(
-                                    "o_tot",
-                                    load_f32("part_o", var("po_idx")),
-                                    var("w_o"),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-                l_let_f32("res", var("o_tot") * var("inv_l")),
-                l_when(
-                    var("use_gate").ne_val(u32_lit(0)),
-                    vec![l_assign(
-                        "res",
-                        var("res") * load_bf16("gate", var("q_off") + var("d").to_u64()).sigmoid(),
-                    )],
-                ),
-                l_store_bf16("out_y", var("q_off") + var("d").to_u64(), var("res")),
-            ],
-        ),
-    ];
-    mk_kernel(name, abi, launch, Vec::new(), body)
-}
-
-// ============================================================================
-// 18 & 19. laminar_qk_norm_kv_append_nvfp4{,_batched} (Phase 2A)
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes weightless QK-RMSNorm + unit-scale NVFP4 block-16 KV append (single & batched) in BlockIr."
-)]
-fn build_qk_norm_kv_append_nvfp4(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-    batched: bool,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let count_var = if batched { "batch" } else { "n_toks" };
-    let tok_slot_expr = if batched {
-        load_u32("slot_tok_offsets", var("row").to_u64()).to_u64()
-            + load_u32("pos_ids", var("row").to_u64()).to_u64()
-    } else {
-        var("pos0").to_u64() + var("row").to_u64()
-    };
-    let pack_nib =
-        |lo: &str, hi: &str| (var(lo).to_u32() | (var(hi).to_u32() << u32_lit(4))).to_u8();
-
-    let body = vec![
-        let_u32("h_idx", bid_x()),
-        let_u32("row", bid_y()),
-        early_return_if(
-            var("row")
-                .ge(var(count_var))
-                .or(var("h_idx").ge(var("n_q") + var("n_kv"))),
-        ),
-        uniform_if(
-            var("h_idx").lt(var("n_q")),
-            vec![
-                let_u64(
-                    "q_off",
-                    (var("row").to_u64() * var("n_q").to_u64() + var("h_idx").to_u64())
-                        * var("head_dim").to_u64(),
-                ),
-                let_f32("ss_q", f32_lit(0.0)),
-                grid_stride_for(
-                    "dq",
-                    tid_x(),
-                    var("head_dim"),
-                    bdim_x(),
-                    vec![
-                        l_let_f32("qv", load_bf16("q", var("q_off") + var("dq").to_u64())),
-                        l_fma_assign("ss_q", var("qv"), var("qv")),
-                    ],
-                ),
-                block_reduce_sum("tot_ss_q", var("ss_q"), "s_red", threads, false),
-                let_f32(
-                    "inv_q",
-                    (var("tot_ss_q") / var("head_dim").to_f32() + var("eps")).rsqrt(),
-                ),
-                grid_stride_for(
-                    "dq2",
-                    tid_x(),
-                    var("head_dim"),
-                    bdim_x(),
-                    vec![l_store_bf16(
-                        "q",
-                        var("q_off") + var("dq2").to_u64(),
-                        load_bf16("q", var("q_off") + var("dq2").to_u64()) * var("inv_q"),
-                    )],
-                ),
-            ],
-            vec![
-                let_u32("h_kv", var("h_idx") - var("n_q")),
-                let_u64(
-                    "k_off",
-                    (var("row").to_u64() * var("n_kv").to_u64() + var("h_kv").to_u64())
-                        * var("head_dim").to_u64(),
-                ),
-                let_f32("ss_k", f32_lit(0.0)),
-                grid_stride_for(
-                    "dk",
-                    tid_x(),
-                    var("head_dim"),
-                    bdim_x(),
-                    vec![
-                        l_let_f32("kv", load_bf16("k", var("k_off") + var("dk").to_u64())),
-                        l_let_f32("vv", load_bf16("v", var("k_off") + var("dk").to_u64())),
-                        l_store_shared_f32(
-                            "s_k",
-                            var("dk"),
-                            var("kv"),
-                            AccessScope::DisjointPerLane,
-                        ),
-                        l_store_shared_f32(
-                            "s_v",
-                            var("dk"),
-                            var("vv"),
-                            AccessScope::DisjointPerLane,
-                        ),
-                        l_fma_assign("ss_k", var("kv"), var("kv")),
-                    ],
-                ),
-                block_reduce_sum("tot_ss_k", var("ss_k"), "s_red", threads, false),
-                let_f32(
-                    "inv_k",
-                    (var("tot_ss_k") / var("head_dim").to_f32() + var("eps")).rsqrt(),
-                ),
-                grid_stride_for(
-                    "dk2",
-                    tid_x(),
-                    var("head_dim"),
-                    bdim_x(),
-                    vec![
-                        l_let_f32(
-                            "kn",
-                            load_shared_f32("s_k", var("dk2"), AccessScope::DisjointPerLane)
-                                * var("inv_k"),
-                        ),
-                        l_store_shared_f32(
-                            "s_k",
-                            var("dk2"),
-                            var("kn"),
-                            AccessScope::DisjointPerLane,
-                        ),
-                        l_store_bf16("k", var("k_off") + var("dk2").to_u64(), var("kn")),
-                    ],
-                ),
-                sync_cta(),
-                let_u64(
-                    "slot_h",
-                    tok_slot_expr * var("n_kv").to_u64() + var("h_kv").to_u64(),
-                ),
-                let_u32("half_d", var("head_dim") >> u32_lit(1)),
-                let_u32("n_blk", var("head_dim") >> u32_lit(4)),
-                grid_stride_for(
-                    "blk",
-                    tid_x(),
-                    var("n_blk"),
-                    bdim_x(),
-                    vec![
-                        l_let_f32("kamax", f32_lit(0.0)),
-                        l_let_f32("vamax", f32_lit(0.0)),
-                        l_for_u32_unroll(
-                            "j",
-                            u32_lit(0),
-                            u32_lit(16),
-                            u32_lit(1),
-                            16,
-                            vec![
-                                l_let_u32("sidx", var("blk") * u32_lit(16) + var("j")),
-                                l_assign(
-                                    "kamax",
-                                    var("kamax").max(
-                                        load_shared_f32("s_k", var("sidx"), AccessScope::CrossWarp)
-                                            .abs(),
-                                    ),
-                                ),
-                                l_assign(
-                                    "vamax",
-                                    var("vamax").max(
-                                        load_shared_f32("s_v", var("sidx"), AccessScope::CrossWarp)
-                                            .abs(),
-                                    ),
-                                ),
-                            ],
-                        ),
-                        l_let_u8(
-                            "ksc_u8",
-                            (var("kamax") / f32_lit(6.0))
-                                .max(f32_lit(1.0 / 512.0))
-                                .f32_to_e4m3(),
-                        ),
-                        l_let_u8(
-                            "vsc_u8",
-                            (var("vamax") / f32_lit(6.0))
-                                .max(f32_lit(1.0 / 512.0))
-                                .f32_to_e4m3(),
-                        ),
-                        l_let_f32("kinv", f32_lit(1.0) / var("ksc_u8").e4m3_to_f32()),
-                        l_let_f32("vinv", f32_lit(1.0) / var("vsc_u8").e4m3_to_f32()),
-                        l_let_u64(
-                            "sc_idx",
-                            var("slot_h") * var("n_blk").to_u64() + var("blk").to_u64(),
-                        ),
-                        l_store_u8("kv_k_sc", var("sc_idx"), var("ksc_u8")),
-                        l_store_u8("kv_v_sc", var("sc_idx"), var("vsc_u8")),
-                        l_let_u64(
-                            "u_off",
-                            var("slot_h") * var("half_d").to_u64()
-                                + (var("blk") * u32_lit(8)).to_u64(),
-                        ),
-                        l_for_u32_unroll(
-                            "p",
-                            u32_lit(0),
-                            u32_lit(8),
-                            u32_lit(1),
-                            8,
-                            vec![
-                                l_let_u32("e0", var("blk") * u32_lit(16) + var("p") * u32_lit(2)),
-                                l_let_u8(
-                                    "kn0",
-                                    (load_shared_f32("s_k", var("e0"), AccessScope::CrossWarp)
-                                        * var("kinv"))
-                                    .f32_to_e2m1(),
-                                ),
-                                l_let_u8(
-                                    "kn1",
-                                    (load_shared_f32(
-                                        "s_k",
-                                        var("e0") + u32_lit(1),
-                                        AccessScope::CrossWarp,
-                                    ) * var("kinv"))
-                                    .f32_to_e2m1(),
-                                ),
-                                l_store_u8(
-                                    "kv_k_u8",
-                                    var("u_off") + var("p").to_u64(),
-                                    pack_nib("kn0", "kn1"),
-                                ),
-                                l_let_u8(
-                                    "vn0",
-                                    (load_shared_f32("s_v", var("e0"), AccessScope::CrossWarp)
-                                        * var("vinv"))
-                                    .f32_to_e2m1(),
-                                ),
-                                l_let_u8(
-                                    "vn1",
-                                    (load_shared_f32(
-                                        "s_v",
-                                        var("e0") + u32_lit(1),
-                                        AccessScope::CrossWarp,
-                                    ) * var("vinv"))
-                                    .f32_to_e2m1(),
-                                ),
-                                l_store_u8(
-                                    "kv_v_u8",
-                                    var("u_off") + var("p").to_u64(),
-                                    pack_nib("vn0", "vn1"),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-            ],
-        ),
-    ];
-
-    let red_bytes = (threads as usize) * 4;
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![
-            SharedAlloc::new("s_red", ScalarType::F32, threads as usize, 0),
-            SharedAlloc::new("s_k", ScalarType::F32, 256, red_bytes),
-            SharedAlloc::new("s_v", ScalarType::F32, 256, red_bytes + 256 * 4),
-        ],
-        body,
-    )
 }
 
 #[cfg(test)]
@@ -3321,6 +1617,7 @@ mod tests {
                     tail_fallback: vec![BlockStmt::Comment("scalar_tail_path".to_owned())],
                 },
             })],
+            scalar_source: None,
         };
 
         let report = run_block_passes(&mut kernel).expect("UniformGuarded MmaTile must pass");
@@ -3461,7 +1758,7 @@ mod tests {
                     ty: ScalarType::U32,
                     start: BlockExpr::u32_lit(0),
                     end: BlockExpr::Var("n_tiles".to_owned()),
-                    step: ForStep::Add(BlockExpr::u32_lit(1)),
+                    step: crate::dsl::block_ir::ForStep::Add(BlockExpr::u32_lit(1)),
                     unroll: None,
                     body: vec![
                         BlockStmt::Let {
@@ -3502,6 +1799,7 @@ mod tests {
                     ],
                 },
             ],
+            scalar_source: None,
         };
         let transforms = vec![
             ScheduleTransform::Bind {
@@ -3600,6 +1898,7 @@ mod tests {
                     tail_guard: MmaTailGuard::StaticallyFull,
                 }),
             ],
+            scalar_source: None,
         };
 
         // Negative 1: StageTo exceeding Metal 32 KiB SMEM budget (Pass 4 rejects)

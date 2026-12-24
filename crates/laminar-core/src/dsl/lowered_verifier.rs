@@ -2515,18 +2515,7 @@ extern "C" uint32_t bad_cpu(float x) {
         // must return a clear error pointing callers to `laminar_runtime::cpu_rust::RustCpuRuntime`.
         let mut cpu_progs = Vec::new();
         for prog in &programs {
-            let is_cpu_block = matches!(
-                prog.body,
-                crate::dsl::KernelBody::ScalarKernel(_) | crate::dsl::KernelBody::BlockKernel(_)
-            ) || matches!(
-                &prog.body,
-                crate::dsl::KernelBody::UtilityDesc(u)
-                    if matches!(
-                        u.op,
-                        crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
-                            | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
-                    )
-            );
+            let is_cpu_block = matches!(prog.body, crate::dsl::KernelBody::BlockKernel(_));
             if is_cpu_block {
                 cpu_progs.push(prog.clone());
             } else {

@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use crate::dsl::{
     AbsVqVariant, AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec,
-    ContractGeometry, ContractSpec, DflashOp, DflashSpec, MoeActivation, MoeBatchMode, MoeOp,
-    MoeRouterMode, MoeSpec, MoeWeightEnc, OutputFusion, OutputGateKind, PosEncKind, QkNormKind,
-    QuantEncoding, ScanExecMode, ScanKind, ScanSpec, TiledGemmSpec, UtilityOp, UtilitySpec,
+    ContractGeometry, ContractSpec, MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec,
+    MoeWeightEnc, OutputFusion, OutputGateKind, PosEncKind, QkNormKind, QuantEncoding,
+    ScanExecMode, ScanKind, ScanSpec, TiledGemmSpec, UtilityOp, UtilitySpec,
 };
 
 use super::{
@@ -689,69 +689,6 @@ impl Parser {
             num_q_heads: num_q_heads.unwrap_or(32),
             num_kv_heads: num_kv_heads.unwrap_or(2),
             num_splits: num_splits.unwrap_or(1),
-            params: Vec::new(),
-        })
-    }
-
-    pub(super) fn parse_dflash_desc_block(
-        &mut self,
-        block_span: Span,
-    ) -> Result<DflashSpec, ParseError> {
-        self.cur().expect(&TokenKind::LParen)?;
-        let (mut op, mut act_enc, mut logits_enc, mut num_taps, mut max_top_k) =
-            (None, None, None, None, None);
-
-        self.parse_kv_until_rparen("dflash_desc parameter name", |p, f, sp| {
-            match f {
-                "op" => {
-                    let (kw, ksp) = p.cur().expect_ident("dflash_desc op")?;
-                    let parsed = match kw.as_str() {
-                        "conv_apply" => DflashOp::ConvApply,
-                        "topk_vocab" => DflashOp::TopkVocab,
-                        "selector_score" => DflashOp::SelectorScore,
-                        "pack_taps" => DflashOp::PackTaps,
-                        "sample_topkp_verify" => DflashOp::SampleTopkpVerify,
-                        other => {
-                            return Err(ParseError::new(
-                                ksp,
-                                format!("unknown dflash_desc op `{other}`"),
-                            ));
-                        }
-                    };
-                    set_once(&mut op, parsed, "op", sp)?;
-                }
-                "act_enc" => set_once(&mut act_enc, p.expect_encoding()?, "act_enc", sp)?,
-                "logits_enc" => set_once(&mut logits_enc, p.expect_encoding()?, "logits_enc", sp)?,
-                "num_taps" => set_once(
-                    &mut num_taps,
-                    p.cur().expect_usize("num_taps")?,
-                    "num_taps",
-                    sp,
-                )?,
-                "max_top_k" => set_once(
-                    &mut max_top_k,
-                    p.cur().expect_usize("max_top_k")?,
-                    "max_top_k",
-                    sp,
-                )?,
-                other => {
-                    return Err(ParseError::new(
-                        sp,
-                        format!("unknown `dflash_desc` parameter `{other}`"),
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        self.cur().expect(&TokenKind::RParen)?;
-        self.cur().expect(&TokenKind::Semi)?;
-
-        Ok(DflashSpec {
-            op: require_field(op, "op", "dflash_desc", block_span)?,
-            act_enc: act_enc.unwrap_or(QuantEncoding::Bf16),
-            logits_enc: logits_enc.unwrap_or(QuantEncoding::F32),
-            num_taps: num_taps.unwrap_or(5),
-            max_top_k: max_top_k.unwrap_or(16),
             params: Vec::new(),
         })
     }
