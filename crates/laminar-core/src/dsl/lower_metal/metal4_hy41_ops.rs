@@ -1,0 +1,524 @@
+//! Apple Silicon Metal 3.1+ & Apple10 Metal 4 (`mpp::tensor_ops::matmul2d`) fast-path kernels
+//! for MLA shared-KV sparse attention, FP32-output MoE router GEMM, parallel SIMD router top-K,
+//! vectorized BF16 RMSNorm, and single-barrier fused iHC residual injection + pre-mix.
+//!
+//! Every kernel preserves the exact buffer layout and packed scalar ABI of its canonical
+//! `stdlib/core/*.lam` counterpart so runtimes (e.g. Siphon) can dispatch them as drop-in
+//! shape-specialized overrides.
+
+use std::fmt::Write as _;
+
+const HY41_OPS_MSL: &str = r"
+// --- Laminar MLA Shared-KV Attention, Router GEMM/TopK, RMSNorm & Fused iHC Metal Fast Paths ---
+namespace laminar_hy {
+
+struct MlaSparseKvShareParams {
+    uint n_tokens;
+    uint n_heads;
+    uint qk_dim;
+    uint v_dim;
+    uint kv_len;
+    uint topk;
+    uint q_pos0;
+    uint causal;
+    float softmax_scale;
+};
+
+struct RouterGroupTopkParams {
+    uint n_tokens;
+    uint num_experts;
+    uint top_k;
+    uint n_group;
+    uint topk_group;
+    uint scoring_mode;
+    uint has_bias;
+    uint renorm;
+    float routed_scaling_factor;
+};
+
+struct RmsNormBf16Params {
+    float eps;
+    uint dim;
+    uint rows;
+    uint plus_one;
+};
+
+struct IhcFusedParams {
+    uint n_tokens;
+    uint num_streams;
+    uint dim;
+    float rms_eps;
+    float hc_eps;
+    float hc_mag;
+};
+
+template <uint NT>
+static inline void router_gemm_f32_tn_impl(
+    device const bfloat* x,
+    device const bfloat* w,
+    device float* y,
+    laminar_dm::GemmDimsParams p,
+    uint2 tgid,
+    uint sg,
+    uint lane
+) {
+    uint n0 = tgid.x * 8u + sg * 2u;
+    if (n0 >= p.n) return;
+    uint k4 = p.k >> 2u;
+    uint r0 = n0;
+    uint r1 = min(n0 + 1u, p.n - 1u);
+    device const bfloat4* w0 = (device const bfloat4*)(w + ulong(r0) * ulong(p.k));
+    device const bfloat4* w1 = (device const bfloat4*)(w + ulong(r1) * ulong(p.k));
+    float a0[NT], a1[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    for (uint i = lane; i < k4; i += 32u) {
+        float4 wv0 = float4(w0[i]);
+        float4 wv1 = float4(w1[i]);
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            float4 xv = float4(((device const bfloat4*)(x + ulong(t) * ulong(p.k)))[i]);
+            a0[t] += dot(xv, wv0);
+            a1[t] += dot(xv, wv1);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        float v0 = simd_sum(a0[t]);
+        float v1 = simd_sum(a1[t]);
+        if (lane == 0u) {
+            y[ulong(t) * ulong(p.n) + ulong(r0)] = v0;
+            if (n0 + 1u < p.n) y[ulong(t) * ulong(p.n) + ulong(r1)] = v1;
+        }
+    }
+}
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+template <uint BM, uint BN, uint BK>
+static inline void router_gemm_f32_m4_impl(
+    device const bfloat* x,
+    device const bfloat* w,
+    device float* y,
+    laminar_dm::GemmDimsParams p,
+    uint2 tgid
+) {
+    uint m0 = tgid.y * BM;
+    uint n0 = tgid.x * BN;
+    if (m0 >= p.m || n0 >= p.n) return;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(p.m - m0))
+    );
+    auto tB0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(w) + ulong(n0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(p.n - n0))
+    );
+    auto cc = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0.slice(0, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = 0.0f;
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        auto tA = tA0.slice(int(k0), 0);
+        auto tB = tB0.slice(int(k0), 0);
+        op.run(tA, tB, cc);
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) {
+        if (cc.is_valid_element(i)) {
+            auto idx = cc.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < p.m && gn < p.n) y[ulong(gm) * ulong(p.n) + ulong(gn)] = cc[i];
+        }
+    }
+}
+#endif
+
+} // namespace laminar_hy
+
+// --- Zero-Barrier Vectorized SIMD-1Q Shared-KV Sparse MLA Attention (qk_dim=576, v_dim=512) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_mla_sparse_kv_share_attn_sink_fast_1q(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* kv_cache [[buffer(1)]],
+    device const int* topk_indices [[buffer(2)]],
+    device const float* attn_sink [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant laminar_hy::MlaSparseKvShareParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x * 4u + sg;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.n_tokens) return;
+
+    ulong qb = (ulong(t) * ulong(p.n_heads) + ulong(h)) * 576ul;
+    device const bfloat4* q4 = (device const bfloat4*)(q + qb);
+    device const bfloat2* qr = (device const bfloat2*)(q + qb + 512ul);
+    float4 qv0 = float4(q4[lane * 4u + 0u]);
+    float4 qv1 = float4(q4[lane * 4u + 1u]);
+    float4 qv2 = float4(q4[lane * 4u + 2u]);
+    float4 qv3 = float4(q4[lane * 4u + 3u]);
+    float2 qvr = float2(qr[lane]);
+
+    float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float max_s = -1.0e30f;
+    float sum_e = 0.0f;
+    uint valid = 0u;
+    uint max_pos = p.q_pos0 + t;
+    device const int* idx_row = topk_indices + ulong(t) * ulong(p.topk);
+    float sc_log2 = p.softmax_scale * 1.44269504f;
+
+    for (uint j = 0u; j < p.topk; ++j) {
+        int raw = idx_row[j];
+        if (raw < 0 || uint(raw) >= p.kv_len || (p.causal != 0u && uint(raw) > max_pos)) continue;
+        valid++;
+        ulong kvb = ulong(uint(raw)) * 576ul;
+        device const bfloat4* k4 = (device const bfloat4*)(kv_cache + kvb);
+        device const bfloat2* kr = (device const bfloat2*)(kv_cache + kvb + 512ul);
+        float4 kv0 = float4(k4[lane * 4u + 0u]);
+        float4 kv1 = float4(k4[lane * 4u + 1u]);
+        float4 kv2 = float4(k4[lane * 4u + 2u]);
+        float4 kv3 = float4(k4[lane * 4u + 3u]);
+        float2 kvr = float2(kr[lane]);
+
+        float pd = dot(qv0, kv0) + dot(qv1, kv1) + dot(qv2, kv2) + dot(qv3, kv3) + dot(qvr, kvr);
+        float score = simd_sum(pd) * sc_log2;
+        float nm = max(max_s, score);
+        bool rescale = (nm > max_s) && (sum_e > 0.0f);
+        float alpha = rescale ? fast::exp2(max_s - nm) : 1.0f;
+        float prob = (nm > max_s) ? 1.0f : fast::exp2(score - nm);
+        sum_e = rescale ? fma(sum_e, alpha, prob) : (sum_e + prob);
+        max_s = nm;
+        a0 = fma(prob, kv0, a0 * alpha);
+        a1 = fma(prob, kv1, a1 * alpha);
+        a2 = fma(prob, kv2, a2 * alpha);
+        a3 = fma(prob, kv3, a3 * alpha);
+    }
+
+    float sk = attn_sink[h] * 1.44269504f;
+    float mf = max(max_s, sk);
+    float sp = fast::exp2(max_s - mf);
+    float se = fast::exp2(sk - mf);
+    float inv = (valid > 0u) ? (sp / fma(sum_e, sp, se)) : 0.0f;
+    ulong ob = (ulong(t) * ulong(p.n_heads) + ulong(h)) * 512ul;
+    device bfloat4* o4 = (device bfloat4*)(out + ob);
+    o4[lane * 4u + 0u] = bfloat4(a0 * inv);
+    o4[lane * 4u + 1u] = bfloat4(a1 * inv);
+    o4[lane * 4u + 2u] = bfloat4(a2 * inv);
+    o4[lane * 4u + 3u] = bfloat4(a3 * inv);
+}
+
+// --- Cooperative M=1 FP32-Output MoE Router GEMV ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_router_gemm_fast_coop_1r(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid;
+    if (row >= p.n) return;
+    uint k8 = p.k >> 3u;
+    device const bfloat4* x4 = (device const bfloat4*)x;
+    device const bfloat4* w4 = (device const bfloat4*)(w + ulong(row) * ulong(p.k));
+    float acc = 0.0f;
+    for (uint i = tid; i < k8; i += 128u) {
+        acc += dot(float4(x4[i * 2u]), float4(w4[i * 2u]))
+             + dot(float4(x4[i * 2u + 1u]), float4(w4[i * 2u + 1u]));
+    }
+    acc = simd_sum(acc);
+    threadgroup float s_sg[4];
+    if (lane == 0u) s_sg[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) y[row] = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+}
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_router_gemm_m4_16x32x64(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    laminar_hy::router_gemm_f32_m4_impl<16u, 32u, 64u>(x, w, y, p, tgid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_router_gemm_m4_64x32x64(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    laminar_hy::router_gemm_f32_m4_impl<64u, 32u, 64u>(x, w, y, p, tgid);
+}
+#endif
+
+// --- Parallel SIMD Ungrouped Top-K MoE Router (<=512 experts, top_k <= 32, modes 0/1/2) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_router_group_topk_fast(
+    device const float* logits [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    device uint* topk_ids [[buffer(2)]],
+    device float* topk_weights [[buffer(3)]],
+    constant laminar_hy::RouterGroupTopkParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid;
+    if (row >= p.n_tokens) return;
+    threadgroup float s_sc[512];
+    threadgroup float s_ky[512];
+    threadgroup float s_sg_v[4];
+    threadgroup uint  s_sg_i[4];
+    ulong rb = ulong(row) * ulong(p.num_experts);
+
+    if (p.scoring_mode == 0u) {
+        float lmax = -3.4028234663852886e38f;
+        for (uint e = tid; e < p.num_experts; e += 128u) lmax = max(lmax, logits[rb + ulong(e)]);
+        lmax = simd_max(lmax);
+        if (lane == 0u) s_sg_v[sg] = lmax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rmax = max(max(s_sg_v[0], s_sg_v[1]), max(s_sg_v[2], s_sg_v[3]));
+        float lsum = 0.0f;
+        for (uint e = tid; e < p.num_experts; e += 128u) {
+            float ex = exp(logits[rb + ulong(e)] - rmax);
+            s_sc[e] = ex;
+            lsum += ex;
+        }
+        lsum = simd_sum(lsum);
+        if (lane == 0u) s_sg_v[sg] = lsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_s = 1.0f / (s_sg_v[0] + s_sg_v[1] + s_sg_v[2] + s_sg_v[3] + 9.999999682655225e-21f);
+        for (uint e = tid; e < p.num_experts; e += 128u) {
+            float sc = s_sc[e] * inv_s;
+            s_sc[e] = sc;
+            s_ky[e] = sc + ((p.has_bias != 0u) ? bias[e] : 0.0f);
+        }
+    } else {
+        for (uint e = tid; e < p.num_experts; e += 128u) {
+            float l = logits[rb + ulong(e)];
+            float sc;
+            if (p.scoring_mode == 1u) {
+                sc = 1.0f / (1.0f + exp(-l));
+            } else {
+                float sp = (l > 20.0f) ? l : log(1.0f + exp(l));
+                sc = sqrt(max(sp, 0.0f));
+            }
+            s_sc[e] = sc;
+            s_ky[e] = sc + ((p.has_bias != 0u) ? bias[e] : 0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float wsum = 0.0f;
+    uint chosen[32];
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float bv = -3.4028234663852886e38f;
+        uint bi = 0xffffffffu;
+        for (uint e = tid; e < p.num_experts; e += 128u) {
+            float v = s_ky[e];
+            if (v > bv) { bv = v; bi = e; }
+        }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(bv, off);
+            uint  oi = simd_shuffle_down(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0u) { s_sg_v[sg] = bv; s_sg_i[sg] = bi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mv = s_sg_v[0];
+        uint mi = s_sg_i[0];
+        #pragma unroll
+        for (uint s = 1u; s < 4u; ++s) {
+            if (s_sg_v[s] > mv || (s_sg_v[s] == mv && s_sg_i[s] < mi)) {
+                mv = s_sg_v[s];
+                mi = s_sg_i[s];
+            }
+        }
+        if (tid == 0u) {
+            s_ky[mi] = -1.0000000150474662e30f;
+            chosen[k] = mi;
+            wsum += s_sc[mi];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        float scale = (p.renorm != 0u)
+            ? (p.routed_scaling_factor / (wsum + 9.999999682655225e-21f))
+            : p.routed_scaling_factor;
+        ulong ob = ulong(row) * ulong(p.top_k);
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint e = chosen[k];
+            topk_ids[ob + ulong(k)] = e;
+            topk_weights[ob + ulong(k)] = s_sc[e] * scale;
+        }
+    }
+}
+
+// --- Vectorized bfloat4 RMSNorm (dim % 4 == 0, 128 threads, 1 barrier) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_rmsnorm_bf16_fast_bf4(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant laminar_hy::RmsNormBf16Params& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid;
+    if (row >= p.rows) return;
+    uint d4 = p.dim >> 2u;
+    device const bfloat4* x4 = (device const bfloat4*)(x + ulong(row) * ulong(p.dim));
+    device const bfloat4* w4 = (device const bfloat4*)w;
+    device bfloat4* y4 = (device bfloat4*)(y + ulong(row) * ulong(p.dim));
+    float ssq = 0.0f;
+    for (uint i = tid; i < d4; i += 128u) {
+        float4 v = float4(x4[i]);
+        ssq += dot(v, v);
+    }
+    ssq = simd_sum(ssq);
+    threadgroup float s_sg[4];
+    if (lane == 0u) s_sg[sg] = ssq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]) / float(p.dim) + p.eps);
+    if (p.plus_one != 0u) {
+        for (uint i = tid; i < d4; i += 128u) {
+            y4[i] = bfloat4(float4(x4[i]) * inv * (float4(1.0f) + float4(w4[i])));
+        }
+    } else {
+        for (uint i = tid; i < d4; i += 128u) {
+            y4[i] = bfloat4(float4(x4[i]) * inv * float4(w4[i]));
+        }
+    }
+}
+
+// --- Vectorized Single-Barrier Fused iHC Post-Inject + Next Pre-Mix (num_streams=4, dim%4==0) ---
+[[max_total_threads_per_threadgroup(256)]]
+kernel void laminar_ihc_post_inject_pre_mix_bf16_fast_f4(
+    device bfloat* streams [[buffer(0)]],
+    device const bfloat* block_out [[buffer(1)]],
+    device const float* prev_post [[buffer(2)]],
+    device const float* fn_w [[buffer(3)]],
+    device const float* base [[buffer(4)]],
+    device const float* scale [[buffer(5)]],
+    device bfloat* out_hidden [[buffer(6)]],
+    device float* out_post [[buffer(7)]],
+    constant laminar_hy::IhcFusedParams& p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint t = tgid;
+    if (t >= p.n_tokens) return;
+    uint d4 = p.dim >> 2u;
+    uint flat4 = d4 * 4u;
+    ulong tok4 = ulong(t) * ulong(flat4);
+    ulong bo4 = ulong(t) * ulong(d4);
+    ulong pb = ulong(t) * 4ul;
+    device bfloat4* st4 = (device bfloat4*)streams;
+    device const bfloat4* blk4 = (device const bfloat4*)block_out;
+    device const float4* fw4 = (device const float4*)fn_w;
+
+    float ssq = 0.0f;
+    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    for (uint s = 0u; s < 4u; ++s) {
+        float pps = prev_post[pb + ulong(s)];
+        ulong s_off4 = ulong(s) * ulong(d4);
+        for (uint i = tid; i < d4; i += 256u) {
+            ulong o = s_off4 + ulong(i);
+            bfloat4 bv = bfloat4(fma(float4(pps), float4(blk4[bo4 + ulong(i)]), float4(st4[tok4 + o])));
+            st4[tok4 + o] = bv;
+            float4 v = float4(bv);
+            ssq += dot(v, v);
+            p0 += dot(fw4[o], v);
+            p1 += dot(fw4[ulong(flat4) + o], v);
+            p2 += dot(fw4[ulong(flat4) * 2ul + o], v);
+            p3 += dot(fw4[ulong(flat4) * 3ul + o], v);
+            q0 += dot(fw4[ulong(flat4) * 4ul + o], v);
+            q1 += dot(fw4[ulong(flat4) * 5ul + o], v);
+            q2 += dot(fw4[ulong(flat4) * 6ul + o], v);
+            q3 += dot(fw4[ulong(flat4) * 7ul + o], v);
+        }
+    }
+    threadgroup float s_red[9][8];
+    float vals[9] = {ssq, p0, p1, p2, p3, q0, q1, q2, q3};
+    #pragma unroll
+    for (uint r = 0u; r < 9u; ++r) {
+        float sv = simd_sum(vals[r]);
+        if (lane == 0u) s_red[r][sg] = sv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot[9];
+    #pragma unroll
+    for (uint r = 0u; r < 9u; ++r) {
+        tot[r] = s_red[r][0] + s_red[r][1] + s_red[r][2] + s_red[r][3]
+               + s_red[r][4] + s_red[r][5] + s_red[r][6] + s_red[r][7];
+    }
+    float inv_rms = rsqrt(tot[0] / float(p.dim * 4u) + p.rms_eps);
+    float pre_sc = scale[0] * inv_rms;
+    float post_sc = scale[1] * inv_rms;
+    float pre0 = (1.0f / (1.0f + exp(-(tot[1] * pre_sc + base[0])))) + p.hc_eps;
+    float pre1 = (1.0f / (1.0f + exp(-(tot[2] * pre_sc + base[1])))) + p.hc_eps;
+    float pre2 = (1.0f / (1.0f + exp(-(tot[3] * pre_sc + base[2])))) + p.hc_eps;
+    float pre3 = (1.0f / (1.0f + exp(-(tot[4] * pre_sc + base[3])))) + p.hc_eps;
+    if (tid == 0u) {
+        out_post[pb + 0ul] = p.hc_mag / (1.0f + exp(-(tot[5] * post_sc + base[4]))) + p.hc_eps;
+        out_post[pb + 1ul] = p.hc_mag / (1.0f + exp(-(tot[6] * post_sc + base[5]))) + p.hc_eps;
+        out_post[pb + 2ul] = p.hc_mag / (1.0f + exp(-(tot[7] * post_sc + base[6]))) + p.hc_eps;
+        out_post[pb + 3ul] = p.hc_mag / (1.0f + exp(-(tot[8] * post_sc + base[7]))) + p.hc_eps;
+    }
+    device bfloat4* oh4 = (device bfloat4*)out_hidden;
+    for (uint i = tid; i < d4; i += 256u) {
+        float4 x0 = float4(st4[tok4 + ulong(i)]);
+        float4 x1 = float4(st4[tok4 + ulong(d4) + ulong(i)]);
+        float4 x2 = float4(st4[tok4 + ulong(d4) * 2ul + ulong(i)]);
+        float4 x3 = float4(st4[tok4 + ulong(d4) * 3ul + ulong(i)]);
+        oh4[bo4 + ulong(i)] = bfloat4(fma(float4(pre0), x0, fma(float4(pre1), x1, fma(float4(pre2), x2, x3 * pre3))));
+    }
+}
+";
+
+/// Emits MLA shared-KV fast attention, FP32-output router GEMM (`M=1..N`), parallel router top-K,
+/// vectorized BF16 RMSNorm, and single-barrier fused iHC Metal fast paths.
+pub(super) fn emit_metal4_hy41_ops_kernels(out: &mut String) {
+    out.push_str(HY41_OPS_MSL);
+    for nt in 2u32..=8u32 {
+        let _ = write!(
+            out,
+            r"
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_router_gemm_fast_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    laminar_hy::router_gemm_f32_tn_impl<{nt}u>(x, w, y, p, tgid, sg, lane);
+}}
+"
+        );
+    }
+}

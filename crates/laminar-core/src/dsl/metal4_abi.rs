@@ -58,6 +58,8 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     "laminar_bmm_strided_bf16_m4_64x32x64",
     "laminar_moe_int4_g128_gu_csr_m4",
     "laminar_moe_int4_g128_dn_csr_m4",
+    "laminar_moe_router_gemm_m4_16x32x64",
+    "laminar_moe_router_gemm_m4_64x32x64",
 ];
 
 /// Canonical names of the 51 MSL 3.1+ companion / fast-path kernels paired with the Metal 4
@@ -210,6 +212,19 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_int4_g128_dn_fast_2r_u2",
     "laminar_moe_int4_g128_gu_csr_fast_u2",
     "laminar_moe_int4_g128_dn_csr_fast_u2",
+    // MLA Shared-KV SIMD-1Q, FP32 Router GEMM, Parallel Router Top-K, RMSNorm & Fused iHC (12)
+    "laminar_mla_sparse_kv_share_attn_sink_fast_1q",
+    "laminar_moe_router_gemm_fast_coop_1r",
+    "laminar_moe_router_gemm_fast_t2",
+    "laminar_moe_router_gemm_fast_t3",
+    "laminar_moe_router_gemm_fast_t4",
+    "laminar_moe_router_gemm_fast_t5",
+    "laminar_moe_router_gemm_fast_t6",
+    "laminar_moe_router_gemm_fast_t7",
+    "laminar_moe_router_gemm_fast_t8",
+    "laminar_moe_router_group_topk_fast",
+    "laminar_rmsnorm_bf16_fast_bf4",
+    "laminar_ihc_post_inject_pre_mix_bf16_fast_f4",
 ];
 
 /// Feature toggles selecting which Apple10 Metal 4 and MSL 3.1+ fast-path families are emitted
@@ -356,6 +371,8 @@ impl Metal4FastPathFlags {
                 "laminar_bmm_strided_bf16_m4_64x32x64",
                 "laminar_moe_int4_g128_gu_csr_m4",
                 "laminar_moe_int4_g128_dn_csr_m4",
+                "laminar_moe_router_gemm_m4_16x32x64",
+                "laminar_moe_router_gemm_m4_64x32x64",
             ]);
         }
         names
@@ -539,6 +556,18 @@ impl Metal4FastPathFlags {
                 "laminar_moe_int4_g128_dn_fast_2r_u2",
                 "laminar_moe_int4_g128_gu_csr_fast_u2",
                 "laminar_moe_int4_g128_dn_csr_fast_u2",
+                "laminar_mla_sparse_kv_share_attn_sink_fast_1q",
+                "laminar_moe_router_gemm_fast_coop_1r",
+                "laminar_moe_router_gemm_fast_t2",
+                "laminar_moe_router_gemm_fast_t3",
+                "laminar_moe_router_gemm_fast_t4",
+                "laminar_moe_router_gemm_fast_t5",
+                "laminar_moe_router_gemm_fast_t6",
+                "laminar_moe_router_gemm_fast_t7",
+                "laminar_moe_router_gemm_fast_t8",
+                "laminar_moe_router_group_topk_fast",
+                "laminar_rmsnorm_bf16_fast_bf4",
+                "laminar_ihc_post_inject_pre_mix_bf16_fast_f4",
             ]);
         }
         names

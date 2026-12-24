@@ -730,7 +730,7 @@ kernel void laminar_moe_int4_g128_dn_fast_2r_u2(
     }
 }
 
-// --- INT4-G128 MoE Vectorized CSR2 (M=2..127 GU, M=2..63 DN, 2-token uint2 + q4_sym_dot) ---
+// --- INT4-G128 MoE Vectorized CSR8 (M=2..159 GU & DN, up to 8 tokens/pass per weight read) ---
 [[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_moe_int4_g128_gu_csr_fast_u2(
     device const bfloat* x [[buffer(0)]],
@@ -763,37 +763,39 @@ kernel void laminar_moe_int4_g128_gu_csr_fast_u2(
     device const uint2* uw = (device const uint2*)(gu_p + ur * kw);
     device const bfloat* gs = gu_s + gr * ulong(kg);
     device const bfloat* us = gu_s + ur * ulong(kg);
-    for (uint ti = lo; ti < hi; ti += 2u) {
-        uint s0 = srt[ti];
-        uint tok0 = s0 / p.topk;
-        bool has1 = (ti + 1u) < hi;
-        uint s1 = has1 ? srt[ti + 1u] : s0;
-        uint tok1 = s1 / p.topk;
-        device const bfloat4* x0 = (device const bfloat4*)(x + ulong(tok0) * ulong(p.hidden_dim));
-        device const bfloat4* x1 = (device const bfloat4*)(x + ulong(tok1) * ulong(p.hidden_dim));
-        float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+    for (uint ti = lo; ti < hi; ti += 8u) {
+        uint cnt = min(8u, hi - ti);
+        uint s_arr[8];
+        ulong x_off[8];
+        float ga[8], ua[8];
+        for (uint k = 0u; k < cnt; ++k) {
+            uint s = srt[ti + k];
+            s_arr[k] = s;
+            x_off[k] = ulong(s / p.topk) * ulong(p.hidden_dim);
+            ga[k] = 0.0f;
+            ua[k] = 0.0f;
+        }
         for (uint wi = lane; wi < kw2; wi += 32u) {
             uint grp = wi >> 3u;
             uint2 g2 = gw[wi];
             uint2 u2 = uw[wi];
             float gsc = float(gs[grp]);
             float usc = float(us[grp]);
-            float4 a0 = float4(x0[wi * 4u + 0u]), a1 = float4(x0[wi * 4u + 1u]);
-            float4 a2 = float4(x0[wi * 4u + 2u]), a3 = float4(x0[wi * 4u + 3u]);
-            g0 = fma(laminar_dm::q4_sym_dot(g2.x, a0, a1) + laminar_dm::q4_sym_dot(g2.y, a2, a3), gsc, g0);
-            u0 = fma(laminar_dm::q4_sym_dot(u2.x, a0, a1) + laminar_dm::q4_sym_dot(u2.y, a2, a3), usc, u0);
-            if (has1) {
-                float4 b0 = float4(x1[wi * 4u + 0u]), b1 = float4(x1[wi * 4u + 1u]);
-                float4 b2 = float4(x1[wi * 4u + 2u]), b3 = float4(x1[wi * 4u + 3u]);
-                g1 = fma(laminar_dm::q4_sym_dot(g2.x, b0, b1) + laminar_dm::q4_sym_dot(g2.y, b2, b3), gsc, g1);
-                u1 = fma(laminar_dm::q4_sym_dot(u2.x, b0, b1) + laminar_dm::q4_sym_dot(u2.y, b2, b3), usc, u1);
+            for (uint k = 0u; k < cnt; ++k) {
+                device const bfloat4* x4 = (device const bfloat4*)(x + x_off[k]);
+                float4 a0 = float4(x4[wi * 4u + 0u]), a1 = float4(x4[wi * 4u + 1u]);
+                float4 a2 = float4(x4[wi * 4u + 2u]), a3 = float4(x4[wi * 4u + 3u]);
+                ga[k] = fma(laminar_dm::q4_sym_dot(g2.x, a0, a1) + laminar_dm::q4_sym_dot(g2.y, a2, a3), gsc, ga[k]);
+                ua[k] = fma(laminar_dm::q4_sym_dot(u2.x, a0, a1) + laminar_dm::q4_sym_dot(u2.y, a2, a3), usc, ua[k]);
             }
         }
-        g0 = simd_sum(g0); u0 = simd_sum(u0);
-        if (lane == 0u) y[ulong(s0) * ulong(p.inter_dim) + ulong(col)] = bfloat(laminar_dm::swiglu_act(g0, u0, p.swiglu_limit));
-        if (has1) {
-            g1 = simd_sum(g1); u1 = simd_sum(u1);
-            if (lane == 0u) y[ulong(s1) * ulong(p.inter_dim) + ulong(col)] = bfloat(laminar_dm::swiglu_act(g1, u1, p.swiglu_limit));
+        for (uint k = 0u; k < cnt; ++k) {
+            float gv = simd_sum(ga[k]);
+            float uv = simd_sum(ua[k]);
+            if (lane == 0u) {
+                y[ulong(s_arr[k]) * ulong(p.inter_dim) + ulong(col)] =
+                    bfloat(laminar_dm::swiglu_act(gv, uv, p.swiglu_limit));
+            }
         }
     }
 }
@@ -826,31 +828,28 @@ kernel void laminar_moe_int4_g128_dn_csr_fast_u2(
     ulong dr = ulong(eid) * ulong(p.hidden_dim) + ulong(col);
     device const uint2* dw = (device const uint2*)(dn_p + dr * kw);
     device const bfloat* ds = dn_s + dr * ulong(kg);
-    for (uint ti = lo; ti < hi; ti += 2u) {
-        uint s0 = srt[ti];
-        bool has1 = (ti + 1u) < hi;
-        uint s1 = has1 ? srt[ti + 1u] : s0;
-        device const bfloat4* h0 = (device const bfloat4*)(h + ulong(s0) * ulong(p.inter_dim));
-        device const bfloat4* h1 = (device const bfloat4*)(h + ulong(s1) * ulong(p.inter_dim));
-        float a0 = 0.0f, a1 = 0.0f;
+    for (uint ti = lo; ti < hi; ti += 8u) {
+        uint cnt = min(8u, hi - ti);
+        uint s_arr[8];
+        float acc[8];
+        for (uint k = 0u; k < cnt; ++k) {
+            s_arr[k] = srt[ti + k];
+            acc[k] = 0.0f;
+        }
         for (uint wi = lane; wi < kw2; wi += 32u) {
             uint grp = wi >> 3u;
             uint2 d2 = dw[wi];
             float dsc = float(ds[grp]);
-            float4 x0 = float4(h0[wi * 4u + 0u]), x1 = float4(h0[wi * 4u + 1u]);
-            float4 x2 = float4(h0[wi * 4u + 2u]), x3 = float4(h0[wi * 4u + 3u]);
-            a0 = fma(laminar_dm::q4_sym_dot(d2.x, x0, x1) + laminar_dm::q4_sym_dot(d2.y, x2, x3), dsc, a0);
-            if (has1) {
-                float4 b0 = float4(h1[wi * 4u + 0u]), b1 = float4(h1[wi * 4u + 1u]);
-                float4 b2 = float4(h1[wi * 4u + 2u]), b3 = float4(h1[wi * 4u + 3u]);
-                a1 = fma(laminar_dm::q4_sym_dot(d2.x, b0, b1) + laminar_dm::q4_sym_dot(d2.y, b2, b3), dsc, a1);
+            for (uint k = 0u; k < cnt; ++k) {
+                device const bfloat4* h4 = (device const bfloat4*)(h + ulong(s_arr[k]) * ulong(p.inter_dim));
+                float4 a0 = float4(h4[wi * 4u + 0u]), a1 = float4(h4[wi * 4u + 1u]);
+                float4 a2 = float4(h4[wi * 4u + 2u]), a3 = float4(h4[wi * 4u + 3u]);
+                acc[k] = fma(laminar_dm::q4_sym_dot(d2.x, a0, a1) + laminar_dm::q4_sym_dot(d2.y, a2, a3), dsc, acc[k]);
             }
         }
-        a0 = simd_sum(a0);
-        if (lane == 0u) y[ulong(s0) * ulong(p.hidden_dim) + ulong(col)] = bfloat(a0);
-        if (has1) {
-            a1 = simd_sum(a1);
-            if (lane == 0u) y[ulong(s1) * ulong(p.hidden_dim) + ulong(col)] = bfloat(a1);
+        for (uint k = 0u; k < cnt; ++k) {
+            float v = simd_sum(acc[k]);
+            if (lane == 0u) y[ulong(s_arr[k]) * ulong(p.hidden_dim) + ulong(col)] = bfloat(v);
         }
     }
 }
