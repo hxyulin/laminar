@@ -188,7 +188,7 @@ template <uint R>
 static inline void fp8_b128_gemv_u4_impl(
     device const bfloat* x,
     device const uchar* w,
-    device const bfloat* s,
+    device const float* s,
     device bfloat* y,
     GemmDimsParams p,
     uint2 tgid,
@@ -200,14 +200,14 @@ static inline void fp8_b128_gemv_u4_impl(
     uint kb = (p.k + 127u) >> 7u;
     uint k16 = p.k >> 4u;
     // 4*R is 8 or 16, both divide 128, so n0..n0+R-1 never crosses a 128-row scale block.
-    device const bfloat* s_row = s + ulong(n0 >> 7u) * ulong(kb);
+    device const float* s_row = s + ulong(n0 >> 7u) * ulong(kb);
     float acc[R];
     #pragma unroll
     for (uint r = 0u; r < R; ++r) acc[r] = 0.0f;
     device const bfloat4* x4 = (device const bfloat4*)x;
     for (uint i = lane; i < k16; i += 32u) {
         uint blk = i >> 3u;
-        float sc = float(s_row[blk]);
+        float sc = s_row[blk];
         float4 x0 = float4(x4[i * 4u + 0u]);
         float4 x1 = float4(x4[i * 4u + 1u]);
         float4 x2 = float4(x4[i * 4u + 2u]);
@@ -232,7 +232,7 @@ template <uint NT>
 static inline void fp8_b128_gemm_tn_impl(
     device const bfloat* x,
     device const uchar* w,
-    device const bfloat* s,
+    device const float* s,
     device bfloat* y,
     GemmDimsParams p,
     uint2 tgid,
@@ -247,14 +247,14 @@ static inline void fp8_b128_gemm_tn_impl(
     uint r1 = min(n0 + 1u, p.n - 1u);
     device const uint* w0 = (device const uint*)(w + ulong(r0) * ulong(p.k));
     device const uint* w1 = (device const uint*)(w + ulong(r1) * ulong(p.k));
-    device const bfloat* s_row = s + ulong(n0 >> 7u) * ulong(kb);
+    device const float* s_row = s + ulong(n0 >> 7u) * ulong(kb);
     float a0[NT], a1[NT];
     #pragma unroll
     for (uint t = 0u; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
     for (uint b = 0u; b < kb; ++b) {
         uint idx = b * 32u + lane;
         if (idx < k4) {
-            float sc = float(s_row[b]);
+            float sc = s_row[b];
             float4 wv0 = fp8x4_f4(w0[idx]) * sc;
             float4 wv1 = fp8x4_f4(w1[idx]) * sc;
             #pragma unroll
@@ -325,7 +325,7 @@ template <uint BM, uint BN, uint BK>
 static inline void fp8_b128_m4_impl(
     device const bfloat* x,
     device const uchar* w,
-    device const bfloat* s,
+    device const float* s,
     device bfloat* y,
     threadgroup bfloat* s_w_all,
     GemmDimsParams p,
@@ -361,7 +361,7 @@ static inline void fp8_b128_m4_impl(
         threadgroup bfloat4* sw4 = (threadgroup bfloat4*)(&s_w_all[buf * BN * BK + wr_l * BK + wc_l]);
         uint kc = k0 + wc_l;
         if (wg < p.n && kc < p.k) {
-            float sc = float(s[ulong(wg >> 7u) * ulong(kb) + ulong(kc >> 7u)]);
+            float sc = s[ulong(wg >> 7u) * ulong(kb) + ulong(kc >> 7u)];
             device const uint* wp = (device const uint*)(w + ulong(wg) * ulong(p.k) + ulong(kc));
             #pragma unroll
             for (uint j = 0u; j < kCPT / 4u; ++j) {
@@ -510,12 +510,12 @@ kernel void laminar_gemm_bf16_fast_coop_1r(
     if (tid == 0u) y[row] = bfloat(s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]);
 }
 
-// --- FP8 B128 M=1 Zero-TGEMEM GEMV (uint4 + hoisted scale) ---
+// --- FP8 B128 M=1 Zero-TGEMEM GEMV (uint4 + hoisted f32 scale) ---
 [[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemm_fp8_b128_fast_2r_u4(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
-    device const bfloat* s [[buffer(2)]],
+    device const float* s [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -529,7 +529,7 @@ kernel void laminar_gemm_fp8_b128_fast_2r_u4(
 kernel void laminar_gemm_fp8_b128_fast_4r_u4(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
-    device const bfloat* s [[buffer(2)]],
+    device const float* s [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -878,7 +878,7 @@ kernel void laminar_gemm_bf16_m4_128x64x64(
 kernel void laminar_gemm_fp8_b128_m4_16x32x64(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
-    device const bfloat* s [[buffer(2)]],
+    device const float* s [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -892,7 +892,7 @@ kernel void laminar_gemm_fp8_b128_m4_16x32x64(
 kernel void laminar_gemm_fp8_b128_m4_64x32x64(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
-    device const bfloat* s [[buffer(2)]],
+    device const float* s [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -906,7 +906,7 @@ kernel void laminar_gemm_fp8_b128_m4_64x32x64(
 kernel void laminar_gemm_fp8_b128_m4_128x64x64(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
-    device const bfloat* s [[buffer(2)]],
+    device const float* s [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -1178,7 +1178,7 @@ kernel void laminar_gemm_bf16_fast_t{nt}(
 kernel void laminar_gemm_fp8_b128_fast_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
-    device const bfloat* s [[buffer(2)]],
+    device const float* s [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],

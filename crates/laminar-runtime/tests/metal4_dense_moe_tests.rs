@@ -272,11 +272,9 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
             v = (v & 0x80) | ((v & 0x7f) % 0x58);
             *b = v;
         }
-        let s_bf: Vec<u16> = (0..nb * kb)
-            .map(|_| f32_to_bf16_bits(rng.next_f32(0.05, 0.25)))
-            .collect();
+        let s_f32: Vec<f32> = (0..nb * kb).map(|_| rng.next_f32(0.05, 0.25)).collect();
         let w_buf = upload_slice(&rt, &w_u8);
-        let s_buf = upload_slice(&rt, &s_bf);
+        let s_buf = upload_slice(&rt, &s_f32);
 
         let check_fp8 = |entry: &str, m: usize, grid: [u32; 3], rng: &mut Rng| {
             let x_bf: Vec<u16> = (0..m * k)
@@ -287,7 +285,7 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                 for ni in 0..n {
                     let mut sum = 0.0f64;
                     for ki in 0..k {
-                        let sc = bf16_bits_to_f64(s_bf[(ni / 128) * kb + (ki / 128)]);
+                        let sc = f64::from(s_f32[(ni / 128) * kb + (ki / 128)]);
                         let wv = f64::from(e4m3_to_f32_alu(w_u8[ni * k + ki])) * sc;
                         sum += bf16_bits_to_f64(x_bf[mi * k + ki]) * wv;
                     }
