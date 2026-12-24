@@ -783,7 +783,7 @@ kernel laminar_moe_int4_g128_gate_up_swiglu_csr_bf16(
         let u_w_base: u64 = u_row * u64(k_words);
         let g_s_base: u64 = g_row * u64(k_groups);
         let u_s_base: u64 = u_row * u64(k_groups);
-        for_uniform base in lo..hi step 4u {
+        for_uniform base in lo..hi step 2u {
             if_uniform (base + 1u == hi) {
                 let s0: u32 = sorted_tok_slot[u64(base)];
                 let t0: u32 = s0 / topk;
@@ -844,21 +844,13 @@ kernel laminar_moe_int4_g128_gate_up_swiglu_csr_bf16(
                 }
             } else {
                 let s0: u32 = sorted_tok_slot[u64(base)];
-                let s1: u32 = sorted_tok_slot[u64(min(base + 1u, hi - 1u))];
-                let s2: u32 = sorted_tok_slot[u64(min(base + 2u, hi - 1u))];
-                let s3: u32 = sorted_tok_slot[u64(min(base + 3u, hi - 1u))];
+                let s1: u32 = sorted_tok_slot[u64(base + 1u)];
                 let x0_base: u64 = u64(s0 / topk) * u64(hidden_dim);
                 let x1_base: u64 = u64(s1 / topk) * u64(hidden_dim);
-                let x2_base: u64 = u64(s2 / topk) * u64(hidden_dim);
-                let x3_base: u64 = u64(s3 / topk) * u64(hidden_dim);
                 let g0: f32 = 0.0;
                 let g1: f32 = 0.0;
-                let g2: f32 = 0.0;
-                let g3: f32 = 0.0;
                 let u0: f32 = 0.0;
                 let u1: f32 = 0.0;
-                let u2: f32 = 0.0;
-                let u3: f32 = 0.0;
                 lane_if (col_ok) {
                     lane_for w_idx in lane..k_words step 32u {
                         let gw: u32 = gate_up_packed[g_w_base + u64(w_idx)];
@@ -867,72 +859,83 @@ kernel laminar_moe_int4_g128_gate_up_swiglu_csr_bf16(
                         let g_sc: f32 = bf16_to_f32(gate_up_scales[g_s_base + grp]);
                         let u_sc: f32 = bf16_to_f32(gate_up_scales[u_s_base + grp]);
                         let k0: u32 = w_idx << 3u;
-                        let gs0: f32 = 0.0;
-                        let gs1: f32 = 0.0;
-                        let gs2: f32 = 0.0;
-                        let gs3: f32 = 0.0;
-                        let us0: f32 = 0.0;
-                        let us1: f32 = 0.0;
-                        let us2: f32 = 0.0;
-                        let us3: f32 = 0.0;
-                        lane_for nib in 0u..8u {
-                            let kk: u32 = k0 + nib;
-                            lane_if (kk < hidden_dim) {
-                                let k64: u64 = u64(kk);
-                                let sh: u32 = nib << 2u;
-                                let gq: f32 = f32(gw >> sh & 15u) - 8.0;
-                                let uq: f32 = f32(uw >> sh & 15u) - 8.0;
-                                let xv0: f32 = bf16_to_f32(x[x0_base + k64]);
-                                gs0 = fma(xv0, gq, gs0);
-                                us0 = fma(xv0, uq, us0);
-                                let xv1: f32 = bf16_to_f32(x[x1_base + k64]);
-                                gs1 = fma(xv1, gq, gs1);
-                                us1 = fma(xv1, uq, us1);
-                                let xv2: f32 = bf16_to_f32(x[x2_base + k64]);
-                                gs2 = fma(xv2, gq, gs2);
-                                us2 = fma(xv2, uq, us2);
-                                let xv3: f32 = bf16_to_f32(x[x3_base + k64]);
-                                gs3 = fma(xv3, gq, gs3);
-                                us3 = fma(xv3, uq, us3);
+                        lane_if (k0 + 8u <= hidden_dim) {
+                            let gq0: f32 = f32(gw & 15u) - 8.0;
+                            let gq1: f32 = f32(gw >> 4u & 15u) - 8.0;
+                            let gq2: f32 = f32(gw >> 8u & 15u) - 8.0;
+                            let gq3: f32 = f32(gw >> 12u & 15u) - 8.0;
+                            let gq4: f32 = f32(gw >> 16u & 15u) - 8.0;
+                            let gq5: f32 = f32(gw >> 20u & 15u) - 8.0;
+                            let gq6: f32 = f32(gw >> 24u & 15u) - 8.0;
+                            let gq7: f32 = f32(gw >> 28u & 15u) - 8.0;
+                            let uq0: f32 = f32(uw & 15u) - 8.0;
+                            let uq1: f32 = f32(uw >> 4u & 15u) - 8.0;
+                            let uq2: f32 = f32(uw >> 8u & 15u) - 8.0;
+                            let uq3: f32 = f32(uw >> 12u & 15u) - 8.0;
+                            let uq4: f32 = f32(uw >> 16u & 15u) - 8.0;
+                            let uq5: f32 = f32(uw >> 20u & 15u) - 8.0;
+                            let uq6: f32 = f32(uw >> 24u & 15u) - 8.0;
+                            let uq7: f32 = f32(uw >> 28u & 15u) - 8.0;
+                            let xb0: u64 = x0_base + u64(k0);
+                            let a0: f32 = bf16_to_f32(x[xb0 + 0u64]);
+                            let a1: f32 = bf16_to_f32(x[xb0 + 1u64]);
+                            let a2: f32 = bf16_to_f32(x[xb0 + 2u64]);
+                            let a3: f32 = bf16_to_f32(x[xb0 + 3u64]);
+                            let a4: f32 = bf16_to_f32(x[xb0 + 4u64]);
+                            let a5: f32 = bf16_to_f32(x[xb0 + 5u64]);
+                            let a6: f32 = bf16_to_f32(x[xb0 + 6u64]);
+                            let a7: f32 = bf16_to_f32(x[xb0 + 7u64]);
+                            g0 = fma(fma(a0, gq0, a1 * gq1) + fma(a2, gq2, a3 * gq3) + (fma(a4, gq4, a5 * gq5) + fma(a6, gq6, a7 * gq7)), g_sc, g0);
+                            u0 = fma(fma(a0, uq0, a1 * uq1) + fma(a2, uq2, a3 * uq3) + (fma(a4, uq4, a5 * uq5) + fma(a6, uq6, a7 * uq7)), u_sc, u0);
+                            let xb1: u64 = x1_base + u64(k0);
+                            let b0: f32 = bf16_to_f32(x[xb1 + 0u64]);
+                            let b1: f32 = bf16_to_f32(x[xb1 + 1u64]);
+                            let b2: f32 = bf16_to_f32(x[xb1 + 2u64]);
+                            let b3: f32 = bf16_to_f32(x[xb1 + 3u64]);
+                            let b4: f32 = bf16_to_f32(x[xb1 + 4u64]);
+                            let b5: f32 = bf16_to_f32(x[xb1 + 5u64]);
+                            let b6: f32 = bf16_to_f32(x[xb1 + 6u64]);
+                            let b7: f32 = bf16_to_f32(x[xb1 + 7u64]);
+                            g1 = fma(fma(b0, gq0, b1 * gq1) + fma(b2, gq2, b3 * gq3) + (fma(b4, gq4, b5 * gq5) + fma(b6, gq6, b7 * gq7)), g_sc, g1);
+                            u1 = fma(fma(b0, uq0, b1 * uq1) + fma(b2, uq2, b3 * uq3) + (fma(b4, uq4, b5 * uq5) + fma(b6, uq6, b7 * uq7)), u_sc, u1);
+                        } else {
+                            let gs0: f32 = 0.0;
+                            let gs1: f32 = 0.0;
+                            let us0: f32 = 0.0;
+                            let us1: f32 = 0.0;
+                            lane_for nib in 0u..8u {
+                                let kk: u32 = k0 + nib;
+                                lane_if (kk < hidden_dim) {
+                                    let k64: u64 = u64(kk);
+                                    let sh: u32 = nib << 2u;
+                                    let gq: f32 = f32(gw >> sh & 15u) - 8.0;
+                                    let uq: f32 = f32(uw >> sh & 15u) - 8.0;
+                                    let xv0: f32 = bf16_to_f32(x[x0_base + k64]);
+                                    gs0 = fma(xv0, gq, gs0);
+                                    us0 = fma(xv0, uq, us0);
+                                    let xv1: f32 = bf16_to_f32(x[x1_base + k64]);
+                                    gs1 = fma(xv1, gq, gs1);
+                                    us1 = fma(xv1, uq, us1);
+                                }
                             }
+                            g0 = fma(gs0, g_sc, g0);
+                            g1 = fma(gs1, g_sc, g1);
+                            u0 = fma(us0, u_sc, u0);
+                            u1 = fma(us1, u_sc, u1);
                         }
-                        g0 = fma(gs0, g_sc, g0);
-                        g1 = fma(gs1, g_sc, g1);
-                        g2 = fma(gs2, g_sc, g2);
-                        g3 = fma(gs3, g_sc, g3);
-                        u0 = fma(us0, u_sc, u0);
-                        u1 = fma(us1, u_sc, u1);
-                        u2 = fma(us2, u_sc, u2);
-                        u3 = fma(us3, u_sc, u3);
                     }
                 }
                 let gt0: f32 = warp_reduce_sum(g0);
                 let gt1: f32 = warp_reduce_sum(g1);
-                let gt2: f32 = warp_reduce_sum(g2);
-                let gt3: f32 = warp_reduce_sum(g3);
                 let ut0: f32 = warp_reduce_sum(u0);
                 let ut1: f32 = warp_reduce_sum(u1);
-                let ut2: f32 = warp_reduce_sum(u2);
-                let ut3: f32 = warp_reduce_sum(u3);
                 lane_if (col_ok && lane == 0u) {
                     let gc0: f32 = select(swiglu_limit > 0.0, min(gt0, swiglu_limit), gt0);
                     let uc0: f32 = select(swiglu_limit > 0.0, min(max(ut0, -swiglu_limit), swiglu_limit), ut0);
                     y[u64(s0) * u64(inter_dim) + u64(col)] = f32_to_bf16(silu(gc0) * uc0);
-                    lane_if (base + 1u < hi) {
-                        let gc1: f32 = select(swiglu_limit > 0.0, min(gt1, swiglu_limit), gt1);
-                        let uc1: f32 = select(swiglu_limit > 0.0, min(max(ut1, -swiglu_limit), swiglu_limit), ut1);
-                        y[u64(s1) * u64(inter_dim) + u64(col)] = f32_to_bf16(silu(gc1) * uc1);
-                    }
-                    lane_if (base + 2u < hi) {
-                        let gc2: f32 = select(swiglu_limit > 0.0, min(gt2, swiglu_limit), gt2);
-                        let uc2: f32 = select(swiglu_limit > 0.0, min(max(ut2, -swiglu_limit), swiglu_limit), ut2);
-                        y[u64(s2) * u64(inter_dim) + u64(col)] = f32_to_bf16(silu(gc2) * uc2);
-                    }
-                    lane_if (base + 3u < hi) {
-                        let gc3: f32 = select(swiglu_limit > 0.0, min(gt3, swiglu_limit), gt3);
-                        let uc3: f32 = select(swiglu_limit > 0.0, min(max(ut3, -swiglu_limit), swiglu_limit), ut3);
-                        y[u64(s3) * u64(inter_dim) + u64(col)] = f32_to_bf16(silu(gc3) * uc3);
-                    }
+                    let gc1: f32 = select(swiglu_limit > 0.0, min(gt1, swiglu_limit), gt1);
+                    let uc1: f32 = select(swiglu_limit > 0.0, min(max(ut1, -swiglu_limit), swiglu_limit), ut1);
+                    y[u64(s1) * u64(inter_dim) + u64(col)] = f32_to_bf16(silu(gc1) * uc1);
                 }
             }
         }
@@ -944,7 +947,7 @@ kernel laminar_moe_int4_g128_gate_up_swiglu_csr_bf16(
 }
 
 
-#[doc("Canonical CSR-grouped MoE symmetric packed INT4 group-128 down-projection (zero atomics): writes disjoint per-slot outputs down_out[slot, hidden_dim] reading each unique expert weight once across up to 4 tokens.")]
+#[doc("Canonical CSR-grouped MoE symmetric packed INT4 group-128 down-projection (zero atomics): writes disjoint per-slot outputs down_out[slot, hidden_dim] reading each unique expert weight once across 2 tokens per pass.")]
 kernel laminar_moe_int4_g128_down_csr_bf16(
     act h: bf16,
     weight down_packed: u32,
@@ -978,7 +981,7 @@ kernel laminar_moe_int4_g128_down_csr_bf16(
         let row_id: u64 = u64(eid) * u64(hidden_dim) + u64(col);
         let w_row_base: u64 = row_id * u64(i_words);
         let s_row_base: u64 = row_id * u64(i_groups);
-        for_uniform base in lo..hi step 4u {
+        for_uniform base in lo..hi step 2u {
             if_uniform (base + 1u == hi) {
                 let s0: u32 = sorted_tok_slot[u64(base)];
                 let h_base: u64 = u64(s0) * u64(inter_dim);
@@ -1014,58 +1017,55 @@ kernel laminar_moe_int4_g128_down_csr_bf16(
                 }
             } else {
                 let s0: u32 = sorted_tok_slot[u64(base)];
-                let s1: u32 = sorted_tok_slot[u64(min(base + 1u, hi - 1u))];
-                let s2: u32 = sorted_tok_slot[u64(min(base + 2u, hi - 1u))];
-                let s3: u32 = sorted_tok_slot[u64(min(base + 3u, hi - 1u))];
+                let s1: u32 = sorted_tok_slot[u64(base + 1u)];
                 let h0_base: u64 = u64(s0) * u64(inter_dim);
                 let h1_base: u64 = u64(s1) * u64(inter_dim);
-                let h2_base: u64 = u64(s2) * u64(inter_dim);
-                let h3_base: u64 = u64(s3) * u64(inter_dim);
                 let acc0: f32 = 0.0;
                 let acc1: f32 = 0.0;
-                let acc2: f32 = 0.0;
-                let acc3: f32 = 0.0;
                 lane_if (col_ok) {
                     lane_for w_idx in lane..i_words step 32u {
                         let word: u32 = down_packed[w_row_base + u64(w_idx)];
                         let sc: f32 = bf16_to_f32(down_scales[s_row_base + u64(w_idx >> 4u)]);
                         let k0: u32 = w_idx << 3u;
-                        let sub0: f32 = 0.0;
-                        let sub1: f32 = 0.0;
-                        let sub2: f32 = 0.0;
-                        let sub3: f32 = 0.0;
-                        lane_for nib in 0u..8u {
-                            let kk: u32 = k0 + nib;
-                            lane_if (kk < inter_dim) {
-                                let k64: u64 = u64(kk);
-                                let qv: f32 = f32(word >> (nib << 2u) & 15u) - 8.0;
-                                sub0 = fma(bf16_to_f32(h[h0_base + k64]), qv, sub0);
-                                sub1 = fma(bf16_to_f32(h[h1_base + k64]), qv, sub1);
-                                sub2 = fma(bf16_to_f32(h[h2_base + k64]), qv, sub2);
-                                sub3 = fma(bf16_to_f32(h[h3_base + k64]), qv, sub3);
+                        lane_if (k0 + 8u <= inter_dim) {
+                            let q0: f32 = f32(word & 15u) - 8.0;
+                            let q1: f32 = f32(word >> 4u & 15u) - 8.0;
+                            let q2: f32 = f32(word >> 8u & 15u) - 8.0;
+                            let q3: f32 = f32(word >> 12u & 15u) - 8.0;
+                            let q4: f32 = f32(word >> 16u & 15u) - 8.0;
+                            let q5: f32 = f32(word >> 20u & 15u) - 8.0;
+                            let q6: f32 = f32(word >> 24u & 15u) - 8.0;
+                            let q7: f32 = f32(word >> 28u & 15u) - 8.0;
+                            let hb0: u64 = h0_base + u64(k0);
+                            let p0: f32 = fma(bf16_to_f32(h[hb0 + 0u64]), q0, bf16_to_f32(h[hb0 + 1u64]) * q1) + fma(bf16_to_f32(h[hb0 + 2u64]), q2, bf16_to_f32(h[hb0 + 3u64]) * q3);
+                            let p1: f32 = fma(bf16_to_f32(h[hb0 + 4u64]), q4, bf16_to_f32(h[hb0 + 5u64]) * q5) + fma(bf16_to_f32(h[hb0 + 6u64]), q6, bf16_to_f32(h[hb0 + 7u64]) * q7);
+                            acc0 = fma(p0 + p1, sc, acc0);
+                            let hb1: u64 = h1_base + u64(k0);
+                            let r0: f32 = fma(bf16_to_f32(h[hb1 + 0u64]), q0, bf16_to_f32(h[hb1 + 1u64]) * q1) + fma(bf16_to_f32(h[hb1 + 2u64]), q2, bf16_to_f32(h[hb1 + 3u64]) * q3);
+                            let r1: f32 = fma(bf16_to_f32(h[hb1 + 4u64]), q4, bf16_to_f32(h[hb1 + 5u64]) * q5) + fma(bf16_to_f32(h[hb1 + 6u64]), q6, bf16_to_f32(h[hb1 + 7u64]) * q7);
+                            acc1 = fma(r0 + r1, sc, acc1);
+                        } else {
+                            let sub0: f32 = 0.0;
+                            let sub1: f32 = 0.0;
+                            lane_for nib in 0u..8u {
+                                let kk: u32 = k0 + nib;
+                                lane_if (kk < inter_dim) {
+                                    let k64: u64 = u64(kk);
+                                    let qv: f32 = f32(word >> (nib << 2u) & 15u) - 8.0;
+                                    sub0 = fma(bf16_to_f32(h[h0_base + k64]), qv, sub0);
+                                    sub1 = fma(bf16_to_f32(h[h1_base + k64]), qv, sub1);
+                                }
                             }
+                            acc0 = fma(sub0, sc, acc0);
+                            acc1 = fma(sub1, sc, acc1);
                         }
-                        acc0 = fma(sub0, sc, acc0);
-                        acc1 = fma(sub1, sc, acc1);
-                        acc2 = fma(sub2, sc, acc2);
-                        acc3 = fma(sub3, sc, acc3);
                     }
                 }
                 let t0: f32 = warp_reduce_sum(acc0);
                 let t1: f32 = warp_reduce_sum(acc1);
-                let t2: f32 = warp_reduce_sum(acc2);
-                let t3: f32 = warp_reduce_sum(acc3);
                 lane_if (col_ok && lane == 0u) {
                     down_out[u64(s0) * u64(hidden_dim) + u64(col)] = f32_to_bf16(t0);
-                    lane_if (base + 1u < hi) {
-                        down_out[u64(s1) * u64(hidden_dim) + u64(col)] = f32_to_bf16(t1);
-                    }
-                    lane_if (base + 2u < hi) {
-                        down_out[u64(s2) * u64(hidden_dim) + u64(col)] = f32_to_bf16(t2);
-                    }
-                    lane_if (base + 3u < hi) {
-                        down_out[u64(s3) * u64(hidden_dim) + u64(col)] = f32_to_bf16(t3);
-                    }
+                    down_out[u64(s1) * u64(hidden_dim) + u64(col)] = f32_to_bf16(t1);
                 }
             }
         }

@@ -376,14 +376,7 @@ kernel laminar_gemm_fp8_b128_bf16(
                     let m5: u32 = min(m0 + 5u, m - 1u);
                     let m6: u32 = min(m0 + 6u, m - 1u);
                     let m7: u32 = min(m0 + 7u, m - 1u);
-                    let x0_base: u64 = u64(m0) * u64(k);
-                    let x1_base: u64 = u64(m1) * u64(k);
-                    let x2_base: u64 = u64(m2) * u64(k);
-                    let x3_base: u64 = u64(m3) * u64(k);
-                    let x4_base: u64 = u64(m4) * u64(k);
-                    let x5_base: u64 = u64(m5) * u64(k);
-                    let x6_base: u64 = u64(m6) * u64(k);
-                    let x7_base: u64 = u64(m7) * u64(k);
+                    let k_str: u64 = u64(k);
                     let acc0: f32 = 0.0;
                     let acc1: f32 = 0.0;
                     let acc2: f32 = 0.0;
@@ -404,21 +397,21 @@ kernel laminar_gemm_fp8_b128_bf16(
                                 let w1: f32 = e4m3_to_f32(w[wb + 1u64]);
                                 let w2: f32 = e4m3_to_f32(w[wb + 2u64]);
                                 let w3: f32 = e4m3_to_f32(w[wb + 3u64]);
-                                let xb0: u64 = x0_base + k64;
+                                let xb0: u64 = u64(m0) * k_str + k64;
                                 acc0 = fma(bf16_to_f32(x[xb0 + 0u64]) * w0 + bf16_to_f32(x[xb0 + 1u64]) * w1 + (bf16_to_f32(x[xb0 + 2u64]) * w2 + bf16_to_f32(x[xb0 + 3u64]) * w3), sc, acc0);
-                                let xb1: u64 = x1_base + k64;
+                                let xb1: u64 = u64(m1) * k_str + k64;
                                 acc1 = fma(bf16_to_f32(x[xb1 + 0u64]) * w0 + bf16_to_f32(x[xb1 + 1u64]) * w1 + (bf16_to_f32(x[xb1 + 2u64]) * w2 + bf16_to_f32(x[xb1 + 3u64]) * w3), sc, acc1);
-                                let xb2: u64 = x2_base + k64;
+                                let xb2: u64 = u64(m2) * k_str + k64;
                                 acc2 = fma(bf16_to_f32(x[xb2 + 0u64]) * w0 + bf16_to_f32(x[xb2 + 1u64]) * w1 + (bf16_to_f32(x[xb2 + 2u64]) * w2 + bf16_to_f32(x[xb2 + 3u64]) * w3), sc, acc2);
-                                let xb3: u64 = x3_base + k64;
+                                let xb3: u64 = u64(m3) * k_str + k64;
                                 acc3 = fma(bf16_to_f32(x[xb3 + 0u64]) * w0 + bf16_to_f32(x[xb3 + 1u64]) * w1 + (bf16_to_f32(x[xb3 + 2u64]) * w2 + bf16_to_f32(x[xb3 + 3u64]) * w3), sc, acc3);
-                                let xb4: u64 = x4_base + k64;
+                                let xb4: u64 = u64(m4) * k_str + k64;
                                 acc4 = fma(bf16_to_f32(x[xb4 + 0u64]) * w0 + bf16_to_f32(x[xb4 + 1u64]) * w1 + (bf16_to_f32(x[xb4 + 2u64]) * w2 + bf16_to_f32(x[xb4 + 3u64]) * w3), sc, acc4);
-                                let xb5: u64 = x5_base + k64;
+                                let xb5: u64 = u64(m5) * k_str + k64;
                                 acc5 = fma(bf16_to_f32(x[xb5 + 0u64]) * w0 + bf16_to_f32(x[xb5 + 1u64]) * w1 + (bf16_to_f32(x[xb5 + 2u64]) * w2 + bf16_to_f32(x[xb5 + 3u64]) * w3), sc, acc5);
-                                let xb6: u64 = x6_base + k64;
+                                let xb6: u64 = u64(m6) * k_str + k64;
                                 acc6 = fma(bf16_to_f32(x[xb6 + 0u64]) * w0 + bf16_to_f32(x[xb6 + 1u64]) * w1 + (bf16_to_f32(x[xb6 + 2u64]) * w2 + bf16_to_f32(x[xb6 + 3u64]) * w3), sc, acc6);
-                                let xb7: u64 = x7_base + k64;
+                                let xb7: u64 = u64(m7) * k_str + k64;
                                 acc7 = fma(bf16_to_f32(x[xb7 + 0u64]) * w0 + bf16_to_f32(x[xb7 + 1u64]) * w1 + (bf16_to_f32(x[xb7 + 2u64]) * w2 + bf16_to_f32(x[xb7 + 3u64]) * w3), sc, acc7);
                             } else {
                                 let s0: f32 = 0.0;
@@ -434,14 +427,14 @@ kernel laminar_gemm_fp8_b128_bf16(
                                     lane_if (kk < k) {
                                         let k64: u64 = u64(kk);
                                         let wv: f32 = e4m3_to_f32(w[w_base + k64]);
-                                        s0 = fma(bf16_to_f32(x[x0_base + k64]), wv, s0);
-                                        s1 = fma(bf16_to_f32(x[x1_base + k64]), wv, s1);
-                                        s2 = fma(bf16_to_f32(x[x2_base + k64]), wv, s2);
-                                        s3 = fma(bf16_to_f32(x[x3_base + k64]), wv, s3);
-                                        s4 = fma(bf16_to_f32(x[x4_base + k64]), wv, s4);
-                                        s5 = fma(bf16_to_f32(x[x5_base + k64]), wv, s5);
-                                        s6 = fma(bf16_to_f32(x[x6_base + k64]), wv, s6);
-                                        s7 = fma(bf16_to_f32(x[x7_base + k64]), wv, s7);
+                                        s0 = fma(bf16_to_f32(x[u64(m0) * k_str + k64]), wv, s0);
+                                        s1 = fma(bf16_to_f32(x[u64(m1) * k_str + k64]), wv, s1);
+                                        s2 = fma(bf16_to_f32(x[u64(m2) * k_str + k64]), wv, s2);
+                                        s3 = fma(bf16_to_f32(x[u64(m3) * k_str + k64]), wv, s3);
+                                        s4 = fma(bf16_to_f32(x[u64(m4) * k_str + k64]), wv, s4);
+                                        s5 = fma(bf16_to_f32(x[u64(m5) * k_str + k64]), wv, s5);
+                                        s6 = fma(bf16_to_f32(x[u64(m6) * k_str + k64]), wv, s6);
+                                        s7 = fma(bf16_to_f32(x[u64(m7) * k_str + k64]), wv, s7);
                                     }
                                 }
                                 acc0 = fma(s0, sc, acc0);
