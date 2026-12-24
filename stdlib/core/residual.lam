@@ -429,43 +429,100 @@ kernel laminar_ihc_pre_mix_bf16(
         let tid: u32 = tid_x();
         let flat_dim: u32 = num_streams * dim;
         let tok_base: u64 = u64(t) * u64(flat_dim);
-        let sum_sq: f32 = 0.0;
-        lane_for i in tid..flat_dim step 256u {
-            let v: f32 = bf16_to_f32(streams[tok_base + u64(i)]);
-            sum_sq = fma(v, v, sum_sq);
-        }
-        let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 256);
-        let inv_rms: f32 = rsqrt(total_sq / f32(flat_dim) + rms_eps);
         let pre_scale: f32 = scale[0u];
         let post_scale: f32 = scale[1u];
-        for_uniform s in 0u..num_streams {
-            let fn_pre_base: u64 = u64(s) * u64(flat_dim);
-            let fn_post_base: u64 = u64(num_streams + s) * u64(flat_dim);
-            let pdot_pre: f32 = 0.0;
-            let pdot_post: f32 = 0.0;
+        if_uniform (num_streams == 4u) {
+            let flat64: u64 = u64(flat_dim);
+            let sum_sq: f32 = 0.0;
+            let p0: f32 = 0.0;
+            let p1: f32 = 0.0;
+            let p2: f32 = 0.0;
+            let p3: f32 = 0.0;
+            let q0: f32 = 0.0;
+            let q1: f32 = 0.0;
+            let q2: f32 = 0.0;
+            let q3: f32 = 0.0;
+            lane_for i in tid..flat_dim step 256u {
+                let i64: u64 = u64(i);
+                let v: f32 = bf16_to_f32(streams[tok_base + i64]);
+                sum_sq = fma(v, v, sum_sq);
+                p0 = fma(fn_w[i64], v, p0);
+                p1 = fma(fn_w[flat64 + i64], v, p1);
+                p2 = fma(fn_w[flat64 * 2u64 + i64], v, p2);
+                p3 = fma(fn_w[flat64 * 3u64 + i64], v, p3);
+                q0 = fma(fn_w[flat64 * 4u64 + i64], v, q0);
+                q1 = fma(fn_w[flat64 * 5u64 + i64], v, q1);
+                q2 = fma(fn_w[flat64 * 6u64 + i64], v, q2);
+                q3 = fma(fn_w[flat64 * 7u64 + i64], v, q3);
+            }
+            let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 256);
+            let inv_rms: f32 = rsqrt(total_sq / f32(flat_dim) + rms_eps);
+            let d0: f32 = block_reduce_sum(p0, s_red, 256);
+            let d1: f32 = block_reduce_sum(p1, s_red, 256);
+            let d2: f32 = block_reduce_sum(p2, s_red, 256);
+            let d3: f32 = block_reduce_sum(p3, s_red, 256);
+            let o0: f32 = block_reduce_sum(q0, s_red, 256);
+            let o1: f32 = block_reduce_sum(q1, s_red, 256);
+            let o2: f32 = block_reduce_sum(q2, s_red, 256);
+            let o3: f32 = block_reduce_sum(q3, s_red, 256);
+            let pre0: f32 = sigmoid(d0 * inv_rms * pre_scale + base[0u64]) + hc_eps;
+            let pre1: f32 = sigmoid(d1 * inv_rms * pre_scale + base[1u64]) + hc_eps;
+            let pre2: f32 = sigmoid(d2 * inv_rms * pre_scale + base[2u64]) + hc_eps;
+            let pre3: f32 = sigmoid(d3 * inv_rms * pre_scale + base[3u64]) + hc_eps;
+            lane_if (tid == 0u) {
+                let pb: u64 = u64(t) * 4u64;
+                out_post[pb + 0u64] = hc_mag * sigmoid(o0 * inv_rms * post_scale + base[4u64]) + hc_eps;
+                out_post[pb + 1u64] = hc_mag * sigmoid(o1 * inv_rms * post_scale + base[5u64]) + hc_eps;
+                out_post[pb + 2u64] = hc_mag * sigmoid(o2 * inv_rms * post_scale + base[6u64]) + hc_eps;
+                out_post[pb + 3u64] = hc_mag * sigmoid(o3 * inv_rms * post_scale + base[7u64]) + hc_eps;
+            }
+            let out_base: u64 = u64(t) * u64(dim);
+            let d64: u64 = u64(dim);
+            lane_for d in tid..dim step 256u {
+                let idx: u64 = u64(d);
+                let x0: f32 = bf16_to_f32(streams[tok_base + idx]);
+                let x1: f32 = bf16_to_f32(streams[tok_base + d64 + idx]);
+                let x2: f32 = bf16_to_f32(streams[tok_base + d64 * 2u64 + idx]);
+                let x3: f32 = bf16_to_f32(streams[tok_base + d64 * 3u64 + idx]);
+                out_hidden[out_base + idx] = f32_to_bf16(fma(pre0, x0, fma(pre1, x1, fma(pre2, x2, pre3 * x3))));
+            }
+        } else {
+            let sum_sq: f32 = 0.0;
             lane_for i in tid..flat_dim step 256u {
                 let v: f32 = bf16_to_f32(streams[tok_base + u64(i)]);
-                pdot_pre = fma(fn_w[fn_pre_base + u64(i)], v, pdot_pre);
-                pdot_post = fma(fn_w[fn_post_base + u64(i)], v, pdot_post);
+                sum_sq = fma(v, v, sum_sq);
             }
-            let dot_pre: f32 = block_reduce_sum(pdot_pre, s_red, 256);
-            let dot_post: f32 = block_reduce_sum(pdot_post, s_red, 256);
-            let pre_val: f32 = sigmoid(dot_pre * inv_rms * pre_scale + base[u64(s)]) + hc_eps;
-            let post_val: f32 = hc_mag * sigmoid(dot_post * inv_rms * post_scale + base[u64(num_streams + s)]) + hc_eps;
-            lane_if (tid == 0u) {
-                s_pre[s] = pre_val;
-                out_post[u64(t) * u64(num_streams) + u64(s)] = post_val;
+            let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 256);
+            let inv_rms: f32 = rsqrt(total_sq / f32(flat_dim) + rms_eps);
+            for_uniform s in 0u..num_streams {
+                let fn_pre_base: u64 = u64(s) * u64(flat_dim);
+                let fn_post_base: u64 = u64(num_streams + s) * u64(flat_dim);
+                let pdot_pre: f32 = 0.0;
+                let pdot_post: f32 = 0.0;
+                lane_for i in tid..flat_dim step 256u {
+                    let v: f32 = bf16_to_f32(streams[tok_base + u64(i)]);
+                    pdot_pre = fma(fn_w[fn_pre_base + u64(i)], v, pdot_pre);
+                    pdot_post = fma(fn_w[fn_post_base + u64(i)], v, pdot_post);
+                }
+                let dot_pre: f32 = block_reduce_sum(pdot_pre, s_red, 256);
+                let dot_post: f32 = block_reduce_sum(pdot_post, s_red, 256);
+                let pre_val: f32 = sigmoid(dot_pre * inv_rms * pre_scale + base[u64(s)]) + hc_eps;
+                let post_val: f32 = hc_mag * sigmoid(dot_post * inv_rms * post_scale + base[u64(num_streams + s)]) + hc_eps;
+                lane_if (tid == 0u) {
+                    s_pre[s] = pre_val;
+                    out_post[u64(t) * u64(num_streams) + u64(s)] = post_val;
+                }
             }
-        }
-        sync(cta, shared);
-        let out_base: u64 = u64(t) * u64(dim);
-        lane_for d in tid..dim step 256u {
-            let acc: f32 = 0.0;
-            lane_for s in 0u..num_streams {
-                let x_val: f32 = bf16_to_f32(streams[tok_base + u64(s) * u64(dim) + u64(d)]);
-                acc = fma(s_pre[s], x_val, acc);
+            sync(cta, shared);
+            let out_base: u64 = u64(t) * u64(dim);
+            lane_for d in tid..dim step 256u {
+                let acc: f32 = 0.0;
+                lane_for s in 0u..num_streams {
+                    let x_val: f32 = bf16_to_f32(streams[tok_base + u64(s) * u64(dim) + u64(d)]);
+                    acc = fma(s_pre[s], x_val, acc);
+                }
+                out_hidden[out_base + u64(d)] = f32_to_bf16(acc);
             }
-            out_hidden[out_base + u64(d)] = f32_to_bf16(acc);
         }
     }
     schedule {

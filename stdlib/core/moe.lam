@@ -416,22 +416,33 @@ kernel laminar_moe_router_group_topk(
             s_red[tid_x()] = lv;
             s_red_idx[tid_x()] = le;
             sync(cta, shared);
-            for_uniform sh in 0u..8u {
-                let stride: u32 = 128u >> sh;
-                lane_if (tid_x() < stride) {
-                    let ov: f32 = s_red[tid_x() + stride];
-                    let oe: u32 = s_red_idx[tid_x() + stride];
-                    let mv: f32 = s_red[tid_x()];
-                    let me: u32 = s_red_idx[tid_x()];
+            lane_if (tid_x() < 32u) {
+                let mv: f32 = s_red[tid_x()];
+                let me: u32 = s_red_idx[tid_x()];
+                lane_for w in 1u..8u {
+                    let idx: u32 = tid_x() + (w << 5u);
+                    let ov: f32 = s_red[idx];
+                    let oe: u32 = s_red_idx[idx];
                     lane_if (ov > mv || ov == mv && oe < me) {
-                        s_red[tid_x()] = ov;
-                        s_red_idx[tid_x()] = oe;
+                        mv = ov;
+                        me = oe;
                     }
                 }
-                sync(cta, shared);
+                s_red[tid_x()] = mv;
+                s_red_idx[tid_x()] = me;
             }
+            sync(cta, shared);
             lane_if (tid_x() == 0u) {
+                let best_v: f32 = s_red[0u];
                 let best_e: u32 = s_red_idx[0u];
+                lane_for j in 1u..32u {
+                    let ov: f32 = s_red[j];
+                    let oe: u32 = s_red_idx[j];
+                    lane_if (ov > best_v || ov == best_v && oe < best_e) {
+                        best_v = ov;
+                        best_e = oe;
+                    }
+                }
                 let w_val: f32 = s_scores[best_e];
                 s_sel[best_e] = -1.0000000150474662e30;
                 store<u32>(global, topk_ids, out_base + u64(k), best_e, scope = single_thread);
