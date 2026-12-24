@@ -941,6 +941,7 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gated_stream_inject_bf16",
     "laminar_ihc_pre_mix_bf16",
     "laminar_ihc_post_inject_bf16",
+    "laminar_ihc_post_inject_pre_mix_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
     "laminar_topk_f32_i32",
@@ -1055,6 +1056,9 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_t16_k8_w2_combine_csr",
     "laminar_moe_int4_g128_gate_up_swiglu_bf16",
     "laminar_moe_int4_g128_down_combine_bf16",
+    "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
+    "laminar_moe_int4_g128_down_csr_bf16",
+    "laminar_moe_weighted_combine_bf16",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",

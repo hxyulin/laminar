@@ -872,7 +872,7 @@ pub(super) fn verify_hy41_dfly_suite(
         ));
     }
 
-    // 6. laminar_gemm_fp8_b128_bf16 (M=1 fast path + BM=4 multi-block 128x128 + partial-tile tail)
+    // 6. laminar_gemm_fp8_b128_bf16 (M=1 4-row/warp fast path + BM=8 multi-block 128x128 + partial-tile tail)
     if cfg.matches_kernel("laminar_gemm_fp8_b128_bf16") {
         for &(case_name, m, n, k, suite_tag) in &[
             (
@@ -883,8 +883,15 @@ pub(super) fn verify_hy41_dfly_suite(
                 VerifyInputSuite::NormalRandom,
             ),
             (
-                "m5_n133_k256",
-                5usize,
+                "m6_n133_k256",
+                6usize,
+                133usize,
+                256usize,
+                VerifyInputSuite::NormalRandom,
+            ),
+            (
+                "m9_n133_k256",
+                9usize,
                 133usize,
                 256usize,
                 VerifyInputSuite::NormalRandom,
@@ -927,7 +934,15 @@ pub(super) fn verify_hy41_dfly_suite(
                     ScalarArg::U32(n as u32),
                     ScalarArg::U32(k as u32),
                 ],
-                grid: [(n as u32).div_ceil(4), (m as u32).div_ceil(4), 1],
+                grid: [
+                    if m == 1 {
+                        (n as u32).div_ceil(16)
+                    } else {
+                        (n as u32).div_ceil(4)
+                    },
+                    (m as u32).div_ceil(8),
+                    1,
+                ],
                 block: [128, 1, 1],
             }];
             let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
@@ -1444,7 +1459,7 @@ pub(super) fn verify_hy41_dfly_suite(
         }
     }
 
-    // 13. laminar_bmm_strided_bf16 (M=1 fast path + BM=4 strided MLA projection)
+    // 13. laminar_bmm_strided_bf16 (M=1 fast path + BM=8 strided MLA projection)
     if cfg.matches_kernel("laminar_bmm_strided_bf16") {
         for &(case_name, m, n_heads, n, k, x_hs, y_hs, suite_tag) in &[
             (
@@ -1458,8 +1473,18 @@ pub(super) fn verify_hy41_dfly_suite(
                 VerifyInputSuite::NormalRandom,
             ),
             (
-                "m5_h4_n19_k33_strided",
-                5usize,
+                "m6_h4_n19_k33_strided",
+                6usize,
+                4usize,
+                19usize,
+                33usize,
+                40usize,
+                24usize,
+                VerifyInputSuite::NormalRandom,
+            ),
+            (
+                "m9_h4_n19_k33_strided",
+                9usize,
                 4usize,
                 19usize,
                 33usize,
@@ -1509,7 +1534,7 @@ pub(super) fn verify_hy41_dfly_suite(
                 grid: [
                     (n as u32).div_ceil(4),
                     n_heads as u32,
-                    (m as u32).div_ceil(4),
+                    (m as u32).div_ceil(8),
                 ],
                 block: [128, 1, 1],
             }];
@@ -1960,6 +1985,402 @@ pub(super) fn verify_hy41_dfly_suite(
                 ..VerifyContract::default()
             },
         ));
+    }
+
+    // 18. laminar_ihc_post_inject_pre_mix_bf16 (verifies streams + out_hidden + out_post)
+    if cfg.matches_kernel("laminar_ihc_post_inject_pre_mix_bf16") {
+        let (n_toks, num_streams, dim) = (3usize, 4usize, 64usize);
+        let flat_dim = num_streams * dim;
+        let streams_init = synth_bf16(n_toks * flat_dim, TestInputSuite::NormalRandom, 8801);
+        let block_out = synth_bf16(n_toks * dim, TestInputSuite::NormalRandom, 8802);
+        let prev_post = synth_f32_det(n_toks * num_streams, 8803, 1.5);
+        let fn_w = synth_f32_det(2 * num_streams * flat_dim, 8804, 0.2);
+        let base = synth_f32_det(2 * num_streams, 8805, 0.5);
+        let scale = vec![0.35_f32, 0.45_f32];
+        let (rms_eps, hc_eps, hc_mag) = (1e-6_f32, 1e-4_f32, 2.0_f32);
+
+        let mut updated_streams = vec![0u16; n_toks * flat_dim];
+        for t in 0..n_toks {
+            for s in 0..num_streams {
+                let pp = f64::from(prev_post[t * num_streams + s]);
+                for d in 0..dim {
+                    let idx = (t * num_streams + s) * dim + d;
+                    let v =
+                        pp * bf16_to_f64(block_out[t * dim + d]) + bf16_to_f64(streams_init[idx]);
+                    updated_streams[idx] = f64_to_bf16(v);
+                }
+            }
+        }
+        let expected_streams: Vec<f64> = updated_streams.iter().map(|&u| bf16_to_f64(u)).collect();
+        let (expected_hidden, expected_post) = ref_ihc_pre_mix_bf16(
+            &updated_streams,
+            &fn_w,
+            &base,
+            &scale,
+            n_toks,
+            num_streams,
+            dim,
+            f64::from(rms_eps),
+            f64::from(hc_eps),
+            f64::from(hc_mag),
+        );
+        let bufs = vec![
+            GuardedBufArg::inout_bf16(&streams_init),
+            GuardedBufArg::input_bf16(&block_out),
+            GuardedBufArg::input_f32(&prev_post),
+            GuardedBufArg::input_f32(&fn_w),
+            GuardedBufArg::input_f32(&base),
+            GuardedBufArg::input_f32(&scale),
+            GuardedBufArg::output_bf16(n_toks * dim),
+            GuardedBufArg::output_f32(n_toks * num_streams),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_ihc_post_inject_pre_mix_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            scalars: vec![
+                ScalarArg::U32(n_toks as u32),
+                ScalarArg::U32(num_streams as u32),
+                ScalarArg::U32(dim as u32),
+                ScalarArg::F32(rms_eps),
+                ScalarArg::F32(hc_eps),
+                ScalarArg::F32(hc_mag),
+            ],
+            grid: [n_toks as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_ihc_post_inject_pre_mix_bf16",
+            "t3_s4_d64_streams",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected_streams,
+            &out.run1[0],
+            &out.run2[0],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.03,
+                max_rel_l2_err: 1e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+        results.push(evaluate_output_contract(
+            "laminar_ihc_post_inject_pre_mix_bf16",
+            "t3_s4_d64_hidden",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected_hidden,
+            &out.run1[6],
+            &out.run2[6],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.05,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+        results.push(evaluate_output_contract(
+            "laminar_ihc_post_inject_pre_mix_bf16",
+            "t3_s4_d64_post",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::F32,
+            &expected_post,
+            &out.run1[7],
+            &out.run2[7],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 2e-4,
+                max_rel_l2_err: 2e-4,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 19. laminar_moe_int4_g128_gate_up_swiglu_csr_bf16 (1-token + 5-token shared expert + masked slot)
+    if cfg.matches_kernel("laminar_moe_int4_g128_gate_up_swiglu_csr_bf16") {
+        let (n_toks, topk, hidden_dim, inter_dim, num_experts) =
+            (6usize, 2usize, 128usize, 16usize, 4usize);
+        let swiglu_limit = 7.0_f32;
+        let x = synth_bf16(n_toks * hidden_dim, TestInputSuite::NormalRandom, 8901);
+        let k_words = hidden_dim.div_ceil(8);
+        let k_groups = hidden_dim.div_ceil(128);
+        let gu_packed: Vec<u32> = (0..num_experts * 2 * inter_dim * k_words)
+            .map(|i| ((i as u32).wrapping_mul(0x9E37_79B9)) ^ 0x5A3C_91E7)
+            .collect();
+        let gu_scales = synth_bf16(
+            num_experts * 2 * inter_dim * k_groups,
+            TestInputSuite::NormalRandom,
+            8902,
+        );
+        // Expert 0 hit by 5 tokens (>4 tests multi-chunk loop!), expert 1 hit by 1 token,
+        // expert 2 hit by 3 tokens, plus masked u32::MAX slots.
+        let topk_ids: Vec<u32> = vec![0, 2, 0, 1, 0, u32::MAX, 0, 2, 0, u32::MAX, 2, 3];
+        // Build deterministic CSR matching `laminar_moe_csr_group_u32`.
+        let mut unique_expert_ids = Vec::new();
+        let mut csr_offsets = Vec::new();
+        let mut sorted_tok_slot = Vec::new();
+        for e in 0..num_experts as u32 {
+            let mut slots = Vec::new();
+            for (s, &id) in topk_ids.iter().enumerate() {
+                if id == e {
+                    slots.push(s as u32);
+                }
+            }
+            if !slots.is_empty() {
+                unique_expert_ids.push(e);
+                csr_offsets.push(sorted_tok_slot.len() as u32);
+                sorted_tok_slot.extend(slots);
+            }
+        }
+        csr_offsets.push(sorted_tok_slot.len() as u32);
+        let num_unique = unique_expert_ids.len() as u32;
+        let max_u = (n_toks * topk).min(num_experts);
+        unique_expert_ids.resize(max_u, 0);
+        csr_offsets.resize(max_u + 1, sorted_tok_slot.len() as u32);
+        sorted_tok_slot.resize(n_toks * topk, 0);
+        let num_unique_buf = vec![num_unique];
+
+        let mut expected = ref_moe_int4_g128_gate_up_swiglu_bf16(
+            &x,
+            &gu_packed,
+            &gu_scales,
+            &topk_ids,
+            n_toks,
+            topk,
+            hidden_dim,
+            inter_dim,
+            num_experts,
+            f64::from(swiglu_limit),
+        );
+        // Pre-zero output buffer so skipped masked slots match `expected` (0.0).
+        let y_init = vec![0u16; n_toks * topk * inter_dim];
+        for s in 0..n_toks * topk {
+            if topk_ids[s] >= num_experts as u32 {
+                for c in 0..inter_dim {
+                    expected[s * inter_dim + c] = 0.0;
+                }
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::input_u32(&gu_packed),
+            GuardedBufArg::input_bf16(&gu_scales),
+            GuardedBufArg::input_u32(&unique_expert_ids),
+            GuardedBufArg::input_u32(&csr_offsets),
+            GuardedBufArg::input_u32(&sorted_tok_slot),
+            GuardedBufArg::input_u32(&num_unique_buf),
+            GuardedBufArg::inout_bf16(&y_init),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            scalars: vec![
+                ScalarArg::U32(n_toks as u32),
+                ScalarArg::U32(topk as u32),
+                ScalarArg::U32(hidden_dim as u32),
+                ScalarArg::U32(inter_dim as u32),
+                ScalarArg::U32(num_experts as u32),
+                ScalarArg::F32(swiglu_limit),
+            ],
+            grid: [(inter_dim as u32).div_ceil(4), max_u as u32, 1],
+            block: [128, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
+            "t6_k2_e4_multi_chunk_csr",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[7],
+            &out.run2[7],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.15,
+                max_rel_l2_err: 2.0e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 20. laminar_moe_int4_g128_down_csr_bf16 + 21. laminar_moe_weighted_combine_bf16
+    if cfg.matches_kernel("laminar_moe_int4_g128_down_csr_bf16")
+        || cfg.matches_kernel("laminar_moe_weighted_combine_bf16")
+    {
+        let (n_toks, topk, hidden_dim, inter_dim, num_experts) =
+            (6usize, 2usize, 32usize, 128usize, 4usize);
+        let h = synth_bf16(
+            n_toks * topk * inter_dim,
+            TestInputSuite::NormalRandom,
+            9001,
+        );
+        let i_words = inter_dim.div_ceil(8);
+        let i_groups = inter_dim.div_ceil(128);
+        let dn_packed: Vec<u32> = (0..num_experts * hidden_dim * i_words)
+            .map(|i| ((i as u32).wrapping_mul(0x85EB_CA6B)) ^ 0xA5A5_1357)
+            .collect();
+        let dn_scales = synth_bf16(
+            num_experts * hidden_dim * i_groups,
+            TestInputSuite::NormalRandom,
+            9002,
+        );
+        let topk_ids: Vec<u32> = vec![0, 2, 0, 1, 0, u32::MAX, 0, 2, 0, u32::MAX, 2, 3];
+        let topk_weights = synth_f32_det(n_toks * topk, 9003, 0.8);
+        let mut unique_expert_ids = Vec::new();
+        let mut csr_offsets = Vec::new();
+        let mut sorted_tok_slot = Vec::new();
+        for e in 0..num_experts as u32 {
+            let mut slots = Vec::new();
+            for (s, &id) in topk_ids.iter().enumerate() {
+                if id == e {
+                    slots.push(s as u32);
+                }
+            }
+            if !slots.is_empty() {
+                unique_expert_ids.push(e);
+                csr_offsets.push(sorted_tok_slot.len() as u32);
+                sorted_tok_slot.extend(slots);
+            }
+        }
+        csr_offsets.push(sorted_tok_slot.len() as u32);
+        let num_unique = unique_expert_ids.len() as u32;
+        let max_u = (n_toks * topk).min(num_experts);
+        unique_expert_ids.resize(max_u, 0);
+        csr_offsets.resize(max_u + 1, sorted_tok_slot.len() as u32);
+        sorted_tok_slot.resize(n_toks * topk, 0);
+        let num_unique_buf = vec![num_unique];
+
+        let mut expected_down = vec![0.0_f64; n_toks * topk * hidden_dim];
+        let mut down_bf16 = vec![0u16; n_toks * topk * hidden_dim];
+        for s in 0..n_toks * topk {
+            let eid = topk_ids[s] as usize;
+            if eid >= num_experts {
+                continue;
+            }
+            for col in 0..hidden_dim {
+                let row_id = eid * hidden_dim + col;
+                let mut acc = 0.0_f64;
+                for w_idx in 0..i_words {
+                    let word = dn_packed[row_id * i_words + w_idx];
+                    let sc = bf16_to_f64(dn_scales[row_id * i_groups + (w_idx >> 4)]);
+                    let mut sub = 0.0_f64;
+                    for nib in 0..8 {
+                        let kk = w_idx * 8 + nib;
+                        if kk < inter_dim {
+                            let qv = f64::from(((word >> (nib * 4)) & 15).cast_signed() - 8);
+                            sub += bf16_to_f64(h[s * inter_dim + kk]) * qv;
+                        }
+                    }
+                    acc += sub * sc;
+                }
+                expected_down[s * hidden_dim + col] = acc;
+                down_bf16[s * hidden_dim + col] = f64_to_bf16(acc);
+            }
+        }
+        if cfg.matches_kernel("laminar_moe_int4_g128_down_csr_bf16") {
+            let down_init = vec![0u16; n_toks * topk * hidden_dim];
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&h),
+                GuardedBufArg::input_u32(&dn_packed),
+                GuardedBufArg::input_bf16(&dn_scales),
+                GuardedBufArg::input_u32(&unique_expert_ids),
+                GuardedBufArg::input_u32(&csr_offsets),
+                GuardedBufArg::input_u32(&sorted_tok_slot),
+                GuardedBufArg::input_u32(&num_unique_buf),
+                GuardedBufArg::inout_bf16(&down_init),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_moe_int4_g128_down_csr_bf16",
+                buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                scalars: vec![
+                    ScalarArg::U32(n_toks as u32),
+                    ScalarArg::U32(topk as u32),
+                    ScalarArg::U32(hidden_dim as u32),
+                    ScalarArg::U32(inter_dim as u32),
+                    ScalarArg::U32(num_experts as u32),
+                ],
+                grid: [(hidden_dim as u32).div_ceil(4), max_u as u32, 1],
+                block: [128, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            results.push(evaluate_output_contract(
+                "laminar_moe_int4_g128_down_csr_bf16",
+                "t6_k2_e4_multi_chunk_csr",
+                VerifyInputSuite::NormalRandom,
+                &backend,
+                OutputElemFormat::Bf16,
+                &expected_down,
+                &out.run1[7],
+                &out.run2[7],
+                out.guard_corrupted,
+                &VerifyContract {
+                    max_abs_err: 0.15,
+                    max_rel_l2_err: 2.0e-2,
+                    guard_canary_bytes: guard,
+                    ..VerifyContract::default()
+                },
+            ));
+        }
+        if cfg.matches_kernel("laminar_moe_weighted_combine_bf16") {
+            let mut expected_y = vec![0.0_f64; n_toks * hidden_dim];
+            for t in 0..n_toks {
+                for col in 0..hidden_dim {
+                    let mut acc = 0.0_f64;
+                    for s in 0..topk {
+                        let sidx = t * topk + s;
+                        if (topk_ids[sidx] as usize) < num_experts {
+                            acc += f64::from(topk_weights[sidx])
+                                * bf16_to_f64(down_bf16[sidx * hidden_dim + col]);
+                        }
+                    }
+                    expected_y[t * hidden_dim + col] = acc;
+                }
+            }
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&down_bf16),
+                GuardedBufArg::input_u32(&topk_ids),
+                GuardedBufArg::input_f32(&topk_weights),
+                GuardedBufArg::output_bf16(n_toks * hidden_dim),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_moe_weighted_combine_bf16",
+                buf_indices: vec![0, 1, 2, 3],
+                scalars: vec![
+                    ScalarArg::U32(n_toks as u32),
+                    ScalarArg::U32(topk as u32),
+                    ScalarArg::U32(hidden_dim as u32),
+                    ScalarArg::U32(num_experts as u32),
+                ],
+                grid: [(hidden_dim as u32).div_ceil(256), n_toks as u32, 1],
+                block: [256, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            results.push(evaluate_output_contract(
+                "laminar_moe_weighted_combine_bf16",
+                "t6_k2_h32_masked",
+                VerifyInputSuite::NormalRandom,
+                &backend,
+                OutputElemFormat::Bf16,
+                &expected_y,
+                &out.run1[3],
+                &out.run2[3],
+                out.guard_corrupted,
+                &VerifyContract {
+                    max_abs_err: 0.05,
+                    max_rel_l2_err: 1.5e-2,
+                    guard_canary_bytes: guard,
+                    ..VerifyContract::default()
+                },
+            ));
+        }
     }
 
     Ok(())

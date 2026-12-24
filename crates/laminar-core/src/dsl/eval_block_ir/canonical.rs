@@ -78,6 +78,7 @@ pub fn canonical_block_launch(
         | "laminar_softmax2d_spatial_f32"
         | "laminar_mhc_pre_rmsnorm_bf16"
         | "laminar_ihc_pre_mix_bf16"
+        | "laminar_ihc_post_inject_pre_mix_bf16"
         | "laminar_dfly_mtp_fusion_bf16"
         | "laminar_dfly_slot_scale_residual_bf16"
         | "laminar_engram_gated_residual_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
@@ -103,6 +104,15 @@ pub fn canonical_block_launch(
         | "laminar_moe_int4_g128_down_combine_bf16" => {
             Some(([u(2)?.div_ceil(4), u(0)?, 1], [128, 1, 1]))
         }
+        // CSR-grouped INT4-G128 MoE & weighted combine
+        "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16" => Some((
+            [u(3)?.div_ceil(4), (u(0)? * u(1)?).min(u(4)?).max(1), 1],
+            [128, 1, 1],
+        )),
+        "laminar_moe_int4_g128_down_csr_bf16" => Some((
+            [u(2)?.div_ceil(4), (u(0)? * u(1)?).min(u(4)?).max(1), 1],
+            [128, 1, 1],
+        )),
         // 32-thread warp-per-(row, expert) router GEMM: scalars = [m, n, k], grid = [n, m, 1]
         "laminar_moe_router_gemm_bf16_f32" => Some(([u(1)?, u(0)?, 1], [32, 1, 1])),
         // 32-thread 2D FWHT256: scalars = [rows, k], grid = [k / 256, rows, 1]
@@ -122,7 +132,9 @@ pub fn canonical_block_launch(
         "laminar_mhc_mix_bf16" | "laminar_gated_stream_inject_bf16" => {
             Some(([u(0)?, u(1)?, 1], [256, 1, 1]))
         }
-        "laminar_mhc_pre_bf16" => Some(([u(2)?.div_ceil(256), u(0)?, 1], [256, 1, 1])),
+        "laminar_mhc_pre_bf16" | "laminar_moe_weighted_combine_bf16" => {
+            Some(([u(2)?.div_ceil(256), u(0)?, 1], [256, 1, 1]))
+        }
         "laminar_mhc_post_bf16" => Some(([u(2)?.div_ceil(256), u(1)?, u(0)?], [256, 1, 1])),
         // Conv1d & Mamba-2 SSM
         "laminar_conv1d_short_bf16" | "laminar_mamba2_conv1d_silu" => {
@@ -140,11 +152,21 @@ pub fn canonical_block_launch(
         "laminar_gemm_fp8_b32_ue8m0_bf16" => {
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(8), 1], [128, 1, 1]))
         }
-        "laminar_gemm_fp8_b128_bf16" | "laminar_gemm_int4_g128_bf16" => {
+        "laminar_gemm_fp8_b128_bf16" => {
+            let m = u(0)?;
+            let n = u(1)?;
+            let gx = if m == 1 {
+                n.div_ceil(16)
+            } else {
+                n.div_ceil(4)
+            };
+            Some(([gx, m.div_ceil(8), 1], [128, 1, 1]))
+        }
+        "laminar_gemm_int4_g128_bf16" => {
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(4), 1], [128, 1, 1]))
         }
         "laminar_bmm_strided_bf16" => {
-            Some(([u(2)?.div_ceil(4), u(1)?, u(0)?.div_ceil(4)], [128, 1, 1]))
+            Some(([u(2)?.div_ceil(4), u(1)?, u(0)?.div_ceil(8)], [128, 1, 1]))
         }
         "laminar_mla_kv_rope_prep_bf16" => Some(([u(1)? + 1, u(0)?, 1], [128, 1, 1])),
         "laminar_mla_swa_topk_i32" => Some(([u(1)?.div_ceil(128), u(0)?, 1], [128, 1, 1])),

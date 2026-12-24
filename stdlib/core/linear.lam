@@ -155,7 +155,7 @@ kernel laminar_gemm_fp8_b32_ue8m0_bf16 {
     );
 }
 
-#[doc("Canonical block-128x128 FP8 E4M3fn + FP32 scale W8A16 GEMM (BM=4 M-tiled): Y[m, n] = sum_k X[m, k] * dequant_e4m3(W[n, k]) * S[n/128, k/128].")]
+#[doc("Canonical block-128x128 FP8 E4M3fn + FP32 scale W8A16 GEMM (4-row/warp M=1 GEMV + BM=8 M-tiled GEMM): Y[m, n] = sum_k X[m, k] * dequant_e4m3(W[n, k]) * S[n/128, k/128].")]
 kernel laminar_gemm_fp8_b128_bf16(
     act x: bf16,
     weight w: u8,
@@ -166,88 +166,52 @@ kernel laminar_gemm_fp8_b128_bf16(
     param k: u32,
 ) {
     block {
-        let m0: u32 = bid_y() * 4u;
-        if_uniform (m0 >= m) { return; }
         let w_id: u32 = warp_id();
         let lane: u32 = lane_id();
-        let col: u32 = bid_x() * 4u + w_id;
-        let col_ok: bool = col < n;
         let k_blocks: u32 = k + 127u >> 7u;
-        let w_base: u64 = u64(col) * u64(k);
-        let s_row_base: u64 = u64(col >> 7u) * u64(k_blocks);
-        if_uniform (m0 + 1u == m) {
-            let x_base: u64 = u64(m0) * u64(k);
-            let acc: f32 = 0.0;
+        if_uniform (m == 1u) {
+            if_uniform (bid_y() > 0u || bid_x() * 16u >= n) { return; }
+            let col0: u32 = (bid_x() * 4u + w_id) * 4u;
+            let col_ok: bool = col0 < n;
+            let c1: u32 = min(col0 + 1u, n - 1u);
+            let c2: u32 = min(col0 + 2u, n - 1u);
+            let c3: u32 = min(col0 + 3u, n - 1u);
+            let w0_base: u64 = u64(col0) * u64(k);
+            let w1_base: u64 = u64(c1) * u64(k);
+            let w2_base: u64 = u64(c2) * u64(k);
+            let w3_base: u64 = u64(c3) * u64(k);
+            let s_row_base: u64 = u64(col0 >> 7u) * u64(k_blocks);
+            let a0: f32 = 0.0;
+            let a1: f32 = 0.0;
+            let a2: f32 = 0.0;
+            let a3: f32 = 0.0;
             lane_if (col_ok) {
                 lane_for blk in 0u..k_blocks {
                     let k_start: u32 = blk << 7u;
                     let sc: f32 = scales[s_row_base + u64(blk)];
                     lane_if (k_start + 128u <= k) {
                         let k0: u32 = k_start + (lane << 2u);
-                        let xb: u64 = x_base + u64(k0);
-                        let wb: u64 = w_base + u64(k0);
-                        let b0: f32 = bf16_to_f32(x[xb + 0u64]) * e4m3_to_f32(w[wb + 0u64]);
-                        let b1: f32 = bf16_to_f32(x[xb + 1u64]) * e4m3_to_f32(w[wb + 1u64]);
-                        let b2: f32 = bf16_to_f32(x[xb + 2u64]) * e4m3_to_f32(w[wb + 2u64]);
-                        let b3: f32 = bf16_to_f32(x[xb + 3u64]) * e4m3_to_f32(w[wb + 3u64]);
-                        acc = fma(b0 + b1 + (b2 + b3), sc, acc);
-                    } else {
-                        let blk_acc: f32 = 0.0;
-                        lane_for sub in 0u..4u {
-                            let kk: u32 = k_start + (lane << 2u) + sub;
-                            lane_if (kk < k) {
-                                let xv: f32 = bf16_to_f32(x[x_base + u64(kk)]);
-                                let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]);
-                                blk_acc = fma(xv, wv, blk_acc);
-                            }
-                        }
-                        acc = fma(blk_acc, sc, acc);
-                    }
-                }
-            }
-            let total: f32 = warp_reduce_sum(acc);
-            lane_if (col_ok && lane == 0u) {
-                y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(total);
-            }
-        } else {
-            let m1: u32 = min(m0 + 1u, m - 1u);
-            let m2: u32 = min(m0 + 2u, m - 1u);
-            let m3: u32 = min(m0 + 3u, m - 1u);
-            let x0_base: u64 = u64(m0) * u64(k);
-            let x1_base: u64 = u64(m1) * u64(k);
-            let x2_base: u64 = u64(m2) * u64(k);
-            let x3_base: u64 = u64(m3) * u64(k);
-            let acc0: f32 = 0.0;
-            let acc1: f32 = 0.0;
-            let acc2: f32 = 0.0;
-            let acc3: f32 = 0.0;
-            lane_if (col_ok) {
-                lane_for blk in 0u..k_blocks {
-                    let k_start: u32 = blk << 7u;
-                    let sc: f32 = scales[s_row_base + u64(blk)];
-                    lane_if (k_start + 128u <= k) {
-                        let k0: u32 = k_start + (lane << 2u);
-                        let wb: u64 = w_base + u64(k0);
-                        let w0: f32 = e4m3_to_f32(w[wb + 0u64]);
-                        let w1: f32 = e4m3_to_f32(w[wb + 1u64]);
-                        let w2: f32 = e4m3_to_f32(w[wb + 2u64]);
-                        let w3: f32 = e4m3_to_f32(w[wb + 3u64]);
-                        let xb0: u64 = x0_base + u64(k0);
-                        let b00: f32 = bf16_to_f32(x[xb0 + 0u64]) * w0 + bf16_to_f32(x[xb0 + 1u64]) * w1;
-                        let b01: f32 = bf16_to_f32(x[xb0 + 2u64]) * w2 + bf16_to_f32(x[xb0 + 3u64]) * w3;
-                        acc0 = fma(b00 + b01, sc, acc0);
-                        let xb1: u64 = x1_base + u64(k0);
-                        let b10: f32 = bf16_to_f32(x[xb1 + 0u64]) * w0 + bf16_to_f32(x[xb1 + 1u64]) * w1;
-                        let b11: f32 = bf16_to_f32(x[xb1 + 2u64]) * w2 + bf16_to_f32(x[xb1 + 3u64]) * w3;
-                        acc1 = fma(b10 + b11, sc, acc1);
-                        let xb2: u64 = x2_base + u64(k0);
-                        let b20: f32 = bf16_to_f32(x[xb2 + 0u64]) * w0 + bf16_to_f32(x[xb2 + 1u64]) * w1;
-                        let b21: f32 = bf16_to_f32(x[xb2 + 2u64]) * w2 + bf16_to_f32(x[xb2 + 3u64]) * w3;
-                        acc2 = fma(b20 + b21, sc, acc2);
-                        let xb3: u64 = x3_base + u64(k0);
-                        let b30: f32 = bf16_to_f32(x[xb3 + 0u64]) * w0 + bf16_to_f32(x[xb3 + 1u64]) * w1;
-                        let b31: f32 = bf16_to_f32(x[xb3 + 2u64]) * w2 + bf16_to_f32(x[xb3 + 3u64]) * w3;
-                        acc3 = fma(b30 + b31, sc, acc3);
+                        let k64: u64 = u64(k0);
+                        let x0: f32 = bf16_to_f32(x[k64 + 0u64]);
+                        let x1: f32 = bf16_to_f32(x[k64 + 1u64]);
+                        let x2: f32 = bf16_to_f32(x[k64 + 2u64]);
+                        let x3: f32 = bf16_to_f32(x[k64 + 3u64]);
+                        let o0: u64 = w0_base + k64;
+                        let p00: f32 = x0 * e4m3_to_f32(w[o0 + 0u64]) + x1 * e4m3_to_f32(w[o0 + 1u64]);
+                        let p01: f32 = x2 * e4m3_to_f32(w[o0 + 2u64]) + x3 * e4m3_to_f32(w[o0 + 3u64]);
+                        a0 = fma(p00 + p01, sc, a0);
+                        let o1: u64 = w1_base + k64;
+                        let p10: f32 = x0 * e4m3_to_f32(w[o1 + 0u64]) + x1 * e4m3_to_f32(w[o1 + 1u64]);
+                        let p11: f32 = x2 * e4m3_to_f32(w[o1 + 2u64]) + x3 * e4m3_to_f32(w[o1 + 3u64]);
+                        a1 = fma(p10 + p11, sc, a1);
+                        let o2: u64 = w2_base + k64;
+                        let p20: f32 = x0 * e4m3_to_f32(w[o2 + 0u64]) + x1 * e4m3_to_f32(w[o2 + 1u64]);
+                        let p21: f32 = x2 * e4m3_to_f32(w[o2 + 2u64]) + x3 * e4m3_to_f32(w[o2 + 3u64]);
+                        a2 = fma(p20 + p21, sc, a2);
+                        let o3: u64 = w3_base + k64;
+                        let p30: f32 = x0 * e4m3_to_f32(w[o3 + 0u64]) + x1 * e4m3_to_f32(w[o3 + 1u64]);
+                        let p31: f32 = x2 * e4m3_to_f32(w[o3 + 2u64]) + x3 * e4m3_to_f32(w[o3 + 3u64]);
+                        a3 = fma(p30 + p31, sc, a3);
                     } else {
                         let s0: f32 = 0.0;
                         let s1: f32 = 0.0;
@@ -256,34 +220,273 @@ kernel laminar_gemm_fp8_b128_bf16(
                         lane_for sub in 0u..4u {
                             let kk: u32 = k_start + (lane << 2u) + sub;
                             lane_if (kk < k) {
-                                let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]);
-                                s0 = fma(bf16_to_f32(x[x0_base + u64(kk)]), wv, s0);
-                                s1 = fma(bf16_to_f32(x[x1_base + u64(kk)]), wv, s1);
-                                s2 = fma(bf16_to_f32(x[x2_base + u64(kk)]), wv, s2);
-                                s3 = fma(bf16_to_f32(x[x3_base + u64(kk)]), wv, s3);
+                                let k64: u64 = u64(kk);
+                                let xv: f32 = bf16_to_f32(x[k64]);
+                                s0 = fma(xv, e4m3_to_f32(w[w0_base + k64]), s0);
+                                s1 = fma(xv, e4m3_to_f32(w[w1_base + k64]), s1);
+                                s2 = fma(xv, e4m3_to_f32(w[w2_base + k64]), s2);
+                                s3 = fma(xv, e4m3_to_f32(w[w3_base + k64]), s3);
                             }
                         }
-                        acc0 = fma(s0, sc, acc0);
-                        acc1 = fma(s1, sc, acc1);
-                        acc2 = fma(s2, sc, acc2);
-                        acc3 = fma(s3, sc, acc3);
+                        a0 = fma(s0, sc, a0);
+                        a1 = fma(s1, sc, a1);
+                        a2 = fma(s2, sc, a2);
+                        a3 = fma(s3, sc, a3);
                     }
                 }
             }
-            let t0: f32 = warp_reduce_sum(acc0);
-            let t1: f32 = warp_reduce_sum(acc1);
-            let t2: f32 = warp_reduce_sum(acc2);
-            let t3: f32 = warp_reduce_sum(acc3);
+            let t0: f32 = warp_reduce_sum(a0);
+            let t1: f32 = warp_reduce_sum(a1);
+            let t2: f32 = warp_reduce_sum(a2);
+            let t3: f32 = warp_reduce_sum(a3);
             lane_if (col_ok && lane == 0u) {
-                y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(t0);
-                lane_if (m0 + 1u < m) {
-                    y[u64(m0 + 1u) * u64(n) + u64(col)] = f32_to_bf16(t1);
+                y[u64(col0)] = f32_to_bf16(t0);
+                lane_if (col0 + 1u < n) {
+                    y[u64(col0 + 1u)] = f32_to_bf16(t1);
                 }
-                lane_if (m0 + 2u < m) {
-                    y[u64(m0 + 2u) * u64(n) + u64(col)] = f32_to_bf16(t2);
+                lane_if (col0 + 2u < n) {
+                    y[u64(col0 + 2u)] = f32_to_bf16(t2);
                 }
-                lane_if (m0 + 3u < m) {
-                    y[u64(m0 + 3u) * u64(n) + u64(col)] = f32_to_bf16(t3);
+                lane_if (col0 + 3u < n) {
+                    y[u64(col0 + 3u)] = f32_to_bf16(t3);
+                }
+            }
+        } else {
+            let m0: u32 = bid_y() * 8u;
+            if_uniform (m0 >= m) { return; }
+            let col: u32 = bid_x() * 4u + w_id;
+            let col_ok: bool = col < n;
+            let w_base: u64 = u64(col) * u64(k);
+            let s_row_base: u64 = u64(col >> 7u) * u64(k_blocks);
+            if_uniform (m0 + 1u == m) {
+                let x_base: u64 = u64(m0) * u64(k);
+                let acc: f32 = 0.0;
+                lane_if (col_ok) {
+                    lane_for blk in 0u..k_blocks {
+                        let k_start: u32 = blk << 7u;
+                        let sc: f32 = scales[s_row_base + u64(blk)];
+                        lane_if (k_start + 128u <= k) {
+                            let k0: u32 = k_start + (lane << 2u);
+                            let xb: u64 = x_base + u64(k0);
+                            let wb: u64 = w_base + u64(k0);
+                            let b00: f32 = bf16_to_f32(x[xb + 0u64]) * e4m3_to_f32(w[wb + 0u64]) + bf16_to_f32(x[xb + 1u64]) * e4m3_to_f32(w[wb + 1u64]);
+                            let b01: f32 = bf16_to_f32(x[xb + 2u64]) * e4m3_to_f32(w[wb + 2u64]) + bf16_to_f32(x[xb + 3u64]) * e4m3_to_f32(w[wb + 3u64]);
+                            acc = fma(b00 + b01, sc, acc);
+                        } else {
+                            let blk_acc: f32 = 0.0;
+                            lane_for sub in 0u..4u {
+                                let kk: u32 = k_start + (lane << 2u) + sub;
+                                lane_if (kk < k) {
+                                    let xv: f32 = bf16_to_f32(x[x_base + u64(kk)]);
+                                    let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]);
+                                    blk_acc = fma(xv, wv, blk_acc);
+                                }
+                            }
+                            acc = fma(blk_acc, sc, acc);
+                        }
+                    }
+                }
+                let total: f32 = warp_reduce_sum(acc);
+                lane_if (col_ok && lane == 0u) {
+                    y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(total);
+                }
+            } else {
+                if_uniform (m0 + 4u >= m) {
+                    let m1: u32 = min(m0 + 1u, m - 1u);
+                    let m2: u32 = min(m0 + 2u, m - 1u);
+                    let m3: u32 = min(m0 + 3u, m - 1u);
+                    let x0_base: u64 = u64(m0) * u64(k);
+                    let x1_base: u64 = u64(m1) * u64(k);
+                    let x2_base: u64 = u64(m2) * u64(k);
+                    let x3_base: u64 = u64(m3) * u64(k);
+                    let acc0: f32 = 0.0;
+                    let acc1: f32 = 0.0;
+                    let acc2: f32 = 0.0;
+                    let acc3: f32 = 0.0;
+                    lane_if (col_ok) {
+                        lane_for blk in 0u..k_blocks {
+                            let k_start: u32 = blk << 7u;
+                            let sc: f32 = scales[s_row_base + u64(blk)];
+                            lane_if (k_start + 128u <= k) {
+                                let k0: u32 = k_start + (lane << 2u);
+                                let wb: u64 = w_base + u64(k0);
+                                let w0: f32 = e4m3_to_f32(w[wb + 0u64]);
+                                let w1: f32 = e4m3_to_f32(w[wb + 1u64]);
+                                let w2: f32 = e4m3_to_f32(w[wb + 2u64]);
+                                let w3: f32 = e4m3_to_f32(w[wb + 3u64]);
+                                let xb0: u64 = x0_base + u64(k0);
+                                let b00: f32 = bf16_to_f32(x[xb0 + 0u64]) * w0 + bf16_to_f32(x[xb0 + 1u64]) * w1;
+                                let b01: f32 = bf16_to_f32(x[xb0 + 2u64]) * w2 + bf16_to_f32(x[xb0 + 3u64]) * w3;
+                                acc0 = fma(b00 + b01, sc, acc0);
+                                let xb1: u64 = x1_base + u64(k0);
+                                let b10: f32 = bf16_to_f32(x[xb1 + 0u64]) * w0 + bf16_to_f32(x[xb1 + 1u64]) * w1;
+                                let b11: f32 = bf16_to_f32(x[xb1 + 2u64]) * w2 + bf16_to_f32(x[xb1 + 3u64]) * w3;
+                                acc1 = fma(b10 + b11, sc, acc1);
+                                let xb2: u64 = x2_base + u64(k0);
+                                let b20: f32 = bf16_to_f32(x[xb2 + 0u64]) * w0 + bf16_to_f32(x[xb2 + 1u64]) * w1;
+                                let b21: f32 = bf16_to_f32(x[xb2 + 2u64]) * w2 + bf16_to_f32(x[xb2 + 3u64]) * w3;
+                                acc2 = fma(b20 + b21, sc, acc2);
+                                let xb3: u64 = x3_base + u64(k0);
+                                let b30: f32 = bf16_to_f32(x[xb3 + 0u64]) * w0 + bf16_to_f32(x[xb3 + 1u64]) * w1;
+                                let b31: f32 = bf16_to_f32(x[xb3 + 2u64]) * w2 + bf16_to_f32(x[xb3 + 3u64]) * w3;
+                                acc3 = fma(b30 + b31, sc, acc3);
+                            } else {
+                                let s0: f32 = 0.0;
+                                let s1: f32 = 0.0;
+                                let s2: f32 = 0.0;
+                                let s3: f32 = 0.0;
+                                lane_for sub in 0u..4u {
+                                    let kk: u32 = k_start + (lane << 2u) + sub;
+                                    lane_if (kk < k) {
+                                        let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]);
+                                        s0 = fma(bf16_to_f32(x[x0_base + u64(kk)]), wv, s0);
+                                        s1 = fma(bf16_to_f32(x[x1_base + u64(kk)]), wv, s1);
+                                        s2 = fma(bf16_to_f32(x[x2_base + u64(kk)]), wv, s2);
+                                        s3 = fma(bf16_to_f32(x[x3_base + u64(kk)]), wv, s3);
+                                    }
+                                }
+                                acc0 = fma(s0, sc, acc0);
+                                acc1 = fma(s1, sc, acc1);
+                                acc2 = fma(s2, sc, acc2);
+                                acc3 = fma(s3, sc, acc3);
+                            }
+                        }
+                    }
+                    let t0: f32 = warp_reduce_sum(acc0);
+                    let t1: f32 = warp_reduce_sum(acc1);
+                    let t2: f32 = warp_reduce_sum(acc2);
+                    let t3: f32 = warp_reduce_sum(acc3);
+                    lane_if (col_ok && lane == 0u) {
+                        y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(t0);
+                        lane_if (m0 + 1u < m) {
+                            y[u64(m0 + 1u) * u64(n) + u64(col)] = f32_to_bf16(t1);
+                        }
+                        lane_if (m0 + 2u < m) {
+                            y[u64(m0 + 2u) * u64(n) + u64(col)] = f32_to_bf16(t2);
+                        }
+                        lane_if (m0 + 3u < m) {
+                            y[u64(m0 + 3u) * u64(n) + u64(col)] = f32_to_bf16(t3);
+                        }
+                    }
+                } else {
+                    let m1: u32 = min(m0 + 1u, m - 1u);
+                    let m2: u32 = min(m0 + 2u, m - 1u);
+                    let m3: u32 = min(m0 + 3u, m - 1u);
+                    let m4: u32 = min(m0 + 4u, m - 1u);
+                    let m5: u32 = min(m0 + 5u, m - 1u);
+                    let m6: u32 = min(m0 + 6u, m - 1u);
+                    let m7: u32 = min(m0 + 7u, m - 1u);
+                    let x0_base: u64 = u64(m0) * u64(k);
+                    let x1_base: u64 = u64(m1) * u64(k);
+                    let x2_base: u64 = u64(m2) * u64(k);
+                    let x3_base: u64 = u64(m3) * u64(k);
+                    let x4_base: u64 = u64(m4) * u64(k);
+                    let x5_base: u64 = u64(m5) * u64(k);
+                    let x6_base: u64 = u64(m6) * u64(k);
+                    let x7_base: u64 = u64(m7) * u64(k);
+                    let acc0: f32 = 0.0;
+                    let acc1: f32 = 0.0;
+                    let acc2: f32 = 0.0;
+                    let acc3: f32 = 0.0;
+                    let acc4: f32 = 0.0;
+                    let acc5: f32 = 0.0;
+                    let acc6: f32 = 0.0;
+                    let acc7: f32 = 0.0;
+                    lane_if (col_ok) {
+                        lane_for blk in 0u..k_blocks {
+                            let k_start: u32 = blk << 7u;
+                            let sc: f32 = scales[s_row_base + u64(blk)];
+                            lane_if (k_start + 128u <= k) {
+                                let k0: u32 = k_start + (lane << 2u);
+                                let k64: u64 = u64(k0);
+                                let wb: u64 = w_base + k64;
+                                let w0: f32 = e4m3_to_f32(w[wb + 0u64]);
+                                let w1: f32 = e4m3_to_f32(w[wb + 1u64]);
+                                let w2: f32 = e4m3_to_f32(w[wb + 2u64]);
+                                let w3: f32 = e4m3_to_f32(w[wb + 3u64]);
+                                let xb0: u64 = x0_base + k64;
+                                acc0 = fma(bf16_to_f32(x[xb0 + 0u64]) * w0 + bf16_to_f32(x[xb0 + 1u64]) * w1 + (bf16_to_f32(x[xb0 + 2u64]) * w2 + bf16_to_f32(x[xb0 + 3u64]) * w3), sc, acc0);
+                                let xb1: u64 = x1_base + k64;
+                                acc1 = fma(bf16_to_f32(x[xb1 + 0u64]) * w0 + bf16_to_f32(x[xb1 + 1u64]) * w1 + (bf16_to_f32(x[xb1 + 2u64]) * w2 + bf16_to_f32(x[xb1 + 3u64]) * w3), sc, acc1);
+                                let xb2: u64 = x2_base + k64;
+                                acc2 = fma(bf16_to_f32(x[xb2 + 0u64]) * w0 + bf16_to_f32(x[xb2 + 1u64]) * w1 + (bf16_to_f32(x[xb2 + 2u64]) * w2 + bf16_to_f32(x[xb2 + 3u64]) * w3), sc, acc2);
+                                let xb3: u64 = x3_base + k64;
+                                acc3 = fma(bf16_to_f32(x[xb3 + 0u64]) * w0 + bf16_to_f32(x[xb3 + 1u64]) * w1 + (bf16_to_f32(x[xb3 + 2u64]) * w2 + bf16_to_f32(x[xb3 + 3u64]) * w3), sc, acc3);
+                                let xb4: u64 = x4_base + k64;
+                                acc4 = fma(bf16_to_f32(x[xb4 + 0u64]) * w0 + bf16_to_f32(x[xb4 + 1u64]) * w1 + (bf16_to_f32(x[xb4 + 2u64]) * w2 + bf16_to_f32(x[xb4 + 3u64]) * w3), sc, acc4);
+                                let xb5: u64 = x5_base + k64;
+                                acc5 = fma(bf16_to_f32(x[xb5 + 0u64]) * w0 + bf16_to_f32(x[xb5 + 1u64]) * w1 + (bf16_to_f32(x[xb5 + 2u64]) * w2 + bf16_to_f32(x[xb5 + 3u64]) * w3), sc, acc5);
+                                let xb6: u64 = x6_base + k64;
+                                acc6 = fma(bf16_to_f32(x[xb6 + 0u64]) * w0 + bf16_to_f32(x[xb6 + 1u64]) * w1 + (bf16_to_f32(x[xb6 + 2u64]) * w2 + bf16_to_f32(x[xb6 + 3u64]) * w3), sc, acc6);
+                                let xb7: u64 = x7_base + k64;
+                                acc7 = fma(bf16_to_f32(x[xb7 + 0u64]) * w0 + bf16_to_f32(x[xb7 + 1u64]) * w1 + (bf16_to_f32(x[xb7 + 2u64]) * w2 + bf16_to_f32(x[xb7 + 3u64]) * w3), sc, acc7);
+                            } else {
+                                let s0: f32 = 0.0;
+                                let s1: f32 = 0.0;
+                                let s2: f32 = 0.0;
+                                let s3: f32 = 0.0;
+                                let s4: f32 = 0.0;
+                                let s5: f32 = 0.0;
+                                let s6: f32 = 0.0;
+                                let s7: f32 = 0.0;
+                                lane_for sub in 0u..4u {
+                                    let kk: u32 = k_start + (lane << 2u) + sub;
+                                    lane_if (kk < k) {
+                                        let k64: u64 = u64(kk);
+                                        let wv: f32 = e4m3_to_f32(w[w_base + k64]);
+                                        s0 = fma(bf16_to_f32(x[x0_base + k64]), wv, s0);
+                                        s1 = fma(bf16_to_f32(x[x1_base + k64]), wv, s1);
+                                        s2 = fma(bf16_to_f32(x[x2_base + k64]), wv, s2);
+                                        s3 = fma(bf16_to_f32(x[x3_base + k64]), wv, s3);
+                                        s4 = fma(bf16_to_f32(x[x4_base + k64]), wv, s4);
+                                        s5 = fma(bf16_to_f32(x[x5_base + k64]), wv, s5);
+                                        s6 = fma(bf16_to_f32(x[x6_base + k64]), wv, s6);
+                                        s7 = fma(bf16_to_f32(x[x7_base + k64]), wv, s7);
+                                    }
+                                }
+                                acc0 = fma(s0, sc, acc0);
+                                acc1 = fma(s1, sc, acc1);
+                                acc2 = fma(s2, sc, acc2);
+                                acc3 = fma(s3, sc, acc3);
+                                acc4 = fma(s4, sc, acc4);
+                                acc5 = fma(s5, sc, acc5);
+                                acc6 = fma(s6, sc, acc6);
+                                acc7 = fma(s7, sc, acc7);
+                            }
+                        }
+                    }
+                    let t0: f32 = warp_reduce_sum(acc0);
+                    let t1: f32 = warp_reduce_sum(acc1);
+                    let t2: f32 = warp_reduce_sum(acc2);
+                    let t3: f32 = warp_reduce_sum(acc3);
+                    let t4: f32 = warp_reduce_sum(acc4);
+                    let t5: f32 = warp_reduce_sum(acc5);
+                    let t6: f32 = warp_reduce_sum(acc6);
+                    let t7: f32 = warp_reduce_sum(acc7);
+                    lane_if (col_ok && lane == 0u) {
+                        y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(t0);
+                        lane_if (m0 + 1u < m) {
+                            y[u64(m0 + 1u) * u64(n) + u64(col)] = f32_to_bf16(t1);
+                        }
+                        lane_if (m0 + 2u < m) {
+                            y[u64(m0 + 2u) * u64(n) + u64(col)] = f32_to_bf16(t2);
+                        }
+                        lane_if (m0 + 3u < m) {
+                            y[u64(m0 + 3u) * u64(n) + u64(col)] = f32_to_bf16(t3);
+                        }
+                        lane_if (m0 + 4u < m) {
+                            y[u64(m0 + 4u) * u64(n) + u64(col)] = f32_to_bf16(t4);
+                        }
+                        lane_if (m0 + 5u < m) {
+                            y[u64(m0 + 5u) * u64(n) + u64(col)] = f32_to_bf16(t5);
+                        }
+                        lane_if (m0 + 6u < m) {
+                            y[u64(m0 + 6u) * u64(n) + u64(col)] = f32_to_bf16(t6);
+                        }
+                        lane_if (m0 + 7u < m) {
+                            y[u64(m0 + 7u) * u64(n) + u64(col)] = f32_to_bf16(t7);
+                        }
+                    }
                 }
             }
         }
@@ -459,7 +662,7 @@ kernel laminar_bmm_strided_bf16(
 ) {
     block {
         let h: u32 = bid_y();
-        let m0: u32 = bid_z() * 4u;
+        let m0: u32 = bid_z() * 8u;
         if_uniform (h >= n_heads || m0 >= m) { return; }
         let w_id: u32 = warp_id();
         let lane: u32 = lane_id();
@@ -491,50 +694,135 @@ kernel laminar_bmm_strided_bf16(
                 y[u64(m0) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(total);
             }
         } else {
-            let m1: u32 = min(m0 + 1u, m - 1u);
-            let m2: u32 = min(m0 + 2u, m - 1u);
-            let m3: u32 = min(m0 + 3u, m - 1u);
-            let x0_base: u64 = u64(m0) * x_tok_stride + x_h_off;
-            let x1_base: u64 = u64(m1) * x_tok_stride + x_h_off;
-            let x2_base: u64 = u64(m2) * x_tok_stride + x_h_off;
-            let x3_base: u64 = u64(m3) * x_tok_stride + x_h_off;
-            let acc0: f32 = 0.0;
-            let acc1: f32 = 0.0;
-            let acc2: f32 = 0.0;
-            let acc3: f32 = 0.0;
-            lane_if (col_ok) {
-                lane_for c in lane * 2u..k step 64u {
-                    let c64: u64 = u64(c);
-                    lane_if (c + 1u < k) {
-                        let w0: f32 = bf16_to_f32(w[w_base + c64]);
-                        let w1: f32 = bf16_to_f32(w[w_base + c64 + 1u64]);
-                        acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, fma(bf16_to_f32(x[x0_base + c64 + 1u64]), w1, acc0));
-                        acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, fma(bf16_to_f32(x[x1_base + c64 + 1u64]), w1, acc1));
-                        acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, fma(bf16_to_f32(x[x2_base + c64 + 1u64]), w1, acc2));
-                        acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, fma(bf16_to_f32(x[x3_base + c64 + 1u64]), w1, acc3));
-                    } else {
-                        let w0: f32 = bf16_to_f32(w[w_base + c64]);
-                        acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, acc0);
-                        acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, acc1);
-                        acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, acc2);
-                        acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, acc3);
+            if_uniform (m0 + 4u >= m) {
+                let m1: u32 = min(m0 + 1u, m - 1u);
+                let m2: u32 = min(m0 + 2u, m - 1u);
+                let m3: u32 = min(m0 + 3u, m - 1u);
+                let x0_base: u64 = u64(m0) * x_tok_stride + x_h_off;
+                let x1_base: u64 = u64(m1) * x_tok_stride + x_h_off;
+                let x2_base: u64 = u64(m2) * x_tok_stride + x_h_off;
+                let x3_base: u64 = u64(m3) * x_tok_stride + x_h_off;
+                let acc0: f32 = 0.0;
+                let acc1: f32 = 0.0;
+                let acc2: f32 = 0.0;
+                let acc3: f32 = 0.0;
+                lane_if (col_ok) {
+                    lane_for c in lane * 2u..k step 64u {
+                        let c64: u64 = u64(c);
+                        lane_if (c + 1u < k) {
+                            let w0: f32 = bf16_to_f32(w[w_base + c64]);
+                            let w1: f32 = bf16_to_f32(w[w_base + c64 + 1u64]);
+                            acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, fma(bf16_to_f32(x[x0_base + c64 + 1u64]), w1, acc0));
+                            acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, fma(bf16_to_f32(x[x1_base + c64 + 1u64]), w1, acc1));
+                            acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, fma(bf16_to_f32(x[x2_base + c64 + 1u64]), w1, acc2));
+                            acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, fma(bf16_to_f32(x[x3_base + c64 + 1u64]), w1, acc3));
+                        } else {
+                            let w0: f32 = bf16_to_f32(w[w_base + c64]);
+                            acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, acc0);
+                            acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, acc1);
+                            acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, acc2);
+                            acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, acc3);
+                        }
                     }
                 }
-            }
-            let t0: f32 = warp_reduce_sum(acc0);
-            let t1: f32 = warp_reduce_sum(acc1);
-            let t2: f32 = warp_reduce_sum(acc2);
-            let t3: f32 = warp_reduce_sum(acc3);
-            lane_if (col_ok && lane == 0u) {
-                y[u64(m0) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t0);
-                lane_if (m0 + 1u < m) {
-                    y[u64(m0 + 1u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t1);
+                let t0: f32 = warp_reduce_sum(acc0);
+                let t1: f32 = warp_reduce_sum(acc1);
+                let t2: f32 = warp_reduce_sum(acc2);
+                let t3: f32 = warp_reduce_sum(acc3);
+                lane_if (col_ok && lane == 0u) {
+                    y[u64(m0) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t0);
+                    lane_if (m0 + 1u < m) {
+                        y[u64(m0 + 1u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t1);
+                    }
+                    lane_if (m0 + 2u < m) {
+                        y[u64(m0 + 2u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t2);
+                    }
+                    lane_if (m0 + 3u < m) {
+                        y[u64(m0 + 3u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t3);
+                    }
                 }
-                lane_if (m0 + 2u < m) {
-                    y[u64(m0 + 2u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t2);
+            } else {
+                let m1: u32 = min(m0 + 1u, m - 1u);
+                let m2: u32 = min(m0 + 2u, m - 1u);
+                let m3: u32 = min(m0 + 3u, m - 1u);
+                let m4: u32 = min(m0 + 4u, m - 1u);
+                let m5: u32 = min(m0 + 5u, m - 1u);
+                let m6: u32 = min(m0 + 6u, m - 1u);
+                let m7: u32 = min(m0 + 7u, m - 1u);
+                let x0_base: u64 = u64(m0) * x_tok_stride + x_h_off;
+                let x1_base: u64 = u64(m1) * x_tok_stride + x_h_off;
+                let x2_base: u64 = u64(m2) * x_tok_stride + x_h_off;
+                let x3_base: u64 = u64(m3) * x_tok_stride + x_h_off;
+                let x4_base: u64 = u64(m4) * x_tok_stride + x_h_off;
+                let x5_base: u64 = u64(m5) * x_tok_stride + x_h_off;
+                let x6_base: u64 = u64(m6) * x_tok_stride + x_h_off;
+                let x7_base: u64 = u64(m7) * x_tok_stride + x_h_off;
+                let acc0: f32 = 0.0;
+                let acc1: f32 = 0.0;
+                let acc2: f32 = 0.0;
+                let acc3: f32 = 0.0;
+                let acc4: f32 = 0.0;
+                let acc5: f32 = 0.0;
+                let acc6: f32 = 0.0;
+                let acc7: f32 = 0.0;
+                lane_if (col_ok) {
+                    lane_for c in lane * 2u..k step 64u {
+                        let c64: u64 = u64(c);
+                        lane_if (c + 1u < k) {
+                            let w0: f32 = bf16_to_f32(w[w_base + c64]);
+                            let w1: f32 = bf16_to_f32(w[w_base + c64 + 1u64]);
+                            acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, fma(bf16_to_f32(x[x0_base + c64 + 1u64]), w1, acc0));
+                            acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, fma(bf16_to_f32(x[x1_base + c64 + 1u64]), w1, acc1));
+                            acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, fma(bf16_to_f32(x[x2_base + c64 + 1u64]), w1, acc2));
+                            acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, fma(bf16_to_f32(x[x3_base + c64 + 1u64]), w1, acc3));
+                            acc4 = fma(bf16_to_f32(x[x4_base + c64]), w0, fma(bf16_to_f32(x[x4_base + c64 + 1u64]), w1, acc4));
+                            acc5 = fma(bf16_to_f32(x[x5_base + c64]), w0, fma(bf16_to_f32(x[x5_base + c64 + 1u64]), w1, acc5));
+                            acc6 = fma(bf16_to_f32(x[x6_base + c64]), w0, fma(bf16_to_f32(x[x6_base + c64 + 1u64]), w1, acc6));
+                            acc7 = fma(bf16_to_f32(x[x7_base + c64]), w0, fma(bf16_to_f32(x[x7_base + c64 + 1u64]), w1, acc7));
+                        } else {
+                            let w0: f32 = bf16_to_f32(w[w_base + c64]);
+                            acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, acc0);
+                            acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, acc1);
+                            acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, acc2);
+                            acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, acc3);
+                            acc4 = fma(bf16_to_f32(x[x4_base + c64]), w0, acc4);
+                            acc5 = fma(bf16_to_f32(x[x5_base + c64]), w0, acc5);
+                            acc6 = fma(bf16_to_f32(x[x6_base + c64]), w0, acc6);
+                            acc7 = fma(bf16_to_f32(x[x7_base + c64]), w0, acc7);
+                        }
+                    }
                 }
-                lane_if (m0 + 3u < m) {
-                    y[u64(m0 + 3u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t3);
+                let t0: f32 = warp_reduce_sum(acc0);
+                let t1: f32 = warp_reduce_sum(acc1);
+                let t2: f32 = warp_reduce_sum(acc2);
+                let t3: f32 = warp_reduce_sum(acc3);
+                let t4: f32 = warp_reduce_sum(acc4);
+                let t5: f32 = warp_reduce_sum(acc5);
+                let t6: f32 = warp_reduce_sum(acc6);
+                let t7: f32 = warp_reduce_sum(acc7);
+                lane_if (col_ok && lane == 0u) {
+                    y[u64(m0) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t0);
+                    lane_if (m0 + 1u < m) {
+                        y[u64(m0 + 1u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t1);
+                    }
+                    lane_if (m0 + 2u < m) {
+                        y[u64(m0 + 2u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t2);
+                    }
+                    lane_if (m0 + 3u < m) {
+                        y[u64(m0 + 3u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t3);
+                    }
+                    lane_if (m0 + 4u < m) {
+                        y[u64(m0 + 4u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t4);
+                    }
+                    lane_if (m0 + 5u < m) {
+                        y[u64(m0 + 5u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t5);
+                    }
+                    lane_if (m0 + 6u < m) {
+                        y[u64(m0 + 6u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t6);
+                    }
+                    lane_if (m0 + 7u < m) {
+                        y[u64(m0 + 7u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t7);
+                    }
                 }
             }
         }

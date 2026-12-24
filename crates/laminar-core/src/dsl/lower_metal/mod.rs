@@ -304,9 +304,34 @@ pub(super) fn sanitize_ident(name: &str) -> String {
     }
 }
 
+fn emit_e4m3_h256_lut(out: &mut String) {
+    out.push_str(
+        "// 512-byte constant-cache FP8 E4M3 -> FP16 LUT (exact superset of E4M3, 0-ULP bit-exact vs ALU).\n\
+         constant half kLaminarE4m3H256[256] = {\n",
+    );
+    for b in 0u16..256u16 {
+        let v = if (b & 0x7f) == 0x7f {
+            0.0f32
+        } else {
+            crate::dsl::e4m3_to_f32_alu(b as u8)
+        };
+        let sep = if b < 255 { "," } else { "" };
+        if b % 8 == 0 {
+            out.push_str("    ");
+        }
+        let _ = write!(out, "half({v:.9e}f){sep}");
+        if b % 8 == 7 {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+    }
+    out.push_str("};\n\n");
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits self-contained MSL 3.x branchless ALU quant, activation, and threadgroup reduction helpers."
+    reason = "Emits self-contained MSL 3.x quant, activation, and threadgroup reduction helpers."
 )]
 fn emit_header(out: &mut String, program: &KernelProgram) {
     let _ = writeln!(
@@ -347,25 +372,25 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
              uint norm = (m + 252u) << 22u;\n\
              uint sub = (m == 1u) ? 0x3f000000u : 0u;\n\
              return as_type<float>(sign | select(norm, sub, m < 2u));\n\
-         }}\n\
-         \n\
-         // Branchless ALU E4M3 (FP8) decoder: zero LUT loads, 100% SIMD ALU.\n\
-         static inline float e4m3_to_f32(uchar bits) {{\n\
-             uint b = uint(bits);\n\
-             uint sign = (b & 0x80u) << 24u;\n\
-             uint em = b & 0x7fu;\n\
-             float norm = as_type<float>(sign | ((em + 960u) << 20u));\n\
-             float sub = as_type<float>(sign | as_type<uint>(float(em) * 0.001953125f));\n\
-             return select(select(norm, sub, em < 8u), 0.0f, em == 127u);\n\
+         }}\n",
+        program.name,
+        program.body.kind_name(),
+        program.description,
+    );
+    emit_e4m3_h256_lut(out);
+    let _ = writeln!(
+        out,
+        "         static inline float e4m3_to_f32(uchar bits) {{\n\
+             return float(kLaminarE4m3H256[bits]);\n\
          }}\n\
          \n\
          static inline float4 decode_e4m3x4_f4(uint w) {{\n\
-             uint4 b = uint4(w & 0xffu, (w >> 8u) & 0xffu, (w >> 16u) & 0xffu, w >> 24u);\n\
-             uint4 sign = (b & 0x80u) << 24u;\n\
-             uint4 em = b & 0x7fu;\n\
-             float4 norm = as_type<float4>(sign | ((em + 960u) << 20u));\n\
-             float4 sub = as_type<float4>(sign | as_type<uint4>(float4(em) * 0.001953125f));\n\
-             return select(select(norm, sub, em < 8u), float4(0.0f), em == 127u);\n\
+             return float4(\n\
+                 float(kLaminarE4m3H256[w & 0xffu]),\n\
+                 float(kLaminarE4m3H256[(w >> 8u) & 0xffu]),\n\
+                 float(kLaminarE4m3H256[(w >> 16u) & 0xffu]),\n\
+                 float(kLaminarE4m3H256[w >> 24u])\n\
+             );\n\
          }}\n\
          \n\
          static inline float bf16_lo(uint pair) {{ return as_type<float>((pair & 0xffffu) << 16); }}\n\
@@ -678,9 +703,6 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          #endif\n\
          \n\
          }} // namespace laminar_metal\n",
-        program.name,
-        program.body.kind_name(),
-        program.description,
     );
 }
 
