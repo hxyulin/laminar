@@ -229,26 +229,51 @@ static inline void fp8_b128_gemv_u4_impl(
     // NSG*R divides 128 (8, 16, or 32), so n0..n0+R-1 never crosses a 128-row scale block.
     device const float* s_row = s + ulong(n0 >> 7u) * ulong(kb);
     float acc[R];
-    device const packed_uint4* wu[R];
     #pragma unroll
-    for (uint r = 0u; r < R; ++r) {
-        acc[r] = 0.0f;
-        uint row = min(n0 + r, p.n - 1u);
-        wu[r] = (device const packed_uint4*)(w + ulong(row) * ulong(p.k));
-    }
+    for (uint r = 0u; r < R; ++r) acc[r] = 0.0f;
     device const bfloat4* x4 = (device const bfloat4*)x;
-    for (uint i = lane; i < k16; i += 32u) {
-        float sc = s_row[i >> 3u];
-        float4 x0 = float4(x4[i * 4u + 0u]);
-        float4 x1 = float4(x4[i * 4u + 1u]);
-        float4 x2 = float4(x4[i * 4u + 2u]);
-        float4 x3 = float4(x4[i * 4u + 3u]);
+    if ((ulong(w) & 15ul) == 0ul) {
+        device const uint4* wu[R];
         #pragma unroll
         for (uint r = 0u; r < R; ++r) {
-            uint4 wv = uint4(wu[r][i]);
-            float d = (dot(x0, fp8x4_f4(wv.x)) + dot(x1, fp8x4_f4(wv.y)))
-                    + (dot(x2, fp8x4_f4(wv.z)) + dot(x3, fp8x4_f4(wv.w)));
-            acc[r] = fma(d, sc, acc[r]);
+            uint row = min(n0 + r, p.n - 1u);
+            wu[r] = (device const uint4*)(w + ulong(row) * ulong(p.k));
+        }
+        for (uint i = lane; i < k16; i += 32u) {
+            float sc = s_row[i >> 3u];
+            float4 x0 = float4(x4[i * 4u + 0u]);
+            float4 x1 = float4(x4[i * 4u + 1u]);
+            float4 x2 = float4(x4[i * 4u + 2u]);
+            float4 x3 = float4(x4[i * 4u + 3u]);
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                uint4 wv = wu[r][i];
+                float d = (dot(x0, fp8x4_f4(wv.x)) + dot(x1, fp8x4_f4(wv.y)))
+                        + (dot(x2, fp8x4_f4(wv.z)) + dot(x3, fp8x4_f4(wv.w)));
+                acc[r] = fma(d, sc, acc[r]);
+            }
+        }
+    } else {
+        device const uint2* wu[R];
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) {
+            uint row = min(n0 + r, p.n - 1u);
+            wu[r] = (device const uint2*)(w + ulong(row) * ulong(p.k));
+        }
+        for (uint i = lane; i < k16; i += 32u) {
+            float sc = s_row[i >> 3u];
+            float4 x0 = float4(x4[i * 4u + 0u]);
+            float4 x1 = float4(x4[i * 4u + 1u]);
+            float4 x2 = float4(x4[i * 4u + 2u]);
+            float4 x3 = float4(x4[i * 4u + 3u]);
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                uint2 wa = wu[r][i * 2u];
+                uint2 wb = wu[r][i * 2u + 1u];
+                float d = (dot(x0, fp8x4_f4(wa.x)) + dot(x1, fp8x4_f4(wa.y)))
+                        + (dot(x2, fp8x4_f4(wb.x)) + dot(x3, fp8x4_f4(wb.y)));
+                acc[r] = fma(d, sc, acc[r]);
+            }
         }
     }
     #pragma unroll
@@ -723,26 +748,46 @@ kernel void laminar_moe_int4_g128_gu_fast_u4_16l(
     ulong two_i = ulong(p.inter_dim) * 2ul;
     ulong gr = ulong(eid) * two_i + ulong(c);
     ulong ur = gr + ulong(p.inter_dim);
-    device const packed_uint4* gw = (device const packed_uint4*)(gu_p + gr * kw);
-    device const packed_uint4* uw = (device const packed_uint4*)(gu_p + ur * kw);
     device const bfloat* gs = gu_s + gr * ulong(kg);
     device const bfloat* us = gu_s + ur * ulong(kg);
     device const bfloat4* x4 = (device const bfloat4*)(x + ulong(tok) * ulong(p.hidden_dim));
     float ga = 0.0f, ua = 0.0f;
-    for (uint wi = sl; wi < kw4; wi += 16u) {
-        uint grp = wi >> 2u;
-        float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
-        float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
-        float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
-        float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
-        uint4 g4 = uint4(gw[wi]);
-        uint4 u4 = uint4(uw[wi]);
-        float gd = (laminar_dm::q4_sym_dot(g4.x, f0, f1) + laminar_dm::q4_sym_dot(g4.y, f2, f3))
-                 + (laminar_dm::q4_sym_dot(g4.z, f4, f5) + laminar_dm::q4_sym_dot(g4.w, f6, f7));
-        float ud = (laminar_dm::q4_sym_dot(u4.x, f0, f1) + laminar_dm::q4_sym_dot(u4.y, f2, f3))
-                 + (laminar_dm::q4_sym_dot(u4.z, f4, f5) + laminar_dm::q4_sym_dot(u4.w, f6, f7));
-        ga = fma(gd, float(gs[grp]), ga);
-        ua = fma(ud, float(us[grp]), ua);
+    if ((ulong(gu_p) & 15ul) == 0ul) {
+        device const uint4* gw = (device const uint4*)(gu_p + gr * kw);
+        device const uint4* uw = (device const uint4*)(gu_p + ur * kw);
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+            float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+            float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+            float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+            uint4 g4 = gw[wi];
+            uint4 u4 = uw[wi];
+            float gd = (laminar_dm::q4_sym_dot(g4.x, f0, f1) + laminar_dm::q4_sym_dot(g4.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(g4.z, f4, f5) + laminar_dm::q4_sym_dot(g4.w, f6, f7));
+            float ud = (laminar_dm::q4_sym_dot(u4.x, f0, f1) + laminar_dm::q4_sym_dot(u4.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(u4.z, f4, f5) + laminar_dm::q4_sym_dot(u4.w, f6, f7));
+            ga = fma(gd, float(gs[grp]), ga);
+            ua = fma(ud, float(us[grp]), ua);
+        }
+    } else {
+        device const uint2* gw = (device const uint2*)(gu_p + gr * kw);
+        device const uint2* uw = (device const uint2*)(gu_p + ur * kw);
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+            float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+            float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+            float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+            uint2 g2a = gw[wi * 2u], g2b = gw[wi * 2u + 1u];
+            uint2 u2a = uw[wi * 2u], u2b = uw[wi * 2u + 1u];
+            float gd = (laminar_dm::q4_sym_dot(g2a.x, f0, f1) + laminar_dm::q4_sym_dot(g2a.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(g2b.x, f4, f5) + laminar_dm::q4_sym_dot(g2b.y, f6, f7));
+            float ud = (laminar_dm::q4_sym_dot(u2a.x, f0, f1) + laminar_dm::q4_sym_dot(u2a.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(u2b.x, f4, f5) + laminar_dm::q4_sym_dot(u2b.y, f6, f7));
+            ga = fma(gd, float(gs[grp]), ga);
+            ua = fma(ud, float(us[grp]), ua);
+        }
     }
     ga += simd_shuffle_xor(ga, 8); ua += simd_shuffle_xor(ua, 8);
     ga += simd_shuffle_xor(ga, 4); ua += simd_shuffle_xor(ua, 4);
@@ -857,26 +902,46 @@ kernel void laminar_moe_int4_g128_dn_per_exp_u4_16l_2r(
     ulong kw = ulong(p.inter_dim >> 3u);
     ulong dr0 = ulong(eid) * ulong(p.hidden_dim) + ulong(c0);
     ulong dr1 = ulong(eid) * ulong(p.hidden_dim) + ulong(c1);
-    device const packed_uint4* dw0 = (device const packed_uint4*)(dn_p + dr0 * kw);
-    device const packed_uint4* dw1 = (device const packed_uint4*)(dn_p + dr1 * kw);
     device const bfloat* ds0 = dn_s + dr0 * ulong(kg);
     device const bfloat* ds1 = dn_s + dr1 * ulong(kg);
     device const bfloat4* h4 = (device const bfloat4*)(h + (ulong(tok) * ulong(p.topk) + ulong(slot)) * ulong(p.inter_dim));
     float a0 = 0.0f, a1 = 0.0f;
-    for (uint wi = sl; wi < kw4; wi += 16u) {
-        uint grp = wi >> 2u;
-        float4 f0 = float4(h4[wi * 8u + 0u]), f1 = float4(h4[wi * 8u + 1u]);
-        float4 f2 = float4(h4[wi * 8u + 2u]), f3 = float4(h4[wi * 8u + 3u]);
-        float4 f4 = float4(h4[wi * 8u + 4u]), f5 = float4(h4[wi * 8u + 5u]);
-        float4 f6 = float4(h4[wi * 8u + 6u]), f7 = float4(h4[wi * 8u + 7u]);
-        uint4 d4a = uint4(dw0[wi]);
-        uint4 d4b = uint4(dw1[wi]);
-        float da = (laminar_dm::q4_sym_dot(d4a.x, f0, f1) + laminar_dm::q4_sym_dot(d4a.y, f2, f3))
-                 + (laminar_dm::q4_sym_dot(d4a.z, f4, f5) + laminar_dm::q4_sym_dot(d4a.w, f6, f7));
-        float db = (laminar_dm::q4_sym_dot(d4b.x, f0, f1) + laminar_dm::q4_sym_dot(d4b.y, f2, f3))
-                 + (laminar_dm::q4_sym_dot(d4b.z, f4, f5) + laminar_dm::q4_sym_dot(d4b.w, f6, f7));
-        a0 = fma(da, float(ds0[grp]), a0);
-        a1 = fma(db, float(ds1[grp]), a1);
+    if ((ulong(dn_p) & 15ul) == 0ul) {
+        device const uint4* dw0 = (device const uint4*)(dn_p + dr0 * kw);
+        device const uint4* dw1 = (device const uint4*)(dn_p + dr1 * kw);
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            float4 f0 = float4(h4[wi * 8u + 0u]), f1 = float4(h4[wi * 8u + 1u]);
+            float4 f2 = float4(h4[wi * 8u + 2u]), f3 = float4(h4[wi * 8u + 3u]);
+            float4 f4 = float4(h4[wi * 8u + 4u]), f5 = float4(h4[wi * 8u + 5u]);
+            float4 f6 = float4(h4[wi * 8u + 6u]), f7 = float4(h4[wi * 8u + 7u]);
+            uint4 d4a = dw0[wi];
+            uint4 d4b = dw1[wi];
+            float da = (laminar_dm::q4_sym_dot(d4a.x, f0, f1) + laminar_dm::q4_sym_dot(d4a.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(d4a.z, f4, f5) + laminar_dm::q4_sym_dot(d4a.w, f6, f7));
+            float db = (laminar_dm::q4_sym_dot(d4b.x, f0, f1) + laminar_dm::q4_sym_dot(d4b.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(d4b.z, f4, f5) + laminar_dm::q4_sym_dot(d4b.w, f6, f7));
+            a0 = fma(da, float(ds0[grp]), a0);
+            a1 = fma(db, float(ds1[grp]), a1);
+        }
+    } else {
+        device const uint2* dw0 = (device const uint2*)(dn_p + dr0 * kw);
+        device const uint2* dw1 = (device const uint2*)(dn_p + dr1 * kw);
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            float4 f0 = float4(h4[wi * 8u + 0u]), f1 = float4(h4[wi * 8u + 1u]);
+            float4 f2 = float4(h4[wi * 8u + 2u]), f3 = float4(h4[wi * 8u + 3u]);
+            float4 f4 = float4(h4[wi * 8u + 4u]), f5 = float4(h4[wi * 8u + 5u]);
+            float4 f6 = float4(h4[wi * 8u + 6u]), f7 = float4(h4[wi * 8u + 7u]);
+            uint2 da0 = dw0[wi * 2u], da1 = dw0[wi * 2u + 1u];
+            uint2 db0 = dw1[wi * 2u], db1 = dw1[wi * 2u + 1u];
+            float da = (laminar_dm::q4_sym_dot(da0.x, f0, f1) + laminar_dm::q4_sym_dot(da0.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(da1.x, f4, f5) + laminar_dm::q4_sym_dot(da1.y, f6, f7));
+            float db = (laminar_dm::q4_sym_dot(db0.x, f0, f1) + laminar_dm::q4_sym_dot(db0.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(db1.x, f4, f5) + laminar_dm::q4_sym_dot(db1.y, f6, f7));
+            a0 = fma(da, float(ds0[grp]), a0);
+            a1 = fma(db, float(ds1[grp]), a1);
+        }
     }
     a0 += simd_shuffle_xor(a0, 8); a1 += simd_shuffle_xor(a1, 8);
     a0 += simd_shuffle_xor(a0, 4); a1 += simd_shuffle_xor(a1, 4);
