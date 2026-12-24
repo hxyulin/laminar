@@ -652,6 +652,19 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|ext| ext == "lam"))
             .collect();
+        let core_dir = dir.join("core");
+        if core_dir.is_dir() {
+            files.extend(
+                fs::read_dir(&core_dir)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", core_dir.display()))
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension().is_some_and(|ext| ext == "lam")
+                            && p.file_name().is_some_and(|n| n != "mod.lam")
+                    }),
+            );
+        }
         files.sort();
         assert!(!files.is_empty(), "expected stdlib/*.lam files");
         files
@@ -713,8 +726,8 @@ mod tests {
         }
 
         let mut total_launch_fns = 0usize;
-        let mut checked_batch_fp8 = false;
-        let mut checked_verify_record_fp8 = false;
+        let mut checked_rmsnorm = false;
+        let mut checked_delta_rule = false;
 
         for (path, mut module) in raw_modules {
             resolve_lam_preludes(&mut module, &all_preludes)
@@ -768,50 +781,50 @@ mod tests {
                     );
                 }
 
-                if fn_name == "launch_qwen4_gdn_recurrence_batch_fp8" {
+                if fn_name == "launch_laminar_rmsnorm_bf16" {
                     assert!(
-                        params.contains(&("batch".to_owned(), "i32".to_owned())),
-                        "expected `batch: i32` in {fn_name}, got {params:?}"
+                        params.contains(&("dim".to_owned(), "u32".to_owned())),
+                        "expected `dim: u32` in {fn_name}, got {params:?}"
                     );
                     assert!(
-                        params.contains(&("num_k_heads".to_owned(), "i32".to_owned())),
-                        "expected `num_k_heads: i32` in {fn_name}, got {params:?}"
+                        params.contains(&("rows".to_owned(), "u32".to_owned())),
+                        "expected `rows: u32` in {fn_name}, got {params:?}"
                     );
-                    assert!(
-                        params.contains(&("num_v_heads".to_owned(), "i32".to_owned())),
-                        "expected `num_v_heads: i32` in {fn_name}, got {params:?}"
-                    );
-                    checked_batch_fp8 = true;
+                    checked_rmsnorm = true;
                 }
-                if fn_name == "launch_qwen4_gdn_recurrence_verify_record_fp8" {
+                if fn_name == "launch_laminar_delta_rule_step_bf16" {
                     assert!(
-                        params.contains(&("rows".to_owned(), "i32".to_owned())),
-                        "expected `rows: i32` in {fn_name}, got {params:?}"
+                        params.contains(&("n_tokens".to_owned(), "u32".to_owned())),
+                        "expected `n_tokens: u32` in {fn_name}, got {params:?}"
                     );
                     assert!(
-                        params.contains(&("num_k_heads".to_owned(), "i32".to_owned())),
-                        "expected `num_k_heads: i32` in {fn_name}, got {params:?}"
+                        params.contains(&("n_heads".to_owned(), "u32".to_owned())),
+                        "expected `n_heads: u32` in {fn_name}, got {params:?}"
                     );
                     assert!(
-                        params.contains(&("num_v_heads".to_owned(), "i32".to_owned())),
-                        "expected `num_v_heads: i32` in {fn_name}, got {params:?}"
+                        params.contains(&("k_dim".to_owned(), "u32".to_owned())),
+                        "expected `k_dim: u32` in {fn_name}, got {params:?}"
                     );
-                    checked_verify_record_fp8 = true;
+                    assert!(
+                        params.contains(&("v_dim".to_owned(), "u32".to_owned())),
+                        "expected `v_dim: u32` in {fn_name}, got {params:?}"
+                    );
+                    checked_delta_rule = true;
                 }
             }
         }
 
         assert!(
             total_launch_fns > 100,
-            "expected >100 generated CUDA launch functions across stdlib/*.lam, got {total_launch_fns}"
+            "expected >100 generated CUDA launch functions across stdlib/*.lam and stdlib/core/*.lam, got {total_launch_fns}"
         );
         assert!(
-            checked_batch_fp8,
-            "did not encounter `launch_qwen4_gdn_recurrence_batch_fp8` in stdlib/*.lam"
+            checked_rmsnorm,
+            "did not encounter `launch_laminar_rmsnorm_bf16` in stdlib/core/*.lam"
         );
         assert!(
-            checked_verify_record_fp8,
-            "did not encounter `launch_qwen4_gdn_recurrence_verify_record_fp8` in stdlib/*.lam"
+            checked_delta_rule,
+            "did not encounter `launch_laminar_delta_rule_step_bf16` in stdlib/core/*.lam"
         );
     }
 }

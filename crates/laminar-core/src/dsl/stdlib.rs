@@ -1,6 +1,6 @@
 //! Self-hosted [`KernelStdlib`] registry parsed directly from `stdlib/*.lam`.
 //!
-//! All 12 built-in kernels (9 declarative structured operators + 3 multi-backend
+//! All 5 built-in kernels (3 declarative structured presets + 2 multi-backend
 //! [`crate::dsl::CustomKernelOp`] kernels with inline PTX/MSL/GLSL/CPU intrinsics) live in
 //! `stdlib/*.lam` as the single source of truth, embedded via `include_str!` and parsed with
 //! [`crate::lang::parse_lam`]. External directories of `*.lam` files can also be loaded via
@@ -28,10 +28,6 @@ use crate::{
 /// Embedded self-hosted `.lam` standard library source files `(filename, source)`.
 pub const STDLIB_EMBEDDED_SOURCES: &[(&str, &str)] = &[
     (
-        "qwen4_decode.lam",
-        include_str!("../../../../stdlib/qwen4_decode.lam"),
-    ),
-    (
         "blackwell_sm120.lam",
         include_str!("../../../../stdlib/blackwell_sm120.lam"),
     ),
@@ -41,64 +37,12 @@ pub const STDLIB_EMBEDDED_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Extended self-hosted kernel suites embedded from `stdlib/*.lam` (INT8/HINT4XL,
-/// Qwen4 hot decode, batch verify, MTP batch, and GDN batch/MTP).
+/// Extended self-hosted kernel suites embedded from `stdlib/*.lam` (HINT4XL,
+/// descriptor suites, Mistral 5, and canonical `stdlib/core/mod.lam`).
 pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
-    (
-        "int8_kernels.lam",
-        include_str!("../../../../stdlib/int8_kernels.lam"),
-    ),
     (
         "hint4_kernels.lam",
         include_str!("../../../../stdlib/hint4_kernels.lam"),
-    ),
-    (
-        "qwen4_hot_decode.lam",
-        include_str!("../../../../stdlib/qwen4_hot_decode.lam"),
-    ),
-    (
-        "qwen4_batch_verify.lam",
-        include_str!("../../../../stdlib/qwen4_batch_verify.lam"),
-    ),
-    (
-        "qwen4_mtp_batch.lam",
-        include_str!("../../../../stdlib/qwen4_mtp_batch.lam"),
-    ),
-    (
-        "qwen4_gdn_batch_mtp.lam",
-        include_str!("../../../../stdlib/qwen4_gdn_batch_mtp.lam"),
-    ),
-    (
-        "qwen4_wave3a.lam",
-        include_str!("../../../../stdlib/qwen4_wave3a.lam"),
-    ),
-    (
-        "qwen4_misc_vision.lam",
-        include_str!("../../../../stdlib/qwen4_misc_vision.lam"),
-    ),
-    (
-        "qwen4_experts.lam",
-        include_str!("../../../../stdlib/qwen4_experts.lam"),
-    ),
-    (
-        "qwen4_hc.lam",
-        include_str!("../../../../stdlib/qwen4_hc.lam"),
-    ),
-    (
-        "qwen4_moe.lam",
-        include_str!("../../../../stdlib/qwen4_moe.lam"),
-    ),
-    (
-        "qwen4_gdn.lam",
-        include_str!("../../../../stdlib/qwen4_gdn.lam"),
-    ),
-    (
-        "qwen4_mtp.lam",
-        include_str!("../../../../stdlib/qwen4_mtp.lam"),
-    ),
-    (
-        "qwen4_qsa.lam",
-        include_str!("../../../../stdlib/qwen4_qsa.lam"),
     ),
     (
         "tile_descriptors.lam",
@@ -251,12 +195,9 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
 /// [`KernelProgram`] definitions loaded by [`KernelStdlib::with_env_defaults`].
 pub const STDLIB_PATH_ENV: &str = "LAMINAR_STDLIB_PATH";
 
-/// Canonical names of the 3 self-hosted [`crate::dsl::CustomKernelOp`] stdlib kernels.
-pub const STDLIB_CUSTOM_NAMES: &[&str] = &[
-    "stdlib_q4_g64_affine_gemv",
-    "stdlib_flash_decode_splitkv",
-    "stdlib_qwen4_experts_down_combine_nvfp4_decode",
-];
+/// Canonical names of the 2 self-hosted [`crate::dsl::CustomKernelOp`] stdlib kernels.
+pub const STDLIB_CUSTOM_NAMES: &[&str] =
+    &["stdlib_q4_g64_affine_gemv", "stdlib_flash_decode_splitkv"];
 
 fn parsed_embedded_programs() -> &'static [KernelProgram] {
     static CACHE: OnceLock<Vec<KernelProgram>> = OnceLock::new();
@@ -473,7 +414,7 @@ fn parsed_suite_file(file_idx: usize) -> &'static [KernelProgram] {
     })
 }
 
-/// Looks up one of the 12 built-in kernels parsed from `stdlib/*.lam`.
+/// Looks up one of the 5 built-in kernels parsed from `stdlib/*.lam`.
 #[must_use]
 pub fn builtin_program(name: &str) -> Option<KernelProgram> {
     parsed_embedded_programs()
@@ -560,7 +501,7 @@ impl KernelStdlib {
     }
 
     /// Creates a [`KernelStdlib`] populated by parsing the embedded `stdlib/*.lam` sources
-    /// (9 structured presets + 3 multi-backend custom kernels).
+    /// (3 structured presets + 2 multi-backend custom kernels).
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut stdlib = Self::new();
@@ -813,7 +754,7 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
     (category.to_owned(), tags)
 }
 
-/// Returns all 3 self-hosted [`crate::dsl::CustomKernelOp`] stdlib kernels in canonical order.
+/// Returns all 2 self-hosted [`crate::dsl::CustomKernelOp`] stdlib kernels in canonical order.
 #[must_use]
 pub fn all_stdlib_custom_kernels() -> Vec<KernelProgram> {
     STDLIB_CUSTOM_NAMES
@@ -835,14 +776,6 @@ pub fn stdlib_q4_g64_affine_gemv() -> KernelProgram {
 #[must_use]
 pub fn stdlib_flash_decode_splitkv() -> KernelProgram {
     builtin_program("stdlib_flash_decode_splitkv").expect("embedded stdlib_flash_decode_splitkv")
-}
-
-/// Self-hosted exact-ABI Qwen 4 `B=1` decode routed expert NVFP4 down-projection + weighted
-/// combine + fused `+ sigmoid(shared_gate) * shared_out` kernel (`stdlib/qwen4_decode.lam`).
-#[must_use]
-pub fn stdlib_qwen4_experts_down_combine_nvfp4_decode() -> KernelProgram {
-    builtin_program("stdlib_qwen4_experts_down_combine_nvfp4_decode")
-        .expect("embedded stdlib_qwen4_experts_down_combine_nvfp4_decode")
 }
 
 /// Returns all unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs

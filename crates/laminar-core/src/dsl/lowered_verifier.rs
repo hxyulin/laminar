@@ -2454,7 +2454,7 @@ extern "C" uint32_t bad_cpu(float x) {
     #[test]
     fn verifies_declarative_stdlib_modules_cuda_and_metal() {
         let stdlib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
-        let files = ["core/mod.lam", "mistral5.lam", "qwen4_gdn_batch_mtp.lam"];
+        let files = ["core/mod.lam", "mistral5.lam"];
 
         let mut all_preludes = Vec::new();
         let mut parsed_modules = Vec::new();

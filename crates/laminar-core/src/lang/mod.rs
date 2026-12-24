@@ -218,9 +218,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_all_twelve_stdlib_kernels_and_multi_kernel_file() {
+    fn round_trips_all_builtin_stdlib_kernels_and_multi_kernel_file() {
         let stdlib = KernelStdlib::with_builtins();
-        assert_eq!(stdlib.len(), 12);
+        assert_eq!(stdlib.len(), 5);
 
         let all_programs: Vec<KernelProgram> =
             stdlib.entries().map(|e| e.program.clone()).collect();
@@ -652,7 +652,7 @@ kernel sample_gemv {
     }
 
     #[test]
-    fn typechecks_lowers_and_codegen_stdlib_graphs_and_qwen4_hot_decode() {
+    fn typechecks_lowers_and_codegen_stdlib_graphs_and_core_norm() {
         use crate::{
             codegen_rust::{HostCodegenTarget, emit_rust_bindings},
             dsl::TargetArch,
@@ -683,16 +683,16 @@ kernel sample_gemv {
         }
 
         // 2. Parse, format round-trip, typecheck, emit CUDA sm120a/sm89, and generate Rust bindings
-        //    for all 11 hot Qwen 4 decode kernels in stdlib/qwen4_hot_decode.lam.
-        let hot_src = include_str!("../../../../stdlib/qwen4_hot_decode.lam");
-        let hot_mod = parse_lam_module(hot_src).expect("parse stdlib/qwen4_hot_decode.lam");
-        assert_eq!(hot_mod.kernels.len(), 18);
-        let formatted_hot = format_lam_module(&hot_mod);
-        let reparsed_hot = parse_lam_module(&formatted_hot).expect("reparse formatted hot decode");
-        assert_eq!(hot_mod, reparsed_hot);
-        typecheck_module(&hot_mod).expect("typecheck stdlib/qwen4_hot_decode.lam");
+        //    for the canonical normalization kernels in stdlib/core/norm.lam.
+        let norm_src = include_str!("../../../../stdlib/core/norm.lam");
+        let norm_mod = parse_lam_module(norm_src).expect("parse stdlib/core/norm.lam");
+        assert_eq!(norm_mod.kernels.len(), 3);
+        let formatted_norm = format_lam_module(&norm_mod);
+        let reparsed_norm = parse_lam_module(&formatted_norm).expect("reparse formatted core norm");
+        assert_eq!(norm_mod, reparsed_norm);
+        typecheck_module(&norm_mod).expect("typecheck stdlib/core/norm.lam");
 
-        for k in &hot_mod.kernels {
+        for k in &norm_mod.kernels {
             let e120 = k
                 .emit(TargetArch::CudaSm120a)
                 .unwrap_or_else(|err| panic!("emit sm120a {}: {err}", k.name));
@@ -705,16 +705,16 @@ kernel sample_gemv {
         }
 
         let rust_cuda = emit_rust_bindings(
-            &hot_mod,
+            &norm_mod,
             HostCodegenTarget::CudaRust,
             TargetArch::CudaSm120a,
-            "Qwen4LaminarKernels",
+            "CoreNormKernels",
         )
         .expect("emit CUDA Rust bindings");
-        assert!(rust_cuda.contains("pub struct Qwen4LaminarKernels"));
-        assert!(rust_cuda.contains("pub fn launch_qwen4_hc_inject_rms_norm_1p"));
-        assert!(rust_cuda.contains("pub fn launch_qwen4_linear_nvfp4_k2048_rows"));
-        assert!(rust_cuda.contains("args.launch_pdl"));
+        assert!(rust_cuda.contains("pub struct CoreNormKernels"));
+        assert!(rust_cuda.contains("pub fn launch_laminar_rmsnorm_bf16"));
+        assert!(rust_cuda.contains("pub fn launch_laminar_post_norm_add_rmsnorm_bf16"));
+        assert!(rust_cuda.contains("pub fn launch_laminar_layernorm_bf16"));
 
         let rust_graphs = emit_rust_bindings(
             &graphs_mod,

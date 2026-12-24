@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn manifest_from_programs_roundtrips_json_and_emits_rust_dispatch() {
-        let progs = vec![presets::qwen4_nvfp4_gemv_k2048()];
+        let progs = vec![presets::qwen4_nvfp4_gemv_cluster16_sm120()];
         let targets = vec![
             TargetSpec::from_preset("rtx5090").expect("rtx5090"),
             TargetSpec::from_preset("rtx4090").expect("rtx4090"),
@@ -785,16 +785,22 @@ mod tests {
         assert_eq!(manifest, reparsed);
 
         let e5090 = manifest
-            .resolve("qwen4_nvfp4_gemv_k2048", "cuda-sm120a", "32gb", 1, 1)
+            .resolve(
+                "qwen4_nvfp4_gemv_cluster16_sm120",
+                "cuda-sm120a",
+                "32gb",
+                1,
+                1,
+            )
             .expect("sm120 entry");
         assert_eq!(e5090.backend, "cuda");
         assert_eq!(e5090.sha256.len(), 64);
 
-        let rust = manifest.emit_rust_dispatch_table("Qwen4");
-        assert!(rust.contains("pub struct Qwen4Dispatch;"));
+        let rust = manifest.emit_rust_dispatch_table("Core");
+        assert!(rust.contains("pub struct CoreDispatch;"));
         assert!(rust.contains("pub fn resolve_artifact("));
         assert!(rust.contains("SIPHON_JIT_DIR"));
-        assert!(rust.contains("rtx5090/qwen4_nvfp4_gemv_k2048.cu"));
-        assert!(rust.contains("metal-m5-max/qwen4_nvfp4_gemv_k2048.metal"));
+        assert!(rust.contains("rtx5090/qwen4_nvfp4_gemv_cluster16_sm120.cu"));
+        assert!(rust.contains("metal-m5-max/qwen4_nvfp4_gemv_cluster16_sm120.metal"));
     }
 }

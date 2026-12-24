@@ -131,9 +131,7 @@ pub(super) fn emit_custom_cuda(
         params.join(",\n    ")
     );
 
-    let prelude_manual_pdl = (body_code.contains("siphon_hint4::")
-        || body_code.contains("siphon_qwen4_"))
-        && sched.pdl.wait_after_preload;
+    let prelude_manual_pdl = body_code.contains("siphon_hint4::") && sched.pdl.wait_after_preload;
     let has_manual_pdl_wait = explicit_manual_pdl
         || body_code.contains("pdl_wait")
         || helper_code.contains("pdl_wait")

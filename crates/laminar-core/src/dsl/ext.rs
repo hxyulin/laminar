@@ -46,7 +46,7 @@ pub enum PdlMode {
 /// on kernel semantics.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SourceLoc {
-    /// Logical `.lam` filename (e.g. `"stdlib/qwen4_hc.lam"`).
+    /// Logical `.lam` filename (e.g. `"stdlib/core/norm.lam"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// 1-based line number of the `helper` raw string in `file`.

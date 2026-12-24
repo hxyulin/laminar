@@ -2679,8 +2679,8 @@ fn test_live_metal_audit_and_autotune_declarative_qwen4() {
     // 3. Verify ZERO `intrinsic metal` blocks remain across the migrated stdlib suites!
     for file_src in [
         include_str!("../../../stdlib/portable_quant.lam"),
-        include_str!("../../../stdlib/qwen4_decode.lam"),
-        include_str!("../../../stdlib/int8_kernels.lam"),
+        include_str!("../../../stdlib/blackwell_sm120.lam"),
+        include_str!("../../../stdlib/core/norm.lam"),
     ] {
         for prog in laminar_core::lang::parse_lam(file_src).unwrap() {
             if let laminar_core::dsl::KernelBody::Custom(ref custom) = prog.body {
@@ -3462,62 +3462,6 @@ fn test_live_cuda_contract_tactic_racing_tile_and_contract() {
 
     eprintln!("\n{}", tile_rep.format_summary());
     eprintln!("{}", gemv_rep.format_summary());
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn test_cuda_stdlib_modules_elementwise_norm_compile_zero_spills() {
-    use laminar_core::dsl::{TargetArch, emit_cuda_stdlib_module};
-    use std::process::Command;
-
-    if Command::new("nvcc").arg("--version").output().is_err() {
-        return;
-    }
-
-    let tmp_dir = std::env::temp_dir().join(format!("laminar_s4_cuda_mods_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-
-    for module in ["elementwise", "norm"] {
-        for (arch, arch_flag, sm89_def) in [
-            (TargetArch::CudaSm120a, "-arch=sm_120a", "-DSIPHON_SM89=0"),
-            (TargetArch::CudaSm89, "-arch=sm_89", "-DSIPHON_SM89=1"),
-        ] {
-            let cu = emit_cuda_stdlib_module(module, arch).unwrap();
-            let cu_path = tmp_dir.join(format!("{module}_{arch}.cu"));
-            let cubin_path = tmp_dir.join(format!("{module}_{arch}.cubin"));
-            std::fs::write(&cu_path, &cu).unwrap();
-            let out = Command::new("nvcc")
-                .args([
-                    "--cubin",
-                    "-O3",
-                    arch_flag,
-                    sm89_def,
-                    "-Xptxas=-v",
-                    cu_path.to_str().unwrap(),
-                    "-o",
-                    cubin_path.to_str().unwrap(),
-                ])
-                .output()
-                .expect("run nvcc");
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                out.status.success(),
-                "nvcc failed for cuda_modules/{module} ({arch}):\n{stderr}"
-            );
-            for line in stderr.lines() {
-                if line.contains("bytes stack frame") {
-                    assert!(
-                        line.contains(
-                            "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
-                        ),
-                        "unexpected spill in cuda_modules/{module} ({arch}): {line}"
-                    );
-                }
-            }
-        }
-    }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 

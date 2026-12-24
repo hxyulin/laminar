@@ -1115,7 +1115,7 @@ mod tests {
         );
 
         let fm = command()
-            .try_get_matches_from(["laminar", "fmt", "--check", "stdlib/qwen4_decode.lam"])
+            .try_get_matches_from(["laminar", "fmt", "--check", "stdlib/core/norm.lam"])
             .expect("fmt should parse");
         let (fsub, fsub_m) = fm.subcommand().expect("fmt");
         assert_eq!(fsub, "fmt");
@@ -1326,15 +1326,15 @@ mod tests {
     fn check_fmt_emit_export_stdlib_and_graph_roundtrip_on_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
         let stdlib = KernelStdlib::with_builtins();
-        assert_eq!(stdlib.len(), 12);
+        assert_eq!(stdlib.len(), 5);
 
         let export_dir = dir.path().join("exported");
         run_export_stdlib(&stdlib, &export_dir).expect("export stdlib");
         let mut reloaded = KernelStdlib::new();
         let loaded_count = reloaded.load_dir(&export_dir).expect("reload exported dir");
-        assert_eq!(loaded_count, 12);
+        assert_eq!(loaded_count, 5);
 
-        let spec_path = export_dir.join("qwen4_nvfp4_gemv_k2048.lam");
+        let spec_path = export_dir.join("qwen4_nvfp4_gemv_cluster16_sm120.lam");
         let spec_str = spec_path.to_str().expect("utf8 path").to_owned();
         run_check(&reloaded, std::slice::from_ref(&spec_str), None)
             .expect("structural check succeeds");
@@ -1367,11 +1367,10 @@ mod tests {
             .expect("fmt --check passes after --write");
 
         // Verify emitting directly from a .lam file works.
-        let out_path = dir.path().join("down_combine_sm89.cu");
-        let dc_lam = export_dir.join("stdlib_qwen4_experts_down_combine_nvfp4_decode.lam");
+        let out_path = dir.path().join("gemv_sm89.cu");
         run_emit(
             &reloaded,
-            dc_lam.to_str().expect("utf8 path"),
+            spec_path.to_str().expect("utf8 path"),
             TargetArch::CudaSm89,
             None,
             &[],
@@ -1382,7 +1381,7 @@ mod tests {
         )
         .expect("adapted emit from .lam succeeds");
         let emitted = fs::read_to_string(&out_path).expect("read emitted cu");
-        assert!(emitted.contains("void qwen4_experts_down_combine_nvfp4_decode("));
+        assert!(emitted.contains("void qwen4_nvfp4_gemv_cluster16_sm120("));
         assert!(emitted.contains("e2m1x2_to_f16x2_sm89"));
 
         // Verify `laminar graph` accepts a direct config.json file path.
@@ -1446,7 +1445,7 @@ mod tests {
             .try_get_matches_from([
                 "laminar",
                 "manifest",
-                "stdlib/qwen4_decode.lam",
+                "stdlib/core/norm.lam",
                 "--targets",
                 "rtx5090,rtx4090,metal-m5-max",
                 "--vram-tier",
@@ -1603,8 +1602,15 @@ kernel demo_tunable {
 
         let stdlib = KernelStdlib::with_builtins();
         let rtx5090 = TargetSpec::from_preset("rtx5090").expect("rtx5090");
-        run_auto_schedule(&stdlib, "qwen4_nvfp4_gemv_k2048", &rtx5090, None, 3, false)
-            .expect("run_auto_schedule stdlib kernel");
+        run_auto_schedule(
+            &stdlib,
+            "qwen4_nvfp4_gemv_cluster16_sm120",
+            &rtx5090,
+            None,
+            3,
+            false,
+        )
+        .expect("run_auto_schedule stdlib kernel");
     }
 
     #[test]
@@ -1658,7 +1664,7 @@ kernel demo_tunable {
             .try_get_matches_from([
                 "laminar",
                 "autotune",
-                "qwen4_nvfp4_gemv_k2048",
+                "laminar_rmsnorm_bf16",
                 "--target",
                 "rtx4090",
                 "--top-k",
@@ -1763,7 +1769,7 @@ kernel demo_tunable {
             .try_get_matches_from([
                 "laminar",
                 "jit",
-                "qwen4_hc_down_splitk_fp8_rows",
+                "laminar_rmsnorm_bf16",
                 "--arch",
                 "cuda-sm120a",
                 "--out-dir",
@@ -1777,7 +1783,7 @@ kernel demo_tunable {
         assert_eq!(sub, "jit");
         assert_eq!(
             args.get_one::<String>("spec").map(String::as_str),
-            Some("qwen4_hc_down_splitk_fp8_rows")
+            Some("laminar_rmsnorm_bf16")
         );
         assert_eq!(
             args.get_one::<TargetArch>("arch"),
@@ -1788,14 +1794,14 @@ kernel demo_tunable {
         assert!(args.get_flag("json"));
 
         let stdlib = KernelStdlib::with_builtins();
-        let prog = load_program(&stdlib, "qwen4_hc_down_splitk_fp8_rows", None)
-            .expect("embedded qwen4 suite kernel must resolve without --stdlib");
-        assert_eq!(prog.name, "qwen4_hc_down_splitk_fp8_rows");
+        let prog = load_program(&stdlib, "laminar_rmsnorm_bf16", None)
+            .expect("embedded core suite kernel must resolve without --stdlib");
+        assert_eq!(prog.name, "laminar_rmsnorm_bf16");
 
         // Unsupported arch (e.g. CPU) must be rejected cleanly before compilation.
         let err = run_jit(
             &stdlib,
-            "qwen4_hc_down_splitk_fp8_rows",
+            "laminar_rmsnorm_bf16",
             TargetArch::CpuNeon,
             dir.path(),
             None,

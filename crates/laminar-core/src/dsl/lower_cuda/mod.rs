@@ -22,23 +22,6 @@ use crate::dsl::{
 /// Canonical HINT4L / HINT4XL LUT tables and templated CUDA device helpers, lazily emitted
 /// once per translation unit when any kernel references `siphon_hint4::`.
 const HINT4_CUDA_PRELUDE: &str = include_str!("../hint4_cuda_prelude.cuh");
-/// Canonical Qwen 4 common math/PTX/quant helpers, lazily emitted once per translation unit
-/// when any kernel references `siphon_qwen4`.
-const QWEN4_COMMON_PRELUDE: &str = include_str!("../qwen4_common_prelude.cuh");
-/// Canonical Qwen 4 vision helpers, lazily emitted when any kernel references `siphon_qwen4_vision`.
-const QWEN4_VISION_PRELUDE: &str = include_str!("../qwen4_vision_prelude.cuh");
-/// Canonical Qwen 4 grouped MoE templates, lazily emitted when any kernel references `siphon_qwen4_experts`.
-const QWEN4_EXPERTS_PRELUDE: &str = include_str!("../qwen4_experts_prelude.cuh");
-/// Canonical Qwen 4 Hyper-Connection/PLE helpers, lazily emitted when any kernel references `siphon_qwen4_hc`.
-const QWEN4_HC_PRELUDE: &str = include_str!("../qwen4_hc_prelude.cuh");
-/// Canonical Qwen 4 MoE/router/INT8 helpers, lazily emitted when any kernel references `siphon_qwen4_moe`.
-const QWEN4_MOE_PRELUDE: &str = include_str!("../qwen4_moe_prelude.cuh");
-/// Canonical Qwen 4 Gated DeltaNet helpers, lazily emitted when any kernel references `siphon_qwen4_gdn`.
-const QWEN4_GDN_PRELUDE: &str = include_str!("../qwen4_gdn_prelude.cuh");
-/// Canonical Qwen 4 MTP/DFlash/sampler helpers, lazily emitted when any kernel references `siphon_qwen4_mtp`.
-const QWEN4_MTP_PRELUDE: &str = include_str!("../qwen4_mtp_prelude.cuh");
-/// Canonical Qwen 4 QSA attention/indexer helpers, lazily emitted when any kernel references `siphon_qwen4_qsa`.
-const QWEN4_QSA_PRELUDE: &str = include_str!("../qwen4_qsa_prelude.cuh");
 
 mod attention;
 mod gemm;
@@ -68,10 +51,6 @@ fn program_uses_marker(program: &KernelProgram, marker: &str) -> bool {
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Lazily emits every referenced CUDA prelude once per translation unit."
-)]
 fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     if programs
         .iter()
@@ -79,68 +58,6 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         out.push('\n');
         out.push_str(HINT4_CUDA_PRELUDE);
-    }
-    let uses_experts = programs
-        .iter()
-        .any(|p| program_uses_marker(p, "siphon_qwen4_experts"));
-    let uses_hc = programs
-        .iter()
-        .any(|p| program_uses_marker(p, "siphon_qwen4_hc"));
-    let uses_moe = programs
-        .iter()
-        .any(|p| program_uses_marker(p, "siphon_qwen4_moe"));
-    let uses_gdn = programs
-        .iter()
-        .any(|p| program_uses_marker(p, "siphon_qwen4_gdn"));
-    let uses_mtp = programs
-        .iter()
-        .any(|p| program_uses_marker(p, "siphon_qwen4_mtp"));
-    let uses_qsa = programs
-        .iter()
-        .any(|p| program_uses_marker(p, "siphon_qwen4_qsa"));
-    let uses_common = uses_experts
-        || uses_hc
-        || uses_moe
-        || uses_gdn
-        || uses_mtp
-        || uses_qsa
-        || programs.iter().any(|p| {
-            program_uses_marker(p, "siphon_qwen4::") || program_uses_marker(p, "siphon_qwen4;")
-        });
-    if uses_common {
-        out.push('\n');
-        out.push_str(QWEN4_COMMON_PRELUDE);
-    }
-    if programs
-        .iter()
-        .any(|p| program_uses_marker(p, "siphon_qwen4_vision"))
-    {
-        out.push('\n');
-        out.push_str(QWEN4_VISION_PRELUDE);
-    }
-    if uses_experts {
-        out.push('\n');
-        out.push_str(QWEN4_EXPERTS_PRELUDE);
-    }
-    if uses_hc {
-        out.push('\n');
-        out.push_str(QWEN4_HC_PRELUDE);
-    }
-    if uses_moe {
-        out.push('\n');
-        out.push_str(QWEN4_MOE_PRELUDE);
-    }
-    if uses_gdn {
-        out.push('\n');
-        out.push_str(QWEN4_GDN_PRELUDE);
-    }
-    if uses_mtp {
-        out.push('\n');
-        out.push_str(QWEN4_MTP_PRELUDE);
-    }
-    if uses_qsa {
-        out.push('\n');
-        out.push_str(QWEN4_QSA_PRELUDE);
     }
 
     if programs

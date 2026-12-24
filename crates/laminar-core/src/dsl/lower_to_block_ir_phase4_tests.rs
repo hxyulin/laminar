@@ -429,9 +429,39 @@ fn part1_pass4_rejects_atomic_then_unsynced_read_race_but_allows_concurrent_atom
 // Part 2: Promoted Kernels — Multi-Backend Emission & FP64 Oracle Parity
 // ============================================================================
 
+fn make_quant_act_int8_prog() -> KernelProgram {
+    crate::lang::parse_lam_single(
+        r"
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel test_quantize_int8_rows {
+    utility_desc(
+        op = quant_act_int8,
+    );
+}
+",
+    )
+    .expect("parse quant_act_int8")
+}
+
+fn make_expert_group_prog() -> KernelProgram {
+    crate::lang::parse_lam_single(
+        r"
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel test_expert_group {
+    moe_desc(
+        op = expert_group,
+        num_experts = 256,
+        top_k = 8,
+    );
+}
+",
+    )
+    .expect("parse expert_group")
+}
+
 #[test]
 fn phase4_all_promoted_kernels_lower_verify_and_emit_all_8_backends() {
-    let names = [
+    let stdlib_names = [
         "laminar_topk_f32_i32",
         "laminar_sample_topkp_dflash_f32",
         "laminar_moe_csr_group_u32",
@@ -440,12 +470,12 @@ fn phase4_all_promoted_kernels_lower_verify_and_emit_all_8_backends() {
         "ml5_dsa_indexer_scores_fp8",
         "ml5_dsa_indexer_scores_int4",
         "ml5_dsa_indexer_topk",
-        "qwen4_quantize_int8_rows",
-        "qwen4_expert_group",
     ];
+    let mut programs: Vec<KernelProgram> = stdlib_names.into_iter().map(load_stdlib).collect();
+    programs.push(make_quant_act_int8_prog());
+    programs.push(make_expert_group_prog());
 
-    for name in names {
-        let prog = load_stdlib(name);
+    for prog in programs {
         let (kernel, report) = try_lower_to_block_ir(&prog)
             .unwrap_or_else(|| panic!("`{}` was not lowered by BlockIr", prog.name))
             .unwrap_or_else(|e| panic!("`{}` failed BlockIr passes: {e}", prog.name));
@@ -512,7 +542,7 @@ fn phase4_embed_wide_init_and_quant_act_int8_match_fp64_reference() {
     }
 
     // 2. QuantActInt8
-    let prog_q = load_stdlib("qwen4_quantize_int8_rows");
+    let prog_q = make_quant_act_int8_prog();
     let (k_q, _) = try_lower_to_block_ir(&prog_q).unwrap().unwrap();
     let rows_u = 3usize;
     let k_u = 64usize;
@@ -1058,7 +1088,7 @@ fn phase4_moe_expert_csr_group_and_expert_group_match_reference() {
     }
 
     // 2. ExpertGroup (multi-tile >64 pairs per expert + masked -1 entries)
-    let prog_eg = load_stdlib("qwen4_expert_group");
+    let prog_eg = make_expert_group_prog();
     let (k_eg, _) = try_lower_to_block_ir(&prog_eg).unwrap().unwrap();
     let num_experts = 8i32;
     let mut ids_eg = vec![2i32; 70]; // 70 pairs -> 2 tiles (64 + 6)

@@ -21,7 +21,6 @@ pub mod codec_proofs;
 pub mod contract_ir;
 #[cfg(feature = "backend-cpu-cpp")]
 pub mod cpu_microkernels;
-pub mod cuda_modules;
 pub mod dflash_ir;
 #[cfg(feature = "backend-cpu-cpp")]
 pub mod emit_block_cpu;
@@ -197,7 +196,6 @@ pub use codec_proofs::{
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 #[cfg(feature = "backend-cpu-cpp")]
 pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
-pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use dflash_ir::{DflashOp, DflashSpec};
 #[cfg(feature = "backend-cpu-cpp")]
 pub use emit_block_cpu::{emit_block_kernel_cpu, scalar_kernel_cpu_grid_exprs};
@@ -339,7 +337,6 @@ pub use stdlib::{
     STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV, STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin,
     all_stdlib_custom_kernels, builtin_program, embedded_program, embedded_stdlib_vfs_lookup,
     mistral5_suite_programs, stdlib_flash_decode_splitkv, stdlib_q4_g64_affine_gemv,
-    stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
 pub use tiled_gemm_ir::{OutputFusion, TiledGemmSpec, TiledGemmSwizzle};
@@ -741,7 +738,7 @@ mod tests {
     #[test]
     fn kernel_program_lam_round_trip() {
         let stdlib = KernelStdlib::with_builtins();
-        assert_eq!(stdlib.len(), 12);
+        assert_eq!(stdlib.len(), 5);
         for entry in stdlib.entries() {
             let lam = entry.program.to_lam();
             let parsed = KernelProgram::from_lam(&lam).expect("parse program from .lam");
@@ -765,7 +762,8 @@ mod tests {
 
     #[test]
     fn schedule_validation_rejects_blackwell_features_on_sm89_and_adapts_cleanly() {
-        let mut prog = presets::qwen4_nvfp4_gemv_k2048();
+        let mut prog = presets::qwen4_nvfp4_gemv_cluster16_sm120();
+        prog.schedule.reduce_scope = ReduceScope::Warp;
         // Preset has PDL enabled -> must fail on sm_89 without adapt.
         let err = prog
             .validate(TargetArch::CudaSm89)
@@ -791,7 +789,7 @@ mod tests {
         assert!(prog.validate(TargetArch::CudaSm89).is_err());
 
         // adapt_for_arch(CudaSm89) must cleanly lower everything so validate() succeeds.
-        let mut full_blackwell = presets::qwen4_nvfp4_gemv_k2048();
+        let mut full_blackwell = presets::qwen4_nvfp4_gemv_cluster16_sm120();
         full_blackwell.schedule.load_policy = LoadPolicy::TmaBulk;
         full_blackwell.schedule.mma = MmaInst::CudaMxf4Nvf4Sm120;
         full_blackwell.schedule.reduce_scope = ReduceScope::Cluster { size: 8 };
@@ -877,10 +875,13 @@ mod tests {
     #[test]
     fn pdl_safety_audit_forbids_restrict_on_activations_and_orders_wait_after_preload() {
         let pdl_presets = [
-            presets::qwen4_nvfp4_gemv_k2048(),
-            presets::qwen4_nvfp4_gate_up_swiglu(),
-            presets::qwen4_rms_norm_quant_mxfp8(),
-            presets::qwen4_moe_down_combine_nvfp4(),
+            presets::qwen4_nvfp4_gemv_cluster16_sm120(),
+            embedded_program("contract_qwen4_nvfp4_gemv_k2048")
+                .expect("contract_qwen4_nvfp4_gemv_k2048"),
+            embedded_program("contract_qwen4_experts_down_combine_nvfp4_decode")
+                .expect("contract_qwen4_experts_down_combine_nvfp4_decode"),
+            embedded_program("contract_qwen4_linear_fp8_gemv_bf16")
+                .expect("contract_qwen4_linear_fp8_gemv_bf16"),
         ];
 
         for preset in pdl_presets {
@@ -1128,8 +1129,8 @@ mod tests {
 
     #[test]
     fn blackwell_mxf4nvf4_tc_gemm_and_cluster16_gemv_emit_genuine_ptx_and_sm89_fallbacks() {
-        assert_eq!(PRESET_NAMES.len(), 9);
-        assert_eq!(all_presets().len(), 9);
+        assert_eq!(PRESET_NAMES.len(), 3);
+        assert_eq!(all_presets().len(), 3);
 
         // 1. Blackwell mxf4nvf4 Tensor Core GEMM
         let tc = presets::qwen4_nvfp4_tc_gemm_sm120();
@@ -1193,8 +1194,45 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies grouped and non-grouped swiglu_fused exact drop-in ABI, PDL safety, and .lam round-trip."
+    )]
     fn qwen4_experts_gate_up_nvfp4_decode_matches_exact_dropin_abi_and_pdl_safety() {
-        let prog = presets::qwen4_experts_gate_up_nvfp4_decode();
+        let prog = KernelProgram::from_lam(
+            r"
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_experts_gate_up_nvfp4_decode {
+    op swiglu_fused(
+        hidden = 2048,
+        intermediate = 512,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        grouped_experts = 8,
+    );
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 2048),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+    epilogue {
+        scale_outer();
+        silu_mul_gate();
+    }
+}
+",
+        )
+        .expect("parse grouped swiglu_fused");
         let sm120 = prog
             .emit(TargetArch::CudaSm120a)
             .expect("drop-in preset must emit on sm_120a");
@@ -1245,23 +1283,56 @@ mod tests {
         assert!(!body.contains("__syncthreads"));
 
         // Verify .lam omits `grouped_experts` when None and round-trips cleanly.
-        let non_grouped_lam = presets::qwen4_nvfp4_gate_up_swiglu().to_lam();
+        let non_grouped = KernelProgram::from_lam(
+            r"
+#[pdl(wait_after_preload = true, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_regs = 72, max_spills = 0, max_smem = 8192)]
+kernel test_nvfp4_gate_up_swiglu {
+    op swiglu_fused(
+        hidden = 2048,
+        intermediate = 6144,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+    schedule {
+        threads: 128,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+    epilogue {
+        scale_outer();
+        silu_mul_gate();
+    }
+}
+",
+        )
+        .expect("parse non-grouped swiglu");
+        let non_grouped_lam = non_grouped.to_lam();
         assert!(!non_grouped_lam.contains("grouped_experts"));
         let parsed = KernelProgram::from_lam(&non_grouped_lam).expect("parse swiglu .lam");
-        assert_eq!(parsed, presets::qwen4_nvfp4_gate_up_swiglu());
+        assert_eq!(parsed, non_grouped);
     }
 
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "Verifies all 3 stdlib custom kernels, PDL __restrict__ stripping, and min_sm checks."
+        reason = "Verifies all stdlib custom kernels, PDL __restrict__ stripping, and min_sm checks."
     )]
     fn custom_kernel_op_emits_across_all_backends_and_enforces_pdl_and_min_sm() {
         use std::collections::BTreeMap;
 
-        // 1. Verify all 3 self-hosted stdlib CustomKernelOp programs emit across all 7 TargetArchs.
+        // 1. Verify all self-hosted stdlib CustomKernelOp programs emit across all TargetArchs.
         let stdlib = KernelStdlib::with_builtins();
-        assert_eq!(stdlib.len(), 12);
+        assert_eq!(stdlib.len(), 5);
         for name in STDLIB_CUSTOM_NAMES {
             let entry = stdlib.entry(name).expect("stdlib kernel exists");
             let expected_origin = if matches!(entry.program.body, KernelBody::Custom(_)) {
@@ -1288,9 +1359,10 @@ mod tests {
             }
         }
 
-        // 2. Verify PDL safety on stdlib_qwen4_experts_down_combine_nvfp4_decode:
+        // 2. Verify PDL safety on contract_qwen4_experts_down_combine_nvfp4_decode:
         //    exact ABI symbol name, NO __restrict__ on ActivationIn/Metadata, 40-load preload before pdl_wait().
-        let dc = stdlib_qwen4_experts_down_combine_nvfp4_decode();
+        let dc = embedded_program("contract_qwen4_experts_down_combine_nvfp4_decode")
+            .expect("embedded contract_qwen4_experts_down_combine_nvfp4_decode");
         let dc_sm120 = dc
             .emit(TargetArch::CudaSm120a)
             .expect("down_combine emits on sm_120a");
@@ -1446,17 +1518,17 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let original = KernelStdlib::with_builtins();
-        assert_eq!(original.len(), 12);
+        assert_eq!(original.len(), 5);
 
         let exported = original
             .export_lam_dir(&dir)
             .expect("export stdlib .lam dir");
-        assert_eq!(exported, 12);
+        assert_eq!(exported, 5);
 
         let mut reloaded = KernelStdlib::new();
         let loaded = reloaded.load_dir(&dir).expect("load stdlib .lam dir");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(loaded, 12);
+        assert_eq!(loaded, 5);
         assert_eq!(reloaded.names(), original.names());
 
         for name in original.names() {
@@ -1842,130 +1914,7 @@ kernel swiglu_sm89_check {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Verifies all 14 INT8 and generalized HINT4XL kernels across all 6 backend targets."
-    )]
-    fn int8_tc_dp4a_and_hint4xl_kernels_emit_across_backends() {
-        let src = include_str!("../../../../stdlib/int8_kernels.lam");
-        let programs = crate::lang::parse_lam(src).expect("parse stdlib/int8_kernels.lam");
-        assert_eq!(programs.len(), 14);
-
-        for prog in &programs {
-            // Every kernel must emit cleanly on both Ada sm_89 and Blackwell sm_120a.
-            let cu_sm89 = prog
-                .adapted_for(TargetArch::CudaSm89)
-                .emit(TargetArch::CudaSm89)
-                .expect("emit CUDA sm_89");
-            let cu_sm120 = prog
-                .adapted_for(TargetArch::CudaSm120a)
-                .emit(TargetArch::CudaSm120a)
-                .expect("emit CUDA sm_120a");
-            assert_ne!(cu_sm89.source, "");
-            assert_ne!(cu_sm120.source, "");
-
-            match prog.name.as_str() {
-                "int8_gemm_tc_128x128" | "int8_gemm_tc_128x128_i32" => {
-                    assert!(
-                        cu_sm89
-                            .source
-                            .contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32")
-                    );
-                    assert!(cu_sm89.source.contains("siphon_dsl::mma_int8_m16n8k32"));
-                    assert!(cu_sm89.source.contains("int32_t acc[kSubM][kSubN][4]"));
-                    assert!(cu_sm89.source.contains("cp_async16_cg_smem"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "int8_gemm_scaled_tc_128x128" | "int8_gemm_scaled_tc_64x128" => {
-                    assert!(cu_sm89.source.contains("siphon_dsl::mma_int8_m16n8k32"));
-                    assert!(cu_sm89.source.contains("scale_a"));
-                    assert!(cu_sm89.source.contains("scale_b"));
-                    assert!(cu_sm89.source.contains("cp_async16_cg_smem"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "rmsnorm_res_quant_int8_k4096" => {
-                    assert!(cu_sm89.source.contains("out_scales"));
-                    assert!(cu_sm89.source.contains("int8_t*"));
-                    assert!(cu_sm120.source.contains("pdl_wait()"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "rope_qknorm_kv_write_int8_d128" => {
-                    assert!(cu_sm89.source.contains("k_scales"));
-                    assert!(cu_sm89.source.contains("int8_t*"));
-                    assert!(cu_sm89.source.contains("k_cache"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "attention_decode_int8_kv_d128" => {
-                    assert!(cu_sm89.source.contains("siphon_dsl::decode_i8x4"));
-                    assert!(cu_sm89.source.contains("const int8_t* k_cache"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "int8_gemv_dp4a_k4096" | "int8_swiglu_dp4a_k2048" => {
-                    assert!(cu_sm89.source.contains("siphon_dsl::dot16_i8_dp4a"));
-                    assert!(cu_sm89.source.contains("int8_t x_smem_i8[]"));
-                    assert!(cu_sm120.source.contains("pdl_wait()"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "int8_moe_gate_up_dp4a" => {
-                    assert!(cu_sm89.source.contains("siphon_dsl::dot16_i8_dp4a"));
-                    assert!(cu_sm89.source.contains("expert_ids"));
-                    assert!(cu_sm89.source.contains("expert_row_offset"));
-                    assert!(cu_sm120.source.contains("pdl_wait()"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "int8_moe_combine_k512" => {
-                    assert!(cu_sm89.source.contains("int8_t*"));
-                    assert!(cu_sm89.source.contains("down_w"));
-                    assert!(prog.tune_space.is_some());
-                }
-                "stdlib_hint4xl_gemv_dp4a" => {
-                    assert!(
-                        cu_sm89.source.contains("kLaminarH256SignMask")
-                            || cu_sm89.source.contains("kLaminarGemvH256SignMask")
-                    );
-                    assert!(
-                        cu_sm89.source.contains("laminar_decode_lut16_8w")
-                            || cu_sm89.source.contains("laminar_gemv_decode_lut16_8w")
-                    );
-                    assert!(cu_sm89.source.contains("__dp4a"));
-                }
-                "stdlib_hint4xl_gate_up_dp4a" => {
-                    assert!(cu_sm89.source.contains("kLaminarH256SignMask"));
-                    assert!(cu_sm89.source.contains("laminar_decode_lut16_8w"));
-                    assert!(cu_sm89.source.contains("__dp4a"));
-                    assert!(cu_sm89.source.contains("num_blks"));
-                }
-                "stdlib_hint4xl_down_combine_dp4a" => {
-                    assert!(
-                        cu_sm89.source.contains("kLaminarH256SignMask")
-                            || cu_sm89.source.contains("kLaminarDnH256SignMask")
-                    );
-                    assert!(
-                        cu_sm89.source.contains("laminar_decode_lut16_8w")
-                            || cu_sm89.source.contains("laminar_dn_decode_lut16_8w")
-                    );
-                    assert!(cu_sm89.source.contains("__dp4a"));
-                    assert!(cu_sm89.source.contains("num_blks"));
-                }
-                other => panic!("unexpected kernel {other}"),
-            }
-
-            // ALL 14 kernels (including generalized HINT4XL) must emit cleanly across
-            // Metal, Vulkan/RDNA, CPU AVX-512, and CPU NEON.
-            for arch in [
-                TargetArch::Metal,
-                TargetArch::VulkanCoopMat,
-                TargetArch::CpuAvx512,
-                TargetArch::CpuNeon,
-            ] {
-                let emitted = prog
-                    .adapted_for(arch)
-                    .emit(arch)
-                    .unwrap_or_else(|e| panic!("emit {} on {arch}: {e}", prog.name));
-                assert_ne!(emitted.source, "");
-            }
-        }
-
+    fn int8_cost_model_and_hint4_cuda_bundles_emit_cleanly() {
         #[cfg(feature = "graph")]
         {
             // Verify consumer GeForce 2x INT8 vs BF16/FP8-F32 roofline in cost_model.
@@ -1981,27 +1930,25 @@ kernel swiglu_sm89_check {
 
         // Verify embedded_program lookup and multi-kernel emit_cuda_bundle isolation.
         let bundle_progs: Vec<KernelProgram> = [
-            "stdlib_hint4xl_gate_up_dp4a",
-            "stdlib_hint4xl_down_combine_dp4a",
-            "qwen4_rms_norm_1p",
-            "qwen4_experts_gate_up_nvfp4_decode",
-            "qwen4_experts_down_combine_nvfp4_decode",
+            "laminar_rmsnorm_bf16",
+            "laminar_swiglu_bf16",
+            "contract_qwen4_experts_gate_up_nvfp4_decode",
+            "contract_qwen4_experts_down_combine_nvfp4_decode",
         ]
         .into_iter()
         .map(|name| embedded_program(name).unwrap_or_else(|| panic!("missing embedded {name}")))
         .collect();
         let bundled =
             emit_cuda_bundle(&bundle_progs, TargetArch::CudaSm89).expect("emit_cuda_bundle sm_89");
-        assert!(bundled.contains("namespace laminar_k_0"));
-        assert!(bundled.contains("namespace laminar_k_4"));
-        assert!(bundled.contains("void stdlib_hint4xl_gate_up_dp4a("));
+        assert!(bundled.contains("void laminar_rmsnorm_bf16("));
+        assert!(bundled.contains("void laminar_swiglu_bf16("));
         assert!(bundled.contains("void qwen4_experts_down_combine_nvfp4_decode("));
         assert!(
             !bundled.contains("namespace siphon_hint4"),
             "non-HINT4-prelude bundles must not emit siphon_hint4 tables"
         );
 
-        // Verify all 24 HINT4L/HINT4XL kernels resolve and emit a single siphon_hint4 prelude.
+        // Verify all 22 HINT4L/HINT4XL kernels resolve and emit a single siphon_hint4 prelude.
         let hint4_names = [
             "hint4_h256_quant_b256f",
             "hint4_h256_quant_b256f_rm",
@@ -2016,11 +1963,9 @@ kernel swiglu_sm89_check {
             "hint4xl_moe_gate_up_swiglu_prefill_128x64",
             "hint4xl_moe_gate_up_swiglu_prefill_64x128",
             "hint4l_moe_gate_up_swiglu_decode_dp4a",
-            "stdlib_hint4xl_gate_up_dp4a",
             "hint4l_moe_gate_up_swiglu_decode_w4a16",
             "hint4xl_moe_gate_up_swiglu_decode_w4a16",
             "hint4l_moe_down_combine_decode_dp4a",
-            "stdlib_hint4xl_down_combine_dp4a",
             "hint4l_moe_down_combine_decode_w4a16",
             "hint4xl_moe_down_combine_decode_w4a16",
             "hint4l_moe_gate_up_swiglu_grouped",
