@@ -677,6 +677,8 @@ fn lower_reduce_rows(
     }
 
     let mut full_body: Vec<BlockStmt> = Vec::new();
+    // Emit Pdl(Wait) before any UniformEarlyReturn so every exit path is dominated by PDL wait (#5088).
+    emit_pdl_head(&mut full_body, schedule.pdl);
     if let (Some(gv), Some(gb)) = (group_var, groups_bound) {
         full_body.push(let_u32(gv, bid_y()));
         if !matches!(gb, ScalarBound::GridY) {
@@ -717,7 +719,6 @@ fn lower_reduce_rows(
             var(row_var).to_u64() * cols_u32_expr.to_u64(),
         ));
     }
-    emit_pdl_head(&mut full_body, schedule.pdl);
     full_body.extend(cta_body);
     Ok(mk_kernel(name, abi, launch, shared_allocs, full_body))
 }
