@@ -126,70 +126,161 @@ kernel laminar_mla_sparse_kv_share_attn_sink_bf16(
         let out_base: u64 = (u64(t) * u64(n_heads) + u64(h)) * u64(v_dim);
         let idx_row_base: u64 = u64(t) * u64(topk);
         let max_valid_pos: u32 = q_pos0 + t;
-        lane_for d0 in 0u..qk_dim step 128u {
-            let d: u32 = d0 + tid;
-            lane_if (d < qk_dim) {
-                s_q[d] = bf16_to_f32(q[q_base + u64(d)]);
-            }
-        }
-        lane_for d0 in 0u..v_dim step 128u {
-            let d: u32 = d0 + tid;
-            lane_if (d < v_dim) {
-                s_acc[d] = 0.0;
-            }
-        }
-        sync(cta, shared);
         let max_score: f32 = -1e30;
         let sum_exp: f32 = 0.0;
         let valid_cnt: u32 = 0u;
-        for_uniform j in 0u..topk {
-            let raw_idx: i32 = topk_indices[idx_row_base + u64(j)];
-            let idx_ok: bool = raw_idx >= 0i && u32(raw_idx) < kv_len && (causal == 0u || u32(raw_idx) <= max_valid_pos);
-            if_uniform (idx_ok) {
-                valid_cnt = valid_cnt + 1u;
-                let kv_base: u64 = u64(u32(raw_idx)) * u64(qk_dim);
-                let pdot: f32 = 0.0;
-                lane_for d0 in 0u..qk_dim step 128u {
-                    let d: u32 = d0 + tid;
-                    lane_if (d < qk_dim) {
-                        pdot = fma(s_q[d], bf16_to_f32(kv_cache[kv_base + u64(d)]), pdot);
+        if_uniform (qk_dim <= 640u && v_dim <= 512u) {
+            let d0: u32 = tid;
+            let d1: u32 = tid + 128u;
+            let d2: u32 = tid + 256u;
+            let d3: u32 = tid + 384u;
+            let d4: u32 = tid + 512u;
+            let q0: f32 = 0.0;
+            let q1: f32 = 0.0;
+            let q2: f32 = 0.0;
+            let q3: f32 = 0.0;
+            let q4: f32 = 0.0;
+            lane_if (d0 < qk_dim) {
+                q0 = bf16_to_f32(q[q_base + u64(d0)]);
+            }
+            lane_if (d1 < qk_dim) {
+                q1 = bf16_to_f32(q[q_base + u64(d1)]);
+            }
+            lane_if (d2 < qk_dim) {
+                q2 = bf16_to_f32(q[q_base + u64(d2)]);
+            }
+            lane_if (d3 < qk_dim) {
+                q3 = bf16_to_f32(q[q_base + u64(d3)]);
+            }
+            lane_if (d4 < qk_dim) {
+                q4 = bf16_to_f32(q[q_base + u64(d4)]);
+            }
+            let acc0: f32 = 0.0;
+            let acc1: f32 = 0.0;
+            let acc2: f32 = 0.0;
+            let acc3: f32 = 0.0;
+            for_uniform j in 0u..topk {
+                let raw_idx: i32 = topk_indices[idx_row_base + u64(j)];
+                let idx_ok: bool = raw_idx >= 0i && u32(raw_idx) < kv_len && (causal == 0u || u32(raw_idx) <= max_valid_pos);
+                if_uniform (idx_ok) {
+                    valid_cnt = valid_cnt + 1u;
+                    let kv_base: u64 = u64(u32(raw_idx)) * u64(qk_dim);
+                    let k0: f32 = 0.0;
+                    let k1: f32 = 0.0;
+                    let k2: f32 = 0.0;
+                    let k3: f32 = 0.0;
+                    let k4: f32 = 0.0;
+                    lane_if (d0 < qk_dim) {
+                        k0 = bf16_to_f32(kv_cache[kv_base + u64(d0)]);
                     }
+                    lane_if (d1 < qk_dim) {
+                        k1 = bf16_to_f32(kv_cache[kv_base + u64(d1)]);
+                    }
+                    lane_if (d2 < qk_dim) {
+                        k2 = bf16_to_f32(kv_cache[kv_base + u64(d2)]);
+                    }
+                    lane_if (d3 < qk_dim) {
+                        k3 = bf16_to_f32(kv_cache[kv_base + u64(d3)]);
+                    }
+                    lane_if (d4 < qk_dim) {
+                        k4 = bf16_to_f32(kv_cache[kv_base + u64(d4)]);
+                    }
+                    let pdot: f32 = fma(q0, k0, fma(q1, k1, fma(q2, k2, fma(q3, k3, q4 * k4))));
+                    let dot: f32 = block_reduce_sum(pdot, s_red, 128);
+                    let score: f32 = dot * softmax_scale;
+                    let new_max: f32 = max(max_score, score);
+                    let need_rescale: bool = new_max > max_score && sum_exp > 0.0;
+                    let alpha: f32 = select(need_rescale, fast_exp2((max_score - new_max) * 1.44269504), 1.0);
+                    let prob: f32 = select(new_max > max_score, 1.0, fast_exp2((score - new_max) * 1.44269504));
+                    sum_exp = select(need_rescale, fma(sum_exp, alpha, prob), sum_exp + prob);
+                    max_score = new_max;
+                    acc0 = fma(prob, k0, acc0 * alpha);
+                    acc1 = fma(prob, k1, acc1 * alpha);
+                    acc2 = fma(prob, k2, acc2 * alpha);
+                    acc3 = fma(prob, k3, acc3 * alpha);
                 }
-                let dot: f32 = block_reduce_sum(pdot, s_red, 128);
-                let score: f32 = dot * softmax_scale;
-                let new_max: f32 = max(max_score, score);
-                let need_rescale: bool = new_max > max_score && sum_exp > 0.0;
-                let alpha: f32 = select(need_rescale, fast_exp2((max_score - new_max) * 1.44269504), 1.0);
-                let prob: f32 = select(new_max > max_score, 1.0, fast_exp2((score - new_max) * 1.44269504));
-                sum_exp = select(need_rescale, fma(sum_exp, alpha, prob), sum_exp + prob);
-                max_score = new_max;
-                if_uniform (need_rescale) {
+            }
+            let sink_val: f32 = attn_sink[u64(h)];
+            let m_final: f32 = max(max_score, sink_val);
+            let scale_prev: f32 = fast_exp2((max_score - m_final) * 1.44269504);
+            let sink_exp: f32 = fast_exp2((sink_val - m_final) * 1.44269504);
+            let denom: f32 = fma(sum_exp, scale_prev, sink_exp);
+            let inv_denom: f32 = select(valid_cnt > 0u, scale_prev / denom, 0.0);
+            lane_if (d0 < v_dim) {
+                out[out_base + u64(d0)] = f32_to_bf16(acc0 * inv_denom);
+            }
+            lane_if (d1 < v_dim) {
+                out[out_base + u64(d1)] = f32_to_bf16(acc1 * inv_denom);
+            }
+            lane_if (d2 < v_dim) {
+                out[out_base + u64(d2)] = f32_to_bf16(acc2 * inv_denom);
+            }
+            lane_if (d3 < v_dim) {
+                out[out_base + u64(d3)] = f32_to_bf16(acc3 * inv_denom);
+            }
+        } else {
+            lane_for d0 in 0u..qk_dim step 128u {
+                let d: u32 = d0 + tid;
+                lane_if (d < qk_dim) {
+                    s_q[d] = bf16_to_f32(q[q_base + u64(d)]);
+                }
+            }
+            lane_for d0 in 0u..v_dim step 128u {
+                let d: u32 = d0 + tid;
+                lane_if (d < v_dim) {
+                    s_acc[d] = 0.0;
+                }
+            }
+            sync(cta, shared);
+            for_uniform j in 0u..topk {
+                let raw_idx: i32 = topk_indices[idx_row_base + u64(j)];
+                let idx_ok: bool = raw_idx >= 0i && u32(raw_idx) < kv_len && (causal == 0u || u32(raw_idx) <= max_valid_pos);
+                if_uniform (idx_ok) {
+                    valid_cnt = valid_cnt + 1u;
+                    let kv_base: u64 = u64(u32(raw_idx)) * u64(qk_dim);
+                    let pdot: f32 = 0.0;
+                    lane_for d0 in 0u..qk_dim step 128u {
+                        let d: u32 = d0 + tid;
+                        lane_if (d < qk_dim) {
+                            pdot = fma(s_q[d], bf16_to_f32(kv_cache[kv_base + u64(d)]), pdot);
+                        }
+                    }
+                    let dot: f32 = block_reduce_sum(pdot, s_red, 128);
+                    let score: f32 = dot * softmax_scale;
+                    let new_max: f32 = max(max_score, score);
+                    let need_rescale: bool = new_max > max_score && sum_exp > 0.0;
+                    let alpha: f32 = select(need_rescale, fast_exp2((max_score - new_max) * 1.44269504), 1.0);
+                    let prob: f32 = select(new_max > max_score, 1.0, fast_exp2((score - new_max) * 1.44269504));
+                    sum_exp = select(need_rescale, fma(sum_exp, alpha, prob), sum_exp + prob);
+                    max_score = new_max;
+                    if_uniform (need_rescale) {
+                        lane_for d0 in 0u..v_dim step 128u {
+                            let d: u32 = d0 + tid;
+                            lane_if (d < v_dim) {
+                                s_acc[d] = s_acc[d] * alpha;
+                            }
+                        }
+                    }
                     lane_for d0 in 0u..v_dim step 128u {
                         let d: u32 = d0 + tid;
                         lane_if (d < v_dim) {
-                            s_acc[d] = s_acc[d] * alpha;
+                            let vv: f32 = bf16_to_f32(kv_cache[kv_base + u64(d)]);
+                            s_acc[d] = fma(prob, vv, s_acc[d]);
                         }
                     }
                 }
-                lane_for d0 in 0u..v_dim step 128u {
-                    let d: u32 = d0 + tid;
-                    lane_if (d < v_dim) {
-                        let vv: f32 = bf16_to_f32(kv_cache[kv_base + u64(d)]);
-                        s_acc[d] = fma(prob, vv, s_acc[d]);
-                    }
-                }
             }
-        }
-        let sink_val: f32 = attn_sink[u64(h)];
-        let m_final: f32 = max(max_score, sink_val);
-        let scale_prev: f32 = fast_exp2((max_score - m_final) * 1.44269504);
-        let sink_exp: f32 = fast_exp2((sink_val - m_final) * 1.44269504);
-        let denom: f32 = fma(sum_exp, scale_prev, sink_exp);
-        let inv_denom: f32 = select(valid_cnt > 0u, scale_prev / denom, 0.0);
-        lane_for d0 in 0u..v_dim step 128u {
-            let d: u32 = d0 + tid;
-            lane_if (d < v_dim) {
-                out[out_base + u64(d)] = f32_to_bf16(s_acc[d] * inv_denom);
+            let sink_val: f32 = attn_sink[u64(h)];
+            let m_final: f32 = max(max_score, sink_val);
+            let scale_prev: f32 = fast_exp2((max_score - m_final) * 1.44269504);
+            let sink_exp: f32 = fast_exp2((sink_val - m_final) * 1.44269504);
+            let denom: f32 = fma(sum_exp, scale_prev, sink_exp);
+            let inv_denom: f32 = select(valid_cnt > 0u, scale_prev / denom, 0.0);
+            lane_for d0 in 0u..v_dim step 128u {
+                let d: u32 = d0 + tid;
+                lane_if (d < v_dim) {
+                    out[out_base + u64(d)] = f32_to_bf16(s_acc[d] * inv_denom);
+                }
             }
         }
     }
