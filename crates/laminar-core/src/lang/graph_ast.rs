@@ -15,6 +15,7 @@ use crate::dsl::{ArgRole, KernelProgram, QuantEncoding};
 use super::{
     generics::{ExportItem, KernelTemplateDef, SymbolProvenance},
     types::{DimExpr, DimParam, TensorType},
+    v2::{CodecDef, FnDef},
 };
 
 #[expect(
@@ -125,6 +126,12 @@ pub struct LamModule {
     /// Module-level `type` alias declarations in source order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_aliases: Vec<TypeAliasDef>,
+    /// Top-level `.lam` v2 inline functions (`comptime fn`, `fn`, `uniform fn`) in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<FnDef>,
+    /// Top-level `.lam` v2 `codec` definitions in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codecs: Vec<CodecDef>,
     /// Concrete kernel definitions in source order (includes monomorphized `export` instances).
     pub kernels: Vec<KernelProgram>,
     /// Generic kernel templates (`kernel foo<T: dtype, comptime K: u32>`) in source order.

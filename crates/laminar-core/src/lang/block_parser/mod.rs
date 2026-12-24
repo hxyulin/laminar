@@ -14,8 +14,13 @@ mod exprs;
 mod stmts;
 #[cfg(test)]
 mod tests;
+mod tile_sugar;
+mod v2_inline;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 use crate::dsl::{
     KernelArgSpec, MemLayout, PdlPolicy, PdlTrigger, QuantEncoding,
@@ -32,7 +37,15 @@ use super::{
     cursor::{TokenCursor, parse_arg_role},
     lexer::{Token, TokenKind, tokenize},
     parser::default_read_only,
+    v2::{
+        V2Registry,
+        eval_comptime::{eval_const_u32_tokens, eval_const_usize_tokens},
+    },
 };
+
+use tile_sugar::{SharedTileMeta, TileViewMeta};
+
+static EMPTY_V2_REGISTRY: LazyLock<V2Registry> = LazyLock::new(V2Registry::default);
 
 /// Parses a single `.lam` `kernel ... { block { ... } [schedule { ... }] }` definition directly
 /// into a [`BlockKernel`].
@@ -62,32 +75,35 @@ pub fn parse_block_kernel_from_tokens(
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<BlockKernel, ParseError> {
-    let mut p = BlockParser::new(tokens, pos);
+    let mut inline_counter = 0usize;
+    let mut p = BlockParser::new(tokens, pos, &EMPTY_V2_REGISTRY, &mut inline_counter);
     p.parse_kernel()
 }
 
-/// Parses `{ shared ...; <block_stmts> }` (after the `block` keyword has already been consumed)
-/// using a pre-parsed [`KernelAbi`] from `lang/parser.rs`.
-pub(super) fn parse_block_body_from_tokens(
+/// Parses `{ shared ...; <block_stmts> }` with access to module-level `.lam` v2 functions & codecs.
+pub(super) fn parse_block_body_from_tokens_with_v2(
     tokens: &[Token],
     pos: &mut usize,
     abi: &KernelAbi,
+    v2_registry: &V2Registry,
 ) -> Result<(Vec<SharedAlloc>, Vec<BlockStmt>), ParseError> {
-    let mut p = BlockParser::new(tokens, pos);
+    let mut inline_counter = 0usize;
+    let mut p = BlockParser::new(tokens, pos, v2_registry, &mut inline_counter);
     p.seed_abi_bindings(abi);
     let body = p.parse_top_block_body()?;
     Ok((p.shared_allocs, body))
 }
 
-/// Parses a `block`-kernel `schedule { threads: ..., grid: ..., min_blocks: ..., cluster: ..., pdl: ... }`
-/// block (after the `schedule` keyword has already been consumed).
-pub(super) fn parse_block_schedule_from_tokens(
+/// Parses a `block`-kernel `schedule { ... }` block with `.lam` v2 `comptime fn` evaluation.
+pub(super) fn parse_block_schedule_from_tokens_with_v2(
     tokens: &[Token],
     pos: &mut usize,
     launch: &mut LaunchGeometry,
     pdl: &mut PdlPolicy,
+    v2_registry: &V2Registry,
 ) -> Result<(), ParseError> {
-    let mut p = BlockParser::new(tokens, pos);
+    let mut inline_counter = 0usize;
+    let mut p = BlockParser::new(tokens, pos, v2_registry, &mut inline_counter);
     p.parse_schedule(launch, pdl)
 }
 
@@ -308,6 +324,10 @@ pub(super) struct BlockParser<'a> {
     pub(super) buffers: BTreeMap<String, BufferBinding>,
     /// Shared allocation names (for distinguishing `MmaSourceKind::SharedTile` vs `DeviceTensor`).
     pub(super) shared_names: BTreeSet<String>,
+    /// Layout metadata for `SharedTile<T, M, N, swizzle = ...>` declarations.
+    shared_tiles: BTreeMap<String, SharedTileMeta>,
+    /// Compile-time 2D view metadata for `TileView::from_global(...)` bindings.
+    tile_views: BTreeMap<String, TileViewMeta>,
     /// Declared scalar/vector/array local variables and scalar parameters.
     pub(super) var_types: BTreeMap<String, BlockType>,
     /// Variables whose value is directly derived from `tid_x`/`tid_y`/`tid_z`.
@@ -318,19 +338,44 @@ pub(super) struct BlockParser<'a> {
     pub(super) shared_cursor: usize,
     /// Collected `SharedAlloc` declarations.
     pub(super) shared_allocs: Vec<SharedAlloc>,
+    /// Visible `.lam` v2 functions and codecs.
+    pub(super) v2_registry: &'a V2Registry,
+    /// Statements hoisted by expression-level function inlining at `BlockStmt` scope.
+    pub(super) pending_block_stmts: Vec<BlockStmt>,
+    /// Statements hoisted by expression-level function inlining at `LaneStmt` scope.
+    pub(super) pending_lane_stmts: Vec<crate::dsl::block_ir::LaneStmt>,
+    /// `true` while parsing inside `lane_if` / `lane_for` / plain `fn` (forbids `uniform fn`).
+    pub(super) in_lane_region: bool,
+    /// Monotonic hygiene counter shared across nested inlined function parsers.
+    pub(super) inline_counter: &'a mut usize,
+    /// Current nested inline expansion depth.
+    pub(super) inline_depth: usize,
 }
 
 impl<'a> BlockParser<'a> {
-    fn new(tokens: &'a [Token], pos: &'a mut usize) -> Self {
+    fn new(
+        tokens: &'a [Token],
+        pos: &'a mut usize,
+        v2_registry: &'a V2Registry,
+        inline_counter: &'a mut usize,
+    ) -> Self {
         Self {
             cur: TokenCursor::new(tokens, pos),
             buffers: BTreeMap::new(),
             shared_names: BTreeSet::new(),
+            shared_tiles: BTreeMap::new(),
+            tile_views: BTreeMap::new(),
             var_types: BTreeMap::new(),
             tid_vars: BTreeSet::new(),
             in_single_thread: false,
             shared_cursor: 0,
             shared_allocs: Vec::new(),
+            v2_registry,
+            pending_block_stmts: Vec::new(),
+            pending_lane_stmts: Vec::new(),
+            in_lane_region: false,
+            inline_counter,
+            inline_depth: 0,
         }
     }
 
@@ -377,14 +422,26 @@ impl<'a> BlockParser<'a> {
             self.cur.expect(&TokenKind::RBracket)?;
             return Ok(BlockType::Array { elem, len });
         }
-        if self.cur.at_ident("frag") && self.cur.peek_at(1).kind == TokenKind::Lt {
+        if (self.cur.at_ident("frag") || self.cur.at_ident("Frag"))
+            && self.cur.peek_at(1).kind == TokenKind::Lt
+        {
             self.cur.bump();
             self.cur.expect(&TokenKind::Lt)?;
             let elem = self.expect_scalar_type("fragment element type")?;
             self.cur.expect(&TokenKind::Comma)?;
-            let rows = self.cur.expect_const_u8("fragment rows")?;
+            let rows = u8::try_from(eval_const_u32_tokens(
+                &mut self.cur,
+                self.v2_registry,
+                "fragment rows",
+            )?)
+            .map_err(|_| ParseError::new(self.cur.peek().span, "fragment rows overflows u8"))?;
             self.cur.expect(&TokenKind::Comma)?;
-            let cols = self.cur.expect_const_u8("fragment cols")?;
+            let cols = u8::try_from(eval_const_u32_tokens(
+                &mut self.cur,
+                self.v2_registry,
+                "fragment cols",
+            )?)
+            .map_err(|_| ParseError::new(self.cur.peek().span, "fragment cols overflows u8"))?;
             self.cur.expect(&TokenKind::Gt)?;
             return Ok(BlockType::TileFragment { elem, rows, cols });
         }
@@ -591,20 +648,32 @@ impl<'a> BlockParser<'a> {
                     launch.block_dim = if self.cur.at(&TokenKind::LBracket) {
                         self.cur.parse_u32_triple("threads")?
                     } else {
-                        [self.cur.expect_const_u32("threads")?, 1, 1]
+                        [
+                            eval_const_u32_tokens(&mut self.cur, self.v2_registry, "threads")?,
+                            1,
+                            1,
+                        ]
                     };
                 }
                 "grid" => {
                     launch.default_grid = if self.cur.at(&TokenKind::LBracket) {
                         self.cur.parse_u32_triple("grid")?
                     } else {
-                        [self.cur.expect_const_u32("grid")?, 1, 1]
+                        [
+                            eval_const_u32_tokens(&mut self.cur, self.v2_registry, "grid")?,
+                            1,
+                            1,
+                        ]
                     };
                 }
                 "min_blocks" => {
-                    launch.min_blocks_per_sm = self.cur.expect_const_u32("min_blocks")?;
+                    launch.min_blocks_per_sm =
+                        eval_const_u32_tokens(&mut self.cur, self.v2_registry, "min_blocks")?;
                 }
-                "cluster" => launch.cluster_size = self.cur.expect_const_u32("cluster")?,
+                "cluster" => {
+                    launch.cluster_size =
+                        eval_const_u32_tokens(&mut self.cur, self.v2_registry, "cluster")?;
+                }
                 "pdl" => pdl.enabled = self.cur.expect_bool("pdl")?,
                 "pdl_wait_after_preload" => {
                     pdl.wait_after_preload = self.cur.expect_bool("pdl_wait_after_preload")?;
@@ -658,10 +727,14 @@ impl<'a> BlockParser<'a> {
             ));
         }
         self.cur.expect(&TokenKind::Colon)?;
+        if self.cur.at_ident("SharedTile") {
+            return self.parse_shared_tile_after_colon(name);
+        }
         self.cur.expect(&TokenKind::LBracket)?;
         let elem_ty = self.expect_scalar_type("shared element type")?;
         self.cur.expect(&TokenKind::Semi)?;
-        let count = self.cur.expect_const_usize("shared element count")?;
+        let count =
+            eval_const_usize_tokens(&mut self.cur, self.v2_registry, "shared element count")?;
         self.cur.expect(&TokenKind::RBracket)?;
 
         let mut align_bytes = elem_ty.byte_size().max(4);

@@ -73,6 +73,10 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
 /// Modular canonical stdlib submodules imported by `stdlib/core/mod.lam` via `mod <name>;`.
 pub const STDLIB_CORE_SUBMODULE_SOURCES: &[(&str, &str)] = &[
     (
+        "core/codecs.lam",
+        include_str!("../../../../stdlib/core/codecs.lam"),
+    ),
+    (
         "core/norm.lam",
         include_str!("../../../../stdlib/core/norm.lam"),
     ),

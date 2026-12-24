@@ -238,8 +238,19 @@ impl BlockParser<'_> {
                 self.cur.bump();
                 Ok(BlockExpr::BoolLit(false))
             }
+            TokenKind::Ident(ref s) if s == "if" => self.parse_if_select_expr(),
             TokenKind::Ident(name) => {
                 let next_kind = self.cur.peek_at(1).kind.clone();
+                if next_kind == TokenKind::Colon && self.cur.peek_at(2).kind == TokenKind::Colon {
+                    self.cur.bump();
+                    self.cur.bump_colon_colon()?;
+                    let (member, mspan) = self.cur.expect_ident("associated member name")?;
+                    if self.cur.at(&TokenKind::LParen) {
+                        let qname = format!("{name}::{member}");
+                        return self.parse_call_expr(&qname, mspan);
+                    }
+                    return self.eval_block_codec_assoc(&name, &member, mspan);
+                }
                 if next_kind == TokenKind::Lt
                     && matches!(
                         name.as_str(),
@@ -681,11 +692,50 @@ impl BlockParser<'_> {
                     acc: Box::new(acc),
                 })
             }
-            other => Err(ParseError::new(
-                span,
-                format!("unknown BlockIr intrinsic `{other}(...)`"),
-            )),
+            "clamp" => {
+                expect_arity(3)?;
+                let hi = args.remove(2);
+                let lo = args.remove(1);
+                Ok(args
+                    .remove(0)
+                    .bin(BlockBinaryOp::Max, lo)
+                    .bin(BlockBinaryOp::Min, hi))
+            }
+            "relu" => {
+                expect_arity(1)?;
+                Ok(args.remove(0).bin(
+                    BlockBinaryOp::Max,
+                    BlockExpr::FloatLit(0.0, ScalarType::F32),
+                ))
+            }
+            other => {
+                if let Some(inlined) = self.try_inline_call_expr(other, args, span)? {
+                    return Ok(inlined);
+                }
+                Err(ParseError::new(
+                    span,
+                    format!("unknown BlockIr intrinsic `{other}(...)`"),
+                ))
+            }
         }
+    }
+
+    fn parse_if_select_expr(&mut self) -> Result<BlockExpr, ParseError> {
+        self.cur.expect_keyword("if")?;
+        let cond = self.parse_expr()?;
+        self.cur.expect(&TokenKind::LBrace)?;
+        let then_val = self.parse_expr()?;
+        self.cur.expect(&TokenKind::RBrace)?;
+        self.cur.expect_keyword("else")?;
+        let else_val = if self.cur.at_ident("if") {
+            self.parse_if_select_expr()?
+        } else {
+            self.cur.expect(&TokenKind::LBrace)?;
+            let ev = self.parse_expr()?;
+            self.cur.expect(&TokenKind::RBrace)?;
+            ev
+        };
+        Ok(BlockExpr::select(cond, then_val, else_val))
     }
 }
 

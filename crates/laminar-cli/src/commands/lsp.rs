@@ -278,7 +278,7 @@ impl LspServer {
                     let params_str: Vec<String> = tmpl
                         .params
                         .iter()
-                        .map(|p| format!("{}: {}", p.name, p.kind.as_str()))
+                        .map(|p| format!("{}: {}", p.name, p.kind.display_label()))
                         .collect();
                     let instances: Vec<&str> = module
                         .symbol_provenance

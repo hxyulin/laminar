@@ -250,8 +250,10 @@ pub(crate) fn run_check_with_options(
             ensure!(
                 !parsed.kernels.is_empty()
                     || !parsed.graphs.is_empty()
-                    || !parsed.rewrites.is_empty(),
-                "{}: file contains no `kernel`, `graph`, or `rewrite` definitions",
+                    || !parsed.rewrites.is_empty()
+                    || !parsed.functions.is_empty()
+                    || !parsed.codecs.is_empty(),
+                "{}: file contains no `kernel`, `fn`, `codec`, `graph`, or `rewrite` definitions",
                 path.display()
             );
             parsed
@@ -272,6 +274,26 @@ pub(crate) fn run_check_with_options(
         };
 
         let checked_graphs = typecheck_module(&module)?;
+
+        for func in &module.functions {
+            println!(
+                "ok: {} {} ({} param(s)) syntax & staging valid",
+                func.kind.as_str(),
+                func.name,
+                func.params.len()
+            );
+        }
+        for codec in &module.codecs {
+            println!(
+                "ok: codec {} (storage={}, group_size={}, elems_per_word={}, companions={}, methods={}) valid",
+                codec.name,
+                codec.storage,
+                codec.group_size,
+                codec.elems_per_word,
+                codec.companions.len(),
+                codec.methods.len(),
+            );
+        }
 
         for program in &module.kernels {
             if let Some(target_arch) = arch {

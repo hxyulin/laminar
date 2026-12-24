@@ -209,7 +209,7 @@ pub(crate) fn symbols_from_module(
                 bound_args: tmpl
                     .params
                     .iter()
-                    .map(|p| (p.name.clone(), p.kind.as_str().to_owned()))
+                    .map(|p| (p.name.clone(), p.kind.display_label()))
                     .collect(),
                 doc: String::new(),
             });

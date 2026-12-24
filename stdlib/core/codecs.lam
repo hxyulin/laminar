@@ -1,0 +1,79 @@
+#[doc("Ceiling integer division: ceil(a / b).")]
+comptime fn cdiv(a: u32, b: u32) -> u32 {
+    (a + b - 1u) / b
+}
+
+#[doc("XOR swizzle column index for conflict-free shared-memory tiles.")]
+comptime fn swizzle_xor_col(row: u32, col_vec: u32, bits: u32) -> u32 {
+    col_vec ^ ((row >> 1u) & ((1u << bits) - 1u))
+}
+
+#[doc("Identity scalar epilogue: returns x unchanged.")]
+fn ep_identity(x: f32) -> f32 {
+    x
+}
+
+#[doc("SiLU (Swish) scalar epilogue: x * sigmoid(x).")]
+fn ep_silu(x: f32) -> f32 {
+    silu(x)
+}
+
+#[doc("Squared ReLU scalar epilogue: max(x, 0)^2.")]
+fn ep_relu2(x: f32) -> f32 {
+    let r: f32 = max(x, 0.0);
+    r * r
+}
+
+#[doc("Clipped SwiGLU epilogue matching canonical laminar_clipped_swiglu_bf16.")]
+fn ep_clipped_swiglu(g: f32, u: f32, limit: f32) -> f32 {
+    if limit > 0.0 {
+        silu(min(g, limit)) * clamp(u, -limit, limit)
+    } else {
+        silu(g) * u
+    }
+}
+
+#[doc("Unquantized row-major BF16 weight codec (no companion scale buffers).")]
+codec Bf16Codec {
+    storage: bf16,
+    group_size: 1,
+    elems_per_word: 1,
+    companions: (),
+    fn decode_elem(w: &global<bf16>, row: u32, k: u32, k_stride: u32) -> f32 {
+        bf16_to_f32(w[u64(row) * u64(k_stride) + u64(k)])
+    }
+}
+
+#[doc("Block-128x128 FP8 E4M3fn weight codec with FP32 block scales [ceil(N/128), ceil(K/128)].")]
+codec Fp8B128Codec {
+    storage: u8,
+    group_size: 128,
+    elems_per_word: 1,
+    companions: (
+        weight scales: f32,
+    ),
+    fn decode_elem(w: &global<u8>, scales: &global<f32>, row: u32, k: u32, k_stride: u32) -> f32 {
+        let k_blocks: u32 = (k_stride + 127u) >> 7u;
+        let raw: f32 = e4m3_to_f32(w[u64(row) * u64(k_stride) + u64(k)]);
+        let sc: f32 = scales[u64(row >> 7u) * u64(k_blocks) + u64(k >> 7u)];
+        raw * sc
+    }
+}
+
+#[doc("Symmetric packed INT4 group-128 weight codec (8 nibbles/u32, zp=8) with BF16 scales [N, ceil(K/128)].")]
+codec Int4G128Codec {
+    storage: u32,
+    group_size: 128,
+    elems_per_word: 8,
+    companions: (
+        weight scales: bf16,
+    ),
+    fn decode_elem(w: &global<u32>, scales: &global<bf16>, row: u32, k: u32, k_stride: u32) -> f32 {
+        let k_words: u32 = (k_stride + 7u) >> 3u;
+        let k_groups: u32 = (k_stride + 127u) >> 7u;
+        let word: u32 = w[u64(row) * u64(k_words) + u64(k >> 3u)];
+        let nib: u32 = (word >> ((k & 7u) << 2u)) & 15u;
+        let sc: f32 = bf16_to_f32(scales[u64(row) * u64(k_groups) + u64(k >> 7u)]);
+        (f32(nib) - 8.0) * sc
+    }
+}

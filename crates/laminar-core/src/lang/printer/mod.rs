@@ -22,6 +22,7 @@ use super::{
     },
     parser::default_read_only,
     types::TensorType,
+    v2,
 };
 
 use descriptors::{
@@ -37,6 +38,8 @@ pub fn format_module(module: &LamModule) -> String {
         && module.imports.is_empty()
         && module.preludes.is_empty()
         && module.type_aliases.is_empty()
+        && module.functions.is_empty()
+        && module.codecs.is_empty()
         && module.kernels.is_empty()
         && module.kernel_templates.is_empty()
         && module.exports.is_empty()
@@ -79,6 +82,14 @@ pub fn format_module(module: &LamModule) -> String {
         if out.ends_with('\n') {
             out.pop();
         }
+    }
+    for func in &module.functions {
+        sep(&mut out);
+        v2::format_fn_def(&mut out, func);
+    }
+    for codec in &module.codecs {
+        sep(&mut out);
+        v2::format_codec_def(&mut out, codec);
     }
     for program in &module.kernels {
         if module.expanded_kernel_names.contains(&program.name) {

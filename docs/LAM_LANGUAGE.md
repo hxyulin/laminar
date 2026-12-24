@@ -118,8 +118,42 @@ Style 1 (`ScalarKernel`), Style 2 (hardware descriptors), and **Style 3 (`block 
 - **Top-level `for comptime` & `comptime if`**: supports ranges (`2..=8`, `0..4`), lists (`[bf16, f16, f32]`), and tuple lists (`for comptime (W, Slug) in [(absvq_4d256, "absvq4d256"), ...] { ... }`).
 - **Template body metaprogramming**: `comptime if <cond> { ... } else { ... }` (dead-branch elimination in parameter lists, descriptor fields, and statements), `comptime for i in 0..N { ... }` (static unrolling), `comptime(expr)`, `ident("prefix_{K}")` (identifier synthesis), and `{expr}` interpolation in template strings/docs (`{{`/`}}` escape literal braces).
 
+### `.lam` v2 Language Features (Inline Functions, First-Class `codec`, Higher-Order Epilogues, `SharedTile` / `TileView`)
+All `.lam` v2 constructs evaluate in Pass 0 / the frontend before `BlockIr` verification — zero device call stack, zero spills, lossless `laminar fmt --check` round-tripping, and 100% backward compatibility with existing `.lam` files:
+
+- **Inline Functions (`comptime fn`, `fn`, `uniform fn`)**:
+  - `comptime fn cdiv(a: u32, b: u32) -> u32 { (a + b - 1u) / b }`: pure fuel-bounded compile-time evaluator usable in `shared`/`local`/`SharedTile` dimensions, `schedule`, `comptime if`/`for`, `export`, and expressions (automatically inlined if passed runtime arguments like `0u..cdiv(k, BK)`).
+  - `fn ep_relu2(x: f32) -> f32 { let r: f32 = max(x, 0.0); r * r }`: pure lane/expression helper inlined with hygienic alpha-renaming into both `block { ... }` and `map` / `reduce_rows` (supports `if cond { a } else { b }` expressions, `&global<T>`, `&shared<T>`, and `&mut T`). CTA-collective statements (`sync`, `block_reduce_*`, etc.) are rejected inside plain `fn`.
+  - `uniform fn stage_and_sum(src: &global<f32>, smem: &mut shared<f32>, n: u32) -> f32 { ... }`: CTA-level inline helper allowed to contain `sync`, `block_reduce_*`, `for_uniform`, `if_uniform`, `copy_tile`, `mma_accum`; statically rejected if called inside `lane_if` / `lane_for` / plain `fn` / `map` / `reduce_rows`.
+- **First-Class `codec` Declarations & `W: Codec` Generic Parameters** (`stdlib/core/codecs.lam` defines `Bf16Codec`, `Fp8B128Codec`, `Int4G128Codec`):
+  ```lam
+  codec Int4G128Codec {
+      storage: u32,
+      group_size: 128,
+      elems_per_word: 8,
+      companions: (
+          weight scales: bf16,
+      ),
+      fn decode_elem(w: &global<u32>, scales: &global<bf16>, row: u32, k: u32, k_stride: u32) -> f32 { ... }
+  }
+  ```
+  Monomorphizing `weight w: W` automatically expands `w` into `weight w: <W::storage>` plus every companion parameter (`w_<name>: <dtype>`), resolves `W::storage` / `W::group_size` / `W::elems_per_word` / `W::num_companions`, and automatically threads `w`'s synthesized companions into `W::decode_*(w, ...)` calls.
+- **Higher-Order Compile-Time Epilogues (`comptime Ep: fn(...) -> ...`)**:
+  `kernel gemm_v2<W: Codec, comptime Ep: fn(f32) -> f32 = ep_identity>(...)` validates arity, parameter/return types, and uniformity legality at monomorphization time, then inlines `Ep(...)` with zero overhead (`stdlib/core/codecs.lam` provides `ep_identity`, `ep_silu`, `ep_relu2`, `ep_clipped_swiglu`).
+- **Typed `SharedTile` & `TileView` Sugar in `block { ... }`**:
+  ```lam
+  shared smem_a: SharedTile<bf16, BM, BK, swizzle = xor(3, 0, 3)>;
+  let mut acc: Frag<f32, 16, 16> = frag_zero();
+  let g_a = TileView::from_global(a, rows = m, cols = k, stride = k);
+  copy_tile(smem_a, g_a.subtile(0u, ko * BK, BM, BK), stages = 3);
+  sync(cta, shared);
+  mma_accum(acc, smem_a, smem_b);
+  frag_store(acc, g_c.subtile(0u, 0u, 16, 16));
+  ```
+  Desugars directly to `SharedAlloc`, `CopyTileOp`, `FragZero`, `MmaAccumOp`, and `FragStoreOp` while remaining 100% compatible with `shared name: [T; N];` and explicit `copy_tile<...>` / `mma_accum<...>` syntax.
+
 ### Modules & Imports
-`stdlib/core/mod.lam` composes submodules via `mod activation; mod attention; ...; mod spatial; mod ssm;`.
+`stdlib/core/mod.lam` composes submodules via `mod codecs; mod activation; mod attention; ...; mod spatial; mod ssm;`. Cross-file `import "codecs.lam";` makes imported `fn` / `comptime fn` / `uniform fn` / `codec` items visible to the importing file.
 
 ---
 

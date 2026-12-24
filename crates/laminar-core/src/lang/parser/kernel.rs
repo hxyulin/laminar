@@ -139,10 +139,11 @@ impl Parser {
                     let tile_params =
                         collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
                     let abi = KernelAbi::from_tile_params(&tile_params);
-                    let (shared_allocs, body) = block_parser::parse_block_body_from_tokens(
+                    let (shared_allocs, body) = block_parser::parse_block_body_from_tokens_with_v2(
                         &self.tokens,
                         &mut self.pos,
                         &abi,
+                        &self.v2_registry,
                     )?;
                     set_structured(
                         &mut structured,
@@ -151,13 +152,19 @@ impl Parser {
                     )?;
                 }
                 "map" => {
-                    let (dom, stmts) =
-                        scalar_parser::parse_scalar_map_block(&self.tokens, &mut self.pos)?;
+                    let (dom, stmts) = scalar_parser::parse_scalar_map_block_with_v2(
+                        &self.tokens,
+                        &mut self.pos,
+                        &self.v2_registry,
+                    )?;
                     set_structured(&mut structured, StructuredBody::Scalar(dom, stmts), kw_span)?;
                 }
                 "reduce_rows" => {
-                    let (dom, stmts) =
-                        scalar_parser::parse_scalar_reduce_rows_block(&self.tokens, &mut self.pos)?;
+                    let (dom, stmts) = scalar_parser::parse_scalar_reduce_rows_block_with_v2(
+                        &self.tokens,
+                        &mut self.pos,
+                        &self.v2_registry,
+                    )?;
                     set_structured(&mut structured, StructuredBody::Scalar(dom, stmts), kw_span)?;
                 }
                 "contract" => {
@@ -238,11 +245,12 @@ impl Parser {
                             launch.min_blocks_per_sm = occ.min_blocks_per_sm;
                         }
                         let mut pdl = attrs.pdl.unwrap_or_else(PdlPolicy::disabled);
-                        block_parser::parse_block_schedule_from_tokens(
+                        block_parser::parse_block_schedule_from_tokens_with_v2(
                             &self.tokens,
                             &mut self.pos,
                             &mut launch,
                             &mut pdl,
+                            &self.v2_registry,
                         )?;
                         block_schedule = Some((launch, pdl));
                     } else {

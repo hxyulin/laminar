@@ -46,6 +46,16 @@ impl<'a> TokenCursor<'a> {
         self.peek().kind == TokenKind::Dot && self.peek_at(1).kind == TokenKind::Dot
     }
 
+    pub(super) fn at_colon_colon(&self) -> bool {
+        self.peek().kind == TokenKind::Colon && self.peek_at(1).kind == TokenKind::Colon
+    }
+
+    pub(super) fn bump_colon_colon(&mut self) -> Result<Span, ParseError> {
+        let sp = self.expect(&TokenKind::Colon)?;
+        self.expect(&TokenKind::Colon)?;
+        Ok(sp)
+    }
+
     pub(super) fn at_adjacent_shift(&self, kind: &TokenKind) -> bool {
         let cur = self.peek();
         let next = self.peek_at(1);

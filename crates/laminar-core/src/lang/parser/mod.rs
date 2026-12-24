@@ -28,6 +28,7 @@ use super::{
     graph_ast::{LamModule, PreludeDef, TypeAliasDef},
     lexer::{Token, TokenKind, tokenize},
     types::{DimExpr, DimParam, TensorType},
+    v2::{self, V2Registry},
 };
 
 /// Parses a `.lam` source file containing zero or more `kernel` and `graph` definitions.
@@ -53,18 +54,29 @@ fn reject_attrs_on(attrs: &KernelAttrs, what: &str, span: Span) -> Result<(), Pa
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Top-level .lam module dispatcher handling mod/import/prelude/type/kernel/export/graph/rewrite."
-)]
 fn parse_module_unresolved_with_spans(
     src: &str,
     source_file: Option<&str>,
 ) -> Result<(LamModule, Vec<(usize, Span)>), ParseError> {
+    parse_module_unresolved_with_spans_v2(src, source_file, &V2Registry::default())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Top-level .lam module dispatcher handling mod/import/prelude/type/fn/codec/kernel/export/graph/rewrite."
+)]
+fn parse_module_unresolved_with_spans_v2(
+    src: &str,
+    source_file: Option<&str>,
+    inherited_v2: &V2Registry,
+) -> Result<(LamModule, Vec<(usize, Span)>), ParseError> {
     let tokens = tokenize(src)?;
     let mut parser = Parser::new(tokens, source_file.map(ToOwned::to_owned));
+    parser.v2_registry = inherited_v2.clone();
     let mut module = LamModule::default();
     let mut prelude_spans: BTreeMap<String, Span> = BTreeMap::new();
+    let mut fn_spans: BTreeMap<String, Span> = BTreeMap::new();
+    let mut codec_spans: BTreeMap<String, Span> = BTreeMap::new();
     let mut template_spans: BTreeMap<String, Span> = BTreeMap::new();
     let mut deferred_exports: Vec<(generics::ExportItem, Span)> = Vec::new();
     let mut kernel_use_spans: Vec<(usize, Span)> = Vec::new();
@@ -72,6 +84,37 @@ fn parse_module_unresolved_with_spans(
 
     while !parser.at_eof() {
         let kw_pos = generics::skip_attr_tokens(&parser.tokens, parser.pos);
+        if v2::is_fn_def_at(&parser.tokens, kw_pos) {
+            let fn_span = parser.tokens[kw_pos].span;
+            let def = v2::parse::parse_fn_def(&parser.tokens, &mut parser.pos, src)?;
+            if fn_spans.insert(def.name.clone(), fn_span).is_some() {
+                return Err(ParseError::new(
+                    fn_span,
+                    format!("duplicate top-level function `{}`", def.name),
+                ));
+            }
+            parser.v2_registry.insert_fn(def.clone());
+            module.functions.push(def);
+            continue;
+        }
+        if v2::is_codec_def_at(&parser.tokens, kw_pos) {
+            let codec_span = parser.tokens[kw_pos].span;
+            let def = v2::parse::parse_codec_def(
+                &parser.tokens,
+                &mut parser.pos,
+                src,
+                &parser.v2_registry,
+            )?;
+            if codec_spans.insert(def.name.clone(), codec_span).is_some() {
+                return Err(ParseError::new(
+                    codec_span,
+                    format!("duplicate top-level `codec` `{}`", def.name),
+                ));
+            }
+            parser.v2_registry.insert_codec(def.clone());
+            module.codecs.push(def);
+            continue;
+        }
         if generics::is_generic_kernel_at(&parser.tokens, kw_pos) {
             let tmpl_span = parser.tokens[kw_pos].span;
             let tmpl = generics::parse_kernel_template(&parser.tokens, &mut parser.pos, src)?;
@@ -174,7 +217,7 @@ fn parse_module_unresolved_with_spans(
                 return Err(ParseError::new(
                     tok.span,
                     format!(
-                        "expected `mod`, `import`, `prelude`, `type`, `kernel`, `export`, `for comptime`, `comptime if`, `graph`, or `rewrite`, found {}",
+                        "expected `mod`, `import`, `prelude`, `type`, `fn`, `uniform fn`, `comptime fn`, `codec`, `kernel`, `export`, `for comptime`, `comptime if`, `graph`, or `rewrite`, found {}",
                         tok.kind.describe()
                     ),
                 ));
@@ -189,12 +232,16 @@ fn parse_module_unresolved_with_spans(
             .map(|t| (t.name.clone(), t))
             .collect();
         for (item, exp_span) in &deferred_exports {
-            for expanded in
-                generics::expand_export_items(std::slice::from_ref(item), &tmpl_map, *exp_span)?
-            {
+            for expanded in generics::expand_export_items(
+                std::slice::from_ref(item),
+                &tmpl_map,
+                &parser.v2_registry,
+                *exp_span,
+            )? {
                 let mut sub = Parser::new(expanded.tokens, source_file.map(ToOwned::to_owned));
                 sub.module_type_aliases
                     .clone_from(&parser.module_type_aliases);
+                sub.v2_registry = parser.v2_registry.clone();
                 let wrap = |e: ParseError| {
                     ParseError::new(
                         e.span,
@@ -385,6 +432,8 @@ impl ImportLoaderState {
             self.kernel_use_spans.push((base_idx + idx, span));
         }
         self.merged.type_aliases.append(&mut parsed.type_aliases);
+        self.merged.functions.append(&mut parsed.functions);
+        self.merged.codecs.append(&mut parsed.codecs);
         self.merged.kernels.append(&mut parsed.kernels);
         self.merged
             .kernel_templates
@@ -597,6 +646,45 @@ impl<'a, F: Fn(&str) -> Option<&'a str>> ImportSource for VfsSource<'a, F> {
     }
 }
 
+fn prescan_mod_and_import_directives(src: &str) -> Result<(Vec<String>, Vec<String>), ParseError> {
+    let tokens = tokenize(src)?;
+    let mut mods = Vec::new();
+    let mut imports = Vec::new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                depth = depth.saturating_sub(1);
+            }
+            TokenKind::Ident(kw) if depth == 0 && kw == "mod" => {
+                if i + 2 < tokens.len()
+                    && let TokenKind::Ident(ref name) = tokens[i + 1].kind
+                    && tokens[i + 2].kind == TokenKind::Semi
+                {
+                    mods.push(name.clone());
+                    i += 3;
+                    continue;
+                }
+            }
+            TokenKind::Ident(kw) if depth == 0 && kw == "import" => {
+                if i + 2 < tokens.len()
+                    && let TokenKind::String(ref rel) = tokens[i + 1].kind
+                    && tokens[i + 2].kind == TokenKind::Semi
+                {
+                    imports.push(rel.clone());
+                    i += 3;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok((mods, imports))
+}
+
 fn load_imports_recursive<S: ImportSource>(
     source: &S,
     id: &S::Id,
@@ -620,11 +708,9 @@ fn load_imports_recursive<S: ImportSource>(
     }
     let src = source.read(id)?;
     let label = source.label(id);
-    let (parsed, spans) = parse_module_unresolved_with_spans(&src, Some(&label))
+    let (mods, imports) = prescan_mod_and_import_directives(&src)
         .map_err(|err| ParseError::new(err.span, format!("{label}: {}", err.message)))?;
 
-    let mods = parsed.mods.clone();
-    let imports = parsed.imports.clone();
     if is_root {
         state.merged.mods.clone_from(&mods);
         state.merged.imports.clone_from(&imports);
@@ -640,6 +726,11 @@ fn load_imports_recursive<S: ImportSource>(
         load_imports_recursive(source, &target, false, state)?;
     }
     state.visiting.pop();
+
+    let inherited_v2 = V2Registry::from_items(&state.merged.functions, &state.merged.codecs);
+    let (parsed, spans) = parse_module_unresolved_with_spans_v2(&src, Some(&label), &inherited_v2)
+        .map_err(|err| ParseError::new(err.span, format!("{label}: {}", err.message)))?;
+
     state.visited.insert(key);
     state.merge_parsed(&label, parsed, spans)
 }
@@ -711,6 +802,7 @@ pub(super) struct Parser {
     pub(super) pos: usize,
     pub(super) source_file: Option<String>,
     pub(super) module_type_aliases: BTreeMap<String, TypeAliasDef>,
+    pub(super) v2_registry: V2Registry,
 }
 
 #[derive(Default)]
@@ -740,12 +832,13 @@ pub(super) struct ParsedParams {
 }
 
 impl Parser {
-    const fn new(tokens: Vec<Token>, source_file: Option<String>) -> Self {
+    fn new(tokens: Vec<Token>, source_file: Option<String>) -> Self {
         Self {
             tokens,
             pos: 0,
             source_file,
             module_type_aliases: BTreeMap::new(),
+            v2_registry: V2Registry::default(),
         }
     }
 

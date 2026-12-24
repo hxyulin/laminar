@@ -17,6 +17,7 @@ pub mod printer;
 mod scalar_parser;
 pub mod typecheck;
 pub mod types;
+pub mod v2;
 
 use std::{fmt, path::Path};
 
@@ -41,6 +42,9 @@ pub use typecheck::{
     CheckedGraph, typecheck_graph, typecheck_kernel, typecheck_module, typecheck_rewrite,
 };
 pub use types::{BlockQuantType, DimExpr, DimParam, TensorType, TileType};
+pub use v2::{
+    CodecCompanion, CodecDef, FnDef, FnKind, FnParam, FnParamType, FnTypeSig, V2Registry,
+};
 
 /// 1-based source location used in `.lam` lexer and parser diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
