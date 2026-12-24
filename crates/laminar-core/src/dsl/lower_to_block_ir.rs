@@ -513,7 +513,10 @@ pub fn try_lower_to_block_ir(
                 super::lower_to_block_ir_horizon3::build_gqa_attn_bf16(sym, abi, launch, a)
             }
             AttentionOp::GqaAttn
-                if matches!(a.kv_enc, QuantEncoding::F16 | QuantEncoding::Fp8E4m3) =>
+                if matches!(
+                    a.kv_enc,
+                    QuantEncoding::F16 | QuantEncoding::Fp8E4m3 | QuantEncoding::Int8
+                ) =>
             {
                 super::lower_to_block_ir_phase2b::build_gqa_attn_f16_fp8(sym, abi, launch, a)
             }
@@ -523,7 +526,10 @@ pub fn try_lower_to_block_ir(
                 super::lower_to_block_ir_horizon3::build_gqa_splitk_bf16_nvfp4(sym, abi, launch, a)
             }
             AttentionOp::GqaSplitk
-                if matches!(a.kv_enc, QuantEncoding::F16 | QuantEncoding::Fp8E4m3) =>
+                if matches!(
+                    a.kv_enc,
+                    QuantEncoding::F16 | QuantEncoding::Fp8E4m3 | QuantEncoding::Int8
+                ) =>
             {
                 super::lower_to_block_ir_phase2b::build_gqa_splitk_f16_fp8(sym, abi, launch, a)
             }

@@ -39,13 +39,8 @@ impl RecipeOpKind {
     #[must_use]
     pub fn from_body(body: &KernelBody) -> Self {
         match body {
-            KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_) => Self::TiledGemm,
-            KernelBody::QuantGemv { .. } => Self::QuantGemv,
-            KernelBody::SwiGluFused { .. } => Self::SwiGluFused,
-            KernelBody::AttentionDecode { .. } | KernelBody::AttentionDesc(_) => {
-                Self::AttentionDecode
-            }
-            KernelBody::AttentionPrefill { .. } => Self::AttentionPrefill,
+            KernelBody::TiledGemmDesc(_) => Self::TiledGemm,
+            KernelBody::AttentionDesc(_) => Self::AttentionDecode,
             KernelBody::MoeDesc(_) => Self::MoeCombine,
             KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => Self::TileProgram,
             KernelBody::Contract(_) => Self::Contract,
@@ -218,23 +213,6 @@ const fn default_schema_version() -> u32 {
 
 fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
     match *body {
-        KernelBody::TiledGemm { m, n, k, .. } => (m, n, k),
-        KernelBody::QuantGemv { m, k, .. } => (1, m, k),
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            ..
-        } => (1, intermediate, hidden),
-        KernelBody::AttentionDecode {
-            num_q_heads,
-            head_dim,
-            ..
-        } => (1, num_q_heads, head_dim),
-        KernelBody::AttentionPrefill {
-            num_q_heads,
-            head_dim,
-            ..
-        } => (128, num_q_heads, head_dim),
         KernelBody::ScalarKernel(ref s) => {
             let w = s.static_width().unwrap_or(0);
             (1, w, w)
@@ -963,7 +941,7 @@ mod tests {
     fn mk_gemm(name: &str, m: usize, enc: &str) -> KernelProgram {
         KernelProgram::from_lam(&format!(
             "kernel {name} {{\n\
-                op tiled_gemm(m = {m}, n = 4096, k = 4096, weight = {enc}, act = {enc}, out = {enc});\n\
+                tiled_gemm(m = {m}, n = 4096, k = 4096, tile = (64, 64, 32), weight = {enc}, act = {enc}, out = {enc});\n\
                 schedule {{\n\
                     threads: 256, tile: (128, 128, 32),\n\
                     split_k: 1, vec_bytes: 16, unroll: 2,\n\

@@ -736,12 +736,6 @@ impl KernelStdlib {
 fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let category = match &program.body {
-        KernelBody::QuantGemv { .. } => "gemv",
-        KernelBody::TiledGemm { .. } | KernelBody::Hint4XlGemm { .. } => "gemm",
-        KernelBody::SwiGluFused { .. } => "swiglu",
-        KernelBody::Hint4XlMoe { .. } => "moe",
-        KernelBody::AttentionDecode { .. } | KernelBody::AttentionPrefill { .. } => "attention",
-        KernelBody::AttentionBwd { .. } => "training",
         KernelBody::ScalarKernel(_) => {
             tags.push("scalar_kernel".to_owned());
             if program.name.contains("norm") {

@@ -911,7 +911,10 @@ mod tests {
                 .all(|c| c.program.schedule.occupancy.max_registers == Some(64))
         );
         // Weight & scale parameters should automatically be inferred as read-only for PDL audit.
-        assert!(cands_4090[0].read_only_params.contains("weight"));
+        assert!(
+            cands_4090[0].read_only_params.contains("w")
+                || cands_4090[0].read_only_params.contains("weight")
+        );
 
         let rtx5090 = TargetSpec::from_preset("rtx5090").expect("rtx5090");
         let cands_5090 = contract

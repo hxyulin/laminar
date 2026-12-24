@@ -393,22 +393,6 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             }
             write_intrinsics(out, custom);
         }
-        body => {
-            let _ = writeln!(out, "kernel {} {{", program.name);
-            write_op_decl(out, body);
-            out.push('\n');
-            write_schedule(out, &program.schedule, false);
-            if !program.epilogue.is_empty() {
-                out.push('\n');
-                write_epilogue(out, &program.epilogue);
-            }
-            if let Some(tune) = &program.tune_space
-                && !tune.is_empty()
-            {
-                out.push('\n');
-                write_tune_space(out, tune);
-            }
-        }
     }
     out.push('}');
 }
@@ -783,226 +767,20 @@ fn format_f64_lit(v: f64) -> String {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Formats all 7 structured KernelBody variants in one cohesive match."
-)]
-fn write_op_decl(out: &mut String, body: &KernelBody) {
+fn write_fallback_desc(out: &mut String, body: &KernelBody) {
+    let mut buf = String::new();
     match body {
-        KernelBody::QuantGemv {
-            m,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => {
-            out.push_str("    op quant_gemv(\n");
-            let _ = writeln!(out, "        m = {m},");
-            let _ = writeln!(out, "        k = {k},");
-            let _ = writeln!(out, "        weight = {weight_enc},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            let _ = writeln!(out, "        out = {out_enc},");
-            if let Some(experts) = grouped_experts {
-                let _ = writeln!(out, "        grouped_experts = {experts},");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::TiledGemm {
-            m,
-            n,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            trans_a,
-            trans_b,
-            accumulate,
-        } => {
-            out.push_str("    op tiled_gemm(\n");
-            let _ = writeln!(out, "        m = {m},");
-            let _ = writeln!(out, "        n = {n},");
-            let _ = writeln!(out, "        k = {k},");
-            let _ = writeln!(out, "        weight = {weight_enc},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            let _ = writeln!(out, "        out = {out_enc},");
-            if *trans_a {
-                out.push_str("        trans_a = true,\n");
-            }
-            if !*trans_b {
-                out.push_str("        trans_b = false,\n");
-            }
-            if *accumulate {
-                out.push_str("        accumulate = true,\n");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => {
-            out.push_str("    op swiglu_fused(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        intermediate = {intermediate},");
-            let _ = writeln!(out, "        weight = {weight_enc},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            let _ = writeln!(out, "        out = {out_enc},");
-            if let Some(experts) = grouped_experts {
-                let _ = writeln!(out, "        grouped_experts = {experts},");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::AttentionDecode {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            kv_enc,
-            split_kv,
-            sliding_window,
-            sink_tokens,
-            logit_softcap,
-            gqa_group_shared,
-            output_gate,
-            paged_block_size,
-        } => {
-            out.push_str("    op attention_decode(\n");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        q_heads = {num_q_heads},");
-            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
-            let _ = writeln!(out, "        kv = {kv_enc},");
-            let _ = writeln!(out, "        split_kv = {split_kv},");
-            if let Some(w) = sliding_window {
-                let _ = writeln!(out, "        sliding_window = {w},");
-            }
-            if *sink_tokens > 0 {
-                let _ = writeln!(out, "        sink_tokens = {sink_tokens},");
-            }
-            if let Some(cap) = logit_softcap {
-                let _ = writeln!(out, "        logit_softcap = {},", format_f32(*cap));
-            }
-            if *gqa_group_shared {
-                out.push_str("        gqa_group_shared = true,\n");
-            }
-            if *output_gate {
-                out.push_str("        output_gate = true,\n");
-            }
-            if let Some(bs) = paged_block_size {
-                let _ = writeln!(out, "        paged_block_size = {bs},");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::AttentionPrefill {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            sliding_window,
-            logit_softcap,
-            causal,
-            save_lse,
-            varlen,
-            out_enc,
-        } => {
-            out.push_str("    op attention_prefill(\n");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        q_heads = {num_q_heads},");
-            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
-            if let Some(w) = sliding_window {
-                let _ = writeln!(out, "        sliding_window = {w},");
-            }
-            if let Some(cap) = logit_softcap {
-                let _ = writeln!(out, "        logit_softcap = {},", format_f32(*cap));
-            }
-            let _ = writeln!(out, "        causal = {causal},");
-            if *save_lse {
-                out.push_str("        save_lse = true,\n");
-            }
-            if *varlen {
-                out.push_str("        varlen = true,\n");
-            }
-            if let Some(enc) = out_enc {
-                let _ = writeln!(out, "        out = {enc},");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::AttentionBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            causal,
-            sliding_window,
-            act_enc,
-            use_lse,
-            varlen,
-            out_enc,
-        } => {
-            out.push_str("    op attention_bwd(\n");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        q_heads = {num_q_heads},");
-            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
-            let _ = writeln!(out, "        causal = {causal},");
-            if let Some(w) = sliding_window {
-                let _ = writeln!(out, "        sliding_window = {w},");
-            }
-            let _ = writeln!(out, "        act = {act_enc},");
-            if *use_lse {
-                out.push_str("        use_lse = true,\n");
-            }
-            if *varlen {
-                out.push_str("        varlen = true,\n");
-            }
-            if let Some(enc) = out_enc {
-                let _ = writeln!(out, "        out = {enc},");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::Hint4XlGemm {
-            m,
-            n,
-            k,
-            per_row,
-            out_enc,
-        } => {
-            out.push_str("    op hint4xl_gemm(\n");
-            let _ = writeln!(out, "        m = {m},");
-            let _ = writeln!(out, "        n = {n},");
-            let _ = writeln!(out, "        k = {k},");
-            let _ = writeln!(out, "        per_row = {per_row},");
-            let _ = writeln!(out, "        out = {out_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::Hint4XlMoe {
-            hidden,
-            intermediate,
-            top_k,
-            is_down,
-            out_enc,
-        } => {
-            out.push_str("    op hint4xl_moe(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        intermediate = {intermediate},");
-            let _ = writeln!(out, "        top_k = {top_k},");
-            let _ = writeln!(
-                out,
-                "        stage = {},",
-                if *is_down { "down_combine" } else { "gate_up" }
-            );
-            let _ = writeln!(out, "        out = {out_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::ScalarKernel(_) => unreachable!("ScalarKernel body handled separately"),
-        KernelBody::BlockKernel(_) => unreachable!("BlockKernel body handled separately"),
-        KernelBody::Contract(_) => unreachable!("Contract body handled separately"),
-        KernelBody::TiledGemmDesc(_) => unreachable!("TiledGemmDesc body handled separately"),
-        KernelBody::Scan(_) => unreachable!("Scan body handled separately"),
-        KernelBody::AttentionDesc(_) => unreachable!("AttentionDesc body handled separately"),
-        KernelBody::DflashDesc(_) => unreachable!("DflashDesc body handled separately"),
-        KernelBody::UtilityDesc(_) => unreachable!("UtilityDesc body handled separately"),
-        KernelBody::MoeDesc(_) => unreachable!("MoeDesc body handled separately"),
-        KernelBody::Custom(_) => unreachable!("Custom body handled separately"),
+        KernelBody::Contract(c) => write_contract_body(&mut buf, c),
+        KernelBody::TiledGemmDesc(g) => write_tiled_gemm_desc_body(&mut buf, g),
+        KernelBody::AttentionDesc(a) => write_attention_desc_body(&mut buf, a),
+        KernelBody::MoeDesc(m) => write_moe_desc_body(&mut buf, m),
+        KernelBody::UtilityDesc(u) => write_utility_desc_body(&mut buf, u),
+        _ => return,
+    }
+    if let Some(rest) = buf.strip_prefix("    ") {
+        out.push('\n');
+        out.push_str("    fallback ");
+        out.push_str(rest);
     }
 }
 
@@ -1212,13 +990,7 @@ fn write_tune_space(out: &mut String, tune: &TuneSpace) {
 )]
 fn write_intrinsics(out: &mut String, custom: &CustomKernelOp) {
     if let Some(fallback) = &custom.fallback_op {
-        let mut fb = String::new();
-        write_op_decl(&mut fb, fallback);
-        if let Some(rest) = fb.strip_prefix("    op ") {
-            out.push('\n');
-            out.push_str("    fallback op ");
-            out.push_str(rest);
-        }
+        write_fallback_desc(out, fallback);
     }
     let mut ordered: Vec<(&str, &InlineTarget)> = custom
         .targets

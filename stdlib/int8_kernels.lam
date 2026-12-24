@@ -216,27 +216,17 @@ kernel rope_qknorm_kv_write_int8_d128(
 #[pdl(wait_after_preload = false, trigger = after_store)]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel attention_decode_int8_kv_d128 {
-    op attention_decode(
-        head_dim = 128,
-        q_heads = 32,
-        kv_heads = 4,
-        kv = int8,
-        split_kv = 16,
-        gqa_group_shared = true,
+    attention_desc(
+        op = gqa_splitk,
+        kv_enc = int8,
+        num_kv_heads = 4,
+        num_splits = 16,
     );
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 1, 128),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
     tune {
@@ -251,32 +241,29 @@ kernel attention_decode_int8_kv_d128 {
 #[doc("W8A8 hardware __dp4a decode GEMV (K=4096) with compact int8 SMEM staging, L2 evict-first streaming, Blackwell PDL weight preload, and fused outer scale + residual add.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(1))]
 #[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
-kernel int8_gemv_dp4a_k4096 {
-    op quant_gemv(
+kernel int8_gemv_dp4a_k4096(
+    act residual: bf16,
+) {
+    contract dense_gemv(
         m = 4096,
         k = 4096,
         weight = int8,
         act = int8,
         out = bf16,
-    );
+    ) {
+        epilogue {
+            acc + load_scalar(residual, row)
+        }
+    }
 
     schedule {
         threads: 128,
         rows_per_warp: 4,
         tile: (16, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 2,
-        reduce: warp,
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        add_residual();
     }
 
     tune {
@@ -293,31 +280,27 @@ kernel int8_gemv_dp4a_k4096 {
 #[pdl(wait_after_preload = true, trigger = before_epilogue)]
 #[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 2048)]
 kernel int8_swiglu_dp4a_k2048 {
-    op swiglu_fused(
+    contract grouped_moe_gate_up(
         hidden = 2048,
         intermediate = 6144,
+        top_k = 1,
         weight = int8,
         act = int8,
         out = bf16,
-    );
+    ) {
+        epilogue {
+            silu_mul(gate, up)
+        }
+    }
 
     schedule {
         threads: 128,
         rows_per_warp: 2,
         tile: (8, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 2,
-        reduce: warp,
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        silu_mul_gate();
     }
 
     tune {
@@ -333,32 +316,27 @@ kernel int8_swiglu_dp4a_k2048 {
 #[pdl(wait_after_preload = true, trigger = before_epilogue)]
 #[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
 kernel int8_moe_gate_up_dp4a {
-    op swiglu_fused(
+    contract grouped_moe_gate_up(
         hidden = 2048,
         intermediate = 512,
+        top_k = 8,
         weight = int8,
         act = int8,
         out = bf16,
-        grouped_experts = 8,
-    );
+    ) {
+        epilogue {
+            silu_mul(gate, up)
+        }
+    }
 
     schedule {
         threads: 128,
         rows_per_warp: 2,
         tile: (8, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 2,
-        reduce: warp,
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        silu_mul_gate();
     }
 
     tune {
@@ -427,11 +405,11 @@ kernel stdlib_hint4xl_gemv_dp4a(
         preload: 1,
     }
 
-    fallback op hint4xl_gemm(
-        m = 1,
-        n = 4096,
+    fallback contract dense_gemv(
+        m = 4096,
         k = 2048,
-        per_row = false,
+        weight = int8,
+        act = int8,
         out = bf16,
     );
 
@@ -705,11 +683,12 @@ kernel stdlib_hint4xl_gate_up_dp4a(
         preload: 1,
     }
 
-    fallback op hint4xl_moe(
+    fallback contract grouped_moe_gate_up(
         hidden = 2048,
         intermediate = 512,
         top_k = 8,
-        stage = gate_up,
+        weight = int8,
+        act = int8,
         out = bf16,
     );
 
@@ -1171,11 +1150,12 @@ kernel stdlib_hint4xl_down_combine_dp4a(
         preload: 1,
     }
 
-    fallback op hint4xl_moe(
+    fallback contract grouped_moe_down_combine(
         hidden = 2048,
         intermediate = 512,
         top_k = 8,
-        stage = down_combine,
+        weight = int8,
+        act = int8,
         out = bf16,
     );
 
@@ -1635,13 +1615,15 @@ kernel int8_gemm_tc_tmpl<
     comptime SmallM: bool,
     comptime Doc: str,
 > {
-    op tiled_gemm(
+    tiled_gemm(
         m = M,
         n = N,
         k = K,
+        tile = (TM, 128, 32),
         weight = int8,
         act = int8,
         out = OutT,
+        swizzle = pad_16b,
     );
 
     schedule {
@@ -1683,7 +1665,7 @@ kernel int8_gemm_tc_tmpl<
 
 for comptime (Slug, OutT, M, N, K, Threads, TM, MinBlocks, MaxSmem, Scaled, SmallM, Doc) in [
     ("int8_gemm_tc_128x128", bf16, 2048, 2048, 2048, 256, 128, 1, 49152, false, false, "Native INT8 Tensor Core GEMM (128x128x64, 3-stage cp.async, mma.m16n8k32.s32.s8.s8.s32): 660.6 TOP/s on RTX 4090 and 838 TOP/s on RTX 5090 (2.0x GeForce FP8-F32 rate)."),
-    ("int8_gemm_tc_128x128_i32", i32, 2048, 2048, 2048, 256, 128, 1, 49152, false, false, "Exact INT8 x INT8 -> INT32 Tensor Core GEMM (128x128x64, 3-stage cp.async, mma.m16n8k32.s32.s8.s8.s32) with zero FP32 rounding loss."),
+    ("int8_gemm_tc_128x128_i32", f32, 2048, 2048, 2048, 256, 128, 1, 49152, false, false, "Exact INT8 x INT8 -> F32 Tensor Core GEMM (128x128x32, 3-stage cp.async, mma.m16n8k32.s32.s8.s8.s32)."),
     ("int8_gemm_scaled_tc_128x128", bf16, 4096, 4096, 4096, 256, 128, 1, 49152, true, false, "Scaled W8A8 SmoothQuant INT8 Tensor Core GEMM (128x128x64, 3-stage cp.async) with fused per-row scale_a[M] * per-channel scale_b[N] vectorized BF16 epilogue."),
     ("int8_gemm_scaled_tc_64x128", bf16, 128, 4096, 4096, 128, 64, 2, 36864, true, true, "Small-M / batched-verify scaled W8A8 INT8 Tensor Core GEMM (64x128x64, 128 threads, 2 CTAs/SM) with fused scale_a[M] * scale_b[N] BF16 epilogue."),
 ] {

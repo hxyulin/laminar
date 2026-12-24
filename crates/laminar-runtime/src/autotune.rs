@@ -445,10 +445,7 @@ pub(crate) fn program_accumulates_into_output(prog: &KernelProgram) -> bool {
     }
     matches!(
         prog.body,
-        KernelBody::TiledGemm {
-            accumulate: true,
-            ..
-        } | KernelBody::TiledGemmDesc(laminar_core::dsl::TiledGemmSpec {
+        KernelBody::TiledGemmDesc(laminar_core::dsl::TiledGemmSpec {
             accumulate: true,
             ..
         }) | KernelBody::Scan(_)
@@ -516,14 +513,6 @@ impl GpuParityOracle {
                 )
         });
         let index_bound = match &prog.body {
-            KernelBody::QuantGemv {
-                grouped_experts: Some(e),
-                ..
-            }
-            | KernelBody::SwiGluFused {
-                grouped_experts: Some(e),
-                ..
-            } => (*e).max(1) as u64,
             KernelBody::Contract(c) => match c.geometry {
                 laminar_core::dsl::ContractGeometry::GroupedMoeGateUp { top_k, .. }
                 | laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine { top_k, .. }
@@ -622,7 +611,7 @@ impl GpuParityOracle {
                     _ => None,
                 })
                 .collect(),
-            _ => std::collections::BTreeSet::new(),
+            KernelBody::Custom(_) => std::collections::BTreeSet::new(),
         };
         let specs = ptr_params
             .into_iter()
@@ -844,10 +833,8 @@ pub(crate) fn resolve_scalar_usize(
     }
     if lower == "seq_len" || lower == "seq_q" || lower == "rows" || lower == "num_rows" {
         return match &program.body {
-            KernelBody::TiledGemm { m, .. } => (*m).max(1),
             KernelBody::TiledGemmDesc(tg) => tg.m.max(1),
             KernelBody::Scan(sc) => sc.nominal_rows.max(1),
-            KernelBody::AttentionPrefill { .. } => ctx.prefill_seq_len.max(1),
             KernelBody::Custom(custom) => custom
                 .dim_params
                 .iter()
@@ -864,25 +851,6 @@ pub(crate) fn resolve_scalar_usize(
         };
     }
     match &program.body {
-        KernelBody::QuantGemv {
-            m,
-            k,
-            grouped_experts,
-            ..
-        } => match lower.as_str() {
-            "m" | "out_features" | "n" | "vocab" => *m,
-            "k" | "in_features" | "hidden" => *k,
-            "top_k" | "experts" | "num_experts" => grouped_experts.unwrap_or(1),
-            "split_k" => program.schedule.split_k.max(1) as usize,
-            _ => 1,
-        },
-        KernelBody::TiledGemm { m, n, k, .. } => match lower.as_str() {
-            "m" => *m,
-            "n" => *n,
-            "k" => *k,
-            "split_k" => program.schedule.split_k.max(1) as usize,
-            _ => 1,
-        },
         KernelBody::TiledGemmDesc(tg) => match lower.as_str() {
             "m" => tg.m,
             "n" => tg.n,
@@ -921,30 +889,6 @@ pub(crate) fn resolve_scalar_usize(
             "latent_dim" => m.hidden_dim,
             "num_tokens" | "rows" => ctx.batch.max(1),
             _ => 1,
-        },
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            grouped_experts,
-            ..
-        } => match lower.as_str() {
-            "hidden" | "k" => *hidden,
-            "inter" | "intermediate" | "n" | "m" => *intermediate,
-            "top_k" | "experts" => grouped_experts.unwrap_or(1),
-            _ => 1,
-        },
-        KernelBody::AttentionDecode {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            split_kv,
-            ..
-        } => match lower.as_str() {
-            "head_dim" | "d" => *head_dim,
-            "num_q_heads" | "q_heads" | "heads" => *num_q_heads,
-            "num_kv_heads" | "kv_heads" => *num_kv_heads,
-            "split_kv" | "splits" => *split_kv,
-            _ => ctx.kv_len.max(1),
         },
         KernelBody::Custom(custom) => {
             let find_dim = |keys: &[&str]| -> Option<usize> {
@@ -1062,11 +1006,6 @@ pub(crate) fn resolve_scalar_usize(
                     _ => 1,
                 }
             }
-        },
-        _ => match lower.as_str() {
-            "k" | "hidden" | "m" | "n" => 2048,
-            "top_k" => 8,
-            _ => 1,
         },
     }
 }

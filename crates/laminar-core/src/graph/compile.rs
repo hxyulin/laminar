@@ -1128,7 +1128,7 @@ const fn companion_scales_for(quant: BlockQuantSpec, elems: usize) -> Option<Com
 )]
 fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSchedule {
     let base = match body {
-        KernelBody::QuantGemv { .. } | KernelBody::SwiGluFused { .. } => {
+        KernelBody::Contract(_) => {
             let (threads, rows_per_warp, load_policy, stages, preload_stages) = match target.arch {
                 TargetArch::Metal => (256, 2, LoadPolicy::CachedCa, 2, 1),
                 TargetArch::CudaSm120a
@@ -1185,7 +1185,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 transforms: Vec::new(),
             }
         }
-        KernelBody::TiledGemm { .. } => {
+        KernelBody::TiledGemmDesc(_) => {
             let (threads, tm, tn, tk, mma, load_policy, stages) = match target.arch {
                 TargetArch::CudaSm90a => (
                     256,
@@ -1375,6 +1375,13 @@ fn tune_kernel_program(
     }
 }
 
+const fn normalize_contract_weight_enc(enc: QuantEncoding) -> QuantEncoding {
+    match enc {
+        QuantEncoding::Int4G32 => QuantEncoding::Int4G64,
+        other => other,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Maps every canonical and fused ModelGraph OpKind to its generic KernelProgram(s)."
@@ -1409,7 +1416,9 @@ fn lower_node_to_kernel(
             weight_dtype,
             ..
         } => {
-            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let w_enc = normalize_contract_weight_enc(
+                block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding(),
+            );
             let epilogue = if w_enc.has_outer_scale() {
                 vec![EpilogueOp::ScaleOuter]
             } else {
@@ -1423,17 +1432,29 @@ fn lower_node_to_kernel(
                     out_features,
                     in_features
                 );
-                let body = KernelBody::TiledGemm {
+                let body = KernelBody::TiledGemmDesc(crate::dsl::TiledGemmSpec {
                     m: m_tok,
                     n: *out_features,
                     k: *in_features,
+                    bm: 64,
+                    bn: 64,
+                    bk: 32,
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
+                    stages: 2,
+                    swizzle: crate::dsl::TiledGemmSwizzle::None,
+                    output_fusion: crate::dsl::OutputFusion::Single,
                     trans_a: false,
                     trans_b: true,
                     accumulate: false,
-                };
+                    interleaved_scales: false,
+                    scalar_outer_scale: false,
+                    u32_dims: false,
+                    strided_io: false,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                });
                 Some((
                     name.clone(),
                     make_prog(
@@ -1451,14 +1472,18 @@ fn lower_node_to_kernel(
                     out_features,
                     in_features
                 );
-                let body = KernelBody::QuantGemv {
-                    m: *out_features,
-                    k: *in_features,
+                let body = KernelBody::Contract(crate::dsl::ContractSpec {
+                    geometry: crate::dsl::ContractGeometry::DenseGemv {
+                        m: *out_features,
+                        k: *in_features,
+                    },
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
-                    grouped_experts: None,
-                };
+                    round_expert: None,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                });
                 Some((
                     name.clone(),
                     make_prog(
@@ -1476,7 +1501,9 @@ fn lower_node_to_kernel(
             out_features,
             weight_dtype,
         } => {
-            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let w_enc = normalize_contract_weight_enc(
+                block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding(),
+            );
             let mut epilogue = Vec::new();
             if w_enc.has_outer_scale() {
                 epilogue.push(EpilogueOp::ScaleOuter);
@@ -1490,17 +1517,29 @@ fn lower_node_to_kernel(
                     out_features,
                     in_features
                 );
-                let body = KernelBody::TiledGemm {
+                let body = KernelBody::TiledGemmDesc(crate::dsl::TiledGemmSpec {
                     m: m_tok,
                     n: *out_features,
                     k: *in_features,
+                    bm: 64,
+                    bn: 64,
+                    bk: 32,
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
+                    stages: 2,
+                    swizzle: crate::dsl::TiledGemmSwizzle::None,
+                    output_fusion: crate::dsl::OutputFusion::Single,
                     trans_a: false,
                     trans_b: true,
                     accumulate: false,
-                };
+                    interleaved_scales: false,
+                    scalar_outer_scale: false,
+                    u32_dims: false,
+                    strided_io: false,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                });
                 Some((
                     name.clone(),
                     make_prog(
@@ -1518,14 +1557,18 @@ fn lower_node_to_kernel(
                     out_features,
                     in_features
                 );
-                let body = KernelBody::QuantGemv {
-                    m: *out_features,
-                    k: *in_features,
+                let body = KernelBody::Contract(crate::dsl::ContractSpec {
+                    geometry: crate::dsl::ContractGeometry::DenseGemv {
+                        m: *out_features,
+                        k: *in_features,
+                    },
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
-                    grouped_experts: None,
-                };
+                    round_expert: None,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                });
                 Some((
                     name.clone(),
                     make_prog(
@@ -1544,7 +1587,9 @@ fn lower_node_to_kernel(
             weight_dtype,
         } => {
             let total_out: usize = out_splits.iter().sum();
-            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let w_enc = normalize_contract_weight_enc(
+                block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding(),
+            );
             let epilogue = if w_enc.has_outer_scale() {
                 vec![EpilogueOp::ScaleOuter]
             } else {
@@ -1558,17 +1603,29 @@ fn lower_node_to_kernel(
                     total_out,
                     in_features
                 );
-                let body = KernelBody::TiledGemm {
+                let body = KernelBody::TiledGemmDesc(crate::dsl::TiledGemmSpec {
                     m: m_tok,
                     n: total_out,
                     k: *in_features,
+                    bm: 64,
+                    bn: 64,
+                    bk: 32,
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
+                    stages: 2,
+                    swizzle: crate::dsl::TiledGemmSwizzle::None,
+                    output_fusion: crate::dsl::OutputFusion::Single,
                     trans_a: false,
                     trans_b: true,
                     accumulate: false,
-                };
+                    interleaved_scales: false,
+                    scalar_outer_scale: false,
+                    u32_dims: false,
+                    strided_io: false,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                });
                 Some((
                     name.clone(),
                     make_prog(
@@ -1586,14 +1643,18 @@ fn lower_node_to_kernel(
                     total_out,
                     in_features
                 );
-                let body = KernelBody::QuantGemv {
-                    m: total_out,
-                    k: *in_features,
+                let body = KernelBody::Contract(crate::dsl::ContractSpec {
+                    geometry: crate::dsl::ContractGeometry::DenseGemv {
+                        m: total_out,
+                        k: *in_features,
+                    },
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
-                    grouped_experts: None,
-                };
+                    round_expert: None,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                });
                 Some((
                     name.clone(),
                     make_prog(
@@ -1611,21 +1672,28 @@ fn lower_node_to_kernel(
             intermediate_size,
             weight_dtype,
         } => {
-            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let w_enc = normalize_contract_weight_enc(
+                block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding(),
+            );
             let name = format!(
                 "swiglu_{}_h{}_i{}",
                 w_enc.short_name(),
                 in_features,
                 intermediate_size
             );
-            let body = KernelBody::SwiGluFused {
-                hidden: *in_features,
-                intermediate: *intermediate_size,
+            let body = KernelBody::Contract(crate::dsl::ContractSpec {
+                geometry: crate::dsl::ContractGeometry::GroupedMoeGateUp {
+                    hidden: *in_features,
+                    intermediate: *intermediate_size,
+                    top_k: 1,
+                },
                 weight_enc: w_enc,
                 act_enc,
                 out_enc,
-                grouped_experts: None,
-            };
+                round_expert: None,
+                extra_params: Vec::new(),
+                epilogue: None,
+            });
             Some((
                 name.clone(),
                 make_prog(
@@ -1857,21 +1925,25 @@ fn lower_node_to_kernel(
             let kv_enc = block_quant_for_target(*kv_dtype, target.arch).to_quant_encoding();
             if opts.seq_len > 1 {
                 let name = format!("attn_prefill_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}");
-                let has_bwd = graph
-                    .nodes
-                    .iter()
-                    .any(|n| matches!(n.op, OpKind::SdpaBwd { .. }));
-                let body = KernelBody::AttentionPrefill {
+                let _ = (causal, varlen);
+                let body = KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                    op: crate::dsl::AttentionOp::GqaAttn,
+                    kv_enc: act_enc,
+                    pos_enc: crate::dsl::PosEncKind::None,
+                    mask: if sliding_window.is_some() {
+                        crate::dsl::AttentionMaskKind::SlidingWindow
+                    } else {
+                        crate::dsl::AttentionMaskKind::Causal
+                    },
+                    qk_norm: crate::dsl::QkNormKind::None,
+                    output_gate: crate::dsl::OutputGateKind::None,
+                    batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                     head_dim: *head_dim,
                     num_q_heads: *num_q_heads,
                     num_kv_heads: *num_kv_heads,
-                    sliding_window: *sliding_window,
-                    logit_softcap: None,
-                    causal: *causal,
-                    save_lse: has_bwd && target.arch.is_cuda(),
-                    varlen: *varlen,
-                    out_enc: Some(act_enc),
-                };
+                    num_splits: 1,
+                    params: Vec::new(),
+                });
                 Some((
                     name.clone(),
                     make_prog(
@@ -1890,25 +1962,28 @@ fn lower_node_to_kernel(
                     .clamp(4, 32)
                     .next_power_of_two()
                     .min(32);
-                let gqa_shared = num_q_heads > num_kv_heads
-                    && (*num_q_heads).is_multiple_of((*num_kv_heads).max(1));
                 let name = format!(
                     "attn_decode_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}_{}_sk{split_kv}",
                     kv_enc.short_name()
                 );
-                let body = KernelBody::AttentionDecode {
+                let body = KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                    op: crate::dsl::AttentionOp::GqaSplitk,
+                    kv_enc,
+                    pos_enc: crate::dsl::PosEncKind::None,
+                    mask: if sliding_window.is_some() {
+                        crate::dsl::AttentionMaskKind::SlidingWindow
+                    } else {
+                        crate::dsl::AttentionMaskKind::Causal
+                    },
+                    qk_norm: crate::dsl::QkNormKind::None,
+                    output_gate: crate::dsl::OutputGateKind::None,
+                    batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                     head_dim: *head_dim,
                     num_q_heads: *num_q_heads,
                     num_kv_heads: *num_kv_heads,
-                    kv_enc,
-                    split_kv,
-                    sliding_window: *sliding_window,
-                    sink_tokens: 0,
-                    logit_softcap: None,
-                    gqa_group_shared: gqa_shared,
-                    output_gate: false,
-                    paged_block_size: None,
-                };
+                    num_splits: split_kv,
+                    params: Vec::new(),
+                });
                 let reduce_comp = make_prog(
                     format!("attn_split_reduce_{num_q_heads}q_d{head_dim}_sk{split_kv}"),
                     KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
@@ -1955,19 +2030,20 @@ fn lower_node_to_kernel(
                 "qsa_decode_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}_{}",
                 kv_enc.short_name()
             );
-            let body = KernelBody::AttentionDecode {
+            let body = KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                op: crate::dsl::AttentionOp::GqaSplitk,
+                kv_enc,
+                pos_enc: crate::dsl::PosEncKind::None,
+                mask: crate::dsl::AttentionMaskKind::Causal,
+                qk_norm: crate::dsl::QkNormKind::None,
+                output_gate: crate::dsl::OutputGateKind::SigmoidGate,
+                batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                 head_dim: *head_dim,
                 num_q_heads: *num_q_heads,
                 num_kv_heads: *num_kv_heads,
-                kv_enc,
-                split_kv,
-                sliding_window: None,
-                sink_tokens: 0,
-                logit_softcap: None,
-                gqa_group_shared: num_q_heads > num_kv_heads,
-                output_gate: true,
-                paged_block_size: None,
-            };
+                num_splits: split_kv,
+                params: Vec::new(),
+            });
             let reduce_comp = make_prog(
                 format!("qsa_split_reduce_{num_q_heads}q_d{head_dim}_sk{split_kv}"),
                 KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
@@ -2004,14 +2080,18 @@ fn lower_node_to_kernel(
                 .first()
                 .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
             let name = format!("router_topk_e{num_experts}_h{hidden}");
-            let body = KernelBody::QuantGemv {
-                m: *num_experts,
-                k: hidden,
+            let body = KernelBody::Contract(crate::dsl::ContractSpec {
+                geometry: crate::dsl::ContractGeometry::DenseGemv {
+                    m: *num_experts,
+                    k: hidden,
+                },
                 weight_enc: QuantEncoding::Bf16,
                 act_enc,
                 out_enc: QuantEncoding::F32,
-                grouped_experts: None,
-            };
+                round_expert: None,
+                extra_params: Vec::new(),
+                epilogue: None,
+            });
             Some((
                 name.clone(),
                 make_prog(
@@ -2030,7 +2110,9 @@ fn lower_node_to_kernel(
             weight_dtype,
             ..
         } => {
-            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let w_enc = normalize_contract_weight_enc(
+                block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding(),
+            );
             let name = format!(
                 "moe_combine_{}_h{}_i{}_k{}",
                 w_enc.short_name(),
@@ -2059,14 +2141,19 @@ fn lower_node_to_kernel(
                     intermediate_size,
                     top_k
                 ),
-                KernelBody::SwiGluFused {
-                    hidden: *hidden_size,
-                    intermediate: *intermediate_size,
+                KernelBody::Contract(crate::dsl::ContractSpec {
+                    geometry: crate::dsl::ContractGeometry::GroupedMoeGateUp {
+                        hidden: *hidden_size,
+                        intermediate: *intermediate_size,
+                        top_k: *top_k,
+                    },
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
-                    grouped_experts: None,
-                },
+                    round_expert: None,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                }),
                 vec![EpilogueOp::SiluMulGate],
                 format!("MoE expert SwiGLU gate+up [{hidden_size}->{intermediate_size}]"),
             );
@@ -2086,7 +2173,9 @@ fn lower_node_to_kernel(
             hidden_size,
             weight_dtype,
         } => {
-            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let w_enc = normalize_contract_weight_enc(
+                block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding(),
+            );
             let epilogue = if w_enc.has_outer_scale() {
                 vec![EpilogueOp::ScaleOuter]
             } else {
@@ -2098,14 +2187,18 @@ fn lower_node_to_kernel(
                 vocab_size,
                 hidden_size
             );
-            let body = KernelBody::QuantGemv {
-                m: *vocab_size,
-                k: *hidden_size,
+            let body = KernelBody::Contract(crate::dsl::ContractSpec {
+                geometry: crate::dsl::ContractGeometry::DenseGemv {
+                    m: *vocab_size,
+                    k: *hidden_size,
+                },
                 weight_enc: w_enc,
                 act_enc,
                 out_enc: QuantEncoding::F32,
-                grouped_experts: None,
-            };
+                round_expert: None,
+                extra_params: Vec::new(),
+                epilogue: None,
+            });
             Some((
                 name.clone(),
                 make_prog(
@@ -2156,7 +2249,9 @@ fn lower_node_to_kernel(
             out_features,
             weight_dtype,
         } => {
-            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let w_enc = normalize_contract_weight_enc(
+                block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding(),
+            );
             let name = format!(
                 "gemm_bwd_x_{}_m{}_n{}_k{}",
                 w_enc.short_name(),
@@ -2164,17 +2259,29 @@ fn lower_node_to_kernel(
                 in_features,
                 out_features
             );
-            let body = KernelBody::TiledGemm {
+            let body = KernelBody::TiledGemmDesc(crate::dsl::TiledGemmSpec {
                 m: m_tok,
                 n: *in_features,
                 k: *out_features,
+                bm: 64,
+                bn: 64,
+                bk: 32,
                 weight_enc: w_enc,
                 act_enc,
                 out_enc,
+                stages: 2,
+                swizzle: crate::dsl::TiledGemmSwizzle::None,
+                output_fusion: crate::dsl::OutputFusion::Single,
                 trans_a: false,
                 trans_b: false,
                 accumulate: false,
-            };
+                interleaved_scales: false,
+                scalar_outer_scale: false,
+                u32_dims: false,
+                strided_io: false,
+                extra_params: Vec::new(),
+                epilogue: None,
+            });
             Some((
                 name.clone(),
                 make_prog(
@@ -2193,17 +2300,29 @@ fn lower_node_to_kernel(
         } => {
             let acc_tag = if *accumulate { "_acc" } else { "" };
             let name = format!("gemm_bwd_w{acc_tag}_m{out_features}_n{in_features}_k{m_tok}");
-            let body = KernelBody::TiledGemm {
+            let body = KernelBody::TiledGemmDesc(crate::dsl::TiledGemmSpec {
                 m: *out_features,
                 n: *in_features,
                 k: m_tok,
+                bm: 64,
+                bn: 64,
+                bk: 32,
                 weight_enc: act_enc,
                 act_enc,
                 out_enc: QuantEncoding::F32,
+                stages: 2,
+                swizzle: crate::dsl::TiledGemmSwizzle::None,
+                output_fusion: crate::dsl::OutputFusion::Single,
                 trans_a: true,
                 trans_b: false,
                 accumulate: *accumulate,
-            };
+                interleaved_scales: false,
+                scalar_outer_scale: false,
+                u32_dims: false,
+                strided_io: false,
+                extra_params: Vec::new(),
+                epilogue: None,
+            });
             Some((
                 name.clone(),
                 make_prog(
@@ -2300,22 +2419,29 @@ fn lower_node_to_kernel(
             num_q_heads,
             num_kv_heads,
             head_dim,
-            causal,
+            causal: _,
             sliding_window,
-            varlen,
+            varlen: _,
         } => {
             let name = format!("attn_bwd_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}");
-            let body = KernelBody::AttentionBwd {
+            let body = KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                op: crate::dsl::AttentionOp::GqaAttn,
+                kv_enc: act_enc,
+                pos_enc: crate::dsl::PosEncKind::None,
+                mask: if sliding_window.is_some() {
+                    crate::dsl::AttentionMaskKind::SlidingWindow
+                } else {
+                    crate::dsl::AttentionMaskKind::Causal
+                },
+                qk_norm: crate::dsl::QkNormKind::None,
+                output_gate: crate::dsl::OutputGateKind::None,
+                batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                 head_dim: *head_dim,
                 num_q_heads: *num_q_heads,
                 num_kv_heads: *num_kv_heads,
-                causal: *causal,
-                sliding_window: *sliding_window,
-                act_enc,
-                use_lse: target.arch.is_cuda() && (*head_dim == 64 || *head_dim == 128),
-                varlen: *varlen,
-                out_enc: Some(act_enc),
-            };
+                num_splits: 1,
+                params: Vec::new(),
+            });
             Some((
                 name.clone(),
                 make_prog(

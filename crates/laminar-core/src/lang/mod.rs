@@ -284,16 +284,17 @@ mod tests {
 
         let programs = vec![
             KernelProgram {
-                name: "op_quant_gemv".to_owned(),
+                name: "op_contract_gemv".to_owned(),
                 entry_symbol: None,
-                body: KernelBody::QuantGemv {
-                    m: 1024,
-                    k: 2048,
+                body: KernelBody::Contract(crate::dsl::ContractSpec {
+                    geometry: crate::dsl::ContractGeometry::DenseGemv { m: 1024, k: 2048 },
                     weight_enc: QuantEncoding::Nvfp4,
                     act_enc: QuantEncoding::Bf16,
                     out_enc: QuantEncoding::F16,
-                    grouped_experts: Some(8),
-                },
+                    round_expert: None,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                }),
                 schedule: sched(
                     LoadPolicy::EvictFirstL2,
                     ReduceScope::Cluster { size: 16 },
@@ -304,85 +305,63 @@ mod tests {
                         trigger: PdlTrigger::EarlyStage(1),
                     },
                 ),
-                epilogue: vec![
-                    EpilogueOp::ScaleOuter,
-                    EpilogueOp::AddResidual,
-                    EpilogueOp::BiasAdd,
-                    EpilogueOp::Silu,
-                    EpilogueOp::Gelu,
-                    EpilogueOp::Clamp {
-                        min: -6.0,
-                        max: 6.0,
-                    },
-                ],
-                description: "QuantGemv test".to_owned(),
+                epilogue: Vec::new(),
+                description: "Contract DenseGemv test".to_owned(),
                 tune_space: None,
             },
             KernelProgram {
                 name: "op_tiled_gemm".to_owned(),
                 entry_symbol: None,
-                body: KernelBody::TiledGemm {
+                body: KernelBody::TiledGemmDesc(crate::dsl::TiledGemmSpec {
                     m: 64,
                     n: 2048,
                     k: 2048,
+                    bm: 64,
+                    bn: 64,
+                    bk: 32,
                     weight_enc: QuantEncoding::Fp8E4m3,
                     act_enc: QuantEncoding::Mxfp8,
                     out_enc: QuantEncoding::F32,
+                    stages: 2,
+                    swizzle: crate::dsl::TiledGemmSwizzle::None,
+                    output_fusion: crate::dsl::OutputFusion::Single,
                     trans_a: false,
                     trans_b: true,
                     accumulate: false,
-                },
+                    interleaved_scales: false,
+                    scalar_outer_scale: false,
+                    u32_dims: false,
+                    strided_io: false,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                }),
                 schedule: sched(
                     LoadPolicy::TmaBulk,
                     ReduceScope::Block,
                     MmaInst::CudaMxf8Sm120,
                     PdlPolicy::disabled(),
                 ),
-                epilogue: vec![EpilogueOp::SplitKAtomicAdd],
-                description: "TiledGemm test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_swiglu".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::SwiGluFused {
-                    hidden: 2048,
-                    intermediate: 512,
-                    weight_enc: QuantEncoding::Int4G32,
-                    act_enc: QuantEncoding::F16,
-                    out_enc: QuantEncoding::Bf16,
-                    grouped_experts: Some(8),
-                },
-                schedule: sched(
-                    LoadPolicy::StreamingCs,
-                    ReduceScope::Warp,
-                    MmaInst::MetalSimdgroup8x8,
-                    PdlPolicy {
-                        enabled: true,
-                        wait_after_preload: false,
-                        trigger: PdlTrigger::AfterStore,
-                    },
-                ),
-                epilogue: vec![EpilogueOp::SiluMulGate],
-                description: "SwiGLU test".to_owned(),
+                epilogue: Vec::new(),
+                description: "TiledGemmDesc test".to_owned(),
                 tune_space: None,
             },
             KernelProgram {
                 name: "op_attention_decode".to_owned(),
                 entry_symbol: None,
-                body: KernelBody::AttentionDecode {
+                body: KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                    op: crate::dsl::AttentionOp::GqaSplitk,
+                    kv_enc: QuantEncoding::Fp8E4m3,
+                    pos_enc: crate::dsl::PosEncKind::None,
+                    mask: crate::dsl::AttentionMaskKind::SlidingWindow,
+                    qk_norm: crate::dsl::QkNormKind::None,
+                    output_gate: crate::dsl::OutputGateKind::SigmoidGate,
+                    batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                     head_dim: 128,
                     num_q_heads: 16,
                     num_kv_heads: 4,
-                    kv_enc: QuantEncoding::Fp8E4m3,
-                    split_kv: 4,
-                    sliding_window: Some(4096),
-                    sink_tokens: 4,
-                    logit_softcap: Some(50.0),
-                    gqa_group_shared: true,
-                    output_gate: true,
-                    paged_block_size: Some(16),
-                },
+                    num_splits: 4,
+                    params: Vec::new(),
+                }),
                 schedule: sched(
                     LoadPolicy::CachedCa,
                     ReduceScope::Warp,
@@ -390,77 +369,13 @@ mod tests {
                     PdlPolicy::disabled(),
                 ),
                 epilogue: Vec::new(),
-                description: "Attention decode test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_hint4xl_gemm".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::Hint4XlGemm {
-                    m: 4096,
-                    n: 4096,
-                    k: 2048,
-                    per_row: true,
-                    out_enc: QuantEncoding::Bf16,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "HINT4XL GEMM test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_hint4xl_moe".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::Hint4XlMoe {
-                    hidden: 2048,
-                    intermediate: 512,
-                    top_k: 8,
-                    is_down: true,
-                    out_enc: QuantEncoding::Bf16,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "HINT4XL MoE down+combine test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_attention_prefill".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::AttentionPrefill {
-                    head_dim: 128,
-                    num_q_heads: 24,
-                    num_kv_heads: 4,
-                    sliding_window: Some(4096),
-                    logit_softcap: Some(30.0),
-                    causal: true,
-                    save_lse: false,
-                    varlen: false,
-                    out_enc: None,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "Attention prefill test".to_owned(),
+                description: "AttentionDesc decode test".to_owned(),
                 tune_space: None,
             },
         ];
 
         let src = format_lam_file(&programs);
-        let parsed = parse_lam(&src).expect("parse all 7 op families");
+        let parsed = parse_lam(&src).expect("parse descriptor op families");
         assert_eq!(parsed, programs);
     }
 
@@ -592,7 +507,7 @@ mod tests {
 #[pdl(wait_after_preload = true, trigger = early_stage(1))]
 #[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 8_192)]
 kernel sample_gemv {
-    op quant_gemv(
+    contract dense_gemv(
         m = 2_048,
         k = 2048,
         weight = nvfp4,
@@ -628,11 +543,11 @@ kernel sample_gemv {
         );
 
         // Error span tests:
-        let bad_syntax = "kernel bad {\n    op bogus();\n}\n";
-        let err = parse_lam(bad_syntax).expect_err("bogus op must fail");
+        let bad_syntax = "kernel bad {\n    bogus();\n}\n";
+        let err = parse_lam(bad_syntax).expect_err("bogus member must fail");
         assert_eq!(err.span.line, 2);
-        assert_eq!(err.span.col, 8);
-        assert!(err.to_string().contains("2:8:"));
+        assert_eq!(err.span.col, 5);
+        assert!(err.to_string().contains("2:5:"));
 
         let unterminated_comment = "kernel k {\n/* never closed";
         let err = parse_lam(unterminated_comment).expect_err("unterminated comment");
@@ -645,7 +560,8 @@ kernel sample_gemv {
         assert_eq!(err.span.line, 3);
         assert!(err.message.contains("unterminated raw string"));
 
-        let missing_sched = "kernel no_sched {\n    op quant_gemv(m = 16, k = 16, weight = nvfp4, act = bf16, out = bf16);\n}\n";
+        let missing_sched =
+            "kernel no_sched() {\n    intrinsic metal { body r#\"return;\"#; }\n}\n";
         let err = parse_lam(missing_sched).expect_err("missing schedule");
         assert_eq!(err.span.line, 1);
         assert!(err.message.contains("missing a `schedule"));
@@ -780,7 +696,7 @@ kernel bad_align<N: dim = 10>(
 #[pdl(wait_after_preload = true, trigger = early_stage(1))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel tunable_nvfp4_gemv {
-    op quant_gemv(
+    contract dense_gemv(
         m = 2048,
         k = 2048,
         weight = BlockQuant<nvfp4, 16>,
@@ -800,11 +716,6 @@ kernel tunable_nvfp4_gemv {
         preload: 2,
         reduce: warp,
         mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        add_residual();
     }
 
     tune {
@@ -864,13 +775,13 @@ kernel custom_bq<N: dim = 2048, K: dim = 2048>(
         assert_eq!(parse_lam_single(&custom_fmt).expect("reparse"), custom_prog);
 
         // Reject invalid BlockQuant group_size
-        let bad_bq = "kernel bad { op quant_gemv(m = 64, k = 64, weight = BlockQuant<nvfp4, 32>, act = bf16, out = bf16); schedule { threads: 128, tile: (16, 1, 64) } }";
+        let bad_bq = "kernel bad { contract dense_gemv(m = 64, k = 64, weight = BlockQuant<nvfp4, 32>, act = bf16, out = bf16); schedule { threads: 128, tile: (16, 1, 64) } }";
         assert!(parse_lam_single(bad_bq).is_err());
 
         // Reject unknown identifier in tune where clause during typecheck
         let bad_tune = r"
 kernel bad_tune {
-    op quant_gemv(m = 64, k = 64, weight = nvfp4, act = bf16, out = bf16);
+    contract dense_gemv(m = 64, k = 64, weight = nvfp4, act = bf16, out = bf16);
     schedule { threads: 128, tile: (16, 1, 64) }
     tune {
         split_k in [1, 2];

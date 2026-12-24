@@ -847,6 +847,14 @@ impl AttentionSpec {
     /// Architecture-aware shared / threadgroup memory estimate (respects Metal's 32 KB TG limit).
     #[must_use]
     pub const fn estimated_smem_bytes_for_arch(&self, arch: TargetArch) -> usize {
+        if matches!(arch, TargetArch::WebGpu | TargetArch::WebGl2) {
+            return match self.op {
+                AttentionOp::GqaAttn | AttentionOp::GqaSplitk | AttentionOp::DflashBlockAttn => {
+                    4 * 1024
+                }
+                _ => 0,
+            };
+        }
         if matches!(arch, TargetArch::Metal) {
             return match self.op {
                 AttentionOp::QkNormKvAppend => {
@@ -953,22 +961,26 @@ impl AttentionSpec {
                 QuantEncoding::Bf16
                     | QuantEncoding::F16
                     | QuantEncoding::Fp8E4m3
+                    | QuantEncoding::Int8
                     | QuantEncoding::Nvfp4
                     | QuantEncoding::Int4G32
             ),
-            "attention_desc `kv_enc` ({}) must be one of bf16, f16, fp8_e4m3, nvfp4, int4_g32",
+            "attention_desc `kv_enc` ({}) must be one of bf16, f16, fp8_e4m3, int8, nvfp4, int4_g32",
             self.kv_enc
         );
-        if matches!(self.op, AttentionOp::SplitkReduce) {
+        let requires_block16 = !matches!(self.op, AttentionOp::SplitkReduce)
+            && matches!(self.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Int4G32);
+        if requires_block16 {
             ensure!(
-                self.head_dim > 0,
-                "attention_desc `head_dim` ({}) must be positive",
-                self.head_dim
+                self.head_dim > 0 && self.head_dim.is_multiple_of(16),
+                "attention_desc `head_dim` ({}) must be a positive multiple of 16 for {} KV cache",
+                self.head_dim,
+                self.kv_enc
             );
         } else {
             ensure!(
-                self.head_dim > 0 && self.head_dim.is_multiple_of(16),
-                "attention_desc `head_dim` ({}) must be a positive multiple of 16",
+                self.head_dim > 0,
+                "attention_desc `head_dim` ({}) must be positive",
                 self.head_dim
             );
         }

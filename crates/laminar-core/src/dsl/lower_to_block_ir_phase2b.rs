@@ -41,6 +41,7 @@ fn kv_storage_scalar(enc: QuantEncoding) -> ScalarType {
     match enc {
         QuantEncoding::F16 => ScalarType::F16,
         QuantEncoding::Fp8E4m3 => ScalarType::U8,
+        QuantEncoding::Int8 => ScalarType::I8,
         _ => ScalarType::Bf16,
     }
 }
@@ -49,6 +50,10 @@ fn encode_kv_expr(enc: QuantEncoding, val: BlockExpr) -> BlockExpr {
     match enc {
         QuantEncoding::F16 => val.f32_to_f16(),
         QuantEncoding::Fp8E4m3 => val.f32_to_e4m3(),
+        QuantEncoding::Int8 => BlockExpr::Cast {
+            expr: Box::new(val),
+            to: ScalarType::I8,
+        },
         _ => val.f32_to_bf16(),
     }
 }
@@ -57,6 +62,7 @@ fn decode_kv_expr(enc: QuantEncoding, raw: BlockExpr) -> BlockExpr {
     match enc {
         QuantEncoding::F16 => raw.f16_to_f32(),
         QuantEncoding::Fp8E4m3 => raw.e4m3_to_f32(),
+        QuantEncoding::Int8 => raw.to_f32(),
         _ => raw.bf16_to_f32(),
     }
 }

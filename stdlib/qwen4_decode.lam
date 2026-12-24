@@ -1,32 +1,29 @@
 #[doc("Qwen 4 NVFP4 decode GEMV (K=2048) with L2 evict-first streaming, 2-stage weight preload before PDL wait, and fused residual add.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(1))]
 #[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 8192)]
-kernel qwen4_nvfp4_gemv_k2048 {
-    op quant_gemv(
+kernel qwen4_nvfp4_gemv_k2048(
+    act residual: bf16,
+) {
+    contract dense_gemv(
         m = 2048,
         k = 2048,
         weight = nvfp4,
         act = bf16,
         out = bf16,
-    );
+    ) {
+        epilogue {
+            fma(acc, outer_scale, load_scalar(residual, row))
+        }
+    }
 
     schedule {
         threads: 128,
         rows_per_warp: 4,
         tile: (16, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 2,
-        reduce: warp,
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        add_residual();
     }
 }
 
@@ -34,31 +31,27 @@ kernel qwen4_nvfp4_gemv_k2048 {
 #[pdl(wait_after_preload = true, trigger = before_epilogue)]
 #[occupancy(min_blocks = 4, max_regs = 72, max_spills = 0, max_smem = 8192)]
 kernel qwen4_nvfp4_gate_up_swiglu {
-    op swiglu_fused(
+    contract grouped_moe_gate_up(
         hidden = 2048,
         intermediate = 6144,
+        top_k = 1,
         weight = nvfp4,
         act = bf16,
         out = bf16,
-    );
+    ) {
+        epilogue {
+            silu_mul(gate, up)
+        }
+    }
 
     schedule {
         threads: 128,
         rows_per_warp: 2,
         tile: (8, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 2,
-        reduce: warp,
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        silu_mul_gate();
     }
 }
 
@@ -66,32 +59,17 @@ kernel qwen4_nvfp4_gate_up_swiglu {
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 6, max_spills = 0)]
 kernel qwen4_experts_gate_up_nvfp4_decode {
-    op swiglu_fused(
+    contract grouped_moe_gate_up(
         hidden = 2048,
         intermediate = 512,
+        top_k = 8,
         weight = nvfp4,
         act = bf16,
         out = bf16,
-        grouped_experts = 8,
-    );
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 1,
-        tile: (4, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 2,
-        reduce: warp,
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        silu_mul_gate();
+    ) {
+        epilogue {
+            silu_mul(round_to(bf16, gate), round_to(bf16, up))
+        }
     }
 }
 
@@ -207,25 +185,20 @@ kernel qwen4_moe_down_combine_nvfp4 {
 #[doc("Qwen 4 QSA split-KV (4x) FP8 E4M3 grouped-query decode attention with online softmax and partial LSE output.")]
 #[occupancy(min_blocks = 2, max_regs = 96, max_spills = 0, max_smem = 2048)]
 kernel qwen4_qsa_decode_splitkv {
-    op attention_decode(
+    attention_desc(
+        op = gqa_splitk,
+        kv_enc = fp8_e4m3,
         head_dim = 256,
-        q_heads = 16,
-        kv_heads = 2,
-        kv = fp8_e4m3,
-        split_kv = 4,
+        num_q_heads = 16,
+        num_splits = 4,
     );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 256, 64),
         split_k: 4,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 }

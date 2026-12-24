@@ -2038,12 +2038,11 @@ mod tests {
 
     #[test]
     fn cpu_mma_lam_roundtrip_and_schedule_validation() {
-        use crate::dsl::KernelBody;
         use crate::lang::{format_lam_module, parse_lam_module};
 
         let src = r"
 kernel cpu_gemm_vnni {
-    op tiled_gemm(m = 128, n = 128, k = 128, weight = i8, act = u8, out = f32);
+    tiled_gemm(m = 128, n = 128, k = 128, tile = (64, 64, 32), weight = i8, act = u8, out = f32);
     schedule {
         threads: 32,
         tile: (6, 16, 4),
@@ -2053,7 +2052,7 @@ kernel cpu_gemm_vnni {
 }
 
 kernel cpu_gemm_vnni_tail {
-    op tiled_gemm(m = 128, n = 24, k = 64, weight = i8, act = u8, out = f32);
+    tiled_gemm(m = 128, n = 24, k = 64, tile = (64, 64, 32), weight = i8, act = u8, out = f32);
     schedule {
         threads: 32,
         tile: (12, 8, 4),
@@ -2063,7 +2062,7 @@ kernel cpu_gemm_vnni_tail {
 }
 
 kernel cpu_gemm_avx2 {
-    op tiled_gemm(m = 128, n = 128, k = 128, weight = f32, act = f32, out = f32);
+    tiled_gemm(m = 128, n = 128, k = 128, tile = (64, 64, 32), weight = f32, act = f32, out = f32);
     schedule {
         threads: 32,
         tile: (4, 16, 1),
@@ -2073,7 +2072,7 @@ kernel cpu_gemm_avx2 {
 }
 
 kernel cpu_gemm_avx512 {
-    op tiled_gemm(m = 128, n = 128, k = 128, weight = f32, act = f32, out = f32);
+    tiled_gemm(m = 128, n = 128, k = 128, tile = (64, 64, 32), weight = f32, act = f32, out = f32);
     schedule {
         threads: 32,
         tile: (6, 32, 1),
@@ -2083,7 +2082,7 @@ kernel cpu_gemm_avx512 {
 }
 
 kernel cpu_gemm_neon {
-    op tiled_gemm(m = 128, n = 128, k = 128, weight = f32, act = f32, out = f32);
+    tiled_gemm(m = 128, n = 128, k = 128, tile = (64, 64, 32), weight = f32, act = f32, out = f32);
     schedule {
         threads: 32,
         tile: (4, 8, 1),
@@ -2104,17 +2103,7 @@ kernel cpu_gemm_neon {
         assert_eq!(reparsed.kernels[4].schedule.mma, MmaInst::CpuNeonFma8x4);
 
         // Cross-arch validation rejects foreign CPU MMA and adapt_for_arch lowers cleanly.
-        let body = KernelBody::TiledGemm {
-            m: 128,
-            n: 128,
-            k: 128,
-            weight_enc: QuantEncoding::F32,
-            act_enc: QuantEncoding::F32,
-            out_enc: QuantEncoding::F32,
-            trans_a: false,
-            trans_b: true,
-            accumulate: false,
-        };
+        let body = reparsed.kernels[2].body.clone();
         let mut sched = reparsed.kernels[0].schedule.clone();
         sched.mma = MmaInst::CpuAvx2Vnni16x6;
         assert!(sched.validate(&body, TargetArch::CpuNeon).is_err());

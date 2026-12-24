@@ -15,21 +15,11 @@ use crate::dsl::{
     spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
 };
 
-mod attention;
 mod contract;
-mod gemm_moe;
-mod norm_train;
 
-use attention::{emit_attention_decode, emit_attention_prefill};
 use contract::{emit_scan_vulkan, emit_tiled_gemm_desc_vulkan};
-use gemm_moe::{emit_quant_gemv, emit_swiglu_fused, emit_tiled_gemm};
-use norm_train::emit_attention_bwd;
 
 /// Lowers `program` into a Vulkan GLSL 4.60 compute shader.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches all 7 KernelBody variants into GLSL codegen."
-)]
 pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource> {
     let sched = &program.schedule;
     let req = EpilogueRequirements::analyze(&program.epilogue);
@@ -58,132 +48,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         });
     }
     let launch_grid = match &program.body {
-        KernelBody::QuantGemv {
-            m,
-            k,
-            weight_enc,
-            out_enc,
-            grouped_experts,
-            ..
-        } => emit_quant_gemv(
-            &mut src,
-            *m,
-            *k,
-            *weight_enc,
-            *out_enc,
-            *grouped_experts,
-            program,
-            req,
-        ),
-        KernelBody::TiledGemm {
-            m,
-            n,
-            k,
-            weight_enc,
-            out_enc,
-            trans_a,
-            trans_b,
-            accumulate,
-            ..
-        } => emit_tiled_gemm(
-            &mut src,
-            *m,
-            *n,
-            *k,
-            *weight_enc,
-            *out_enc,
-            *trans_a,
-            *trans_b,
-            *accumulate,
-            program,
-            req,
-        ),
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            weight_enc,
-            out_enc,
-            ..
-        } => emit_swiglu_fused(
-            &mut src,
-            *hidden,
-            *intermediate,
-            *weight_enc,
-            *out_enc,
-            program,
-            req,
-        ),
-        KernelBody::AttentionDecode {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            kv_enc,
-            split_kv,
-            sliding_window,
-            sink_tokens,
-            logit_softcap,
-            gqa_group_shared,
-            output_gate,
-            paged_block_size,
-        } => emit_attention_decode(
-            &mut src,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *kv_enc,
-            *split_kv,
-            *sliding_window,
-            *sink_tokens,
-            *logit_softcap,
-            *gqa_group_shared,
-            *output_gate,
-            *paged_block_size,
-            program,
-            req,
-        ),
-        KernelBody::AttentionPrefill {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            sliding_window,
-            logit_softcap,
-            causal,
-            ..
-        } => emit_attention_prefill(
-            &mut src,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *sliding_window,
-            *logit_softcap,
-            *causal,
-            program,
-            req,
-        ),
-        KernelBody::AttentionBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            causal,
-            sliding_window,
-            ..
-        } => emit_attention_bwd(
-            &mut src,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *causal,
-            *sliding_window,
-            program,
-        ),
-        KernelBody::Hint4XlGemm { .. } | KernelBody::Hint4XlMoe { .. } => {
-            let _ = writeln!(
-                src,
-                "layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\nvoid main() {{}}",
-                sched.block_threads.max(1)
-            );
-            [1, 1, 1]
-        }
         KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }

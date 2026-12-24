@@ -476,7 +476,6 @@ pub fn emit_level_zero(
             }
             emit_l0_generic_baseline(&mut src, &entry_symbol, program, target)
         }
-        _ => emit_l0_generic_baseline(&mut src, &entry_symbol, program, target),
     };
 
     Ok(EmittedKernelSource {

@@ -326,178 +326,6 @@ pub struct KernelArgSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KernelBody {
-    /// Decode / single-token quantized matrix-vector product `y = W @ x` (with optional grouped MoE).
-    QuantGemv {
-        /// Output rows (`M`).
-        m: usize,
-        /// Inner reduction dimension (`K`).
-        k: usize,
-        /// Weight matrix quantization encoding.
-        weight_enc: QuantEncoding,
-        /// Input activation encoding.
-        act_enc: QuantEncoding,
-        /// Output tensor encoding.
-        out_enc: QuantEncoding,
-        /// Optional number of routed experts sharing the weight tensor layout.
-        grouped_experts: Option<usize>,
-    },
-    /// Prefill / speculative-verify / training tiled matrix-matrix multiplication:
-    /// `C (+)= op(A) @ op(B)` (default `trans_a=false, trans_b=true` computes `C = A @ B^T`).
-    TiledGemm {
-        /// Output rows (`M`).
-        m: usize,
-        /// Output columns (`N`).
-        n: usize,
-        /// Inner reduction dimension (`K`).
-        k: usize,
-        /// Weight / RHS matrix encoding (`B`).
-        weight_enc: QuantEncoding,
-        /// Activation / LHS matrix encoding (`A`).
-        act_enc: QuantEncoding,
-        /// Output matrix encoding (`C`).
-        out_enc: QuantEncoding,
-        /// Transpose LHS matrix `A` (`A` stored as `[K, M]` when `true`, `[M, K]` when `false`).
-        #[serde(default)]
-        trans_a: bool,
-        /// Transpose RHS matrix `B` (`B` stored as `[N, K]` when `true`, `[K, N]` when `false`).
-        #[serde(default = "default_true")]
-        trans_b: bool,
-        /// Accumulate into output `C += acc` instead of overwriting (gradient accumulation).
-        #[serde(default)]
-        accumulate: bool,
-    },
-    /// Fused dual-projection SwiGLU (`silu(x @ W_gate^T) * (x @ W_up^T)`).
-    SwiGluFused {
-        /// Input hidden dimension (`K`).
-        hidden: usize,
-        /// Intermediate FFN dimension (`N`).
-        intermediate: usize,
-        /// Weight encoding for both `W_gate` and `W_up`.
-        weight_enc: QuantEncoding,
-        /// Input activation encoding.
-        act_enc: QuantEncoding,
-        /// Output tensor encoding.
-        out_enc: QuantEncoding,
-        /// Optional top-k routed expert count (enables Qwen 4 drop-in grouped MoE decode ABI).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        grouped_experts: Option<usize>,
-    },
-    /// Split-KV grouped-query attention (GQA) decode kernel with online softmax.
-    AttentionDecode {
-        /// Per-head dimension (`D`).
-        head_dim: usize,
-        /// Number of query heads.
-        num_q_heads: usize,
-        /// Number of KV heads (`num_q_heads % num_kv_heads == 0`).
-        num_kv_heads: usize,
-        /// KV cache encoding (e.g. `Fp8E4m3`, `Bf16`, `F16`).
-        kv_enc: QuantEncoding,
-        /// Number of K/V sequence splits computed in parallel across blocks.
-        split_kv: usize,
-        /// Optional sliding window size (`None` = full causal; `Some(W)` = attend to last `W` tokens).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sliding_window: Option<usize>,
-        /// Number of initial attention sink tokens (`[0 .. sink_tokens)`) always attended in addition to `sliding_window`.
-        #[serde(default)]
-        sink_tokens: usize,
-        /// Optional Gemma 2/3 logit softcap (`cap * tanhf(qk / cap)`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        logit_softcap: Option<f32>,
-        /// When `true`, one CTA/TG handles all `G = num_q_heads / num_kv_heads` query heads per KV head, loading K/V once.
-        #[serde(default)]
-        gqa_group_shared: bool,
-        /// When `true`, applies Qwen 3.5/4 output gating `o * sigmoid(gate)`.
-        #[serde(default)]
-        output_gate: bool,
-        /// Optional paged KV-cache block size (`Some(B)` indexes via `block_table[t / B] * B + (t % B)`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        paged_block_size: Option<usize>,
-    },
-    /// Tiled causal FlashAttention-style prefill kernel with optional sliding window and softcap.
-    AttentionPrefill {
-        /// Per-head dimension (`D`).
-        head_dim: usize,
-        /// Number of query heads.
-        num_q_heads: usize,
-        /// Number of KV heads (`num_q_heads % num_kv_heads == 0`).
-        num_kv_heads: usize,
-        /// Optional sliding window size.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sliding_window: Option<usize>,
-        /// Optional Gemma 2/3 logit softcap (`cap * tanhf(qk / cap)`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        logit_softcap: Option<f32>,
-        /// Whether causal masking (`kv_pos <= q_pos`) is enforced.
-        #[serde(default = "default_true")]
-        causal: bool,
-        /// Whether to write per-row natural log-sum-exp (`[batch, num_q_heads, seq_q]`) for KV-outer FA2 backward.
-        #[serde(default)]
-        save_lse: bool,
-        /// Packed variable-length sequences indexed by `cu_seqlens` (`u32 [batch + 1]`).
-        #[serde(default)]
-        varlen: bool,
-        /// Optional direct output storage encoding (`Bf16`, `F16`, `F32`).
-        /// When `None`, falls back to epilogue `QuantizeOut` or `F32`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        out_enc: Option<QuantEncoding>,
-    },
-    /// FlashAttention-style recompute backward pass computing `dQ`, `dK`, `dV`.
-    AttentionBwd {
-        /// Per-head dimension (`D`).
-        head_dim: usize,
-        /// Number of query heads.
-        num_q_heads: usize,
-        /// Number of KV heads.
-        num_kv_heads: usize,
-        /// Whether causal masking is active.
-        #[serde(default = "default_true")]
-        causal: bool,
-        /// Optional sliding window size.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sliding_window: Option<usize>,
-        /// Activation / gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-        /// When `true`, emits the KV-outer FlashAttention-2 backward pipeline (`{sym}_prep`, `{sym}`, `{sym}_dq_cast`)
-        /// consuming saved `lse` from `AttentionPrefill(save_lse = true)` with zero Pass-1 recomputation and zero `dK`/`dV` atomics.
-        #[serde(default)]
-        use_lse: bool,
-        /// Packed variable-length sequences indexed by `cu_seqlens` (`u32 [batch + 1]`).
-        #[serde(default)]
-        varlen: bool,
-        /// Optional direct output storage encoding for `d_k` and `d_v` (`Bf16`, `F16`, `F32`).
-        /// Defaults to `F32` when `None`. When `Bf16`, KV-outer FA2 backward writes `d_k`/`d_v`
-        /// directly as vectorized `__nv_bfloat162` with zero atomics and zero extra FP32 buffers.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        out_enc: Option<QuantEncoding>,
-    },
-    /// HINT4XL (`L4G16M8-H256-B256F`) 4-bit LUT-quantized INT8 prefill GEMM.
-    Hint4XlGemm {
-        /// Nominal M rows.
-        m: usize,
-        /// Nominal N output columns.
-        n: usize,
-        /// Nominal K reduction dimension (`k % 256 == 0`).
-        k: usize,
-        /// `false` = exact per-256-K B256F scaling; `true` = per-row scaling (single int32 accumulator).
-        #[serde(default)]
-        per_row: bool,
-        /// Output encoding (`Bf16`, `F16`, `F32`).
-        out_enc: QuantEncoding,
-    },
-    /// HINT4XL (`L4G16M8-H256-B256F`) top-k MoE decode (`gate_up` SwiGLU or `down_combine`).
-    Hint4XlMoe {
-        /// Model hidden dimension (`hidden % 256 == 0`).
-        hidden: usize,
-        /// Per-expert intermediate dimension (`intermediate % 256 == 0`).
-        intermediate: usize,
-        /// Active experts per token (`top_k`).
-        top_k: usize,
-        /// `false` = fused Gate+Up+SwiGLU; `true` = Down + weighted combine across `top_k` slots.
-        #[serde(default)]
-        is_down: bool,
-        /// Output encoding (`Bf16`, `F16`, `F32`).
-        out_enc: QuantEncoding,
-    },
     /// First-class inline `.lam` scalar kernel (`map` / `reduce_rows`) lowered directly to
     /// 4-pass-verified [`BlockIr`](super::block_ir) for CUDA, Metal, Vulkan, Keel, CPU, and FP64 oracle.
     ScalarKernel(super::scalar_ir::ScalarKernelSpec),
@@ -536,14 +364,6 @@ impl KernelBody {
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
         match self {
-            Self::QuantGemv { .. } => "quant_gemv",
-            Self::TiledGemm { .. } => "tiled_gemm",
-            Self::SwiGluFused { .. } => "swiglu_fused",
-            Self::AttentionDecode { .. } => "attention_decode",
-            Self::AttentionPrefill { .. } => "attention_prefill",
-            Self::AttentionBwd { .. } => "attention_bwd",
-            Self::Hint4XlGemm { .. } => "hint4xl_gemm",
-            Self::Hint4XlMoe { .. } => "hint4xl_moe",
             Self::ScalarKernel(_) => "scalar_kernel",
             Self::BlockKernel(_) => "block_kernel",
             Self::Contract(_) => "contract",
@@ -561,13 +381,6 @@ impl KernelBody {
     #[must_use]
     pub fn primary_encoding(&self) -> QuantEncoding {
         match self {
-            Self::QuantGemv { weight_enc, .. }
-            | Self::TiledGemm { weight_enc, .. }
-            | Self::SwiGluFused { weight_enc, .. } => *weight_enc,
-            Self::AttentionPrefill { .. } => QuantEncoding::Bf16,
-            Self::AttentionDecode { kv_enc, .. } => *kv_enc,
-            Self::AttentionBwd { act_enc, .. } => *act_enc,
-            Self::Hint4XlGemm { .. } | Self::Hint4XlMoe { .. } => QuantEncoding::Int8,
             Self::ScalarKernel(s) => s.primary_encoding(),
             Self::BlockKernel(bk) => bk
                 .abi
@@ -584,10 +397,6 @@ impl KernelBody {
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 /// Complete declarative kernel program combining algorithm, hardware tile schedule, and epilogue.
@@ -721,56 +530,6 @@ impl KernelProgram {
                     if arg.role.safe_before_pdl_wait() {
                         out.insert(arg.name.clone());
                     }
-                }
-            }
-            KernelBody::QuantGemv { .. } => {
-                for name in [
-                    "param_0", "param_1", "param_2", "w", "w_scales", "w_outer", "scales", "s2",
-                    "weight", "w0", "s0", "s2_0", "w1", "s1", "s2_1", "w2", "s2_2", "w3", "s3",
-                    "s2_3", "bias",
-                ] {
-                    out.insert(name.to_owned());
-                }
-            }
-            KernelBody::TiledGemm { .. } => {
-                for name in [
-                    "b",
-                    "b_scales",
-                    "b_s2",
-                    "scale_b",
-                    "global_scale",
-                    "scales",
-                    "s2",
-                    "bias",
-                ] {
-                    out.insert(name.to_owned());
-                }
-            }
-            KernelBody::SwiGluFused { .. } => {
-                for name in [
-                    "w_gate",
-                    "gate_scales",
-                    "gate_outer",
-                    "s_gate",
-                    "s2_gate",
-                    "w_up",
-                    "up_scales",
-                    "up_outer",
-                    "s_up",
-                    "s2_up",
-                    "gate_w",
-                    "gate_s",
-                    "gate_s2",
-                    "up_w",
-                    "up_s",
-                    "up_s2",
-                ] {
-                    out.insert(name.to_owned());
-                }
-            }
-            _ => {
-                for name in ["weight", "scales", "bias"] {
-                    out.insert(name.to_owned());
                 }
             }
         }

@@ -198,7 +198,7 @@ impl KernelBuilder {
         }
     }
 
-    /// Starts a quantized decode GEMV kernel (`y = W @ x`, `[m, k]`).
+    /// Starts a quantized decode GEMV kernel (`y = W @ x`, `[m, k]`) backed by [`ContractSpec`].
     #[must_use]
     pub fn quant_gemv(
         name: impl Into<String>,
@@ -216,14 +216,15 @@ impl KernelBuilder {
                 name: name.into(),
                 description: String::new(),
                 entry_symbol: None,
-                body: KernelBody::QuantGemv {
-                    m,
-                    k,
+                body: KernelBody::Contract(crate::dsl::ContractSpec {
+                    geometry: crate::dsl::ContractGeometry::DenseGemv { m, k },
                     weight_enc,
                     act_enc: QuantEncoding::Bf16,
                     out_enc: QuantEncoding::Bf16,
-                    grouped_experts: None,
-                },
+                    round_expert: None,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                }),
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -231,7 +232,8 @@ impl KernelBuilder {
         }
     }
 
-    /// Starts a tiled prefill / verify / training GEMM kernel (`C = A @ B^T`, `[m, n, k]`).
+    /// Starts a tiled prefill / verify / training GEMM kernel (`C = A @ B^T`, `[m, n, k]`)
+    /// backed by [`TiledGemmSpec`].
     #[must_use]
     pub fn tiled_gemm(
         name: impl Into<String>,
@@ -253,27 +255,40 @@ impl KernelBuilder {
             QuantEncoding::F16 => MmaInst::CudaM16n8k16F16Accum,
             _ => MmaInst::CudaM16n8k16Bf16,
         };
+        let act_enc = match weight_enc {
+            QuantEncoding::Int8 => QuantEncoding::Int8,
+            QuantEncoding::Fp8E4m3 => QuantEncoding::Fp8E4m3,
+            QuantEncoding::F16 => QuantEncoding::F16,
+            _ => QuantEncoding::Bf16,
+        };
         Self {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
                 entry_symbol: None,
-                body: KernelBody::TiledGemm {
+                body: KernelBody::TiledGemmDesc(crate::dsl::TiledGemmSpec {
                     m,
                     n,
                     k,
+                    bm: 64,
+                    bn: 128,
+                    bk: 32,
                     weight_enc,
-                    act_enc: match weight_enc {
-                        QuantEncoding::Int8 => QuantEncoding::Int8,
-                        QuantEncoding::Fp8E4m3 => QuantEncoding::Fp8E4m3,
-                        QuantEncoding::F16 => QuantEncoding::F16,
-                        _ => QuantEncoding::Bf16,
-                    },
+                    act_enc,
                     out_enc: QuantEncoding::Bf16,
+                    stages: 2,
+                    swizzle: crate::dsl::TiledGemmSwizzle::None,
+                    output_fusion: crate::dsl::OutputFusion::Single,
                     trans_a: false,
                     trans_b: true,
                     accumulate: false,
-                },
+                    interleaved_scales: false,
+                    scalar_outer_scale: false,
+                    u32_dims: false,
+                    strided_io: false,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                }),
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -281,7 +296,8 @@ impl KernelBuilder {
         }
     }
 
-    /// Starts a fused dual-projection SwiGLU decode kernel (`silu(x @ W_g^T) * (x @ W_u^T)`).
+    /// Starts a fused dual-projection SwiGLU decode kernel (`silu(x @ W_g^T) * (x @ W_u^T)`)
+    /// backed by [`ContractSpec`].
     #[must_use]
     pub fn swiglu_fused(
         name: impl Into<String>,
@@ -299,14 +315,19 @@ impl KernelBuilder {
                 name: name.into(),
                 description: String::new(),
                 entry_symbol: None,
-                body: KernelBody::SwiGluFused {
-                    hidden,
-                    intermediate,
+                body: KernelBody::Contract(crate::dsl::ContractSpec {
+                    geometry: crate::dsl::ContractGeometry::GroupedMoeGateUp {
+                        hidden,
+                        intermediate,
+                        top_k: 1,
+                    },
                     weight_enc,
                     act_enc: QuantEncoding::Bf16,
                     out_enc: QuantEncoding::Bf16,
-                    grouped_experts: None,
-                },
+                    round_expert: None,
+                    extra_params: Vec::new(),
+                    epilogue: None,
+                }),
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -339,7 +360,7 @@ impl KernelBuilder {
         }
     }
 
-    /// Starts a GQA/MQA split-KV decode attention kernel.
+    /// Starts a GQA/MQA split-KV decode attention kernel backed by [`AttentionSpec`].
     #[must_use]
     pub fn attention_decode(
         name: impl Into<String>,
@@ -355,19 +376,20 @@ impl KernelBuilder {
                 name: name.into(),
                 description: String::new(),
                 entry_symbol: None,
-                body: KernelBody::AttentionDecode {
+                body: KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                    op: crate::dsl::AttentionOp::GqaSplitk,
+                    kv_enc,
+                    pos_enc: crate::dsl::PosEncKind::None,
+                    mask: crate::dsl::AttentionMaskKind::Causal,
+                    qk_norm: crate::dsl::QkNormKind::None,
+                    output_gate: crate::dsl::OutputGateKind::None,
+                    batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                     head_dim,
                     num_q_heads,
                     num_kv_heads,
-                    kv_enc,
-                    split_kv: 16,
-                    sliding_window: None,
-                    sink_tokens: 0,
-                    gqa_group_shared: false,
-                    output_gate: false,
-                    logit_softcap: None,
-                    paged_block_size: None,
-                },
+                    num_splits: 16,
+                    params: Vec::new(),
+                }),
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -412,41 +434,46 @@ impl KernelBuilder {
         self
     }
 
-    /// Sets the input activation encoding (for `QuantGemv`, `TiledGemm`, `SwiGluFused`).
+    /// Sets the input activation encoding (for `Contract` and `TiledGemmDesc`).
     #[must_use]
     pub fn act(mut self, enc: QuantEncoding) -> Self {
         match &mut self.program.body {
-            KernelBody::QuantGemv { act_enc, .. }
-            | KernelBody::TiledGemm { act_enc, .. }
-            | KernelBody::SwiGluFused { act_enc, .. } => *act_enc = enc,
+            KernelBody::Contract(c) => c.act_enc = enc,
+            KernelBody::TiledGemmDesc(g) => g.act_enc = enc,
             _ => {}
         }
         self
     }
 
-    /// Sets the output tensor encoding (for `QuantGemv`, `TiledGemm`, `SwiGluFused`).
+    /// Sets the output tensor encoding (for `Contract` and `TiledGemmDesc`).
     #[must_use]
     pub fn out(mut self, enc: QuantEncoding) -> Self {
         match &mut self.program.body {
-            KernelBody::QuantGemv { out_enc, .. }
-            | KernelBody::TiledGemm { out_enc, .. }
-            | KernelBody::SwiGluFused { out_enc, .. } => *out_enc = enc,
+            KernelBody::Contract(c) => c.out_enc = enc,
+            KernelBody::TiledGemmDesc(g) => g.out_enc = enc,
             _ => {}
         }
         self
     }
 
-    /// Enables grouped MoE top-k expert execution (for `QuantGemv` and `SwiGluFused`).
+    /// Enables grouped MoE top-k expert execution (for `Contract` MoE geometries).
     #[must_use]
     pub fn grouped_experts(mut self, top_k: usize) -> Self {
-        match &mut self.program.body {
-            KernelBody::QuantGemv {
-                grouped_experts, ..
+        if let KernelBody::Contract(c) = &mut self.program.body {
+            match &mut c.geometry {
+                crate::dsl::ContractGeometry::GroupedMoeGateUp { top_k: k, .. }
+                | crate::dsl::ContractGeometry::GroupedMoeDownCombine { top_k: k, .. } => {
+                    *k = top_k;
+                }
+                crate::dsl::ContractGeometry::DenseGemv { m, k } => {
+                    c.geometry = crate::dsl::ContractGeometry::GroupedMoeDownCombine {
+                        hidden: *m,
+                        intermediate: *k,
+                        top_k,
+                    };
+                }
+                _ => {}
             }
-            | KernelBody::SwiGluFused {
-                grouped_experts, ..
-            } => *grouped_experts = Some(top_k),
-            _ => {}
         }
         self
     }
@@ -465,30 +492,24 @@ impl KernelBuilder {
         self
     }
 
-    /// Configures `AttentionDecode` split-KV, sliding window, GQA sharing, gate, and softcap.
+    /// Configures `AttentionDesc` split-KV, sliding window, and output gate.
     #[must_use]
     pub fn attention_options(
         mut self,
         split_kv: usize,
         sliding_window: Option<usize>,
-        gqa_group_shared: bool,
+        _gqa_group_shared: bool,
         output_gate: bool,
-        logit_softcap: Option<f32>,
+        _logit_softcap: Option<f32>,
     ) -> Self {
-        if let KernelBody::AttentionDecode {
-            split_kv: sk,
-            sliding_window: sw,
-            gqa_group_shared: gqa,
-            output_gate: og,
-            logit_softcap: sc,
-            ..
-        } = &mut self.program.body
-        {
-            *sk = split_kv;
-            *sw = sliding_window;
-            *gqa = gqa_group_shared;
-            *og = output_gate;
-            *sc = logit_softcap;
+        if let KernelBody::AttentionDesc(a) = &mut self.program.body {
+            a.num_splits = split_kv.max(1);
+            if sliding_window.is_some() {
+                a.mask = crate::dsl::AttentionMaskKind::SlidingWindow;
+            }
+            if output_gate {
+                a.output_gate = crate::dsl::OutputGateKind::SigmoidGate;
+            }
         }
         self
     }

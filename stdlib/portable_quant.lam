@@ -1,7 +1,7 @@
 #[doc("Pure declarative Group-64 affine 4-bit GEMV (F16 activations/output across CUDA, Metal, Vulkan, and CPU SIMD).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel stdlib_q4_g64_affine_gemv {
-    op quant_gemv(
+    contract dense_gemv(
         m = 2048,
         k = 2048,
         weight = int4_g64,
@@ -13,40 +13,27 @@ kernel stdlib_q4_g64_affine_gemv {
         threads: 128,
         rows_per_warp: 2,
         tile: (8, 1, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 }
 
 #[doc("Pure declarative FlashDecoding split-KV GQA attention kernel across CUDA, Metal, Vulkan, and CPU SIMD.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel stdlib_flash_decode_splitkv {
-    op attention_decode(
-        head_dim = 128,
-        q_heads = 16,
-        kv_heads = 4,
-        kv = f16,
-        split_kv = 4,
-        gqa_group_shared = true,
+    attention_desc(
+        op = gqa_splitk,
+        kv_enc = f16,
+        num_q_heads = 16,
+        num_kv_heads = 4,
+        num_splits = 4,
     );
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 128, 64),
         split_k: 4,
-        vec_bytes: 16,
         unroll: 2,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 }
