@@ -159,6 +159,19 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_t16_k7_w2_combine_csr",
     "laminar_moe_t16_k8_gate_up_swiglu_csr",
     "laminar_moe_t16_k8_w2_combine_csr",
+    // Hy4.1-flash-INT4 & DFly2.1 canonical primitives
+    "laminar_ihc_pre_mix_bf16",
+    "laminar_ihc_post_inject_bf16",
+    "laminar_compressed_indexer_key_pool_f32",
+    "laminar_compressed_indexer_group_score_f32",
+    "laminar_attn_sigmoid_gate_bf16",
+    "laminar_gemm_fp8_b128_bf16",
+    "laminar_gemm_int4_g128_bf16",
+    "laminar_moe_int4_g128_gate_up_swiglu_bf16",
+    "laminar_moe_int4_g128_down_combine_bf16",
+    "laminar_dfly_mtp_fusion_bf16",
+    "laminar_dfly_slot_scale_residual_bf16",
+    "laminar_mla_sparse_kv_share_attn_sink_bf16",
 ];
 
 /// Canonical names of the 5 generic 2D/4D spatial ML operators in `stdlib/core/spatial.lam`.
@@ -192,6 +205,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_mhc_pre_rmsnorm_bf16",
     "laminar_mhc_post_bf16",
     "laminar_gated_stream_inject_bf16",
+    "laminar_ihc_pre_mix_bf16",
+    "laminar_ihc_post_inject_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
     "laminar_topk_f32_i32",
@@ -253,6 +268,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
+    "laminar_gemm_fp8_b128_bf16",
+    "laminar_gemm_int4_g128_bf16",
     "laminar_gemv_int8_rowwise_f32",
     // Attention & RoPE (16)
     "laminar_qk_norm_rope_kv_append_bf16",
@@ -271,6 +288,9 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_sparse_kv_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
+    "laminar_compressed_indexer_key_pool_f32",
+    "laminar_compressed_indexer_group_score_f32",
+    "laminar_attn_sigmoid_gate_bf16",
     // MoE (37)
     "laminar_moe_router_gemm_bf16_f32",
     "laminar_moe_router_sigmoid_bias_topk",
@@ -333,6 +353,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_t16_k7_w2_combine_csr",
     "laminar_moe_t16_k8_gate_up_swiglu_csr",
     "laminar_moe_t16_k8_w2_combine_csr",
+    "laminar_moe_int4_g128_gate_up_swiglu_bf16",
+    "laminar_moe_int4_g128_down_combine_bf16",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -353,6 +375,10 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_maxpool2d_nchw_f32",
     "laminar_bilinear_resize_add_nchw_f32",
     "laminar_softmax2d_spatial_f32",
+    // DFly-2.1 Speculative Drafter & Sparse Shared-KV MLA Primitives (3 — stdlib/core/dfly.lam)
+    "laminar_dfly_mtp_fusion_bf16",
+    "laminar_dfly_slot_scale_residual_bf16",
+    "laminar_mla_sparse_kv_share_attn_sink_bf16",
 ];
 
 /// Weight precision family requested for a canonical decoder bundle.

@@ -4392,6 +4392,7 @@ pub fn canonical_block_launch(
         | "laminar_clipped_swiglu_bf16"
         | "laminar_situ_bf16"
         | "laminar_add_inplace_bf16"
+        | "laminar_attn_sigmoid_gate_bf16"
         | "laminar_conv2d_nchw_f32"
         | "laminar_dwconv2d_nchw_f32"
         | "laminar_maxpool2d_nchw_f32"
@@ -4413,7 +4414,10 @@ pub fn canonical_block_launch(
         | "laminar_moe_router_softmax_topk"
         | "laminar_moe_router_group_topk"
         | "laminar_softmax2d_spatial_f32"
-        | "laminar_mhc_pre_rmsnorm_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
+        | "laminar_mhc_pre_rmsnorm_bf16"
+        | "laminar_ihc_pre_mix_bf16"
+        | "laminar_dfly_mtp_fusion_bf16"
+        | "laminar_dfly_slot_scale_residual_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
         // Single-CTA 256-thread deterministic unique-expert CSR grouping
         "laminar_moe_csr_group_u32" => Some(([1, 1, 1], [256, 1, 1])),
         // Routed expert dense Gate+Up+SwiGLU & W1+Act:
@@ -4425,12 +4429,18 @@ pub fn canonical_block_launch(
         | "laminar_moe_bf16_w1_relu2"
         | "laminar_moe_nvfp4_w1_relu2"
         | "laminar_moe_nvfp4_w1_act"
-        | "laminar_moe_mxfp4_w1_act" => Some(([u(3)?.div_ceil(4), u(1)?, u(0)?], [128, 1, 1])),
+        | "laminar_moe_mxfp4_w1_act"
+        | "laminar_moe_int4_g128_gate_up_swiglu_bf16" => {
+            Some(([u(3)?.div_ceil(4), u(1)?, u(0)?], [128, 1, 1]))
+        }
         // Routed expert dense Down+Combine: scalars = [num_tokens, topk, latent_dim, hidden_dim, ...]
         "laminar_moe_bf16_down_combine"
         | "laminar_moe_nvfp4_w2_combine"
         | "laminar_moe_mxfp4_w2_combine"
-        | "laminar_moe_nvfp4_pe_w2_combine" => Some(([u(2)?.div_ceil(4), u(0)?, 1], [128, 1, 1])),
+        | "laminar_moe_nvfp4_pe_w2_combine"
+        | "laminar_moe_int4_g128_down_combine_bf16" => {
+            Some(([u(2)?.div_ceil(4), u(0)?, 1], [128, 1, 1]))
+        }
         // 32-thread warp-per-(row, expert) router GEMM: scalars = [m, n, k], grid = [n, m, 1]
         "laminar_moe_router_gemm_bf16_f32" => Some(([u(1)?, u(0)?, 1], [32, 1, 1])),
         // 32-thread 2D FWHT256: scalars = [rows, k], grid = [k / 256, rows, 1]
@@ -4441,8 +4451,10 @@ pub fn canonical_block_launch(
         "laminar_mhc_sinkhorn_f32" | "laminar_quant_pack_nvfp4_b16_bf16" => {
             Some(([u(0)?, 1, 1], [64, 1, 1]))
         }
-        // 128-thread token-per-CTA
-        "laminar_moe_router_sigmoid_bias_topk" => Some(([u(0)?, 1, 1], [128, 1, 1])),
+        // 128-thread token/group-per-CTA
+        "laminar_moe_router_sigmoid_bias_topk" | "laminar_compressed_indexer_key_pool_f32" => {
+            Some(([u(0)?, 1, 1], [128, 1, 1]))
+        }
         // mHC & stream ops: [n_tokens, num_streams, dim, ...]
         "laminar_mhc_mix_bf16" | "laminar_gated_stream_inject_bf16" => {
             Some(([u(0)?, u(1)?, 1], [256, 1, 1]))
@@ -4454,7 +4466,9 @@ pub fn canonical_block_launch(
             Some(([u(1)?.div_ceil(256), 1, 1], [256, 1, 1]))
         }
         "laminar_mamba2_ssd_scan" => Some(([u(2)?.div_ceil(4), u(1)?, 1], [128, 1, 1])),
-        "laminar_mamba_rmsnorm_gated_bf16" => Some(([u(1)?, u(0)?, 1], [256, 1, 1])),
+        "laminar_mamba_rmsnorm_gated_bf16" | "laminar_ihc_post_inject_bf16" => {
+            Some(([u(1)?, u(0)?, 1], [256, 1, 1]))
+        }
         // GEMMs
         "laminar_gemm_bf16" => Some(([u(1)?.div_ceil(16), u(0)?.div_ceil(16), 1], [128, 1, 1])),
         "laminar_gemm_bf16_small_n" => {
@@ -4462,6 +4476,9 @@ pub fn canonical_block_launch(
         }
         "laminar_gemm_fp8_b32_ue8m0_bf16" => {
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(8), 1], [128, 1, 1]))
+        }
+        "laminar_gemm_fp8_b128_bf16" | "laminar_gemm_int4_g128_bf16" => {
+            Some(([u(1)?.div_ceil(4), u(0)?, 1], [128, 1, 1]))
         }
         // DFlash-2
         "laminar_dflash_attn_bf16" => Some(([u(3)?, u(1)?, 1], [128, 1, 1])),
@@ -4484,7 +4501,9 @@ pub fn canonical_block_launch(
         }
         "laminar_gqa_attn_bf16_batched"
         | "laminar_sparse_kv_attn_sink_bf16"
-        | "laminar_sparse_kv_attn_sink_nvfp4" => Some(([u(1)?, u(0)?, 1], [128, 1, 1])),
+        | "laminar_sparse_kv_attn_sink_nvfp4"
+        | "laminar_compressed_indexer_group_score_f32"
+        | "laminar_mla_sparse_kv_share_attn_sink_bf16" => Some(([u(1)?, u(0)?, 1], [128, 1, 1])),
         "laminar_gqa_attn_bf16_splitk" => Some(([u(2)?, u(1)?, u(9)?], [128, 1, 1])),
         "laminar_gqa_attn_bf16_batched_splitk" => Some(([u(1)?, u(0)?, u(8)?], [128, 1, 1])),
         "laminar_gqa_attn_nvfp4_splitk" => Some(([u(2)?, u(1)?, u(6)?], [128, 1, 1])),

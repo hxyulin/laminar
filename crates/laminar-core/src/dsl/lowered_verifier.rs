@@ -2510,21 +2510,23 @@ extern "C" uint32_t bad_cpu(float x) {
             TargetArch::CpuAvx2
         };
 
-        // ScalarKernel and BlockIr FWHT256 kernels emit C++20 CPU via `emit_block_cpu`;
+        // ScalarKernel, BlockKernel (`block { ... }`), and BlockIr FWHT256 kernels emit C++20 CPU via `emit_block_cpu`;
         // retired hardware descriptors (TiledGemmDesc/AttentionDesc/DflashDesc/MoeDesc/other UtilityDesc)
         // must return a clear error pointing callers to `laminar_runtime::cpu_rust::RustCpuRuntime`.
         let mut cpu_progs = Vec::new();
         for prog in &programs {
-            let is_cpu_block = matches!(prog.body, crate::dsl::KernelBody::ScalarKernel(_))
-                || matches!(
-                    &prog.body,
-                    crate::dsl::KernelBody::UtilityDesc(u)
-                        if matches!(
-                            u.op,
-                            crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
-                                | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
-                        )
-                );
+            let is_cpu_block = matches!(
+                prog.body,
+                crate::dsl::KernelBody::ScalarKernel(_) | crate::dsl::KernelBody::BlockKernel(_)
+            ) || matches!(
+                &prog.body,
+                crate::dsl::KernelBody::UtilityDesc(u)
+                    if matches!(
+                        u.op,
+                        crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
+                            | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
+                    )
+            );
             if is_cpu_block {
                 cpu_progs.push(prog.clone());
             } else {

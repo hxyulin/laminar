@@ -44,6 +44,108 @@ kernel laminar_gemm_fp8_b32_ue8m0_bf16 {
     );
 }
 
+#[doc("Canonical block-128x128 FP8 E4M3fn + FP32 scale W8A16 GEMM: Y[m, n] = sum_k X[m, k] * dequant_e4m3(W[n, k]) * S[n/128, k/128].")]
+kernel laminar_gemm_fp8_b128_bf16(
+    act x: bf16,
+    weight w: u8,
+    weight scales: f32,
+    out y: bf16,
+    param m: u32,
+    param n: u32,
+    param k: u32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= m) { return; }
+        let w_id: u32 = warp_id();
+        let lane: u32 = lane_id();
+        let col: u32 = bid_x() * 4u + w_id;
+        let col_ok: bool = col < n;
+        let k_blocks: u32 = k + 127u >> 7u;
+        let x_base: u64 = u64(row) * u64(k);
+        let w_base: u64 = u64(col) * u64(k);
+        let s_row_base: u64 = u64(col >> 7u) * u64(k_blocks);
+        let acc: f32 = 0.0;
+        lane_if (col_ok) {
+            lane_for blk in 0u..k_blocks {
+                let sc: f32 = scales[s_row_base + u64(blk)];
+                let k_start: u32 = blk << 7u;
+                let blk_acc: f32 = 0.0;
+                lane_for sub in 0u..4u {
+                    let kk: u32 = k_start + sub * 32u + lane;
+                    lane_if (kk < k) {
+                        let xv: f32 = bf16_to_f32(x[x_base + u64(kk)]);
+                        let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]);
+                        blk_acc = fma(xv, wv, blk_acc);
+                    }
+                }
+                acc = fma(blk_acc, sc, acc);
+            }
+        }
+        let total: f32 = warp_reduce_sum(acc);
+        lane_if (col_ok && lane == 0u) {
+            y[u64(row) * u64(n) + u64(col)] = f32_to_bf16(total);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical symmetric packed INT4 group-128 (8x4-bit nibbles per u32, zero-point 8) W4A16 GEMM: Y[m, n] = sum_k X[m, k] * (nibble(W_packed[n, k/8], k%8) - 8) * S[n, k/128].")]
+kernel laminar_gemm_int4_g128_bf16(
+    act x: bf16,
+    weight w_packed: u32,
+    weight scales: bf16,
+    out y: bf16,
+    param m: u32,
+    param n: u32,
+    param k: u32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= m) { return; }
+        let w_id: u32 = warp_id();
+        let lane: u32 = lane_id();
+        let col: u32 = bid_x() * 4u + w_id;
+        let col_ok: bool = col < n;
+        let k_words: u32 = k + 7u >> 3u;
+        let k_groups: u32 = k + 127u >> 7u;
+        let x_base: u64 = u64(row) * u64(k);
+        let w_row_base: u64 = u64(col) * u64(k_words);
+        let s_row_base: u64 = u64(col) * u64(k_groups);
+        let acc: f32 = 0.0;
+        lane_if (col_ok) {
+            lane_for w_idx in lane..k_words step 32u {
+                let word: u32 = w_packed[w_row_base + u64(w_idx)];
+                let sc: f32 = bf16_to_f32(scales[s_row_base + u64(w_idx >> 4u)]);
+                let k0: u32 = w_idx << 3u;
+                let w_acc: f32 = 0.0;
+                lane_for j in 0u..8u {
+                    let kk: u32 = k0 + j;
+                    lane_if (kk < k) {
+                        let nib: u32 = word >> (j << 2u) & 15u;
+                        let qv: f32 = f32(nib) - 8.0;
+                        w_acc = fma(bf16_to_f32(x[x_base + u64(kk)]), qv, w_acc);
+                    }
+                }
+                acc = fma(w_acc, sc, acc);
+            }
+        }
+        let total: f32 = warp_reduce_sum(acc);
+        lane_if (col_ok && lane == 0u) {
+            y[u64(row) * u64(n) + u64(col)] = f32_to_bf16(total);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical row-wise symmetric INT8 weight + per-row F32 scale x BF16 activations -> FP32 logits GEMV/GEMM (with optional out_mul and softcap).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_gemv_int8_rowwise_f32 {

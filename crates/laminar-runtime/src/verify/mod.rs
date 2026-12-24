@@ -61,6 +61,7 @@ mod frontier_core;
 mod frontier_moe;
 mod frontier_quant;
 mod gemm;
+mod hy41_dfly;
 mod mamba_dflash;
 mod moe;
 mod norm_elem;
@@ -911,6 +912,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_mhc_pre_rmsnorm_bf16",
     "laminar_mhc_post_bf16",
     "laminar_gated_stream_inject_bf16",
+    "laminar_ihc_pre_mix_bf16",
+    "laminar_ihc_post_inject_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
     "laminar_topk_f32_i32",
@@ -938,6 +941,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
+    "laminar_gemm_fp8_b128_bf16",
+    "laminar_gemm_int4_g128_bf16",
     // Attention: QK-Norm / RoPE / KV-Append + GQA / Sparse / Indexer (16)
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
@@ -955,6 +960,9 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_sparse_kv_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
+    "laminar_compressed_indexer_key_pool_f32",
+    "laminar_compressed_indexer_group_score_f32",
+    "laminar_attn_sigmoid_gate_bf16",
     // MoE Routers & Routed Experts (29)
     "laminar_moe_router_gemm_bf16_f32",
     "laminar_moe_router_sigmoid_bias_topk",
@@ -1017,6 +1025,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_t16_k7_w2_combine_csr",
     "laminar_moe_t16_k8_gate_up_swiglu_csr",
     "laminar_moe_t16_k8_w2_combine_csr",
+    "laminar_moe_int4_g128_gate_up_swiglu_bf16",
+    "laminar_moe_int4_g128_down_combine_bf16",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -1037,6 +1047,10 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_maxpool2d_nchw_f32",
     "laminar_bilinear_resize_add_nchw_f32",
     "laminar_softmax2d_spatial_f32",
+    // DFly-2.1 Speculative Drafter & Sparse Shared-KV MLA Primitives (3 — stdlib/core/dfly.lam)
+    "laminar_dfly_mtp_fusion_bf16",
+    "laminar_dfly_slot_scale_residual_bf16",
+    "laminar_mla_sparse_kv_share_attn_sink_bf16",
 ];
 
 fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {
@@ -2413,5 +2427,6 @@ fn verify_frontier_suite(
     frontier_core::verify_frontier_core_suite(exec, cfg, results)?;
     frontier_moe::verify_frontier_moe_suite(exec, cfg, results)?;
     frontier_quant::verify_frontier_quant_suite(exec, cfg, results)?;
+    hy41_dfly::verify_hy41_dfly_suite(exec, cfg, results)?;
     Ok(())
 }

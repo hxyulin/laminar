@@ -94,3 +94,89 @@ kernel laminar_gated_stream_inject_bf16 {
         op = gated_stream_inject,
     );
 }
+
+#[doc("Canonical Identity Hyper-Connection (iHC) pre-mix & post-gate: FP32 unweighted RMSNorm on flattened [N, S*D], mixes = fn @ flat * inv_rms, pre/post sigmoids, out[t, d] = sum_s pre[t, s] * streams[t, s, d].")]
+kernel laminar_ihc_pre_mix_bf16(
+    act streams: bf16,
+    weight fn_w: f32,
+    weight base: f32,
+    weight scale: f32,
+    out out_hidden: bf16,
+    out out_post: f32,
+    param n_tokens: u32,
+    param num_streams: u32,
+    param dim: u32,
+    param rms_eps: f32,
+    param hc_eps: f32,
+    param hc_mag: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+        shared s_pre: [f32; 64];
+
+        let t: u32 = bid_x();
+        if_uniform (t >= n_tokens) { return; }
+        let tid: u32 = tid_x();
+        let flat_dim: u32 = num_streams * dim;
+        let tok_base: u64 = u64(t) * u64(flat_dim);
+        let sum_sq: f32 = 0.0;
+        lane_for i in tid..flat_dim step 256u {
+            let v: f32 = bf16_to_f32(streams[tok_base + u64(i)]);
+            sum_sq = fma(v, v, sum_sq);
+        }
+        let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 256);
+        let inv_rms: f32 = rsqrt(total_sq / f32(flat_dim) + rms_eps);
+        let pre_scale: f32 = scale[0u];
+        let post_scale: f32 = scale[1u];
+        for_uniform s in 0u..num_streams {
+            let fn_pre_base: u64 = u64(s) * u64(flat_dim);
+            let fn_post_base: u64 = u64(num_streams + s) * u64(flat_dim);
+            let pdot_pre: f32 = 0.0;
+            let pdot_post: f32 = 0.0;
+            lane_for i in tid..flat_dim step 256u {
+                let v: f32 = bf16_to_f32(streams[tok_base + u64(i)]);
+                pdot_pre = fma(fn_w[fn_pre_base + u64(i)], v, pdot_pre);
+                pdot_post = fma(fn_w[fn_post_base + u64(i)], v, pdot_post);
+            }
+            let dot_pre: f32 = block_reduce_sum(pdot_pre, s_red, 256);
+            let dot_post: f32 = block_reduce_sum(pdot_post, s_red, 256);
+            let pre_val: f32 = sigmoid(dot_pre * inv_rms * pre_scale + base[u64(s)]) + hc_eps;
+            let post_val: f32 = hc_mag * sigmoid(dot_post * inv_rms * post_scale + base[u64(num_streams + s)]) + hc_eps;
+            lane_if (tid == 0u) {
+                s_pre[s] = pre_val;
+                out_post[u64(t) * u64(num_streams) + u64(s)] = post_val;
+            }
+        }
+        sync(cta, shared);
+        let out_base: u64 = u64(t) * u64(dim);
+        lane_for d in tid..dim step 256u {
+            let acc: f32 = 0.0;
+            lane_for s in 0u..num_streams {
+                let x_val: f32 = bf16_to_f32(streams[tok_base + u64(s) * u64(dim) + u64(d)]);
+                acc = fma(s_pre[s], x_val, acc);
+            }
+            out_hidden[out_base + u64(d)] = f32_to_bf16(acc);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical Identity Hyper-Connection (iHC) post-branch residual injection: streams[t, s, d] = bf16(f32(streams[t, s, d]) + post[t, s] * f32(block_out[t, d])).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_ihc_post_inject_bf16(
+    state streams: bf16,
+    act block_out: bf16,
+    act post: f32,
+    param n_tokens: u32,
+    param num_streams: u32,
+    param dim: u32,
+) {
+    reduce_rows t in 0..n_tokens, s in 0..num_streams, d in 0..dim {
+        let idx = u64(t * num_streams + s) * u64(dim) + u64(d);
+        streams[idx] = fma(post[t * num_streams + s], block_out[u64(t) * u64(dim) + u64(d)], streams[idx]);
+    }
+}

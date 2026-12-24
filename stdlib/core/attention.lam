@@ -119,3 +119,120 @@ kernel laminar_indexer_score_bf16 {
         kv_enc = bf16,
     );
 }
+
+#[doc("Canonical compressed sparse indexer FP32 gated group-pooling: values = W_v @ k, gates = W_g @ k + pos_bias, pooled = RMSNorm(sum_r values[r] * softmax_r(gates)[r]).")]
+kernel laminar_compressed_indexer_key_pool_f32(
+    act grouped_keys: f32,
+    weight w_v: f32,
+    weight w_g: f32,
+    weight pos_bias: f32,
+    weight norm_w: f32,
+    out pooled_out: f32,
+    param n_groups: u32,
+    param group_size: u32,
+    param head_dim: u32,
+    param eps: f32,
+) {
+    block {
+        shared s_red: [f32; 128];
+
+        let g: u32 = bid_x();
+        if_uniform (g >= n_groups) { return; }
+        let tid: u32 = tid_x();
+        let out_base: u64 = u64(g) * u64(head_dim);
+        let sum_sq: f32 = 0.0;
+        lane_for d in tid..head_dim step 128u {
+            let w_row: u64 = u64(d) * u64(head_dim);
+            let max_g: f32 = 0.0;
+            let sum_e: f32 = 0.0;
+            let acc_v: f32 = 0.0;
+            lane_for r in 0u..group_size {
+                let k_base: u64 = (u64(g) * u64(group_size) + u64(r)) * u64(head_dim);
+                let v_dot: f32 = 0.0;
+                let g_dot: f32 = pos_bias[u64(r) * u64(head_dim) + u64(d)];
+                lane_for k in 0u..head_dim {
+                    let kv: f32 = grouped_keys[k_base + u64(k)];
+                    v_dot = fma(w_v[w_row + u64(k)], kv, v_dot);
+                    g_dot = fma(w_g[w_row + u64(k)], kv, g_dot);
+                }
+                let new_max: f32 = select(r == 0u, g_dot, max(max_g, g_dot));
+                let rescale: f32 = select(r == 0u, 0.0, exp(max_g - new_max));
+                let e_val: f32 = exp(g_dot - new_max);
+                sum_e = fma(sum_e, rescale, e_val);
+                acc_v = fma(acc_v, rescale, e_val * v_dot);
+                max_g = new_max;
+            }
+            let pooled: f32 = acc_v / sum_e;
+            pooled_out[out_base + u64(d)] = pooled;
+            sum_sq = fma(pooled, pooled, sum_sq);
+        }
+        let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 128);
+        let inv_rms: f32 = rsqrt(total_sq / f32(head_dim) + eps);
+        lane_for d in tid..head_dim step 128u {
+            let p_val: f32 = pooled_out[out_base + u64(d)];
+            pooled_out[out_base + u64(d)] = p_val * inv_rms * norm_w[u64(d)];
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical compressed sparse indexer group scoring: score[q, g] = sum_h (weights[q, h] * scale * max(0.0, dot(Q[q, h, :], K_group[g, :]))).")]
+kernel laminar_compressed_indexer_group_score_f32(
+    act q: f32,
+    act k_group: f32,
+    act weights: f32,
+    out scores_out: f32,
+    param n_queries: u32,
+    param n_groups: u32,
+    param n_heads: u32,
+    param head_dim: u32,
+    param scale: f32,
+) {
+    block {
+        shared s_red: [f32; 128];
+
+        let g: u32 = bid_x();
+        let q_idx: u32 = bid_y();
+        if_uniform (g >= n_groups || q_idx >= n_queries) { return; }
+        let tid: u32 = tid_x();
+        let k_base: u64 = u64(g) * u64(head_dim);
+        let w_row_base: u64 = u64(q_idx) * u64(n_heads);
+        let q_tok_base: u64 = w_row_base * u64(head_dim);
+        let total: f32 = 0.0;
+        for_uniform h in 0u..n_heads {
+            let q_base: u64 = q_tok_base + u64(h) * u64(head_dim);
+            let pdot: f32 = 0.0;
+            lane_for d in tid..head_dim step 128u {
+                pdot = fma(q[q_base + u64(d)], k_group[k_base + u64(d)], pdot);
+            }
+            let dot: f32 = block_reduce_sum(pdot, s_red, 128);
+            let w_val: f32 = weights[w_row_base + u64(h)] * scale;
+            total = fma(max(dot, 0.0), w_val, total);
+        }
+        lane_if (tid == 0u) {
+            scores_out[u64(q_idx) * u64(n_groups) + u64(g)] = total;
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical elementwise attention sigmoid output gate: out[i] = bf16(f32(attn[i]) * sigmoid(f32(gate[i]))).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_attn_sigmoid_gate_bf16(
+    act attn: bf16,
+    act gate: bf16,
+    out y: bf16,
+    param n_elems: u32,
+) {
+    map idx in 0..n_elems {
+        y[idx] = attn[idx] * sigmoid(gate[idx]);
+    }
+}

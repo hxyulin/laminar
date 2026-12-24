@@ -1,0 +1,201 @@
+#[doc("Canonical DFly-2/2.1 fused dual-RMSNorm + gated concatenation into [n_rows, 2 * dim] input for eh_proj or hidden_correction.")]
+kernel laminar_dfly_mtp_fusion_bf16(
+    act emb: bf16,
+    act hidden: bf16,
+    weight enorm_w: bf16,
+    weight hnorm_w: bf16,
+    weight gate_e: f32,
+    weight gate_h: f32,
+    out out_cat: bf16,
+    param n_rows: u32,
+    param dim: u32,
+    param eps: f32,
+    param gate_e_scale: f32,
+    param gate_h_scale: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let r: u32 = bid_x();
+        if_uniform (r >= n_rows) { return; }
+        let tid: u32 = tid_x();
+        let in_base: u64 = u64(r) * u64(dim);
+        let out_base: u64 = u64(r) * u64(dim) * 2u64;
+        let sum_sq_e: f32 = 0.0;
+        let sum_sq_h: f32 = 0.0;
+        lane_for d in tid..dim step 256u {
+            let ev: f32 = bf16_to_f32(emb[in_base + u64(d)]);
+            let hv: f32 = bf16_to_f32(hidden[in_base + u64(d)]);
+            sum_sq_e = fma(ev, ev, sum_sq_e);
+            sum_sq_h = fma(hv, hv, sum_sq_h);
+        }
+        let total_e: f32 = block_reduce_sum(sum_sq_e, s_red, 256);
+        let total_h: f32 = block_reduce_sum(sum_sq_h, s_red, 256);
+        let inv_e: f32 = rsqrt(total_e / f32(dim) + eps);
+        let inv_h: f32 = rsqrt(total_h / f32(dim) + eps);
+        lane_for d in tid..dim step 256u {
+            let ev: f32 = bf16_to_f32(emb[in_base + u64(d)]) * inv_e * bf16_to_f32(enorm_w[u64(d)]);
+            let hv: f32 = bf16_to_f32(hidden[in_base + u64(d)]) * inv_h * bf16_to_f32(hnorm_w[u64(d)]);
+            out_cat[out_base + u64(d)] = f32_to_bf16(ev * gate_e[u64(d)] * gate_e_scale);
+            out_cat[out_base + u64(dim) + u64(d)] = f32_to_bf16(hv * gate_h[u64(d)] * gate_h_scale);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical DFly-2.1 logit-correction residual combine + confidence head sigmoid: out_hidden[slot, d] = hidden_norm(h)[slot, d] + slot_scale[slot] * corr_out[slot, d], out_conf[slot] = sigmoid(dot(out_hidden[slot], conf_w) + conf_bias).")]
+kernel laminar_dfly_slot_scale_residual_bf16(
+    act h: bf16,
+    weight norm_w: bf16,
+    act corr_out: bf16,
+    weight slot_scale: f32,
+    weight conf_w: f32,
+    out out_hidden: bf16,
+    out out_conf: f32,
+    param n_slots: u32,
+    param dim: u32,
+    param eps: f32,
+    param conf_bias: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let slot: u32 = bid_x();
+        if_uniform (slot >= n_slots) { return; }
+        let tid: u32 = tid_x();
+        let row_base: u64 = u64(slot) * u64(dim);
+        let sum_sq: f32 = 0.0;
+        lane_for d in tid..dim step 256u {
+            let hv: f32 = bf16_to_f32(h[row_base + u64(d)]);
+            sum_sq = fma(hv, hv, sum_sq);
+        }
+        let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 256);
+        let inv_rms: f32 = rsqrt(total_sq / f32(dim) + eps);
+        let s_scale: f32 = slot_scale[u64(slot)];
+        let pdot: f32 = 0.0;
+        lane_for d in tid..dim step 256u {
+            let hn: f32 = bf16_to_f32(h[row_base + u64(d)]) * inv_rms * bf16_to_f32(norm_w[u64(d)]);
+            let cv: f32 = bf16_to_f32(corr_out[row_base + u64(d)]);
+            let comb: f32 = fma(s_scale, cv, hn);
+            out_hidden[row_base + u64(d)] = f32_to_bf16(comb);
+            pdot = fma(comb, conf_w[u64(d)], pdot);
+        }
+        let conf_logit: f32 = block_reduce_sum(pdot, s_red, 256);
+        lane_if (tid == 0u) {
+            out_conf[u64(slot)] = sigmoid(conf_logit + conf_bias);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical sparse absorbed MLA attention with shared compressed KV cache [kv_len, qk_dim] (v_dim <= qk_dim), shared topk_indices (-1 masked sentinel), causal mask, learnable per-head sink, and FA4 conditional rescaling + fast_exp2.")]
+kernel laminar_mla_sparse_kv_share_attn_sink_bf16(
+    act q: bf16,
+    act kv_cache: bf16,
+    meta topk_indices: i32,
+    weight attn_sink: f32,
+    out out: bf16,
+    param n_tokens: u32,
+    param n_heads: u32,
+    param qk_dim: u32,
+    param v_dim: u32,
+    param kv_len: u32,
+    param topk: u32,
+    param q_pos0: u32,
+    param causal: u32,
+    param softmax_scale: f32,
+) {
+    block {
+        shared s_q: [f32; 1024];
+        shared s_acc: [f32; 1024];
+        shared s_red: [f32; 128];
+
+        let h: u32 = bid_x();
+        let t: u32 = bid_y();
+        if_uniform (h >= n_heads || t >= n_tokens) { return; }
+        let tid: u32 = tid_x();
+        let q_base: u64 = (u64(t) * u64(n_heads) + u64(h)) * u64(qk_dim);
+        let out_base: u64 = (u64(t) * u64(n_heads) + u64(h)) * u64(v_dim);
+        let idx_row_base: u64 = u64(t) * u64(topk);
+        let max_valid_pos: u32 = q_pos0 + t;
+        lane_for d0 in 0u..qk_dim step 128u {
+            let d: u32 = d0 + tid;
+            lane_if (d < qk_dim) {
+                s_q[d] = bf16_to_f32(q[q_base + u64(d)]);
+            }
+        }
+        lane_for d0 in 0u..v_dim step 128u {
+            let d: u32 = d0 + tid;
+            lane_if (d < v_dim) {
+                s_acc[d] = 0.0;
+            }
+        }
+        sync(cta, shared);
+        let max_score: f32 = -1e30;
+        let sum_exp: f32 = 0.0;
+        let valid_cnt: u32 = 0u;
+        for_uniform j in 0u..topk {
+            let raw_idx: i32 = topk_indices[idx_row_base + u64(j)];
+            let idx_ok: bool = raw_idx >= 0i && u32(raw_idx) < kv_len && (causal == 0u || u32(raw_idx) <= max_valid_pos);
+            if_uniform (idx_ok) {
+                valid_cnt = valid_cnt + 1u;
+                let kv_base: u64 = u64(u32(raw_idx)) * u64(qk_dim);
+                let pdot: f32 = 0.0;
+                lane_for d0 in 0u..qk_dim step 128u {
+                    let d: u32 = d0 + tid;
+                    lane_if (d < qk_dim) {
+                        pdot = fma(s_q[d], bf16_to_f32(kv_cache[kv_base + u64(d)]), pdot);
+                    }
+                }
+                let dot: f32 = block_reduce_sum(pdot, s_red, 128);
+                let score: f32 = dot * softmax_scale;
+                let new_max: f32 = max(max_score, score);
+                let need_rescale: bool = new_max > max_score && sum_exp > 0.0;
+                let alpha: f32 = select(need_rescale, fast_exp2((max_score - new_max) * 1.44269504), 1.0);
+                let prob: f32 = select(new_max > max_score, 1.0, fast_exp2((score - new_max) * 1.44269504));
+                sum_exp = select(need_rescale, fma(sum_exp, alpha, prob), sum_exp + prob);
+                max_score = new_max;
+                if_uniform (need_rescale) {
+                    lane_for d0 in 0u..v_dim step 128u {
+                        let d: u32 = d0 + tid;
+                        lane_if (d < v_dim) {
+                            s_acc[d] = s_acc[d] * alpha;
+                        }
+                    }
+                }
+                lane_for d0 in 0u..v_dim step 128u {
+                    let d: u32 = d0 + tid;
+                    lane_if (d < v_dim) {
+                        let vv: f32 = bf16_to_f32(kv_cache[kv_base + u64(d)]);
+                        s_acc[d] = fma(prob, vv, s_acc[d]);
+                    }
+                }
+            }
+        }
+        let sink_val: f32 = attn_sink[u64(h)];
+        let m_final: f32 = max(max_score, sink_val);
+        let scale_prev: f32 = fast_exp2((max_score - m_final) * 1.44269504);
+        let sink_exp: f32 = fast_exp2((sink_val - m_final) * 1.44269504);
+        let denom: f32 = fma(sum_exp, scale_prev, sink_exp);
+        let inv_denom: f32 = select(valid_cnt > 0u, scale_prev / denom, 0.0);
+        lane_for d0 in 0u..v_dim step 128u {
+            let d: u32 = d0 + tid;
+            lane_if (d < v_dim) {
+                out[out_base + u64(d)] = f32_to_bf16(s_acc[d] * inv_denom);
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+

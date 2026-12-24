@@ -83,6 +83,154 @@ kernel laminar_moe_csr_group_u32 {
     );
 }
 
+#[doc("Canonical fused grouped MoE symmetric packed INT4 group-128 gate + up + clipped SwiGLU reading stacked 3D gate_up_packed [E, 2*I, K/8] u32 + scales [E, 2*I, K/128] bf16.")]
+kernel laminar_moe_int4_g128_gate_up_swiglu_bf16(
+    act x: bf16,
+    weight gate_up_packed: u32,
+    weight gate_up_scales: bf16,
+    meta topk_ids: u32,
+    out y: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param hidden_dim: u32,
+    param inter_dim: u32,
+    param num_experts: u32,
+    param swiglu_limit: f32,
+) {
+    block {
+        let tok: u32 = bid_z();
+        let slot: u32 = bid_y();
+        if_uniform (tok >= num_tokens || slot >= topk) { return; }
+        let w_id: u32 = warp_id();
+        let lane: u32 = lane_id();
+        let col: u32 = bid_x() * 4u + w_id;
+        let col_ok: bool = col < inter_dim;
+        let eid: u32 = topk_ids[u64(tok) * u64(topk) + u64(slot)];
+        let out_idx: u64 = (u64(tok) * u64(topk) + u64(slot)) * u64(inter_dim) + u64(col);
+        if_uniform (eid >= num_experts) {
+            lane_if (col_ok && lane == 0u) {
+                y[out_idx] = f32_to_bf16(0.0);
+            }
+        } else {
+            let k_words: u32 = hidden_dim + 7u >> 3u;
+            let k_groups: u32 = hidden_dim + 127u >> 7u;
+            let x_base: u64 = u64(tok) * u64(hidden_dim);
+            let two_inter: u64 = u64(inter_dim) * 2u64;
+            let g_row: u64 = u64(eid) * two_inter + u64(col);
+            let u_row: u64 = g_row + u64(inter_dim);
+            let g_w_base: u64 = g_row * u64(k_words);
+            let u_w_base: u64 = u_row * u64(k_words);
+            let g_s_base: u64 = g_row * u64(k_groups);
+            let u_s_base: u64 = u_row * u64(k_groups);
+            let g_acc: f32 = 0.0;
+            let u_acc: f32 = 0.0;
+            lane_if (col_ok) {
+                lane_for w_idx in lane..k_words step 32u {
+                    let g_word: u32 = gate_up_packed[g_w_base + u64(w_idx)];
+                    let u_word: u32 = gate_up_packed[u_w_base + u64(w_idx)];
+                    let grp: u64 = u64(w_idx >> 4u);
+                    let g_sc: f32 = bf16_to_f32(gate_up_scales[g_s_base + grp]);
+                    let u_sc: f32 = bf16_to_f32(gate_up_scales[u_s_base + grp]);
+                    let k0: u32 = w_idx << 3u;
+                    let gw_acc: f32 = 0.0;
+                    let uw_acc: f32 = 0.0;
+                    lane_for j in 0u..8u {
+                        let kk: u32 = k0 + j;
+                        lane_if (kk < hidden_dim) {
+                            let xv: f32 = bf16_to_f32(x[x_base + u64(kk)]);
+                            let sh: u32 = j << 2u;
+                            let gq: f32 = f32(g_word >> sh & 15u) - 8.0;
+                            let uq: f32 = f32(u_word >> sh & 15u) - 8.0;
+                            gw_acc = fma(xv, gq, gw_acc);
+                            uw_acc = fma(xv, uq, uw_acc);
+                        }
+                    }
+                    g_acc = fma(gw_acc, g_sc, g_acc);
+                    u_acc = fma(uw_acc, u_sc, u_acc);
+                }
+            }
+            let g_tot: f32 = warp_reduce_sum(g_acc);
+            let u_tot: f32 = warp_reduce_sum(u_acc);
+            lane_if (col_ok && lane == 0u) {
+                let g_c: f32 = select(swiglu_limit > 0.0, min(g_tot, swiglu_limit), g_tot);
+                let u_c: f32 = select(swiglu_limit > 0.0, min(max(u_tot, -swiglu_limit), swiglu_limit), u_tot);
+                y[out_idx] = f32_to_bf16(silu(g_c) * u_c);
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical fused grouped MoE symmetric packed INT4 group-128 down-projection + top-K weighted combine reading stacked 3D down_packed [E, H, I/8] u32 + scales [E, H, I/128] bf16.")]
+kernel laminar_moe_int4_g128_down_combine_bf16(
+    act h: bf16,
+    weight down_packed: u32,
+    weight down_scales: bf16,
+    meta topk_ids: u32,
+    meta topk_weights: f32,
+    out y: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param hidden_dim: u32,
+    param inter_dim: u32,
+    param num_experts: u32,
+) {
+    block {
+        let tok: u32 = bid_y();
+        if_uniform (tok >= num_tokens) { return; }
+        let w_id: u32 = warp_id();
+        let lane: u32 = lane_id();
+        let col: u32 = bid_x() * 4u + w_id;
+        let col_ok: bool = col < hidden_dim;
+        let i_words: u32 = inter_dim + 7u >> 3u;
+        let i_groups: u32 = inter_dim + 127u >> 7u;
+        let combined: f32 = 0.0;
+        for_uniform slot in 0u..topk {
+            let slot_idx: u64 = u64(tok) * u64(topk) + u64(slot);
+            let eid: u32 = topk_ids[slot_idx];
+            let w_tok: f32 = topk_weights[slot_idx];
+            if_uniform (eid < num_experts) {
+                let h_base: u64 = slot_idx * u64(inter_dim);
+                let row_id: u64 = u64(eid) * u64(hidden_dim) + u64(col);
+                let w_row_base: u64 = row_id * u64(i_words);
+                let s_row_base: u64 = row_id * u64(i_groups);
+                let acc: f32 = 0.0;
+                lane_if (col_ok) {
+                    lane_for w_idx in lane..i_words step 32u {
+                        let word: u32 = down_packed[w_row_base + u64(w_idx)];
+                        let sc: f32 = bf16_to_f32(down_scales[s_row_base + u64(w_idx >> 4u)]);
+                        let k0: u32 = w_idx << 3u;
+                        let w_acc: f32 = 0.0;
+                        lane_for j in 0u..8u {
+                            let kk: u32 = k0 + j;
+                            lane_if (kk < inter_dim) {
+                                let nib: u32 = word >> (j << 2u) & 15u;
+                                let qv: f32 = f32(nib) - 8.0;
+                                w_acc = fma(bf16_to_f32(h[h_base + u64(kk)]), qv, w_acc);
+                            }
+                        }
+                        acc = fma(w_acc, sc, acc);
+                    }
+                }
+                let dot: f32 = warp_reduce_sum(acc);
+                combined = fma(w_tok, dot, combined);
+            }
+        }
+        lane_if (col_ok && lane == 0u) {
+            y[u64(tok) * u64(hidden_dim) + u64(col)] = f32_to_bf16(combined);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical routed expert W1 + {Act} ({W}).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel moe_w1_act<comptime W: ident, comptime Act: ident> {
