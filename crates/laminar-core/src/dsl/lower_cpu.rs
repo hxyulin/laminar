@@ -5,18 +5,15 @@
 
 use std::fmt::Write as _;
 
-use crate::{
-    dsl::{
-        EmittedKernelSource,
-        cpu_microkernels::{
-            CPU_SIMD_DOT_CPP, cpu_mma_shape, emit_cpu_hybrid_and_microkernels, resolve_cpu_mma,
-        },
-        epilogue::{EpilogueContext, EpilogueRequirements, emit_cpu_epilogue},
-        ext::{CustomKernelOp, InlineTarget},
-        schedule::{MmaInst, TargetArch},
-        spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+use crate::dsl::{
+    EmittedKernelSource,
+    cpu_microkernels::{
+        CPU_SIMD_DOT_CPP, cpu_mma_shape, emit_cpu_hybrid_and_microkernels, resolve_cpu_mma,
     },
-    dtype::{PointwiseOp, PointwiseStep},
+    epilogue::{EpilogueContext, EpilogueRequirements, emit_cpu_epilogue},
+    ext::{CustomKernelOp, InlineTarget},
+    schedule::{MmaInst, TargetArch},
+    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
 };
 
 /// Lowers `program` into C++20 SIMD source for `arch` (`CpuAvx512`, `CpuAvx2`, or `CpuNeon`).
@@ -343,23 +340,6 @@ pub(crate) fn emit_cpu_program_body(
             arch,
             req,
         ),
-        KernelBody::RmsNorm {
-            hidden,
-            eps,
-            one_plus_weight,
-            residual_add,
-            ..
-        } => emit_rms_norm(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *residual_add,
-            program,
-            arch,
-            req,
-        ),
         KernelBody::SwiGluFused {
             hidden,
             intermediate,
@@ -425,23 +405,6 @@ pub(crate) fn emit_cpu_program_body(
             arch,
             req,
         ),
-        KernelBody::AttentionSplitReduce {
-            head_dim,
-            num_q_heads,
-            split_kv,
-            out_enc,
-            ..
-        } => emit_attention_split_reduce(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *split_kv,
-            *out_enc,
-            program,
-            arch,
-            req,
-        ),
         KernelBody::AttentionPrefill {
             head_dim,
             num_q_heads,
@@ -459,26 +422,6 @@ pub(crate) fn emit_cpu_program_body(
             *sliding_window,
             *logit_softcap,
             *causal,
-            program,
-            arch,
-            req,
-        ),
-        KernelBody::MlaDecode {
-            kv_lora_rank,
-            qk_rope_head_dim,
-            v_head_dim,
-            num_q_heads,
-            kv_enc,
-            split_kv,
-        } => emit_mla_decode(
-            src,
-            entry_symbol,
-            *kv_lora_rank,
-            *qk_rope_head_dim,
-            *v_head_dim,
-            *num_q_heads,
-            *kv_enc,
-            *split_kv,
             program,
             arch,
             req,
@@ -515,22 +458,6 @@ pub(crate) fn emit_cpu_program_body(
             *kernel_size,
             *silu,
             *act_enc,
-            program,
-            arch,
-            req,
-        ),
-        KernelBody::RecurrentSsmStep {
-            num_heads,
-            head_dim,
-            d_state,
-            state_enc,
-        } => emit_recurrent_ssm(
-            src,
-            entry_symbol,
-            *num_heads,
-            *head_dim,
-            *d_state,
-            *state_enc,
             program,
             arch,
             req,
@@ -607,32 +534,6 @@ pub(crate) fn emit_cpu_program_body(
             state_enc,
             ..
         } => emit_adamw_step(src, entry_symbol, *num_elems, *param_enc, *state_enc),
-        KernelBody::FusedElementwise {
-            num_inputs,
-            steps,
-            output_steps,
-            act_enc,
-        } => emit_fused_elementwise(
-            src,
-            entry_symbol,
-            *num_inputs,
-            steps,
-            output_steps,
-            *act_enc,
-        ),
-        KernelBody::EmbedLookup {
-            vocab_size,
-            hidden,
-            weight_enc,
-            out_enc,
-        } => emit_embed_lookup(
-            src,
-            entry_symbol,
-            *vocab_size,
-            *hidden,
-            *weight_enc,
-            *out_enc,
-        ),
         KernelBody::EmbedBwd {
             vocab_size,
             hidden,
@@ -643,79 +544,12 @@ pub(crate) fn emit_cpu_program_body(
             max_norm,
             act_enc,
         } => emit_grad_clip_norm(src, entry_symbol, *num_elems, *max_norm, *act_enc),
-        KernelBody::LayerNorm {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => emit_layer_norm(src, entry_symbol, *hidden, *eps, *has_bias, *act_enc),
         KernelBody::LayerNormBwd {
             hidden,
             eps,
             has_bias,
             act_enc,
         } => emit_layer_norm_bwd(src, entry_symbol, *hidden, *eps, *has_bias, *act_enc),
-        KernelBody::Softmax {
-            cols,
-            act_enc,
-            backward,
-        } => emit_softmax(src, entry_symbol, *cols, *act_enc, *backward),
-        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
-            emit_quantize_mxfp8(src, entry_symbol, *cols, *act_enc)
-        }
-        KernelBody::HyperConnectionsMix {
-            hidden,
-            streams,
-            is_down,
-            eps,
-            ..
-        } => {
-            let _ = writeln!(
-                src,
-                "\nextern \"C\" void {entry_symbol}(float* hyper, const float* aux, const float* w, float* out, int rows) {{\n\
-                     (void)hyper; (void)aux; (void)w; (void)out; (void)rows; (void){hidden}; (void){streams}; (void){is_down}; (void){eps:?}f;\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
-        KernelBody::PleGatherAdd { hidden, .. } => {
-            let _ = writeln!(
-                src,
-                "\nextern \"C\" void {entry_symbol}(float* x, const float* table, const int* ids, int rows, float scale) {{\n\
-                     for (int r = 0; r < rows; ++r) for (int c = 0; c < {hidden}; ++c) x[static_cast<size_t>(r)*{hidden}+c] += scale * table[static_cast<size_t>(ids[r])*{hidden}+c];\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
-        KernelBody::MoeRouter {
-            num_experts, top_k, ..
-        } => {
-            let _ = writeln!(
-                src,
-                "\nextern \"C\" void {entry_symbol}(const float* logits, const float* bias, int32_t* indices, float* weights, int rows, float route_scale) {{\n\
-                     (void)logits; (void)bias; (void)indices; (void)weights; (void)rows; (void)route_scale; (void){num_experts}; (void){top_k};\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
-        KernelBody::ArgmaxPartials { block_threads } => {
-            let _ = writeln!(
-                src,
-                "\nextern \"C\" void {entry_symbol}(const float* vals, const int32_t* idxs, uint32_t* out_ids, int rows, int count, int stride) {{\n\
-                     (void)vals; (void)idxs; (void)out_ids; (void)rows; (void)count; (void)stride; (void){block_threads};\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
-        KernelBody::H256QuantB256f { cols, .. } => {
-            let _ = writeln!(
-                src,
-                "\nextern \"C\" void {entry_symbol}(const float* x, int8_t* q, float* sc, int rows) {{\n\
-                     (void)x; (void)q; (void)sc; (void)rows; (void){cols};\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
         KernelBody::Hint4XlGemm { m, n, k, .. } => {
             let _ = writeln!(
                 src,
@@ -766,7 +600,57 @@ pub(crate) fn emit_cpu_program_body(
             }
             emit_tiled_gemm_desc_cpu(src, entry_symbol, g, program, arch)
         }
-        KernelBody::Scan(s) => emit_scan_cpu(src, entry_symbol, s, program),
+        KernelBody::Scan(s) => {
+            if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
+                let (mut kernel, _report) = res?;
+                entry_symbol.clone_into(&mut kernel.name);
+                let threads = kernel.launch.block_dim[0].max(1);
+                let ch = &s.channels_param;
+                let (gx, gy) = match s.kind {
+                    crate::dsl::scan_ir::ScanKind::DeltaRule => {
+                        (format!("static_cast<uint32_t>({ch})"), "1u".to_owned())
+                    }
+                    _ => match s.mode {
+                        crate::dsl::scan_ir::ScanExecMode::Parallel { rows_per_block } => {
+                            let rows_p = s.rows_param.as_deref().unwrap_or("1");
+                            (
+                                format!(
+                                    "((static_cast<uint32_t>({rows_p}) + {}u) / {rows_per_block}u)",
+                                    rows_per_block.saturating_sub(1)
+                                ),
+                                format!(
+                                    "((static_cast<uint32_t>({ch}) + {}u) / {threads}u)",
+                                    threads.saturating_sub(1)
+                                ),
+                            )
+                        }
+                        _ => (
+                            format!(
+                                "((static_cast<uint32_t>({ch}) + {}u) / {threads}u)",
+                                threads.saturating_sub(1)
+                            ),
+                            "1u".to_owned(),
+                        ),
+                    },
+                };
+                super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, [&gx, &gy, "1u"])
+            } else {
+                emit_scan_cpu(src, entry_symbol, s, program)
+            }
+        }
+        KernelBody::AttentionDesc(a)
+            if a.op == crate::dsl::attention_ir::AttentionOp::SplitkReduce
+                && !entry_symbol.starts_with("laminar_") =>
+        {
+            let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
+                .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "AttentionDesc::SplitkReduce `{entry_symbol}` failed to lower to BlockIr"
+                )
+            })??;
+            entry_symbol.clone_into(&mut kernel.name);
+            super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, ["n_q", "n_toks", "1u"])
+        }
         KernelBody::AttentionDesc(_) => {
             anyhow::bail!(
                 "canonical AttentionDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
@@ -1602,96 +1486,6 @@ fn emit_tiled_gemm(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::RmsNorm fields directly for C++ SIMD codegen."
-)]
-fn emit_rms_norm(
-    out: &mut String,
-    sym: &str,
-    hidden: usize,
-    eps: f32,
-    one_plus_weight: bool,
-    residual_add: bool,
-    program: &KernelProgram,
-    arch: TargetArch,
-    req: EpilogueRequirements,
-) -> [u32; 3] {
-    let effective_out = req.quantize_out.unwrap_or(QuantEncoding::Bf16);
-    let out_ty = effective_out.cpp_storage_type();
-    let weight_expr = if one_plus_weight {
-        "1.0f + bf16_to_f32(weight[c])"
-    } else {
-        "bf16_to_f32(weight[c])"
-    };
-
-    let _ = writeln!(
-        out,
-        "extern \"C\" {}void {sym}(\n\
-             uint16_t* x,\n\
-             const uint16_t* weight,\n\
-             {out_ty}* out,\n\
-             const uint16_t* residual,\n\
-             uint8_t* out_scales,\n\
-             int rows,\n\
-             int hidden\n\
-         ) {{\n\
-             (void)residual; (void)out_scales;\n\
-             constexpr int kDefaultHidden = {hidden};\n\
-             constexpr float kEps = {eps:.8e}f;\n\
-             (void)kDefaultHidden;\n\
-             std::vector<float> buf(static_cast<size_t>(hidden));\n\
-             for (int row = 0; row < rows; ++row) {{\n\
-                 const size_t base = static_cast<size_t>(row) * static_cast<size_t>(hidden);\n\
-                 for (int c = 0; c < hidden; ++c) {{\n\
-                     float xv = bf16_to_f32(x[base + c]);",
-        target_attr(arch)
-    );
-    if residual_add {
-        let _ = writeln!(
-            out,
-            "            xv += bf16_to_f32(residual[base + c]);\n\
-             x[base + c] = f32_to_bf16_bits(xv);"
-        );
-    }
-    let _ = writeln!(
-        out,
-        "            buf[c] = xv;\n\
-         }}\n\
-         const float sum_sq = simd_dot_f32(buf.data(), buf.data(), hidden);\n\
-         const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(hidden) + kEps);\n\
-         for (int blk = 0; blk < hidden; blk += 32) {{\n\
-             const int end = std::min(blk + 32, hidden);\n\
-             float amax = 0.0f;\n\
-             for (int c = blk; c < end; ++c) {{\n\
-                 buf[c] = buf[c] * inv_rms * ({weight_expr});\n\
-                 amax = std::max(amax, std::fabs(buf[c]));\n\
-             }}\n\
-             const uint8_t block_ue8m0 = amax_to_ue8m0(amax);\n\
-             const float inv_block_scale = 1.0f / ue8m0_to_f32(block_ue8m0);\n\
-             (void)block_ue8m0; (void)inv_block_scale;\n\
-             for (int c = blk; c < end; ++c) {{\n\
-                 const size_t out_idx = base + static_cast<size_t>(c);\n\
-                 float val = buf[c];"
-    );
-    let epilogue_ctx = EpilogueContext {
-        acc: "val",
-        gate: "val",
-        outer_scale: "1.0f",
-        residual_expr: "0.0f",
-        bias_expr: "0.0f",
-        scatter_weight: "1.0f",
-        out_buf: "out",
-        out_scale_buf: "out_scales",
-        out_idx: "out_idx",
-        default_out_enc: effective_out,
-        indent: "                ",
-    };
-    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "            }}\n        }}\n    }}\n}}");
-    [1, 1, 1]
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "Passes unpacked KernelBody::SwiGluFused fields directly for C++ SIMD codegen."
 )]
 fn emit_swiglu_fused(
@@ -2187,76 +1981,6 @@ fn emit_attention_decode(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::AttentionSplitReduce fields directly for C++ SIMD codegen."
-)]
-fn emit_attention_split_reduce(
-    out: &mut String,
-    sym: &str,
-    head_dim: usize,
-    num_q_heads: usize,
-    split_kv: usize,
-    out_enc: QuantEncoding,
-    program: &KernelProgram,
-    arch: TargetArch,
-    req: EpilogueRequirements,
-) -> [u32; 3] {
-    let out_ty = out_enc.cpp_storage_type();
-    let _ = writeln!(
-        out,
-        "extern \"C\" {}void {sym}(\n\
-             const float* out_partial,\n\
-             const float* lse_partial,\n\
-             {out_ty}* out,\n\
-             int num_splits\n\
-         ) {{\n\
-             constexpr int kHeadDim = {head_dim};\n\
-             constexpr int kNumQHeads = {num_q_heads};\n\
-             constexpr int kMaxSplits = {split_kv};\n\
-             const int splits = (num_splits > 0 && num_splits <= kMaxSplits) ? num_splits : kMaxSplits;\n\
-             const float inv_block_scale = 1.0f;\n\
-             const uint8_t block_ue8m0 = 127u;\n\
-             (void)inv_block_scale; (void)block_ue8m0;\n\
-             std::vector<float> w_buf(splits);\n\
-             for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
-                 float m_max = -1.0e30f;\n\
-                 for (int s = 0; s < splits; ++s) {{\n\
-                     m_max = std::max(m_max, lse_partial[s * kNumQHeads + qh]);\n\
-                 }}\n\
-                 float sum_exp = 0.0f;\n\
-                 for (int s = 0; s < splits; ++s) {{\n\
-                     w_buf[s] = std::exp(lse_partial[s * kNumQHeads + qh] - m_max);\n\
-                     sum_exp += w_buf[s];\n\
-                 }}\n\
-                 const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;\n\
-                 for (int d = 0; d < kHeadDim; ++d) {{\n\
-                     float acc = 0.0f;\n\
-                     for (int s = 0; s < splits; ++s) {{\n\
-                         acc += w_buf[s] * out_partial[(s * kNumQHeads + qh) * kHeadDim + d];\n\
-                     }}\n\
-                     float val = acc * inv_sum;\n\
-                     const size_t out_idx = static_cast<size_t>(qh * kHeadDim + d);",
-        target_attr(arch)
-    );
-    let epilogue_ctx = EpilogueContext {
-        acc: "val",
-        gate: "val",
-        outer_scale: "1.0f",
-        residual_expr: "0.0f",
-        bias_expr: "0.0f",
-        scatter_weight: "1.0f",
-        out_buf: "out",
-        out_scale_buf: "nullptr",
-        out_idx: "out_idx",
-        default_out_enc: req.quantize_out.unwrap_or(out_enc),
-        indent: "            ",
-    };
-    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "        }}\n    }}\n}}");
-    [1, 1, 1]
-}
-
-#[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "Emits GQA-reused cache-blocked FlashAttention prefill C++ SIMD kernel."
 )]
@@ -2389,102 +2113,6 @@ fn emit_attention_prefill(
     let _ = writeln!(
         out,
         "                }}\n            }}\n        }}\n    }}\n}}"
-    );
-    [1, 1, 1]
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::MlaDecode fields directly for C++ SIMD codegen."
-)]
-fn emit_mla_decode(
-    out: &mut String,
-    sym: &str,
-    kv_lora_rank: usize,
-    qk_rope_head_dim: usize,
-    v_head_dim: usize,
-    num_q_heads: usize,
-    kv_enc: QuantEncoding,
-    split_kv: usize,
-    program: &KernelProgram,
-    arch: TargetArch,
-    req: EpilogueRequirements,
-) -> [u32; 3] {
-    let kv_ty = kv_enc.cpp_storage_type();
-    let kv_load = cpp_load_fn(kv_enc);
-    let _ = writeln!(
-        out,
-        "extern \"C\" {}void {sym}(\n\
-             const uint16_t* q_nope,\n\
-             const uint16_t* q_pe,\n\
-             const {kv_ty}* c_kv,\n\
-             const {kv_ty}* k_pe,\n\
-             const float* kv_scales,\n\
-             float* out_partial,\n\
-             float* lse_partial,\n\
-             int seq_len,\n\
-             float inv_sqrt_d\n\
-         ) {{\n\
-             constexpr int kKvLoraRank = {kv_lora_rank};\n\
-             constexpr int kQkRopeDim = {qk_rope_head_dim};\n\
-             constexpr int kVHeadDim = {v_head_dim};\n\
-             constexpr int kNumQHeads = {num_q_heads};\n\
-             constexpr int kSplitKv = {split_kv};\n\
-             (void)kVHeadDim;\n\
-             const float inv_block_scale = 1.0f;\n\
-             const uint8_t block_ue8m0 = 127u;\n\
-             (void)inv_block_scale; (void)block_ue8m0;\n\
-             std::vector<float> qn(kKvLoraRank), qp(kQkRopeDim), cf(kKvLoraRank), pf(kQkRopeDim), acc_o(kKvLoraRank);\n\
-             for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
-                 for (int r = 0; r < kKvLoraRank; ++r) qn[r] = bf16_to_f32(q_nope[qh * kKvLoraRank + r]);\n\
-                 for (int d = 0; d < kQkRopeDim; ++d) qp[d] = bf16_to_f32(q_pe[qh * kQkRopeDim + d]);\n\
-                 for (int sp = 0; sp < kSplitKv; ++sp) {{\n\
-                     const int t0 = (seq_len * sp) / kSplitKv;\n\
-                     const int t1 = (seq_len * (sp + 1)) / kSplitKv;\n\
-                     float m_i = -1.0e30f;\n\
-                     float l_i = 0.0f;\n\
-                     std::fill(acc_o.begin(), acc_o.end(), 0.0f);\n\
-                     for (int t = t0; t < t1; ++t) {{\n\
-                         const size_t c_base = static_cast<size_t>(t) * kKvLoraRank;\n\
-                         const size_t pe_base = static_cast<size_t>(t) * kQkRopeDim;\n\
-                         const float sc = kv_scales ? kv_scales[t] : 1.0f;\n\
-                         for (int r = 0; r < kKvLoraRank; ++r) cf[r] = {kv_load}(c_kv[c_base + r]) * sc;\n\
-                         for (int d = 0; d < kQkRopeDim; ++d) pf[d] = {kv_load}(k_pe[pe_base + d]) * sc;\n\
-                         const float qk = (simd_dot_f32(qn.data(), cf.data(), kKvLoraRank)\n\
-                                         + simd_dot_f32(qp.data(), pf.data(), kQkRopeDim)) * inv_sqrt_d;\n\
-                         const float m_new = std::max(m_i, qk);\n\
-                         const float alpha = std::exp(m_i - m_new);\n\
-                         const float pv = std::exp(qk - m_new);\n\
-                         l_i = l_i * alpha + pv;\n\
-                         for (int r = 0; r < kKvLoraRank; ++r) acc_o[r] = acc_o[r] * alpha + pv * cf[r];\n\
-                         m_i = m_new;\n\
-                     }}\n\
-                     for (int r = 0; r < kKvLoraRank; ++r) {{\n\
-                         const size_t out_idx = static_cast<size_t>((sp * kNumQHeads + qh) * kKvLoraRank + r);\n\
-                         float val = (l_i > 0.0f) ? (acc_o[r] / l_i) : 0.0f;",
-        target_attr(arch)
-    );
-    let epilogue_ctx = EpilogueContext {
-        acc: "val",
-        gate: "val",
-        outer_scale: "1.0f",
-        residual_expr: "0.0f",
-        bias_expr: "0.0f",
-        scatter_weight: "1.0f",
-        out_buf: "out_partial",
-        out_scale_buf: "nullptr",
-        out_idx: "out_idx",
-        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
-        indent: "                ",
-    };
-    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(
-        out,
-        "            }}\n\
-             lse_partial[sp * kNumQHeads + qh] = m_i + std::log(std::max(l_i, 1.0e-30f));\n\
-         }}\n\
-     }}\n\
- }}"
     );
     [1, 1, 1]
 }
@@ -2689,80 +2317,6 @@ fn emit_causal_conv1d(
     };
     out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "    }}\n}}");
-    [1, 1, 1]
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::RecurrentSsmStep fields directly for C++ SIMD codegen."
-)]
-fn emit_recurrent_ssm(
-    out: &mut String,
-    sym: &str,
-    num_heads: usize,
-    head_dim: usize,
-    d_state: usize,
-    state_enc: QuantEncoding,
-    program: &KernelProgram,
-    arch: TargetArch,
-    req: EpilogueRequirements,
-) -> [u32; 3] {
-    let st_ty = state_enc.cpp_storage_type();
-    let st_load = cpp_load_fn(state_enc);
-    let st_store = cpp_store_expr(state_enc, "hf[s]");
-    let _ = writeln!(
-        out,
-        "extern \"C\" {}void {sym}(\n\
-             const uint16_t* x,\n\
-             const float* dt_in,\n\
-             const float* dt_bias,\n\
-             const float* a_param,\n\
-             const float* b_in,\n\
-             const float* c_in,\n\
-             const float* d_skip,\n\
-             {st_ty}* state,\n\
-             float* out\n\
-         ) {{\n\
-             constexpr int kNumHeads = {num_heads};\n\
-             constexpr int kHeadDim = {head_dim};\n\
-             constexpr int kDState = {d_state};\n\
-             const float inv_block_scale = 1.0f;\n\
-             const uint8_t block_ue8m0 = 127u;\n\
-             (void)inv_block_scale; (void)block_ue8m0;\n\
-             std::vector<float> hf(kDState);\n\
-             for (int h = 0; h < kNumHeads; ++h) {{\n\
-                 const float dt = softplus_f32(dt_in[h] + dt_bias[h]);\n\
-                 const float decay = std::exp(a_param[h] * dt);\n\
-                 const float d_val = d_skip[h];\n\
-                 const float* b_h = b_in + h * kDState;\n\
-                 const float* c_h = c_in + h * kDState;\n\
-                 for (int p = 0; p < kHeadDim; ++p) {{\n\
-                     const float x_val = bf16_to_f32(x[h * kHeadDim + p]);\n\
-                     const float dt_x = dt * x_val;\n\
-                     const size_t s_base = (static_cast<size_t>(h) * kHeadDim + p) * kDState;\n\
-                     for (int s = 0; s < kDState; ++s) {{\n\
-                         hf[s] = decay * {st_load}(state[s_base + s]) + dt_x * b_h[s];\n\
-                         state[s_base + s] = {st_store};\n\
-                     }}\n\
-                     float y = d_val * x_val + simd_dot_f32(c_h, hf.data(), kDState);\n\
-                     const size_t out_idx = static_cast<size_t>(h * kHeadDim + p);",
-        target_attr(arch)
-    );
-    let epilogue_ctx = EpilogueContext {
-        acc: "y",
-        gate: "y",
-        outer_scale: "1.0f",
-        residual_expr: "0.0f",
-        bias_expr: "0.0f",
-        scatter_weight: "1.0f",
-        out_buf: "out",
-        out_scale_buf: "nullptr",
-        out_idx: "out_idx",
-        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
-        indent: "            ",
-    };
-    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "        }}\n    }}\n}}");
     [1, 1, 1]
 }
 
@@ -3389,123 +2943,6 @@ fn emit_adamw_step(
     [1, 1, 1]
 }
 
-fn cpp_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
-    match op {
-        PointwiseOp::Neg => format!("(-{})", args[0]),
-        PointwiseOp::Abs => format!("std::fabs({})", args[0]),
-        PointwiseOp::Exp => format!("std::exp({})", args[0]),
-        PointwiseOp::Log => format!("std::log({})", args[0]),
-        PointwiseOp::Sqrt => format!("std::sqrt({})", args[0]),
-        PointwiseOp::Rsqrt => format!("(1.0f / std::sqrt({}))", args[0]),
-        PointwiseOp::Sin => format!("std::sin({})", args[0]),
-        PointwiseOp::Cos => format!("std::cos({})", args[0]),
-        PointwiseOp::Tanh => format!("std::tanh({})", args[0]),
-        PointwiseOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-{})))", args[0]),
-        PointwiseOp::Relu => format!("({a} > 0.0f ? {a} : 0.0f)", a = args[0]),
-        PointwiseOp::Relu2 => format!("({a} > 0.0f ? ({a} * {a}) : 0.0f)", a = args[0]),
-        PointwiseOp::Silu => format!("({a} / (1.0f + std::exp(-{a})))", a = args[0]),
-        PointwiseOp::Gelu => format!(
-            "(0.5f * {a} * (1.0f + std::tanh(0.7978845608f * ({a} + 0.044715f * {a} * {a} * {a}))))",
-            a = args[0]
-        ),
-        PointwiseOp::Square => format!("({a} * {a})", a = args[0]),
-        PointwiseOp::Recip => format!("(1.0f / {})", args[0]),
-        PointwiseOp::Scale(c) => format!("({} * {c:?}f)", args[0]),
-        PointwiseOp::AddScalar(c) => format!("({} + {c:?}f)", args[0]),
-        PointwiseOp::Clamp { min, max } => {
-            format!("std::min(std::max({}, {min:?}f), {max:?}f)", args[0])
-        }
-        PointwiseOp::LeakyRelu(alpha) => {
-            format!("({a} >= 0.0f ? {a} : ({a} * {alpha:?}f))", a = args[0])
-        }
-        PointwiseOp::Cast(_) => args[0].clone(),
-        PointwiseOp::Add => format!("({} + {})", args[0], args[1]),
-        PointwiseOp::Sub => format!("({} - {})", args[0], args[1]),
-        PointwiseOp::Mul => format!("({} * {})", args[0], args[1]),
-        PointwiseOp::Div => format!("({} / {})", args[0], args[1]),
-        PointwiseOp::Max => format!("std::max({}, {})", args[0], args[1]),
-        PointwiseOp::Min => format!("std::min({}, {})", args[0], args[1]),
-        PointwiseOp::Pow => format!("std::pow({}, {})", args[0], args[1]),
-        PointwiseOp::Where => format!("({} != 0.0f ? {} : {})", args[0], args[1], args[2]),
-    }
-}
-
-fn emit_fused_elementwise(
-    out: &mut String,
-    sym: &str,
-    num_inputs: usize,
-    steps: &[PointwiseStep],
-    output_steps: &[usize],
-    act_enc: QuantEncoding,
-) -> [u32; 3] {
-    let ty = act_enc.cpp_storage_type();
-    let load = cpp_load_fn(act_enc);
-    let mut params = Vec::new();
-    for i in 0..num_inputs {
-        params.push(format!("const {ty}* __restrict in_{i}"));
-    }
-    for o in 0..output_steps.len() {
-        params.push(format!("{ty}* __restrict out_{o}"));
-    }
-    params.push("int num_elems".to_owned());
-
-    let mut body = String::new();
-    for i in 0..num_inputs {
-        let _ = writeln!(body, "        float v{i} = {load}(in_{i}[i]);");
-    }
-    for (si, step) in steps.iter().enumerate() {
-        let vid = num_inputs + si;
-        let arg_names: Vec<String> = step.args.iter().map(|&a| format!("v{a}")).collect();
-        let expr = cpp_pointwise_expr(step.op, &arg_names);
-        let _ = writeln!(body, "        float v{vid} = {expr};");
-    }
-    for (oi, &ostep) in output_steps.iter().enumerate() {
-        let vid = num_inputs + ostep;
-        let store = cpp_store_expr(act_enc, &format!("v{vid}"));
-        let _ = writeln!(body, "        out_{oi}[i] = {store};");
-    }
-    let _ = writeln!(
-        out,
-        "\nextern \"C\" void {sym}(\n    {}\n) {{\n    for (int i = 0; i < num_elems; ++i) {{\n{body}    }}\n}}",
-        params.join(",\n    ")
-    );
-    [1, 1, 1]
-}
-
-fn emit_embed_lookup(
-    out: &mut String,
-    sym: &str,
-    vocab_size: usize,
-    hidden: usize,
-    weight_enc: QuantEncoding,
-    out_enc: QuantEncoding,
-) -> [u32; 3] {
-    let w_ty = weight_enc.cpp_storage_type();
-    let o_ty = out_enc.cpp_storage_type();
-    let w_load = cpp_load_fn(weight_enc);
-    let o_store = cpp_store_expr(out_enc, "v");
-    let _ = writeln!(
-        out,
-        "\nextern \"C\" void {sym}(\n\
-             const uint32_t* __restrict token_ids,\n\
-             const {w_ty}* __restrict weight,\n\
-             {o_ty}* __restrict out,\n\
-             int num_tokens, int hidden, int vocab_size\n\
-         ) {{\n\
-             (void)sizeof(int[{vocab_size}]); (void)sizeof(int[{hidden}]);\n\
-             for (int r = 0; r < num_tokens; ++r) {{\n\
-                 uint32_t tok = token_ids[r];\n\
-                 if (static_cast<int>(tok) >= vocab_size) continue;\n\
-                 for (int d = 0; d < hidden; ++d) {{\n\
-                     float v = {w_load}(weight[static_cast<size_t>(tok) * hidden + d]);\n\
-                     out[static_cast<size_t>(r) * hidden + d] = {o_store};\n\
-                 }}\n\
-             }}\n\
-         }}"
-    );
-    [1, 1, 1]
-}
-
 fn emit_embed_bwd(
     out: &mut String,
     sym: &str,
@@ -3563,52 +3000,6 @@ fn emit_grad_clip_norm(
     [1, 1, 1]
 }
 
-fn emit_layer_norm(
-    out: &mut String,
-    sym: &str,
-    hidden: usize,
-    eps: f32,
-    has_bias: bool,
-    act_enc: QuantEncoding,
-) -> [u32; 3] {
-    let ty = act_enc.cpp_storage_type();
-    let load = cpp_load_fn(act_enc);
-    let store = cpp_store_expr(act_enc, "val");
-    let b_param = if has_bias {
-        format!(", const {ty}* __restrict bias")
-    } else {
-        String::new()
-    };
-    let b_add = if has_bias {
-        format!(" + {load}(bias[d])")
-    } else {
-        String::new()
-    };
-    let _ = writeln!(
-        out,
-        "\nextern \"C\" void {sym}(\n\
-             const {ty}* __restrict x, const {ty}* __restrict weight{b_param},\n\
-             {ty}* __restrict out, int num_rows, int hidden, float eps\n\
-         ) {{\n\
-             (void)sizeof(int[{hidden}]); (void){eps:?}f;\n\
-             for (int r = 0; r < num_rows; ++r) {{\n\
-                 const {ty}* rx = x + static_cast<size_t>(r) * hidden;\n\
-                 {ty}* ro = out + static_cast<size_t>(r) * hidden;\n\
-                 double s = 0.0, q = 0.0;\n\
-                 for (int d = 0; d < hidden; ++d) {{ double v = {load}(rx[d]); s += v; q += v * v; }}\n\
-                 float mean = static_cast<float>(s / hidden);\n\
-                 float var = static_cast<float>(q / hidden) - mean * mean;\n\
-                 float inv = 1.0f / std::sqrt((var > 0.0f ? var : 0.0f) + eps);\n\
-                 for (int d = 0; d < hidden; ++d) {{\n\
-                     float val = ({load}(rx[d]) - mean) * inv * {load}(weight[d]){b_add};\n\
-                     ro[d] = {store};\n\
-                 }}\n\
-             }}\n\
-         }}"
-    );
-    [1, 1, 1]
-}
-
 fn emit_layer_norm_bwd(
     out: &mut String,
     sym: &str,
@@ -3660,93 +3051,6 @@ fn emit_layer_norm_bwd(
              }}\n\
          }}"
     );
-    [1, 1, 1]
-}
-
-fn emit_quantize_mxfp8(
-    out: &mut String,
-    sym: &str,
-    cols: usize,
-    act_enc: QuantEncoding,
-) -> [u32; 3] {
-    let ty = act_enc.cpp_storage_type();
-    let load_fn = cpp_load_fn(act_enc);
-    let load = format!("{load_fn}(x[base + i])");
-    let _ = writeln!(
-        out,
-        "\nextern \"C\" void {sym}(const {ty}* x, uint8_t* out_q, uint8_t* out_scales, int rows, int cols) {{\n\
-             (void)sizeof(int[{cols}]);\n\
-             const int total_blocks = (rows * cols) / 32;\n\
-             for (int blk = 0; blk < total_blocks; ++blk) {{\n\
-                 const size_t base = static_cast<size_t>(blk) * 32;\n\
-                 float amax = 0.0f;\n\
-                 for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs({load}));\n\
-                 float scaled = std::fmax(amax / 448.0f, 1.17549435e-38f);\n\
-                 uint32_t bits = 0;\n\
-                 std::memcpy(&bits, &scaled, sizeof(bits));\n\
-                 uint32_t exp_u = (bits >> 23) & 0xffu;\n\
-                 if ((bits & 0x7fffffu) != 0u && exp_u < 254u) exp_u += 1u;\n\
-                 out_scales[blk] = static_cast<uint8_t>(exp_u);\n\
-                 uint32_t sc_bits = (exp_u == 0u) ? 0x00400000u : (exp_u << 23);\n\
-                 float sc = 1.0f;\n\
-                 std::memcpy(&sc, &sc_bits, sizeof(sc));\n\
-                 float inv_sc = 1.0f / sc;\n\
-                 for (int i = 0; i < 32; ++i) out_q[base + i] = f32_to_fp8_e4m3_bits(({load}) * inv_sc);\n\
-             }}\n\
-         }}"
-    );
-    [1, 1, 1]
-}
-
-fn emit_softmax(
-    out: &mut String,
-    sym: &str,
-    cols: usize,
-    act_enc: QuantEncoding,
-    backward: bool,
-) -> [u32; 3] {
-    let ty = act_enc.cpp_storage_type();
-    let load = cpp_load_fn(act_enc);
-    let store = cpp_store_expr(act_enc, "val");
-    if backward {
-        let _ = writeln!(
-            out,
-            "\nextern \"C\" void {sym}(\n\
-                 const {ty}* __restrict d_y, const {ty}* __restrict y, {ty}* __restrict d_x,\n\
-                 int num_rows, int cols\n\
-             ) {{\n\
-                 (void)sizeof(int[{cols}]);\n\
-                 for (int r = 0; r < num_rows; ++r) {{\n\
-                     const {ty}* rdy = d_y + static_cast<size_t>(r) * cols;\n\
-                     const {ty}* ry = y + static_cast<size_t>(r) * cols;\n\
-                     {ty}* rdx = d_x + static_cast<size_t>(r) * cols;\n\
-                     double dot = 0.0;\n\
-                     for (int c = 0; c < cols; ++c) dot += {load}(rdy[c]) * {load}(ry[c]);\n\
-                     float rd = static_cast<float>(dot);\n\
-                     for (int c = 0; c < cols; ++c) {{ float val = {load}(ry[c]) * ({load}(rdy[c]) - rd); rdx[c] = {store}; }}\n\
-                 }}\n\
-             }}"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "\nextern \"C\" void {sym}(\n\
-                 const {ty}* __restrict x, {ty}* __restrict out, int num_rows, int cols\n\
-             ) {{\n\
-                 (void)sizeof(int[{cols}]);\n\
-                 for (int r = 0; r < num_rows; ++r) {{\n\
-                     const {ty}* rx = x + static_cast<size_t>(r) * cols;\n\
-                     {ty}* ro = out + static_cast<size_t>(r) * cols;\n\
-                     float mx = -3.402823466e+38f;\n\
-                     for (int c = 0; c < cols; ++c) {{ float v = {load}(rx[c]); if (v > mx) mx = v; }}\n\
-                     double denom = 0.0;\n\
-                     for (int c = 0; c < cols; ++c) denom += std::exp({load}(rx[c]) - mx);\n\
-                     float inv = 1.0f / static_cast<float>(denom > 1e-30 ? denom : 1e-30);\n\
-                     for (int c = 0; c < cols; ++c) {{ float val = std::exp({load}(rx[c]) - mx) * inv; ro[c] = {store}; }}\n\
-                 }}\n\
-             }}"
-        );
-    }
     [1, 1, 1]
 }
 
@@ -6881,22 +6185,16 @@ fn emit_tiled_gemm_desc_cpu(
 }
 
 /// Lowers [`crate::dsl::scan_ir::ScanSpec`] into a portable C++20 host kernel.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits portable C++20 causal conv1d and linear recurrence scan loops."
-)]
+/// C++20 ABI stub for CUDA-specific indirect/commit-replay [`ScanSpec`] modes.
+/// All portable `ScanSpec` modes are lowered via universal `BlockIr` -> `emit_block_cpu.rs`.
 fn emit_scan_cpu(
     out: &mut String,
     sym: &str,
     spec: &crate::dsl::scan_ir::ScanSpec,
     _program: &KernelProgram,
 ) -> [u32; 3] {
-    use crate::dsl::{
-        epilogue_expr::TileParam,
-        scan_ir::{ScanExecMode, ScanKind},
-    };
+    use crate::dsl::epilogue_expr::TileParam;
 
-    let mut buf_encs = std::collections::BTreeMap::new();
     let mut sig_parts = Vec::with_capacity(spec.params.len());
     for p in &spec.params {
         match p {
@@ -6906,7 +6204,6 @@ fn emit_scan_cpu(
                 read_only,
                 ..
             } => {
-                buf_encs.insert(name.as_str(), *encoding);
                 let ro = if *read_only { "const " } else { "" };
                 sig_parts.push(format!("{ro}{}* {name}", encoding.cpp_storage_type()));
             }
@@ -6922,122 +6219,16 @@ fn emit_scan_cpu(
 
     let _ = writeln!(
         out,
-        "\n// Composable Scan IR ({}, mode={}) | K={} dilation={}\n\
+        "\n// CUDA-specific indirect/commit-replay Scan IR ({}, mode={}) CPU ABI stub\n\
          extern \"C\" void {sym}(\n    {}\n) {{",
         spec.kind.keyword(),
         spec.mode.keyword(),
-        spec.kernel_size,
-        spec.dilation,
         sig_parts.join(",\n    ")
     );
-    let ch_p = spec.channels_param.as_str();
-    let in_buf = spec.input_buf.as_str();
-    let in_enc = spec.primary_encoding();
-    let out_enc = spec.output_encoding();
-    let st_enc = spec.state_encoding();
-    let mut acc_map = std::collections::BTreeMap::new();
-    acc_map.insert("acc", "acc");
-    let ep_c = if let Some(ref ep) = spec.epilogue {
-        emit_cpu_contract_expr(ep, &acc_map, &buf_encs, "r", "0", "off")
-    } else {
-        "acc".to_owned()
-    };
-
-    if spec.kind == ScanKind::DeltaRule {
-        let _ = writeln!(
-            out,
-            "    // Composable DeltaRule scan (rank={}, state_enc={}) CPU fallback\n\
-                 (void){ch_p};\n\
-             }}",
-            spec.householder_rank,
-            spec.state_encoding()
-        );
-        return [1, 1, 1];
+    for p in &spec.params {
+        let _ = writeln!(out, "    (void){};", p.name());
     }
-
-    if spec.kind == ScanKind::LinearRecurrence {
-        let decay_buf = spec.decay_buf.as_deref().expect("validated decay");
-        let decay_enc = buf_encs
-            .get(decay_buf)
-            .copied()
-            .unwrap_or(QuantEncoding::F32);
-        let st_buf = spec.state_buf.as_deref().expect("validated state");
-        let out_buf = spec.output_buf.as_deref().expect("validated out");
-        let rows_p = spec.rows_param.as_deref().expect("validated rows");
-        let dec_h = cpu_decode_elem(st_enc, &format!("{st_buf}[c]"));
-        let dec_x = cpu_decode_elem(in_enc, &format!("{in_buf}[off]"));
-        let dec_d = cpu_decode_elem(decay_enc, &format!("{decay_buf}[off]"));
-        let enc_o = cpu_encode_elem(out_enc, &ep_c);
-        let enc_h = cpu_encode_elem(st_enc, "h");
-        let _ = writeln!(
-            out,
-            "    for (int c = 0; c < {ch_p}; ++c) {{\n\
-                     float h = {dec_h};\n\
-                     for (int r = 0; r < {rows_p}; ++r) {{\n\
-                         const size_t off = static_cast<size_t>(r) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c);\n\
-                         h = std::fma({dec_d}, h, {dec_x});\n\
-                         const float acc = h;\n\
-                         {out_buf}[off] = {enc_o};\n\
-                     }}\n\
-                     {st_buf}[c] = {enc_h};\n\
-                 }}\n\
-             }}"
-        );
-        return [1, 1, 1];
-    }
-
-    if spec.mode == ScanExecMode::Sequential {
-        let w_buf = spec.weight_buf.as_deref().expect("validated weight");
-        let w_enc = buf_encs.get(w_buf).copied().unwrap_or(QuantEncoding::Bf16);
-        let st_buf = spec.state_buf.as_deref().expect("validated state");
-        let out_buf = spec.output_buf.as_deref().expect("validated out");
-        let rows_p = spec.rows_param.as_deref().expect("validated rows");
-        let k = spec.kernel_size;
-        let dil = spec.dilation;
-        let st_len = spec.state_len();
-        let dec_w = cpu_decode_elem(w_enc, &format!("{w_buf}[static_cast<size_t>(c) * {k} + i]"));
-        let dec_st = cpu_decode_elem(
-            st_enc,
-            &format!(
-                "{st_buf}[static_cast<size_t>(i) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c)]"
-            ),
-        );
-        let dec_x = cpu_decode_elem(in_enc, &format!("{in_buf}[off]"));
-        let enc_o = cpu_encode_elem(out_enc, &ep_c);
-        let enc_st = cpu_encode_elem(st_enc, "s[i]");
-        let mut dot = format!("(w[{}] * x_cur)", k - 1);
-        for tap in (0..(k - 1)).rev() {
-            dot = format!("std::fma(w[{tap}], s[{}], {dot})", tap * dil);
-        }
-        let _ = writeln!(
-            out,
-            "    for (int c = 0; c < {ch_p}; ++c) {{\n\
-                     float w[{k}];\n\
-                     for (int i = 0; i < {k}; ++i) w[i] = {dec_w};\n\
-                     float s[{st_len}];\n\
-                     for (int i = 0; i < {st_len}; ++i) s[i] = {dec_st};\n\
-                     for (int r = 0; r < {rows_p}; ++r) {{\n\
-                         const size_t off = static_cast<size_t>(r) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c);\n\
-                         const float x_cur = {dec_x};\n\
-                         const float acc = {dot};\n\
-                         {out_buf}[off] = {enc_o};\n\
-                         for (int i = 0; i < {}; ++i) s[i] = s[i + 1];\n\
-                         s[{}] = x_cur;\n\
-                     }}\n\
-                     for (int i = 0; i < {st_len}; ++i) {{\n\
-                         {st_buf}[static_cast<size_t>(i) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c)] = {enc_st};\n\
-                     }}\n\
-                 }}\n\
-             }}",
-            st_len - 1,
-            st_len - 1
-        );
-    } else {
-        for p in &spec.params {
-            let _ = writeln!(out, "    (void){};", p.name());
-        }
-        let _ = writeln!(out, "}}");
-    }
+    let _ = writeln!(out, "}}");
     [1, 1, 1]
 }
 

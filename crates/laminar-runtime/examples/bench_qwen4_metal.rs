@@ -391,7 +391,7 @@ fn main() -> anyhow::Result<()> {
             &p_hc_dn,
             &[&b_hyper, &b_branch, &b_hres, &b_hpost],
             &[(rows as u32).to_le_bytes(), (h as u32).to_le_bytes()].concat(),
-            [(h / 4).div_ceil(256) as u32, rows as u32, 1],
+            [rows as u32, 1, 1],
             [256, 1, 1],
             1,
         )?;
@@ -414,7 +414,7 @@ fn main() -> anyhow::Result<()> {
             &p_hc_dn,
             &[&b_hyper, &b_branch, &b_hres, &b_hpost],
             &[1u32.to_le_bytes(), (h as u32).to_le_bytes()].concat(),
-            [(h / 4).div_ceil(256) as u32, 1, 1],
+            [1, 1, 1],
             [256, 1, 1],
             50,
         )?;
@@ -1701,7 +1701,7 @@ fn main() -> anyhow::Result<()> {
             &p_ple,
             &[&b_px, &b_ptbl, &b_pids],
             &ple_p,
-            [(h / 256) as u32, rows as u32, 1],
+            [rows as u32, 1, 1],
             [256, 1, 1],
             1,
         )?;
@@ -1727,7 +1727,7 @@ fn main() -> anyhow::Result<()> {
                 scale.to_le_bytes(),
             ]
             .concat(),
-            [(h / 256) as u32, 1, 1],
+            [1, 1, 1],
             [256, 1, 1],
             50,
         )?;

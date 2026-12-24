@@ -50,18 +50,13 @@ mod train;
 
 use attention::{
     emit_attention_decode, emit_attention_prefill, emit_attention_prefill_varlen,
-    emit_attention_split_reduce, emit_mla_decode, emit_rope_qknorm_kv_write,
+    emit_rope_qknorm_kv_write,
 };
 use gemm::{emit_hint4xl_gemm_cuda, emit_tiled_gemm};
 use gemv::{emit_quant_gemv, emit_swiglu_fused};
-use moe::{
-    emit_argmax_partials_cuda, emit_hint4xl_moe_cuda, emit_moe_combine, emit_moe_router_cuda,
-};
-use norm_elem::{
-    emit_custom_cuda, emit_embed_lookup, emit_fused_elementwise, emit_hyper_connections_mix_cuda,
-    emit_layer_norm, emit_ple_gather_add_cuda, emit_quantize_mxfp8, emit_rms_norm, emit_softmax,
-};
-use recurrent::{emit_causal_conv1d, emit_recurrent_gdn, emit_recurrent_ssm};
+use moe::{emit_hint4xl_moe_cuda, emit_moe_combine};
+use norm_elem::emit_custom_cuda;
+use recurrent::{emit_causal_conv1d, emit_recurrent_gdn};
 use train::{
     emit_adamw_step, emit_attention_bwd, emit_attention_bwd_varlen, emit_cross_entropy_loss,
     emit_embed_bwd, emit_grad_clip_norm, emit_layer_norm_bwd, emit_rms_norm_bwd, emit_rope_bwd,
@@ -440,6 +435,25 @@ fn emit_cuda_body(
             pdl_enabled,
         ));
     }
+    if let KernelBody::Contract(c) = &program.body
+        && pdl_enabled
+        && program.schedule.pdl.wait_after_preload
+        && matches!(
+            c.geometry,
+            crate::dsl::contract_ir::ContractGeometry::DenseGemv { .. }
+                | crate::dsl::contract_ir::ContractGeometry::GroupedMoeDownCombine { .. }
+        )
+    {
+        return Ok(super::lower_contract_cuda::emit_contract_cuda(
+            src,
+            entry_symbol,
+            c,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        ));
+    }
     if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
         let (mut kernel, _report) = res?;
         entry_symbol.clone_into(&mut kernel.name);
@@ -498,28 +512,6 @@ fn emit_cuda_body(
             program,
             arch,
             is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::RmsNorm {
-            hidden,
-            eps,
-            one_plus_weight,
-            residual_add,
-            grouped,
-            round_normed_bf16,
-            ..
-        } => emit_rms_norm(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *residual_add,
-            *grouped,
-            *round_normed_bf16,
-            program,
-            arch,
             pdl_enabled,
             req,
         ),
@@ -594,25 +586,6 @@ fn emit_cuda_body(
             pdl_enabled,
             req,
         ),
-        KernelBody::AttentionSplitReduce {
-            head_dim,
-            num_q_heads,
-            split_kv,
-            out_enc,
-            output_gate,
-        } => emit_attention_split_reduce(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *split_kv,
-            *out_enc,
-            *output_gate,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
         KernelBody::AttentionPrefill {
             head_dim,
             num_q_heads,
@@ -660,27 +633,6 @@ fn emit_cuda_body(
                 )
             }
         }
-        KernelBody::MlaDecode {
-            kv_lora_rank,
-            qk_rope_head_dim,
-            v_head_dim,
-            num_q_heads,
-            kv_enc,
-            split_kv,
-        } => emit_mla_decode(
-            src,
-            entry_symbol,
-            *kv_lora_rank,
-            *qk_rope_head_dim,
-            *v_head_dim,
-            *num_q_heads,
-            *kv_enc,
-            *split_kv,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
         KernelBody::RecurrentGdnStep {
             head_dim,
             num_heads,
@@ -714,23 +666,6 @@ fn emit_cuda_body(
             *kernel_size,
             *silu,
             *act_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::RecurrentSsmStep {
-            num_heads,
-            head_dim,
-            d_state,
-            state_enc,
-        } => emit_recurrent_ssm(
-            src,
-            entry_symbol,
-            *num_heads,
-            *head_dim,
-            *d_state,
-            *state_enc,
             program,
             is_sm89,
             pdl_enabled,
@@ -879,38 +814,6 @@ fn emit_cuda_body(
             program,
             pdl_enabled,
         ),
-        KernelBody::FusedElementwise {
-            num_inputs,
-            steps,
-            output_steps,
-            act_enc,
-        } => emit_fused_elementwise(
-            src,
-            entry_symbol,
-            *num_inputs,
-            steps,
-            output_steps,
-            *act_enc,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-        ),
-        KernelBody::EmbedLookup {
-            vocab_size,
-            hidden,
-            weight_enc,
-            out_enc,
-        } => emit_embed_lookup(
-            src,
-            entry_symbol,
-            *vocab_size,
-            *hidden,
-            *weight_enc,
-            *out_enc,
-            program,
-            pdl_enabled,
-        ),
         KernelBody::EmbedBwd {
             vocab_size,
             hidden,
@@ -937,23 +840,6 @@ fn emit_cuda_body(
             program,
             pdl_enabled,
         ),
-        KernelBody::LayerNorm {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => emit_layer_norm(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *has_bias,
-            *act_enc,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-        ),
         KernelBody::LayerNormBwd {
             hidden,
             eps,
@@ -969,72 +855,6 @@ fn emit_cuda_body(
             program,
             pdl_enabled,
         ),
-        KernelBody::Softmax {
-            cols,
-            act_enc,
-            backward,
-        } => emit_softmax(
-            src,
-            entry_symbol,
-            *cols,
-            *act_enc,
-            *backward,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-        ),
-        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
-            emit_quantize_mxfp8(src, entry_symbol, *cols, *act_enc, program, pdl_enabled)
-        }
-        KernelBody::HyperConnectionsMix {
-            hidden,
-            streams,
-            is_down,
-            eps,
-            act_enc,
-            inject_mode,
-        } => emit_hyper_connections_mix_cuda(
-            src,
-            entry_symbol,
-            *hidden,
-            *streams,
-            *is_down,
-            *eps,
-            *act_enc,
-            *inject_mode,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-        ),
-        KernelBody::PleGatherAdd { hidden, act_enc } => {
-            emit_ple_gather_add_cuda(src, entry_symbol, *hidden, *act_enc, program)
-        }
-        KernelBody::MoeRouter {
-            num_experts,
-            top_k,
-            sigmoid_bias,
-        } => emit_moe_router_cuda(
-            src,
-            entry_symbol,
-            *num_experts,
-            *top_k,
-            *sigmoid_bias,
-            program,
-            is_sm89,
-        ),
-        KernelBody::ArgmaxPartials { block_threads } => emit_argmax_partials_cuda(
-            src,
-            entry_symbol,
-            *block_threads,
-            program,
-            is_sm89,
-            pdl_enabled,
-        ),
-        KernelBody::H256QuantB256f { .. } => {
-            unreachable!("H256QuantB256f is lowered via universal BlockIr Horizon 2")
-        }
         KernelBody::Hint4XlGemm {
             m,
             n,
@@ -1097,14 +917,12 @@ fn emit_cuda_body(
             is_sm89,
             pdl_enabled,
         ),
-        KernelBody::DflashDesc(d) => super::lower_dflash_cuda::emit_dflash_desc_cuda(
-            src,
-            entry_symbol,
-            d,
-            program,
-            is_sm89,
-            pdl_enabled,
-        ),
+        KernelBody::DflashDesc(d) => {
+            unreachable!(
+                "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
+                d.op
+            )
+        }
         KernelBody::UtilityDesc(u) => super::lower_utility_cuda::emit_utility_desc_cuda(
             src,
             entry_symbol,
@@ -2883,14 +2701,6 @@ fn emit_standalone_harness(out: &mut String, sym: &str) {
          }}\n\
          #endif"
     );
-}
-
-pub(super) fn cuda_load_fn(enc: QuantEncoding) -> &'static str {
-    match enc {
-        QuantEncoding::Bf16 => "__bfloat162float",
-        QuantEncoding::F16 => "__half2float",
-        _ => "static_cast<float>",
-    }
 }
 
 pub(super) fn cuda_store_fn(enc: QuantEncoding) -> &'static str {

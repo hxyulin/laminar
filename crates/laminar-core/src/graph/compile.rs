@@ -1270,42 +1270,45 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 transforms: Vec::new(),
             }
         }
-        KernelBody::RmsNorm { hidden, .. } => TileSchedule {
-            block_threads: 256,
-            rows_per_warp: 1,
-            tile_m: 1,
-            tile_n: u32::try_from(*hidden).unwrap_or(2048),
-            tile_k: u32::try_from(*hidden).unwrap_or(2048),
-            split_k: 1,
-            vec_bytes: 16,
-            unroll: 4,
-            load_policy: LoadPolicy::CachedCa,
-            stages: 1,
-            preload_stages: 0,
-            reduce_scope: ReduceScope::Block,
-            mma: MmaInst::None,
-            staging: crate::dsl::StagingMode::Smem,
-            k_reduce: crate::dsl::KReductionOrder::Default,
-            l2_swizzle: crate::dsl::L2Swizzle::None,
-            warp_spec: crate::dsl::WarpSpecialize::None,
-            pdl: if target.pdl_overlap {
-                PdlPolicy {
-                    enabled: true,
-                    wait_after_preload: false,
-                    trigger: PdlTrigger::AfterStore,
-                }
-            } else {
-                PdlPolicy::disabled()
-            },
-            occupancy: OccupancyContract {
-                min_blocks_per_sm: 4,
-                max_registers: None,
-                max_spills: 0,
-                max_dynamic_smem: 0,
-                smem_carveout: None,
-            },
-            transforms: Vec::new(),
-        },
+        KernelBody::ScalarKernel(sk) => {
+            let width = sk.static_width().unwrap_or(2048);
+            TileSchedule {
+                block_threads: 256,
+                rows_per_warp: 1,
+                tile_m: 1,
+                tile_n: u32::try_from(width).unwrap_or(2048),
+                tile_k: u32::try_from(width).unwrap_or(2048),
+                split_k: 1,
+                vec_bytes: 16,
+                unroll: 4,
+                load_policy: LoadPolicy::CachedCa,
+                stages: 1,
+                preload_stages: 0,
+                reduce_scope: ReduceScope::Block,
+                mma: MmaInst::None,
+                staging: crate::dsl::StagingMode::Smem,
+                k_reduce: crate::dsl::KReductionOrder::Default,
+                l2_swizzle: crate::dsl::L2Swizzle::None,
+                warp_spec: crate::dsl::WarpSpecialize::None,
+                pdl: if target.pdl_overlap {
+                    PdlPolicy {
+                        enabled: true,
+                        wait_after_preload: false,
+                        trigger: PdlTrigger::AfterStore,
+                    }
+                } else {
+                    PdlPolicy::disabled()
+                },
+                occupancy: OccupancyContract {
+                    min_blocks_per_sm: 4,
+                    max_registers: None,
+                    max_spills: 0,
+                    max_dynamic_smem: 0,
+                    smem_carveout: None,
+                },
+                transforms: Vec::new(),
+            }
+        }
         _ => TileSchedule {
             block_threads: 128,
             rows_per_warp: 1,
@@ -1631,7 +1634,7 @@ fn lower_node_to_kernel(
             ))
         }
         OpKind::RmsNorm {
-            eps,
+            eps: _,
             one_plus_weight,
         } => {
             let hidden = node
@@ -1643,15 +1646,12 @@ fn lower_node_to_kernel(
                 if *one_plus_weight { "1pw" } else { "std" },
                 hidden
             );
-            let body = KernelBody::RmsNorm {
-                hidden,
-                eps: *eps,
-                one_plus_weight: *one_plus_weight,
-                residual_add: false,
-                act_enc: None,
-                grouped: false,
-                round_normed_bf16: false,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
+                *one_plus_weight,
+                false,
+                act_enc,
+                act_enc,
+            ));
             Some((
                 name.clone(),
                 make_prog(name, body, Vec::new(), format!("RMSNorm H={hidden}")),
@@ -1659,7 +1659,7 @@ fn lower_node_to_kernel(
             ))
         }
         OpKind::FusedAddRmsNorm {
-            eps,
+            eps: _,
             one_plus_weight,
         } => {
             let hidden = node
@@ -1671,15 +1671,12 @@ fn lower_node_to_kernel(
                 if *one_plus_weight { "1pw" } else { "std" },
                 hidden
             );
-            let body = KernelBody::RmsNorm {
-                hidden,
-                eps: *eps,
-                one_plus_weight: *one_plus_weight,
-                residual_add: true,
-                act_enc: None,
-                grouped: false,
-                round_normed_bf16: false,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
+                *one_plus_weight,
+                true,
+                act_enc,
+                act_enc,
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -1692,7 +1689,7 @@ fn lower_node_to_kernel(
             ))
         }
         OpKind::FusedRmsNormQuant {
-            eps,
+            eps: _,
             one_plus_weight,
             dst_dtype,
         } => {
@@ -1707,21 +1704,18 @@ fn lower_node_to_kernel(
                 dst_enc.short_name(),
                 hidden
             );
-            let body = KernelBody::RmsNorm {
-                hidden,
-                eps: *eps,
-                one_plus_weight: *one_plus_weight,
-                residual_add: false,
-                act_enc: None,
-                grouped: false,
-                round_normed_bf16: false,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
+                *one_plus_weight,
+                false,
+                act_enc,
+                dst_enc,
+            ));
             Some((
                 name.clone(),
                 make_prog(
                     name,
                     body,
-                    vec![EpilogueOp::QuantizeOut(dst_enc)],
+                    Vec::new(),
                     format!("Fused RMSNorm+Quant({dst_enc}) H={hidden}"),
                 ),
                 Vec::new(),
@@ -1928,13 +1922,20 @@ fn lower_node_to_kernel(
                 };
                 let reduce_comp = make_prog(
                     format!("attn_split_reduce_{num_q_heads}q_d{head_dim}_sk{split_kv}"),
-                    KernelBody::AttentionSplitReduce {
+                    KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                        op: crate::dsl::AttentionOp::SplitkReduce,
+                        kv_enc: out_enc,
+                        pos_enc: crate::dsl::PosEncKind::None,
+                        mask: crate::dsl::AttentionMaskKind::Causal,
+                        qk_norm: crate::dsl::QkNormKind::None,
+                        output_gate: crate::dsl::OutputGateKind::None,
+                        batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                         head_dim: *head_dim,
                         num_q_heads: *num_q_heads,
-                        split_kv,
-                        out_enc,
-                        output_gate: false,
-                    },
+                        num_kv_heads: *num_kv_heads,
+                        num_splits: split_kv,
+                        params: Vec::new(),
+                    }),
                     Vec::new(),
                     format!("FlashDecoding stage-2 split-KV reduce {num_q_heads}Q d={head_dim}"),
                 );
@@ -1980,13 +1981,20 @@ fn lower_node_to_kernel(
             };
             let reduce_comp = make_prog(
                 format!("qsa_split_reduce_{num_q_heads}q_d{head_dim}_sk{split_kv}"),
-                KernelBody::AttentionSplitReduce {
+                KernelBody::AttentionDesc(crate::dsl::AttentionSpec {
+                    op: crate::dsl::AttentionOp::SplitkReduce,
+                    kv_enc: out_enc,
+                    pos_enc: crate::dsl::PosEncKind::None,
+                    mask: crate::dsl::AttentionMaskKind::Causal,
+                    qk_norm: crate::dsl::QkNormKind::None,
+                    output_gate: crate::dsl::OutputGateKind::SigmoidGate,
+                    batch_mode: crate::dsl::AttentionBatchMode::SingleSlot,
                     head_dim: *head_dim,
                     num_q_heads: *num_q_heads,
-                    split_kv,
-                    out_enc,
-                    output_gate: true,
-                },
+                    num_kv_heads: *num_kv_heads,
+                    num_splits: split_kv,
+                    params: Vec::new(),
+                }),
                 Vec::new(),
                 format!("QSA stage-2 split-KV reduce {num_q_heads}Q d={head_dim}"),
             );
@@ -2388,12 +2396,9 @@ fn lower_node_to_kernel(
                 "embed_v{vocab_size}_h{hidden_size}_{}",
                 weight_enc.short_name()
             );
-            let body = KernelBody::EmbedLookup {
-                vocab_size: *vocab_size,
-                hidden: *hidden_size,
-                weight_enc,
-                out_enc,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::embed_lookup(
+                weight_enc, out_enc,
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2457,7 +2462,7 @@ fn lower_node_to_kernel(
                 Vec::new(),
             ))
         }
-        OpKind::LayerNorm { eps, has_bias } => {
+        OpKind::LayerNorm { eps: _, has_bias } => {
             let hidden = node
                 .inputs
                 .get(1)
@@ -2467,12 +2472,9 @@ fn lower_node_to_kernel(
             });
             let bias_tag = if *has_bias { "bias" } else { "nobias" };
             let name = format!("layer_norm_h{hidden}_{bias_tag}_{}", act_enc.short_name());
-            let body = KernelBody::LayerNorm {
-                hidden,
-                eps: *eps,
-                has_bias: *has_bias,
-                act_enc,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::layer_norm(
+                *has_bias, act_enc,
+            ));
             Some((
                 name.clone(),
                 make_prog(name, body, Vec::new(), format!("LayerNorm H={hidden}")),
@@ -2524,11 +2526,8 @@ fn lower_node_to_kernel(
             });
             let tag = if backward { "bwd" } else { "fwd" };
             let name = format!("softmax_{tag}_c{cols}_{}", act_enc.short_name());
-            let body = KernelBody::Softmax {
-                cols,
-                act_enc,
-                backward,
-            };
+            let body =
+                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::softmax(backward, act_enc));
             Some((
                 name.clone(),
                 make_prog(name, body, Vec::new(), format!("Softmax {tag} C={cols}")),
@@ -2550,12 +2549,12 @@ fn lower_node_to_kernel(
                 .join("_");
             let hash = &sha256_hex(format!("{sig}:{num_inputs}:{output_steps:?}").as_bytes())[..8];
             let name = format!("fused_pw_{}_{}", hash, act_enc.short_name());
-            let body = KernelBody::FusedElementwise {
-                num_inputs: *num_inputs,
-                steps: steps.clone(),
-                output_steps: output_steps.clone(),
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::from_pointwise(
+                *num_inputs,
+                steps,
+                output_steps,
                 act_enc,
-            };
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2659,12 +2658,12 @@ fn lower_node_to_kernel(
                 hash,
                 act_enc.short_name()
             );
-            let body = KernelBody::FusedElementwise {
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::from_pointwise(
                 num_inputs,
-                steps,
-                output_steps: vec![out_step],
+                &steps,
+                &[out_step],
                 act_enc,
-            };
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2695,14 +2694,11 @@ fn lower_node_to_kernel(
                 "hc_{dir_label}_s{streams}_h{hidden}_{}",
                 act_enc.short_name()
             );
-            let body = KernelBody::HyperConnectionsMix {
-                hidden,
-                streams,
-                is_down,
-                eps: 1e-6,
-                act_enc,
-                inject_mode: crate::dsl::HcInjectMode::None,
-            };
+            let body = KernelBody::ScalarKernel(if is_down {
+                crate::dsl::ScalarKernelSpec::hc_down_mix(streams, act_enc)
+            } else {
+                crate::dsl::ScalarKernelSpec::hc_up_mix(streams, act_enc)
+            });
             Some((
                 name.clone(),
                 make_prog(
@@ -2717,7 +2713,8 @@ fn lower_node_to_kernel(
         OpKind::PleGate { ple_dim } => {
             let hidden = (*ple_dim).max(1);
             let name = format!("ple_gather_add_h{hidden}_{}", act_enc.short_name());
-            let body = KernelBody::PleGatherAdd { hidden, act_enc };
+            let body =
+                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::ple_gather_add(act_enc));
             Some((
                 name.clone(),
                 make_prog(

@@ -1,3 +1,103 @@
+prelude cuda qwen4_mtp_argmax_bf16 {
+    r#"__device__ __forceinline__ void qwen4_argmax_bf16_rows_impl(
+    const __nv_bfloat16* __restrict__ logits,
+    uint32_t* __restrict__ out_ids,
+    int rows,
+    int vocab) {
+    using namespace siphon_qwen4_mtp;
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    __shared__ float s_val[32];
+    __shared__ uint32_t s_idx[32];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const __nv_bfloat16* row_logits = logits + static_cast<uint64_t>(r) * vocab;
+    float best_v = -FLT_MAX;
+    uint32_t best_i = 0u;
+    auto consider = [&](float v, uint32_t idx) {
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    };
+
+    const int vec8 = vocab >> 3;
+    if ((reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0) {
+        const uint4* lv = reinterpret_cast<const uint4*>(row_logits);
+        for (int i = tid; i < vec8; i += blockDim.x) {
+            const uint4 q = lv[i];
+            const uint32_t base = static_cast<uint32_t>(i << 3);
+            consider(bf16_lo(q.x), base + 0);
+            consider(bf16_hi(q.x), base + 1);
+            consider(bf16_lo(q.y), base + 2);
+            consider(bf16_hi(q.y), base + 3);
+            consider(bf16_lo(q.z), base + 4);
+            consider(bf16_hi(q.z), base + 5);
+            consider(bf16_lo(q.w), base + 6);
+            consider(bf16_hi(q.w), base + 7);
+        }
+        for (int i = (vec8 << 3) + tid; i < vocab; i += blockDim.x) {
+            consider(bf16_to_f32(row_logits[i]), static_cast<uint32_t>(i));
+        }
+    } else {
+        for (int i = tid; i < vocab; i += blockDim.x) {
+            consider(bf16_to_f32(row_logits[i]), static_cast<uint32_t>(i));
+        }
+    }
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bv = s_val[lane];
+        uint32_t bi = s_idx[lane];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
+            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) out_ids[r] = bi;
+    }
+}"#;
+}
+
+prelude cuda qwen4_mtp_flashhead {
+    r#"template <int kInvalidId>
+__device__ __forceinline__ void qwen4_flashhead_tile16_eval(
+    const uint8_t* __restrict__ weight,
+    const uint8_t* __restrict__ scales,
+    const float* __restrict__ s2,
+    const __nv_bfloat16* __restrict__ x,
+    const int* __restrict__ vocab_id_perm,
+    int vocab,
+    int phys_tile,
+    int tid,
+    int warp,
+    int lane,
+    float (&s_logit)[16],
+    int (&s_id)[16]) {
+    using namespace siphon_qwen4_mtp;
+
+}"#;
+}
+
 #[doc("Qwen 4 MTP speculative verify token packer (exact 11-arg ABI, PDL).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_pack_mtp_verify_tokens<N: dim = 1>(
@@ -262,83 +362,6 @@ kernel qwen4_pack_dmtp_verify_tokens(
         } else {
             verify_tokens[idx] = u32(tail_ids[idx - 2]);
         }
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_argmax_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_argmax_bf16<N: dim = 1>(
-    weight logits: Tensor<[N], bf16>,
-    out out_id: Tensor<[N], u32>,
-    param vocab: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    __shared__ float s_val[32];
-    __shared__ uint32_t s_idx[32];
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    float best_v = -FLT_MAX;
-    uint32_t best_i = 0u;
-    auto consider = [&](float v, uint32_t idx) {
-        if (v > best_v || (v == best_v && idx < best_i)) {
-            best_v = v;
-            best_i = idx;
-        }
-    };
-
-    const int vec8 = vocab >> 3;
-    const uint4* lv = reinterpret_cast<const uint4*>(logits);
-    for (int i = tid; i < vec8; i += blockDim.x) {
-        const uint4 q = lv[i];
-        const uint32_t base = static_cast<uint32_t>(i << 3);
-        consider(bf16_lo(q.x), base + 0);
-        consider(bf16_hi(q.x), base + 1);
-        consider(bf16_lo(q.y), base + 2);
-        consider(bf16_hi(q.y), base + 3);
-        consider(bf16_lo(q.z), base + 4);
-        consider(bf16_hi(q.z), base + 5);
-        consider(bf16_lo(q.w), base + 6);
-        consider(bf16_hi(q.w), base + 7);
-    }
-    for (int i = (vec8 << 3) + tid; i < vocab; i += blockDim.x) {
-        consider(bf16_to_f32(logits[i]), static_cast<uint32_t>(i));
-    }
-
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
-        const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    if (lane == 0) {
-        s_val[warp] = best_v;
-        s_idx[warp] = best_i;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float bv = s_val[lane];
-        uint32_t bi = s_idx[lane];
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0) out_id[0] = bi;
-    }"#;
     }
 }
 
@@ -1319,6 +1342,8 @@ kernel qwen4_lm_head_nvfp4_flashhead_argmax_1row<N: dim = 1>(
     out partial_sum_exp: Tensor<[N], f32>,
     param vocab: i32,
 ) {
+    uses qwen4_mtp_flashhead;
+
     schedule {
         threads: 256,
     }
@@ -1346,60 +1371,10 @@ kernel qwen4_lm_head_nvfp4_flashhead_argmax_1row<N: dim = 1>(
         }
         return;
     }
-
-    const int perm_base = phys_tile * 16;
-    const int r0 = vocab_id_perm[perm_base + warp * 2];
-    const int r1 = vocab_id_perm[perm_base + warp * 2 + 1];
-    const bool valid0 = (r0 >= 0 && r0 < vocab);
-    const bool valid1 = (r1 >= 0 && r1 < vocab);
-    const uint64_t c0 = static_cast<uint64_t>(valid0 ? r0 : 0);
-    const uint64_t c1 = static_cast<uint64_t>(valid1 ? r1 : 0);
-
-    __shared__ __align__(16) uint32_t sx[1024];  // 2048 bf16 = 4 KiB
     __shared__ float s_logit[16];
     __shared__ int s_id[16];
-    reinterpret_cast<uint4*>(sx)[tid] = reinterpret_cast<const uint4*>(x)[tid];
-    __syncthreads();
-
-    const uint64_t pol = siphon_ptx::evict_first_policy();
-    const uint4* w0p = reinterpret_cast<const uint4*>(weight + c0 * 1024);
-    const uint4* w1p = reinterpret_cast<const uint4*>(weight + c1 * 1024);
-    const uint16_t* s0p = reinterpret_cast<const uint16_t*>(scales + c0 * 128);
-    const uint16_t* s1p = reinterpret_cast<const uint16_t*>(scales + c1 * 128);
-
-    const uint4 w0a = load_weight_u4_evict(w0p + lane, pol);
-    const uint4 w0b = load_weight_u4_evict(w0p + lane + 32, pol);
-    const uint4 w1a = load_weight_u4_evict(w1p + lane, pol);
-    const uint4 w1b = load_weight_u4_evict(w1p + lane + 32, pol);
-    const uint16_t sc0a = __ldg(s0p + lane);
-    const uint16_t sc0b = __ldg(s0p + lane + 32);
-    const uint16_t sc1a = __ldg(s1p + lane);
-    const uint16_t sc1b = __ldg(s1p + lane + 32);
-    const float s2_0 = __ldg(s2 + c0);
-    const float s2_1 = __ldg(s2 + c1);
-
-    const int g0 = lane * 2;
-    const int g1 = (lane + 32) * 2;
-    float acc0 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w0a.x, w0a.y), e4m3_to_f32(sc0a & 0xffu), 0.0f);
-    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w0a.z, w0a.w), e4m3_to_f32(sc0a >> 8), acc0);
-    acc0 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w0b.x, w0b.y), e4m3_to_f32(sc0b & 0xffu), acc0);
-    acc0 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w0b.z, w0b.w), e4m3_to_f32(sc0b >> 8), acc0);
-
-    float acc1 = fmaf(dot16_e2m1_bf16(&sx[g0 * 8], w1a.x, w1a.y), e4m3_to_f32(sc1a & 0xffu), 0.0f);
-    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g0 + 1) * 8], w1a.z, w1a.w), e4m3_to_f32(sc1a >> 8), acc1);
-    acc1 = fmaf(dot16_e2m1_bf16(&sx[g1 * 8], w1b.x, w1b.y), e4m3_to_f32(sc1b & 0xffu), acc1);
-    acc1 = fmaf(dot16_e2m1_bf16(&sx[(g1 + 1) * 8], w1b.z, w1b.w), e4m3_to_f32(sc1b >> 8), acc1);
-
-    const float v0 = valid0 ? (warp_sum(acc0) * s2_0) : -INFINITY;
-    const float v1 = valid1 ? (warp_sum(acc1) * s2_1) : -INFINITY;
-    if (lane == 0) {
-        s_logit[warp * 2] = v0;
-        s_logit[warp * 2 + 1] = v1;
-        s_id[warp * 2] = valid0 ? r0 : INT_MAX;
-        s_id[warp * 2 + 1] = valid1 ? r1 : INT_MAX;
-    }
-    __syncthreads();
-
+    qwen4_flashhead_tile16_eval<INT_MAX>(
+        weight, scales, s2, x, vocab_id_perm, vocab, phys_tile, tid, warp, lane, s_logit, s_id);
     if (warp == 0 && lane < 16) {
         const float lv = s_logit[lane];
         const int idx = s_id[lane];
@@ -1467,6 +1442,8 @@ kernel qwen4_lm_head_nvfp4_flashhead_logits_1row<N: dim = 1>(
     out partial_vals: Tensor<[N], f32>,
     param vocab: i32,
 ) {
+    uses qwen4_mtp_flashhead;
+
     schedule {
         threads: 256,
     }
@@ -1484,6 +1461,17 @@ kernel qwen4_lm_head_nvfp4_flashhead_logits_1row<N: dim = 1>(
     const int phys_tile = active_tiles[tile];
     if (phys_tile < 0) {
         if (warp == 0 && lane < 16) {
+            compact_logits[tile * 16 + lane] = f32_to_bf16(-INFINITY);
+            cand_ids[tile * 16 + lane] = -1;
+            if (lane == 0) partial_vals[tile] = -INFINITY;
+        }
+        return;
+    }
+    __shared__ float s_logit[16];
+    __shared__ int s_id[16];
+    qwen4_flashhead_tile16_eval<-1>(
+        weight, scales, s2, x, vocab_id_perm, vocab, phys_tile, tid, warp, lane, s_logit, s_id);
+    if (warp == 0 && lane < 16) {
             compact_logits[tile * 16 + lane] = f32_to_bf16(-INFINITY);
             cand_ids[tile * 16 + lane] = -1;
             if (lane == 0) partial_vals[tile] = -INFINITY;
@@ -2096,93 +2084,6 @@ kernel qwen4_argmax_partials_conf<N: dim = 1>(
             *reinterpret_cast<uint4*>(out_meta) =
                 make_uint4(t1, __float_as_uint(inv_se), t2, __float_as_uint(c2));
         }
-    }"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_argmax_bf16_rows` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_argmax_bf16_rows<N: dim = 1>(
-    weight logits: Tensor<[N], bf16>,
-    out out_ids: Tensor<[N], u32>,
-    param rows: i32,
-    param vocab: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    __shared__ float s_val[32];
-    __shared__ uint32_t s_idx[32];
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    const __nv_bfloat16* row_logits = logits + static_cast<uint64_t>(r) * vocab;
-    float best_v = -FLT_MAX;
-    uint32_t best_i = 0u;
-    auto consider = [&](float v, uint32_t idx) {
-        if (v > best_v || (v == best_v && idx < best_i)) {
-            best_v = v;
-            best_i = idx;
-        }
-    };
-
-    const int vec8 = vocab >> 3;
-    if ((reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0) {
-        const uint4* lv = reinterpret_cast<const uint4*>(row_logits);
-        for (int i = tid; i < vec8; i += blockDim.x) {
-            const uint4 q = lv[i];
-            const uint32_t base = static_cast<uint32_t>(i << 3);
-            consider(bf16_lo(q.x), base + 0);
-            consider(bf16_hi(q.x), base + 1);
-            consider(bf16_lo(q.y), base + 2);
-            consider(bf16_hi(q.y), base + 3);
-            consider(bf16_lo(q.z), base + 4);
-            consider(bf16_hi(q.z), base + 5);
-            consider(bf16_lo(q.w), base + 6);
-            consider(bf16_hi(q.w), base + 7);
-        }
-        for (int i = (vec8 << 3) + tid; i < vocab; i += blockDim.x) {
-            consider(bf16_to_f32(row_logits[i]), static_cast<uint32_t>(i));
-        }
-    } else {
-        for (int i = tid; i < vocab; i += blockDim.x) {
-            consider(bf16_to_f32(row_logits[i]), static_cast<uint32_t>(i));
-        }
-    }
-
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
-        const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    if (lane == 0) {
-        s_val[warp] = best_v;
-        s_idx[warp] = best_i;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float bv = s_val[lane];
-        uint32_t bi = s_idx[lane];
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0) out_ids[r] = bi;
     }"#;
     }
 }
@@ -3131,4 +3032,35 @@ kernel qwen4_pack_batch_verify_tokens(
             out_verify_tokens[idx] = draft_steps[(j - 1) * u32(batch) + i];
         }
     }
+}
+
+#[doc("Qwen 4 kernel `{Slug}` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_argmax_bf16_tmpl<N: dim = 1, comptime Slug: str, comptime MultiRow: bool>(
+    weight logits: Tensor<[N], bf16>,
+    comptime if MultiRow {
+        out out_ids: Tensor<[N], u32>,
+        param rows: i32,
+    } else {
+        out out_id: Tensor<[N], u32>,
+    }
+    param vocab: i32,
+) {
+    uses qwen4_mtp_argmax_bf16;
+
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        comptime if MultiRow {
+            body r#"    qwen4_argmax_bf16_rows_impl(logits, out_ids, rows, vocab);"#;
+        } else {
+            body r#"    qwen4_argmax_bf16_rows_impl(logits, out_id, 1, vocab);"#;
+        }
+    }
+}
+
+for comptime (Slug, MultiRow) in [("qwen4_argmax_bf16", false), ("qwen4_argmax_bf16_rows", true)] {
+    export qwen4_argmax_bf16_tmpl<Slug, MultiRow> as "{Slug}";
 }

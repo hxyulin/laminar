@@ -85,9 +85,19 @@ kernel hint4_repack_codes_paired(
     }
 }
 
-#[doc("HINT4L (`L4G16-H256-B256F`) 128x64 INT8 Tensor Core (`mma.m16n8k32`) prefill GEMM.")]
+#[doc("HINT4{Tag} {TM}x{TN} INT8 Tensor Core (`mma.m16n8k32`) prefill GEMM.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_gemm_b256f_128x64(
+kernel hint4_gemm_b256f_tmpl<
+    comptime Tag: str,
+    comptime IsXl: bool,
+    comptime GX: u32,
+    comptime GY: u32,
+    comptime Smem: u32,
+    comptime Threads: u32,
+    comptime TM: u32,
+    comptime TN: u32,
+    comptime Warps: u32,
+>(
     act X: int8,
     act Xs: f32,
     weight W: fp8_e4m3,
@@ -98,12 +108,12 @@ kernel hint4l_gemm_b256f_128x64(
     param N: i32,
     param K: i32,
 ) {
-    grid (16, 4, 1);
-    smem 26880;
+    grid (GX, GY, 1);
+    smem Smem;
 
     schedule {
-        threads: 256,
-        tile: (128, 64, 64),
+        threads: Threads,
+        tile: (TM, TN, 64),
         unroll: 4,
         load: cp_async,
         stages: 3,
@@ -111,103 +121,23 @@ kernel hint4l_gemm_b256f_128x64(
     }
 
     intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_gemm_b256f_impl<false, 128, 64, 8, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
+        body r#"    siphon_hint4::hint4_gemm_b256f_impl<{IsXl}, {TM}, {TN}, {Warps}, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
     }
 }
 
-#[doc("HINT4L (`L4G16-H256-B256F`) 64x128 INT8 Tensor Core (`mma.m16n8k32`) prefill GEMM.")]
+#[doc("HINT4{Tag} fused MoE gate_up + SwiGLU {TM}x{TN} INT8 Tensor Core prefill GEMM.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_gemm_b256f_64x128(
-    act X: int8,
-    act Xs: f32,
-    weight W: fp8_e4m3,
-    weight Wsel: fp8_e4m3,
-    weight Ws: f32,
-    out Out: bf16,
-    param M_e: i32,
-    param N: i32,
-    param K: i32,
-) {
-    grid (32, 2, 1);
-    smem 32000;
-
-    schedule {
-        threads: 128,
-        tile: (64, 128, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_gemm_b256f_impl<false, 64, 128, 4, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
-    }
-}
-
-#[doc("HINT4XL (`L4G16M8-H256-B256F`) 128x64 INT8 Tensor Core (`mma.m16n8k32`) prefill GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_gemm_b256f_128x64(
-    act X: int8,
-    act Xs: f32,
-    weight W: fp8_e4m3,
-    weight Wsel: fp8_e4m3,
-    weight Ws: f32,
-    out Out: bf16,
-    param M_e: i32,
-    param N: i32,
-    param K: i32,
-) {
-    grid (16, 4, 1);
-    smem 32768;
-
-    schedule {
-        threads: 256,
-        tile: (128, 64, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_gemm_b256f_impl<true, 128, 64, 8, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
-    }
-}
-
-#[doc("HINT4XL (`L4G16M8-H256-B256F`) 64x128 INT8 Tensor Core (`mma.m16n8k32`) prefill GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_gemm_b256f_64x128(
-    act X: int8,
-    act Xs: f32,
-    weight W: fp8_e4m3,
-    weight Wsel: fp8_e4m3,
-    weight Ws: f32,
-    out Out: bf16,
-    param M_e: i32,
-    param N: i32,
-    param K: i32,
-) {
-    grid (32, 2, 1);
-    smem 36864;
-
-    schedule {
-        threads: 128,
-        tile: (64, 128, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_gemm_b256f_impl<true, 64, 128, 4, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
-    }
-}
-
-#[doc("HINT4L fused MoE gate_up + SwiGLU 128x64 INT8 Tensor Core prefill GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_moe_gate_up_swiglu_prefill_128x64(
+kernel hint4_moe_gate_up_prefill_tmpl<
+    comptime Tag: str,
+    comptime IsXl: bool,
+    comptime GX: u32,
+    comptime GY: u32,
+    comptime Smem: u32,
+    comptime Threads: u32,
+    comptime TM: u32,
+    comptime TN: u32,
+    comptime HalfM: u32,
+>(
     act X: int8,
     act Xs: f32,
     weight W_gu: fp8_e4m3,
@@ -218,12 +148,12 @@ kernel hint4l_moe_gate_up_swiglu_prefill_128x64(
     param inter: i32,
     param K: i32,
 ) {
-    grid (8, 4, 1);
-    smem 26880;
+    grid (GX, GY, 1);
+    smem Smem;
 
     schedule {
-        threads: 256,
-        tile: (128, 64, 64),
+        threads: Threads,
+        tile: (TM, TN, 64),
         unroll: 4,
         load: cp_async,
         stages: 3,
@@ -231,104 +161,20 @@ kernel hint4l_moe_gate_up_swiglu_prefill_128x64(
     }
 
     intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<false, 64, 64>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
+        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<{IsXl}, {HalfM}, {TN}>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
     }
 }
 
-#[doc("HINT4L fused MoE gate_up + SwiGLU 64x128 INT8 Tensor Core prefill GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_moe_gate_up_swiglu_prefill_64x128(
-    act X: int8,
-    act Xs: f32,
-    weight W_gu: fp8_e4m3,
-    weight Sel_gu: fp8_e4m3,
-    weight Sc_gu: f32,
-    out Mid: bf16,
-    param M_e: i32,
-    param inter: i32,
-    param K: i32,
-) {
-    grid (16, 2, 1);
-    smem 32000;
-
-    schedule {
-        threads: 128,
-        tile: (64, 128, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<false, 32, 128>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
-    }
-}
-
-#[doc("HINT4XL fused MoE gate_up + SwiGLU 128x64 INT8 Tensor Core prefill GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_moe_gate_up_swiglu_prefill_128x64(
-    act X: int8,
-    act Xs: f32,
-    weight W_gu: fp8_e4m3,
-    weight Sel_gu: fp8_e4m3,
-    weight Sc_gu: f32,
-    out Mid: bf16,
-    param M_e: i32,
-    param inter: i32,
-    param K: i32,
-) {
-    grid (8, 4, 1);
-    smem 32768;
-
-    schedule {
-        threads: 256,
-        tile: (128, 64, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<true, 64, 64>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
-    }
-}
-
-#[doc("HINT4XL fused MoE gate_up + SwiGLU 64x128 INT8 Tensor Core prefill GEMM.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_moe_gate_up_swiglu_prefill_64x128(
-    act X: int8,
-    act Xs: f32,
-    weight W_gu: fp8_e4m3,
-    weight Sel_gu: fp8_e4m3,
-    weight Sc_gu: f32,
-    out Mid: bf16,
-    param M_e: i32,
-    param inter: i32,
-    param K: i32,
-) {
-    grid (16, 2, 1);
-    smem 36864;
-
-    schedule {
-        threads: 128,
-        tile: (64, 128, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<true, 32, 128>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
-    }
-}
-
-#[doc("HINT4L B=1 MoE gate_up + SwiGLU decode GEMV (fused H256 BF16 prologue + W4A8 dp4a).")]
+#[doc("HINT4{Tag} B=1 MoE gate_up + SwiGLU decode GEMV (fused H256 BF16 prologue + {ModeDesc}).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_moe_gate_up_swiglu_decode_dp4a(
+kernel hint4_moe_gate_up_decode_tmpl<
+    comptime Tag: str,
+    comptime ModeDesc: str,
+    comptime IsXl: bool,
+    comptime IsW4A16: bool,
+    comptime Smem: u32,
+>(
     act X_bf16: bf16,
     meta topk_ids: i32,
     weight W_gu: fp8_e4m3,
@@ -338,7 +184,7 @@ kernel hint4l_moe_gate_up_swiglu_decode_dp4a(
     param inter: i32,
 ) {
     grid (32, 8, 1);
-    smem 2368;
+    smem Smem;
 
     schedule {
         threads: 256,
@@ -351,74 +197,21 @@ kernel hint4l_moe_gate_up_swiglu_decode_dp4a(
     }
 
     intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_decode_impl<false, false>(X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);"#;
+        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_decode_impl<{IsXl}, {IsW4A16}>(X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);"#;
     }
 }
 
-#[doc("HINT4L B=1 MoE gate_up + SwiGLU decode GEMV (fused H256 BF16 prologue + W4A16 F32-accum).")]
+#[doc("HINT4{Tag} B=1 MoE down_combine decode GEMV (fused H256 BF16 prologue + {ModeDesc} + shared expert sigmoid combine).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_moe_gate_up_swiglu_decode_w4a16(
-    act X_bf16: bf16,
-    meta topk_ids: i32,
-    weight W_gu: fp8_e4m3,
-    weight Sel_gu: fp8_e4m3,
-    weight Sc_gu: f32,
-    out Mid: bf16,
-    param inter: i32,
-) {
-    grid (32, 8, 1);
-    smem 4352;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 2,
-        tile: (16, 1, 2048),
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 1,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_decode_impl<false, true>(X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);"#;
-    }
-}
-
-#[doc("HINT4XL B=1 MoE gate_up + SwiGLU decode GEMV (fused H256 BF16 prologue + W4A16 F32-accum).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_moe_gate_up_swiglu_decode_w4a16(
-    act X_bf16: bf16,
-    meta topk_ids: i32,
-    weight W_gu: fp8_e4m3,
-    weight Sel_gu: fp8_e4m3,
-    weight Sc_gu: f32,
-    out Mid: bf16,
-    param inter: i32,
-) {
-    grid (32, 8, 1);
-    smem 8192;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 2,
-        tile: (16, 1, 2048),
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 1,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_decode_impl<true, true>(X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);"#;
-    }
-}
-
-#[doc("HINT4L B=1 MoE down_combine decode GEMV (fused H256 BF16 prologue + W4A8 dp4a + shared expert sigmoid combine).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_moe_down_combine_decode_dp4a(
+#[occupancy(min_blocks = MinBlocks, max_spills = 0)]
+kernel hint4_moe_down_decode_tmpl<
+    comptime Tag: str,
+    comptime ModeDesc: str,
+    comptime IsXl: bool,
+    comptime IsW4A16: bool,
+    comptime Smem: u32,
+    comptime MinBlocks: u32,
+>(
     act Mid_bf16: bf16,
     meta topk_ids: i32,
     meta topk_weights: f32,
@@ -432,7 +225,7 @@ kernel hint4l_moe_down_combine_decode_dp4a(
     param top_k: i32,
 ) {
     grid (256, 1, 1);
-    smem 4416;
+    smem Smem;
 
     schedule {
         threads: 256,
@@ -444,80 +237,21 @@ kernel hint4l_moe_down_combine_decode_dp4a(
     }
 
     intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_down_combine_decode_impl<false, false>(Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H, top_k);"#;
+        body r#"    siphon_hint4::hint4_moe_down_combine_decode_impl<{IsXl}, {IsW4A16}>(Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H, top_k);"#;
     }
 }
 
-#[doc("HINT4L B=1 MoE down_combine decode GEMV (fused H256 BF16 prologue + W4A16 F32-accum + shared expert sigmoid combine).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel hint4l_moe_down_combine_decode_w4a16(
-    act Mid_bf16: bf16,
-    meta topk_ids: i32,
-    meta topk_weights: f32,
-    weight W_dn: fp8_e4m3,
-    weight Sel_dn: fp8_e4m3,
-    weight Sc_dn: f32,
-    act shared_out: bf16,
-    act shared_gate: bf16,
-    out Out: bf16,
-    param H: i32,
-    param top_k: i32,
-) {
-    grid (256, 1, 1);
-    smem 8448;
-
-    schedule {
-        threads: 256,
-        tile: (8, 1, 512),
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 1,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_down_combine_decode_impl<false, true>(Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H, top_k);"#;
-    }
-}
-
-#[doc("HINT4XL B=1 MoE down_combine decode GEMV (fused H256 BF16 prologue + W4A16 F32-accum + shared expert sigmoid combine).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 3, max_spills = 0)]
-kernel hint4xl_moe_down_combine_decode_w4a16(
-    act Mid_bf16: bf16,
-    meta topk_ids: i32,
-    meta topk_weights: f32,
-    weight W_dn: fp8_e4m3,
-    weight Sel_dn: fp8_e4m3,
-    weight Sc_dn: f32,
-    act shared_out: bf16,
-    act shared_gate: bf16,
-    out Out: bf16,
-    param H: i32,
-    param top_k: i32,
-) {
-    grid (256, 1, 1);
-    smem 12288;
-
-    schedule {
-        threads: 256,
-        tile: (8, 1, 512),
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 1,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_down_combine_decode_impl<true, true>(Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H, top_k);"#;
-    }
-}
-
-#[doc("HINT4L variable-length expert-grouped MoE gate_up + SwiGLU prefill/verify INT8 Tensor Core GEMM.")]
+#[doc("HINT4{Tag} variable-length expert-grouped MoE gate_up + SwiGLU prefill/verify INT8 Tensor Core GEMM.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_moe_gate_up_swiglu_grouped(
+kernel hint4_moe_gate_up_grouped_tmpl<
+    comptime Tag: str,
+    comptime IsXl: bool,
+    comptime IsK128: bool,
+    comptime Smem: u32,
+    comptime TileK: u32,
+    comptime Stages: u32,
+>(
     act X_i8: int8,
     act Xs_rm: f32,
     weight W_gu: fp8_e4m3,
@@ -532,60 +266,37 @@ kernel hint4l_moe_gate_up_swiglu_grouped(
     param top_k: i32,
 ) {
     grid (8, 64, 1);
-    smem 27904;
+    smem Smem;
 
     schedule {
         threads: 256,
-        tile: (128, 64, 64),
+        tile: (128, 64, TileK),
         unroll: 4,
         load: cp_async,
-        stages: 3,
+        stages: Stages,
         mma: cuda_m16n8k32_int8,
     }
 
     intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_grouped_impl<false>(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
+        comptime if IsK128 {
+            body r#"    siphon_hint4::hint4xl_moe_gate_up_swiglu_grouped_k128_impl(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
+        } else {
+            body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_grouped_impl<{IsXl}>(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
+        }
     }
 }
 
-#[doc("HINT4XL variable-length expert-grouped MoE gate_up + SwiGLU prefill/verify INT8 Tensor Core GEMM.")]
+#[doc("HINT4{Tag} variable-length expert-grouped MoE down projection prefill/verify INT8 Tensor Core GEMM.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_moe_gate_up_swiglu_grouped(
-    act X_i8: int8,
-    act Xs_rm: f32,
-    weight W_gu: fp8_e4m3,
-    weight Sel_gu: fp8_e4m3,
-    weight Sc_gu: f32,
-    out Mid: bf16,
-    meta perm: i32,
-    meta tiles: i32,
-    meta group_counts: i32,
-    param inter: i32,
-    param K: i32,
-    param top_k: i32,
-) {
-    grid (8, 64, 1);
-    smem 33792;
-
-    schedule {
-        threads: 256,
-        tile: (128, 64, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_grouped_impl<true>(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
-    }
-}
-
-#[doc("HINT4L variable-length expert-grouped MoE down projection prefill/verify INT8 Tensor Core GEMM.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4l_moe_down_grouped(
+kernel hint4_moe_down_grouped_tmpl<
+    comptime Tag: str,
+    comptime IsXl: bool,
+    comptime IsK128: bool,
+    comptime Smem: u32,
+    comptime TileK: u32,
+    comptime Stages: u32,
+>(
     act Mid_i8: int8,
     act Mid_s_rm: f32,
     weight W_dn: fp8_e4m3,
@@ -599,118 +310,72 @@ kernel hint4l_moe_down_grouped(
     param K: i32,
 ) {
     grid (16, 64, 1);
-    smem 27648;
+    smem Smem;
 
     schedule {
         threads: 256,
-        tile: (128, 64, 64),
+        tile: (128, 64, TileK),
         unroll: 4,
         load: cp_async,
-        stages: 3,
+        stages: Stages,
         mma: cuda_m16n8k32_int8,
     }
 
     intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_down_grouped_impl<false>(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
+        comptime if IsK128 {
+            body r#"    siphon_hint4::hint4xl_moe_down_grouped_k128_impl(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
+        } else {
+            body r#"    siphon_hint4::hint4_moe_down_grouped_impl<{IsXl}>(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
+        }
     }
 }
 
-#[doc("HINT4XL variable-length expert-grouped MoE down projection prefill/verify INT8 Tensor Core GEMM.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_moe_down_grouped(
-    act Mid_i8: int8,
-    act Mid_s_rm: f32,
-    weight W_dn: fp8_e4m3,
-    weight Sel_dn: fp8_e4m3,
-    weight Sc_dn: f32,
-    out DownPair: bf16,
-    meta perm: i32,
-    meta tiles: i32,
-    meta group_counts: i32,
-    param H: i32,
-    param K: i32,
-) {
-    grid (16, 64, 1);
-    smem 33536;
-
-    schedule {
-        threads: 256,
-        tile: (128, 64, 64),
-        unroll: 4,
-        load: cp_async,
-        stages: 3,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4_moe_down_grouped_impl<true>(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
-    }
+for comptime (Slug, Tag, IsXl, GX, GY, Smem, Threads, TM, TN, Warps) in [
+    ("hint4l_gemm_b256f_128x64", "L (`L4G16-H256-B256F`)", false, 16, 4, 26880, 256, 128, 64, 8),
+    ("hint4l_gemm_b256f_64x128", "L (`L4G16-H256-B256F`)", false, 32, 2, 32000, 128, 64, 128, 4),
+    ("hint4xl_gemm_b256f_128x64", "XL (`L4G16M8-H256-B256F`)", true, 16, 4, 32768, 256, 128, 64, 8),
+    ("hint4xl_gemm_b256f_64x128", "XL (`L4G16M8-H256-B256F`)", true, 32, 2, 36864, 128, 64, 128, 4),
+] {
+    export hint4_gemm_b256f_tmpl<Tag, IsXl, GX, GY, Smem, Threads, TM, TN, Warps> as "{Slug}";
 }
 
-#[doc("HINT4XL wide-K (kTileK=128, 2-stage) variable-length expert-grouped MoE gate_up + SwiGLU prefill INT8 Tensor Core GEMM.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_moe_gate_up_swiglu_grouped_k128(
-    act X_i8: int8,
-    act Xs_rm: f32,
-    weight W_gu: fp8_e4m3,
-    weight Sel_gu: fp8_e4m3,
-    weight Sc_gu: f32,
-    out Mid: bf16,
-    meta perm: i32,
-    meta tiles: i32,
-    meta group_counts: i32,
-    param inter: i32,
-    param K: i32,
-    param top_k: i32,
-) {
-    grid (8, 64, 1);
-    smem 46080;
-
-    schedule {
-        threads: 256,
-        tile: (128, 64, 128),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        mma: cuda_m16n8k32_int8,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4xl_moe_gate_up_swiglu_grouped_k128_impl(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
-    }
+for comptime (Slug, Tag, IsXl, GX, GY, Smem, Threads, TM, TN, HalfM) in [
+    ("hint4l_moe_gate_up_swiglu_prefill_128x64", "L", false, 8, 4, 26880, 256, 128, 64, 64),
+    ("hint4l_moe_gate_up_swiglu_prefill_64x128", "L", false, 16, 2, 32000, 128, 64, 128, 32),
+    ("hint4xl_moe_gate_up_swiglu_prefill_128x64", "XL", true, 8, 4, 32768, 256, 128, 64, 64),
+    ("hint4xl_moe_gate_up_swiglu_prefill_64x128", "XL", true, 16, 2, 36864, 128, 64, 128, 32),
+] {
+    export hint4_moe_gate_up_prefill_tmpl<Tag, IsXl, GX, GY, Smem, Threads, TM, TN, HalfM> as "{Slug}";
 }
 
-#[doc("HINT4XL wide-K (kTileK=128, 2-stage) variable-length expert-grouped MoE down projection prefill INT8 Tensor Core GEMM.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel hint4xl_moe_down_grouped_k128(
-    act Mid_i8: int8,
-    act Mid_s_rm: f32,
-    weight W_dn: fp8_e4m3,
-    weight Sel_dn: fp8_e4m3,
-    weight Sc_dn: f32,
-    out DownPair: bf16,
-    meta perm: i32,
-    meta tiles: i32,
-    meta group_counts: i32,
-    param H: i32,
-    param K: i32,
-) {
-    grid (16, 64, 1);
-    smem 45824;
+for comptime (Slug, Tag, ModeDesc, IsXl, IsW4A16, Smem) in [
+    ("hint4l_moe_gate_up_swiglu_decode_dp4a", "L", "W4A8 dp4a", false, false, 2368),
+    ("hint4l_moe_gate_up_swiglu_decode_w4a16", "L", "W4A16 F32-accum", false, true, 4352),
+    ("hint4xl_moe_gate_up_swiglu_decode_w4a16", "XL", "W4A16 F32-accum", true, true, 8192),
+] {
+    export hint4_moe_gate_up_decode_tmpl<Tag, ModeDesc, IsXl, IsW4A16, Smem> as "{Slug}";
+}
 
-    schedule {
-        threads: 256,
-        tile: (128, 64, 128),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        mma: cuda_m16n8k32_int8,
-    }
+for comptime (Slug, Tag, ModeDesc, IsXl, IsW4A16, Smem, MinBlocks) in [
+    ("hint4l_moe_down_combine_decode_dp4a", "L", "W4A8 dp4a", false, false, 4416, 2),
+    ("hint4l_moe_down_combine_decode_w4a16", "L", "W4A16 F32-accum", false, true, 8448, 3),
+    ("hint4xl_moe_down_combine_decode_w4a16", "XL", "W4A16 F32-accum", true, true, 12288, 3),
+] {
+    export hint4_moe_down_decode_tmpl<Tag, ModeDesc, IsXl, IsW4A16, Smem, MinBlocks> as "{Slug}";
+}
 
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    siphon_hint4::hint4xl_moe_down_grouped_k128_impl(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
-    }
+for comptime (Slug, Tag, IsXl, IsK128, Smem, TileK, Stages) in [
+    ("hint4l_moe_gate_up_swiglu_grouped", "L", false, false, 27904, 64, 3),
+    ("hint4xl_moe_gate_up_swiglu_grouped", "XL", true, false, 33792, 64, 3),
+    ("hint4xl_moe_gate_up_swiglu_grouped_k128", "XL wide-K (kTileK=128, 2-stage)", true, true, 46080, 128, 2),
+] {
+    export hint4_moe_gate_up_grouped_tmpl<Tag, IsXl, IsK128, Smem, TileK, Stages> as "{Slug}";
+}
+
+for comptime (Slug, Tag, IsXl, IsK128, Smem, TileK, Stages) in [
+    ("hint4l_moe_down_grouped", "L", false, false, 27648, 64, 3),
+    ("hint4xl_moe_down_grouped", "XL", true, false, 33536, 64, 3),
+    ("hint4xl_moe_down_grouped_k128", "XL wide-K (kTileK=128, 2-stage)", true, true, 45824, 128, 2),
+] {
+    export hint4_moe_down_grouped_tmpl<Tag, IsXl, IsK128, Smem, TileK, Stages> as "{Slug}";
 }

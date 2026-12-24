@@ -26,7 +26,6 @@ mod metal4_t16_prefill;
 mod metal4_verify;
 mod mla_recurrent;
 mod moe;
-mod norm_elem;
 mod parametric_gemm;
 mod train;
 
@@ -36,20 +35,11 @@ pub use parametric_gemm::{
     registered_metal_weight_codecs,
 };
 
-use attention::{emit_attention_decode, emit_attention_prefill, emit_attention_split_reduce};
+use attention::{emit_attention_decode, emit_attention_prefill};
 use gemm::{emit_quant_gemv, emit_tiled_gemm};
-use hint4xl::{
-    emit_hint4xl_gemm, emit_hint4xl_moe, emit_hyper_connections_mix, emit_ple_gather_add,
-};
-use mla_recurrent::{
-    emit_causal_conv1d, emit_mla_decode, emit_recurrent_gdn, emit_recurrent_ssm,
-    emit_rope_qknorm_kv_write,
-};
+use hint4xl::{emit_hint4xl_gemm, emit_hint4xl_moe};
+use mla_recurrent::{emit_causal_conv1d, emit_recurrent_gdn, emit_rope_qknorm_kv_write};
 use moe::{emit_moe_combine, emit_swiglu_fused};
-use norm_elem::{
-    emit_embed_lookup, emit_fused_elementwise, emit_layer_norm, emit_quantize_mxfp8, emit_rms_norm,
-    emit_softmax,
-};
 use train::{
     emit_adamw_step, emit_attention_bwd, emit_cross_entropy_loss, emit_embed_bwd,
     emit_grad_clip_norm, emit_layer_norm_bwd, emit_metal_atomic_add_f32_helper, emit_rms_norm_bwd,
@@ -304,24 +294,6 @@ fn emit_metal_body(
             program,
             req,
         ),
-        KernelBody::RmsNorm {
-            hidden,
-            eps,
-            one_plus_weight,
-            residual_add,
-            act_enc,
-            ..
-        } => emit_rms_norm(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *residual_add,
-            act_enc.unwrap_or(QuantEncoding::Bf16),
-            program,
-            req,
-        ),
         KernelBody::SwiGluFused {
             hidden,
             intermediate,
@@ -384,23 +356,6 @@ fn emit_metal_body(
             program,
             req,
         ),
-        KernelBody::AttentionSplitReduce {
-            head_dim,
-            num_q_heads,
-            split_kv,
-            out_enc,
-            output_gate,
-        } => emit_attention_split_reduce(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *split_kv,
-            *out_enc,
-            *output_gate,
-            program,
-            req,
-        ),
         KernelBody::AttentionPrefill {
             head_dim,
             num_q_heads,
@@ -418,25 +373,6 @@ fn emit_metal_body(
             *sliding_window,
             *logit_softcap,
             *causal,
-            program,
-            req,
-        ),
-        KernelBody::MlaDecode {
-            kv_lora_rank,
-            qk_rope_head_dim,
-            v_head_dim,
-            num_q_heads,
-            kv_enc,
-            split_kv,
-        } => emit_mla_decode(
-            src,
-            entry_symbol,
-            *kv_lora_rank,
-            *qk_rope_head_dim,
-            *v_head_dim,
-            *num_q_heads,
-            *kv_enc,
-            *split_kv,
             program,
             req,
         ),
@@ -471,21 +407,6 @@ fn emit_metal_body(
             *kernel_size,
             *silu,
             *act_enc,
-            program,
-            req,
-        ),
-        KernelBody::RecurrentSsmStep {
-            num_heads,
-            head_dim,
-            d_state,
-            state_enc,
-        } => emit_recurrent_ssm(
-            src,
-            entry_symbol,
-            *num_heads,
-            *head_dim,
-            *d_state,
-            *state_enc,
             program,
             req,
         ),
@@ -593,34 +514,6 @@ fn emit_metal_body(
             *state_enc,
             program,
         ),
-        KernelBody::FusedElementwise {
-            num_inputs,
-            steps,
-            output_steps,
-            act_enc,
-        } => emit_fused_elementwise(
-            src,
-            entry_symbol,
-            *num_inputs,
-            steps,
-            output_steps,
-            *act_enc,
-            program,
-        ),
-        KernelBody::EmbedLookup {
-            vocab_size,
-            hidden,
-            weight_enc,
-            out_enc,
-        } => emit_embed_lookup(
-            src,
-            entry_symbol,
-            *vocab_size,
-            *hidden,
-            *weight_enc,
-            *out_enc,
-            program,
-        ),
         KernelBody::EmbedBwd {
             vocab_size,
             hidden,
@@ -631,20 +524,6 @@ fn emit_metal_body(
             max_norm,
             act_enc,
         } => emit_grad_clip_norm(src, entry_symbol, *num_elems, *max_norm, *act_enc, program),
-        KernelBody::LayerNorm {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => emit_layer_norm(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *has_bias,
-            *act_enc,
-            program,
-        ),
         KernelBody::LayerNormBwd {
             hidden,
             eps,
@@ -659,57 +538,6 @@ fn emit_metal_body(
             *act_enc,
             program,
         ),
-        KernelBody::Softmax {
-            cols,
-            act_enc,
-            backward,
-        } => emit_softmax(src, entry_symbol, *cols, *act_enc, *backward, program),
-        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
-            emit_quantize_mxfp8(src, entry_symbol, *cols, *act_enc, program)
-        }
-        KernelBody::HyperConnectionsMix {
-            hidden,
-            streams,
-            is_down,
-            eps,
-            act_enc,
-            ..
-        } => emit_hyper_connections_mix(
-            src,
-            entry_symbol,
-            *hidden,
-            *streams,
-            *is_down,
-            *eps,
-            *act_enc,
-            program,
-        ),
-        KernelBody::PleGatherAdd { hidden, act_enc } => {
-            emit_ple_gather_add(src, entry_symbol, *hidden, *act_enc, program)
-        }
-        KernelBody::MoeRouter {
-            num_experts, top_k, ..
-        } => {
-            let _ = writeln!(
-                src,
-                "\nkernel void {entry_symbol}(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]], device int* indices [[buffer(2)]], device float* weights [[buffer(3)]], constant int& rows [[buffer(4)]], constant float& route_scale [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {{\n\
-                     (void)logits; (void)bias; (void)indices; (void)weights; (void)rows; (void)route_scale; (void)row; (void)tid; (void){num_experts}; (void){top_k};\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
-        KernelBody::ArgmaxPartials { block_threads } => {
-            let _ = writeln!(
-                src,
-                "\nkernel void {entry_symbol}(device const float* vals [[buffer(0)]], device const int* idxs [[buffer(1)]], device uint* out_ids [[buffer(2)]], constant int& rows [[buffer(3)]], constant int& count [[buffer(4)]], constant int& stride [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {{\n\
-                     (void)vals; (void)idxs; (void)out_ids; (void)rows; (void)count; (void)stride; (void)row; (void)tid; (void){block_threads};\n\
-                 }}"
-            );
-            [1, 1, 1]
-        }
-        KernelBody::H256QuantB256f { .. } => {
-            unreachable!("H256QuantB256f is lowered via universal BlockIr Horizon 2")
-        }
         KernelBody::Hint4XlGemm {
             m,
             n,
@@ -737,7 +565,10 @@ fn emit_metal_body(
             unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }
         KernelBody::Contract(c) => {
-            super::lower_contract_metal::emit_contract_metal(src, entry_symbol, c, program)
+            unreachable!(
+                "ContractSpec ({}) is lowered via universal BlockIr (try_lower_to_block_ir)",
+                c.geometry.keyword()
+            )
         }
         KernelBody::TiledGemmDesc(g) => {
             super::lower_tiled_gemm_metal::emit_tiled_gemm_desc_metal(src, entry_symbol, g, program)
@@ -749,7 +580,10 @@ fn emit_metal_body(
             super::lower_attention_metal::emit_attention_desc_metal(src, entry_symbol, a, program)
         }
         KernelBody::DflashDesc(d) => {
-            super::lower_dflash_metal::emit_dflash_desc_metal(src, entry_symbol, d)
+            unreachable!(
+                "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
+                d.op
+            )
         }
         KernelBody::UtilityDesc(u) => {
             super::lower_utility_metal::emit_utility_desc_metal(src, entry_symbol, u)

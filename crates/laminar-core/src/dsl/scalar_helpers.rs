@@ -1,13 +1,6 @@
-//! Built-in [`ScalarKernelSpec`] constructors and BlockIr emitters used by legacy structured
-//! `KernelBody` variants (`RmsNorm`, `LayerNorm`, `Softmax`, `FusedElementwise`,
-//! `HyperConnectionsMix`) on CUDA and Metal.
+//! Built-in [`ScalarKernelSpec`] constructors for common row-reduction, pointwise, gather,
+//! and Hyper-Connections kernels lowered through 4-pass-verified `BlockIr`.
 
-#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
-use crate::dsl::{
-    abi::KernelAbi, block_ir::LaunchGeometry,
-    scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule, schedule::ReduceScope,
-    spec::KernelProgram,
-};
 use crate::{
     dsl::{
         epilogue_expr::TileParam,
@@ -117,6 +110,147 @@ fn let_stmt(name: &str, expr: ScalarExpr) -> ScalarStmt {
 }
 
 impl ScalarKernelSpec {
+    /// Constructs a generic RMSNorm [`ScalarKernelSpec`] with optional `(1 + w)` centering,
+    /// fused in-place residual add (`x += residual`), and optional dynamic per-row INT8 output
+    /// quantization.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs optional residual-add, 1+w centering, and dynamic per-row INT8 quantization in one spec."
+    )]
+    pub fn rms_norm(
+        one_plus_weight: bool,
+        residual_add: bool,
+        act_enc: QuantEncoding,
+        out_enc: QuantEncoding,
+    ) -> Self {
+        let store_out_enc = match out_enc {
+            QuantEncoding::Mxfp8 | QuantEncoding::Nvfp4 => QuantEncoding::Fp8E4m3,
+            other => other,
+        };
+        let mut params = vec![
+            buf_param(
+                "x",
+                if residual_add {
+                    ArgRole::State
+                } else {
+                    ArgRole::ActivationIn
+                },
+                act_enc,
+                !residual_add,
+            ),
+            buf_param("weight", ArgRole::ReadOnlyWeight, act_enc, true),
+            buf_param("out", ArgRole::Output, store_out_enc, false),
+        ];
+        if residual_add {
+            params.push(buf_param("residual", ArgRole::ActivationIn, act_enc, true));
+        }
+        let int8_quant = out_enc == QuantEncoding::Int8;
+        if int8_quant {
+            params.push(buf_param(
+                "out_scales",
+                ArgRole::Output,
+                QuantEncoding::F32,
+                false,
+            ));
+        }
+        params.extend([
+            scalar_param("rows", QuantEncoding::I32),
+            scalar_param("hidden", QuantEncoding::I32),
+            scalar_param("eps", QuantEncoding::F32),
+        ]);
+
+        let w = load1("weight", var("c"));
+        let scale = if one_plus_weight {
+            bin(ScalarBinaryOp::Add, ScalarExpr::Float(1.0), w)
+        } else {
+            w
+        };
+
+        let mut stmts = Vec::with_capacity(8);
+        if residual_add {
+            stmts.push(store2(
+                "x",
+                var("r"),
+                var("c"),
+                bin(
+                    ScalarBinaryOp::Add,
+                    load2("x", var("r"), var("c")),
+                    load2("residual", var("r"), var("c")),
+                ),
+            ));
+        }
+        stmts.push(let_stmt("xv", load2("x", var("r"), var("c"))));
+        stmts.push(let_stmt(
+            "inv_rms",
+            un(
+                ScalarUnaryOp::Rsqrt,
+                bin(
+                    ScalarBinaryOp::Add,
+                    red(
+                        ScalarReduceOp::Mean,
+                        bin(ScalarBinaryOp::Mul, var("xv"), var("xv")),
+                    ),
+                    var("eps"),
+                ),
+            ),
+        ));
+        let normed = bin(
+            ScalarBinaryOp::Mul,
+            bin(ScalarBinaryOp::Mul, var("xv"), var("inv_rms")),
+            scale,
+        );
+        if int8_quant {
+            stmts.push(let_stmt("y", normed));
+            stmts.push(let_stmt(
+                "row_amax",
+                red(ScalarReduceOp::Max, un(ScalarUnaryOp::Abs, var("y"))),
+            ));
+            stmts.push(let_stmt(
+                "row_scale",
+                bin(
+                    ScalarBinaryOp::Max,
+                    bin(
+                        ScalarBinaryOp::Div,
+                        var("row_amax"),
+                        ScalarExpr::Float(127.0),
+                    ),
+                    ScalarExpr::Float(1.0e-20),
+                ),
+            ));
+            stmts.push(ScalarStmt::If {
+                cond: bin(ScalarBinaryOp::Eq, var("c"), ScalarExpr::Int(0)),
+                then_stmts: vec![store1("out_scales", var("r"), var("row_scale"))],
+                else_stmts: Vec::new(),
+            });
+            stmts.push(store2(
+                "out",
+                var("r"),
+                var("c"),
+                ScalarExpr::Clamp {
+                    x: Box::new(bin(ScalarBinaryOp::Div, var("y"), var("row_scale"))),
+                    lo: Box::new(ScalarExpr::Float(-127.0)),
+                    hi: Box::new(ScalarExpr::Float(127.0)),
+                },
+            ));
+        } else {
+            stmts.push(store2("out", var("r"), var("c"), normed));
+        }
+
+        Self {
+            params,
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("rows".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("hidden".to_owned()),
+            },
+            stmts,
+        }
+    }
+
     /// Constructs the exact 4-arg Inkling 2 `round_normed_bf16` RMSNorm [`ScalarKernelSpec`].
     #[must_use]
     pub fn rms_norm_round_bf16(hidden: usize, one_plus_weight: bool) -> Self {
@@ -453,6 +587,180 @@ impl ScalarKernelSpec {
         }
     }
 
+    /// Constructs the exact 6-arg Hyper-Connections in-place residual down-mix [`ScalarKernelSpec`]
+    /// (`hyper, branch_out, h_res, h_post, rows, hidden`).
+    #[must_use]
+    pub fn hc_down_mix(streams: usize, act_enc: QuantEncoding) -> Self {
+        let s_count = streams.max(1);
+        let stream_count_u64 = u64::try_from(s_count).unwrap_or(1);
+        let stream_sq_u64 = stream_count_u64 * stream_count_u64;
+        let mut stmts = Vec::with_capacity(s_count * 4 + 3);
+        stmts.push(let_stmt("h_u", u32_cast(var("hidden"))));
+        for s in 0..s_count {
+            let su = u64::try_from(s).unwrap_or(0);
+            let idx = bin(
+                ScalarBinaryOp::Add,
+                bin(
+                    ScalarBinaryOp::Mul,
+                    var("r"),
+                    ScalarExpr::Int(stream_count_u64),
+                ),
+                ScalarExpr::Int(su),
+            );
+            stmts.push(let_stmt(
+                &format!("hb_{s}"),
+                bin(ScalarBinaryOp::Mul, idx, var("h_u")),
+            ));
+            stmts.push(let_stmt(
+                &format!("s_{s}"),
+                load1(
+                    "hyper",
+                    bin(ScalarBinaryOp::Add, var(&format!("hb_{s}")), var("c")),
+                ),
+            ));
+        }
+        stmts.push(let_stmt("b", load2("branch_out", var("r"), var("c"))));
+        for s in 0..s_count {
+            let su = u64::try_from(s).unwrap_or(0);
+            let post_idx = bin(
+                ScalarBinaryOp::Add,
+                bin(
+                    ScalarBinaryOp::Mul,
+                    var("r"),
+                    ScalarExpr::Int(stream_count_u64),
+                ),
+                ScalarExpr::Int(su),
+            );
+            let mut acc = bin(ScalarBinaryOp::Mul, load1("h_post", post_idx), var("b"));
+            for k in 0..s_count {
+                let ku = u64::try_from(k).unwrap_or(0);
+                let res_idx = bin(
+                    ScalarBinaryOp::Add,
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        var("r"),
+                        ScalarExpr::Int(stream_sq_u64),
+                    ),
+                    ScalarExpr::Int(su * stream_count_u64 + ku),
+                );
+                acc = fma(load1("h_res", res_idx), var(&format!("s_{k}")), acc);
+            }
+            stmts.push(store1(
+                "hyper",
+                bin(ScalarBinaryOp::Add, var(&format!("hb_{s}")), var("c")),
+                acc,
+            ));
+        }
+
+        Self {
+            params: vec![
+                buf_param("hyper", ArgRole::State, act_enc, false),
+                buf_param("branch_out", ArgRole::ActivationIn, act_enc, true),
+                buf_param("h_res", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf_param("h_post", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                scalar_param("rows", QuantEncoding::I32),
+                scalar_param("hidden", QuantEncoding::I32),
+            ],
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("rows".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("hidden".to_owned()),
+            },
+            stmts,
+        }
+    }
+
+    /// Constructs the exact 6-arg token embedding table lookup [`ScalarKernelSpec`]
+    /// (`token_ids, weight, out, num_tokens, hidden, vocab_size`).
+    #[must_use]
+    pub fn embed_lookup(weight_enc: QuantEncoding, out_enc: QuantEncoding) -> Self {
+        Self {
+            params: vec![
+                buf_param("token_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                buf_param("weight", ArgRole::ReadOnlyWeight, weight_enc, true),
+                buf_param("out", ArgRole::Output, out_enc, false),
+                scalar_param("num_tokens", QuantEncoding::I32),
+                scalar_param("hidden", QuantEncoding::I32),
+                scalar_param("vocab_size", QuantEncoding::I32),
+            ],
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("num_tokens".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("hidden".to_owned()),
+            },
+            stmts: vec![
+                let_stmt("tok", load1("token_ids", var("r"))),
+                ScalarStmt::If {
+                    cond: bin(ScalarBinaryOp::Lt, var("tok"), u32_cast(var("vocab_size"))),
+                    then_stmts: vec![store2(
+                        "out",
+                        var("r"),
+                        var("c"),
+                        load1(
+                            "weight",
+                            bin(
+                                ScalarBinaryOp::Add,
+                                bin(ScalarBinaryOp::Mul, var("tok"), u32_cast(var("hidden"))),
+                                var("c"),
+                            ),
+                        ),
+                    )],
+                    else_stmts: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    /// Constructs the exact 6-arg Per-Layer Embedding (PLE) gather + scale + in-place residual add
+    /// [`ScalarKernelSpec`] (`x, ple_table, ple_ids, rows, hidden, scale`).
+    #[must_use]
+    pub fn ple_gather_add(act_enc: QuantEncoding) -> Self {
+        Self {
+            params: vec![
+                buf_param("x", ArgRole::State, act_enc, false),
+                buf_param("ple_table", ArgRole::ReadOnlyWeight, act_enc, true),
+                buf_param("ple_ids", ArgRole::Metadata, QuantEncoding::I32, true),
+                scalar_param("rows", QuantEncoding::I32),
+                scalar_param("hidden", QuantEncoding::I32),
+                scalar_param("scale", QuantEncoding::F32),
+            ],
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("rows".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("hidden".to_owned()),
+            },
+            stmts: vec![
+                let_stmt("pid", u32_cast(load1("ple_ids", var("r")))),
+                let_stmt(
+                    "pv",
+                    load1(
+                        "ple_table",
+                        bin(
+                            ScalarBinaryOp::Add,
+                            bin(ScalarBinaryOp::Mul, var("pid"), u32_cast(var("hidden"))),
+                            var("c"),
+                        ),
+                    ),
+                ),
+                store2(
+                    "x",
+                    var("r"),
+                    var("c"),
+                    fma(var("pv"), var("scale"), load2("x", var("r"), var("c"))),
+                ),
+            ],
+        }
+    }
+
     /// Constructs the exact-ABI LayerNorm [`ScalarKernelSpec`]
     /// (`x, weight, [bias], out, num_rows, hidden, eps`).
     #[must_use]
@@ -605,16 +913,15 @@ impl ScalarKernelSpec {
         }
     }
 
-    /// Converts a [`PointwiseStep`] DAG into an exact-ABI 1D `map` [`ScalarKernelSpec`]
-    /// (`in_0..in_{N-1}, out_0..out_{M-1}, num_elems`) whenever all micro-ops map cleanly onto
-    /// [`ScalarExpr`].
+    /// Converts any [`PointwiseStep`] DAG into an exact-ABI 1D `map` [`ScalarKernelSpec`]
+    /// (`in_0..in_{N-1}, out_0..out_{M-1}, num_elems`).
     #[must_use]
-    pub fn try_from_pointwise(
+    pub fn from_pointwise(
         num_inputs: usize,
         steps: &[PointwiseStep],
         output_steps: &[usize],
         act_enc: QuantEncoding,
-    ) -> Option<Self> {
+    ) -> Self {
         let mut params = Vec::with_capacity(num_inputs + output_steps.len() + 1);
         let mut stmts = Vec::with_capacity(num_inputs + steps.len() + output_steps.len());
         for i in 0..num_inputs {
@@ -662,6 +969,15 @@ impl ScalarKernelSpec {
                     lo: Box::new(ScalarExpr::Float(f64::from(min))),
                     hi: Box::new(ScalarExpr::Float(f64::from(max))),
                 },
+                PointwiseOp::LeakyRelu(alpha) => ScalarExpr::Select {
+                    cond: Box::new(bin(ScalarBinaryOp::Ge, arg(0), ScalarExpr::Float(0.0))),
+                    then_val: Box::new(arg(0)),
+                    else_val: Box::new(bin(
+                        ScalarBinaryOp::Mul,
+                        arg(0),
+                        ScalarExpr::Float(f64::from(alpha)),
+                    )),
+                },
                 PointwiseOp::Cast(_) => arg(0),
                 PointwiseOp::Add => bin(ScalarBinaryOp::Add, arg(0), arg(1)),
                 PointwiseOp::Sub => bin(ScalarBinaryOp::Sub, arg(0), arg(1)),
@@ -670,7 +986,11 @@ impl ScalarKernelSpec {
                 PointwiseOp::Max => bin(ScalarBinaryOp::Max, arg(0), arg(1)),
                 PointwiseOp::Min => bin(ScalarBinaryOp::Min, arg(0), arg(1)),
                 PointwiseOp::Pow => bin(ScalarBinaryOp::Pow, arg(0), arg(1)),
-                PointwiseOp::LeakyRelu(_) | PointwiseOp::Where => return None,
+                PointwiseOp::Where => ScalarExpr::Select {
+                    cond: Box::new(bin(ScalarBinaryOp::Ne, arg(0), ScalarExpr::Float(0.0))),
+                    then_val: Box::new(arg(1)),
+                    else_val: Box::new(arg(2)),
+                },
             };
             stmts.push(let_stmt(&format!("v{vid}"), expr));
         }
@@ -682,67 +1002,29 @@ impl ScalarKernelSpec {
                 var(&format!("v{vid}")),
             ));
         }
-        Some(Self {
+        Self {
             params,
             domain: ScalarDomain::Map {
                 var: "idx".to_owned(),
                 bound: ScalarBound::Param("num_elems".to_owned()),
             },
             stmts,
-        })
+        }
     }
-}
 
-#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
-fn lower_helper_block_kernel(
-    sym: &str,
-    spec: &ScalarKernelSpec,
-    program: &KernelProgram,
-    pdl_enabled: bool,
-) -> crate::dsl::block_ir::BlockKernel {
-    let mut sched = program.schedule.clone();
-    sched.pdl.enabled = pdl_enabled;
-    if matches!(spec.domain, ScalarDomain::ReduceRows { .. })
-        && sched.reduce_scope == ReduceScope::Warp
-        && sched.block_threads.max(32) > 32
-    {
-        // Structured helpers (RmsNorm/LayerNorm/Softmax/HC) always use CTA-wide block reductions.
-        sched.reduce_scope = ReduceScope::Block;
+    /// Fallible alias for [`Self::from_pointwise`].
+    #[must_use]
+    pub fn try_from_pointwise(
+        num_inputs: usize,
+        steps: &[PointwiseStep],
+        output_steps: &[usize],
+        act_enc: QuantEncoding,
+    ) -> Option<Self> {
+        Some(Self::from_pointwise(
+            num_inputs,
+            steps,
+            output_steps,
+            act_enc,
+        ))
     }
-    let threads = sched.block_threads.max(32);
-    let launch = LaunchGeometry {
-        block_dim: [threads, 1, 1],
-        default_grid: spec.default_grid_with_reduce(threads, sched.reduce_scope),
-        min_blocks_per_sm: sched.occupancy.min_blocks_per_sm,
-        cluster_size: 1,
-    };
-    let abi = KernelAbi::from_tile_params(&spec.params);
-    lower_scalar_kernel_to_block_ir_with_schedule(sym, abi, launch, spec, &sched)
-        .unwrap_or_else(|e| panic!("internal ScalarKernel helper `{sym}` failed to lower: {e:#}"))
-}
-
-/// Lowers a built-in [`ScalarKernelSpec`] helper through `BlockIr` and emits CUDA source.
-#[cfg(feature = "backend-cuda")]
-pub(crate) fn emit_scalar_helper_cuda(
-    out: &mut String,
-    sym: &str,
-    spec: &ScalarKernelSpec,
-    program: &KernelProgram,
-    is_sm89: bool,
-    pdl_enabled: bool,
-) -> [u32; 3] {
-    let kernel = lower_helper_block_kernel(sym, spec, program, pdl_enabled);
-    crate::dsl::emit_block_cuda::emit_block_kernel_cuda(out, &kernel, is_sm89, pdl_enabled)
-}
-
-/// Lowers a built-in [`ScalarKernelSpec`] helper through `BlockIr` and emits Metal source.
-#[cfg(feature = "backend-metal")]
-pub(crate) fn emit_scalar_helper_metal(
-    out: &mut String,
-    sym: &str,
-    spec: &ScalarKernelSpec,
-    program: &KernelProgram,
-) -> [u32; 3] {
-    let kernel = lower_helper_block_kernel(sym, spec, program, false);
-    crate::dsl::emit_block_metal::emit_block_kernel_metal(out, &kernel)
 }

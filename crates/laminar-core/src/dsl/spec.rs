@@ -25,7 +25,6 @@ use crate::{
         tune::TuneSpace,
         utility_ir::UtilitySpec,
     },
-    dtype::PointwiseStep,
     lang::types::DimExpr,
 };
 
@@ -367,26 +366,6 @@ pub enum KernelBody {
         #[serde(default)]
         accumulate: bool,
     },
-    /// RMS normalization with optional `(1 + w)` offset (Qwen/Gemma style) and fused residual add.
-    RmsNorm {
-        /// Hidden dimension (`K`).
-        hidden: usize,
-        /// Epsilon added to mean-square variance before `rsqrt`.
-        eps: f32,
-        /// Uses `(1.0 + weight[i])` when `true`, or `weight[i]` when `false`.
-        one_plus_weight: bool,
-        /// Fuses `x[i] += residual[i]` prior to normalization.
-        residual_add: bool,
-        /// Optional input/weight activation encoding (`None` defaults to `Bf16`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        act_enc: Option<QuantEncoding>,
-        /// Grouped-modulo weight layout (`w_base = (g * group_size) % weight_len`) with Qwen 4 exact 7-arg ABI.
-        #[serde(default)]
-        grouped: bool,
-        /// Round normalized `x * inv_rms` to BF16 before multiplying by weight (Inkling 2 exact 4-arg ABI).
-        #[serde(default)]
-        round_normed_bf16: bool,
-    },
     /// Fused dual-projection SwiGLU (`silu(x @ W_gate^T) * (x @ W_up^T)`).
     SwiGluFused {
         /// Input hidden dimension (`K`).
@@ -446,20 +425,6 @@ pub enum KernelBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paged_block_size: Option<usize>,
     },
-    /// FlashDecoding stage-2 log-sum-exp reduction combining `out_partial` + `lse_partial` across KV splits.
-    AttentionSplitReduce {
-        /// Per-head dimension (`D`).
-        head_dim: usize,
-        /// Number of query heads.
-        num_q_heads: usize,
-        /// Maximum / static number of KV splits.
-        split_kv: usize,
-        /// Final reduced output encoding (`Bf16`, `F16`, `F32`).
-        out_enc: QuantEncoding,
-        /// Optional sigmoid output gate applied to the final reduced attention output (`out *= sigmoid(gate)`).
-        #[serde(default)]
-        output_gate: bool,
-    },
     /// Tiled causal FlashAttention-style prefill kernel with optional sliding window and softcap.
     AttentionPrefill {
         /// Per-head dimension (`D`).
@@ -487,21 +452,6 @@ pub enum KernelBody {
         /// When `None`, falls back to epilogue `QuantizeOut` or `F32`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         out_enc: Option<QuantEncoding>,
-    },
-    /// Absorbed Multi-Head Latent Attention (MLA) decode over compressed latent cache (DeepSeek-V2/V3/R1, Kimi K2).
-    MlaDecode {
-        /// Compressed KV latent dimension (`c_kv` width, e.g. `512`).
-        kv_lora_rank: usize,
-        /// Decoupled RoPE key/query head dimension (e.g. `64`).
-        qk_rope_head_dim: usize,
-        /// Value head dimension for downstream `W_UV` projection metadata (e.g. `128`).
-        v_head_dim: usize,
-        /// Number of query heads (e.g. `128`).
-        num_q_heads: usize,
-        /// Compressed latent cache encoding (`Fp8E4m3`, `Bf16`, `F16`, `F32`).
-        kv_enc: QuantEncoding,
-        /// Number of parallel sequence splits across blocks.
-        split_kv: usize,
     },
     /// Recurrent Gated DeltaNet (GDN) linear-attention state update step.
     RecurrentGdnStep {
@@ -532,17 +482,6 @@ pub enum KernelBody {
         silu: bool,
         /// Activation input/output encoding (`Bf16`, `F16`, `F32`).
         act_enc: QuantEncoding,
-    },
-    /// Mamba-2 / SSD recurrent state-space model step (`dt = softplus(dt_in + dt_bias)`, `h = exp(A*dt)*h + dt*B*x`).
-    RecurrentSsmStep {
-        /// Number of SSM heads.
-        num_heads: usize,
-        /// Per-head channel dimension (`P`).
-        head_dim: usize,
-        /// Per-head SSM state dimension (`N` / `d_state`).
-        d_state: usize,
-        /// Recurrent state storage encoding (`F32`, `Bf16`, `F16`).
-        state_enc: QuantEncoding,
     },
     /// Fused partial RoPE (`rot_dim <= head_dim`), optional `(1 + w)` QK-RMSNorm, and quantized KV cache write.
     RopeQkNormKvWrite {
@@ -657,28 +596,6 @@ pub enum KernelBody {
         /// Optimizer state (`m`, `v`) encoding (`F32`, `Bf16`, `F16`).
         state_enc: QuantEncoding,
     },
-    /// Generic Inductor-lite fused elementwise micro-DAG kernel across `num_inputs` tensors.
-    FusedElementwise {
-        /// Number of input tensors bound to slots `0..num_inputs`.
-        num_inputs: usize,
-        /// Sequence of SSA pointwise micro-operations.
-        steps: Vec<PointwiseStep>,
-        /// Step indices written to output buffers.
-        output_steps: Vec<usize>,
-        /// Element storage encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
-    /// Token embedding table lookup `out[t, d] = weight[token_ids[t], d]`.
-    EmbedLookup {
-        /// Vocabulary table row count.
-        vocab_size: usize,
-        /// Embedding width (`hidden_size`).
-        hidden: usize,
-        /// Embedding table weight encoding (`F32`, `Bf16`, `F16`).
-        weight_enc: QuantEncoding,
-        /// Output activation encoding (`F32`, `Bf16`, `F16`).
-        out_enc: QuantEncoding,
-    },
     /// Embedding table backward scatter-add `d_weight[token_ids[t], d] += d_out[t, d]`.
     EmbedBwd {
         /// Vocabulary table row count.
@@ -697,17 +614,6 @@ pub enum KernelBody {
         /// Gradient encoding (`F32`, `Bf16`, `F16`).
         act_enc: QuantEncoding,
     },
-    /// Standard LayerNorm `(x - mean) * rsqrt(var + eps) * weight (+ bias)`.
-    LayerNorm {
-        /// Hidden row width.
-        hidden: usize,
-        /// Variance epsilon.
-        eps: f32,
-        /// Whether an additive bias vector is applied.
-        has_bias: bool,
-        /// Input/output encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
     /// Standard LayerNorm backward computing `d_x`, `d_w`, and optional `d_b`.
     LayerNormBwd {
         /// Hidden row width.
@@ -717,55 +623,6 @@ pub enum KernelBody {
         /// Whether bias gradients are accumulated.
         has_bias: bool,
         /// Activation/gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
-    /// Numerically stable row-wise softmax (or softmax backward when `backward = true`).
-    Softmax {
-        /// Row width along the softmax reduction axis.
-        cols: usize,
-        /// Activation/gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-        /// When `true`, computes `d_x = y * (d_y - dot(d_y, y))`.
-        #[serde(default)]
-        backward: bool,
-    },
-    /// 1x32 OCP MXFP8 block quantizer (`BF16/F16/F32 -> E4M3 payload + UE8M0 scale per 32 elements`).
-    QuantizeMxfp8 {
-        /// Row width (`cols % 32 == 0`).
-        cols: usize,
-        /// Input activation/weight encoding (`Bf16`, `F16`, `F32`).
-        act_enc: QuantEncoding,
-    },
-    /// Multi-stream Hyper-Connections up-mix (`H_pre` + fused `(1+w)` RMSNorm), down-mix (`H_res`/`H_post`),
-    /// or residual broadcast-inject (`inject` / `inject_rms_norm`).
-    HyperConnectionsMix {
-        /// Hidden dimension (`hidden % 4 == 0`).
-        hidden: usize,
-        /// Number of hyper-connection residual streams (e.g. `4` for Qwen 4).
-        streams: usize,
-        /// `false` = up-mix + fused `(1+w)` RMSNorm; `true` = in-place residual down-mix.
-        #[serde(default)]
-        is_down: bool,
-        /// RMSNorm epsilon (used for up-mix and fused inject+RMSNorm).
-        eps: f32,
-        /// Activation encoding (`Bf16`, `F16`, `F32`).
-        act_enc: QuantEncoding,
-        /// Optional residual broadcast-inject mode (`None` = standard up/down mix).
-        #[serde(default)]
-        inject_mode: HcInjectMode,
-    },
-    /// Per-Layer Embedding (PLE) table gather + scale + in-place residual add.
-    PleGatherAdd {
-        /// Hidden dimension.
-        hidden: usize,
-        /// Activation / table encoding (`Bf16`, `F16`, `F32`).
-        act_enc: QuantEncoding,
-    },
-    /// Randomized 256-point Walsh-Hadamard transform + B256F INT8 block quantizer.
-    H256QuantB256f {
-        /// Row width (`cols % 256 == 0`).
-        cols: usize,
-        /// Input activation encoding (`Bf16`, `F16`, `F32`).
         act_enc: QuantEncoding,
     },
     /// HINT4XL (`L4G16M8-H256-B256F`) 4-bit LUT-quantized INT8 prefill GEMM.
@@ -795,21 +652,6 @@ pub enum KernelBody {
         is_down: bool,
         /// Output encoding (`Bf16`, `F16`, `F32`).
         out_enc: QuantEncoding,
-    },
-    /// Top-K MoE router with warp bitonic sort and optional sigmoid + gate bias normalization.
-    MoeRouter {
-        /// Number of routed experts (e.g. `128`).
-        num_experts: usize,
-        /// Number of active experts selected per token (`top_k`).
-        top_k: usize,
-        /// Uses sigmoid scoring + gate bias + route scaling (DeepSeek / Inkling 2 style) when `true`.
-        #[serde(default)]
-        sigmoid_bias: bool,
-    },
-    /// Deterministic NaN-aware partial argmax final reduction (`(vals, idxs) -> out_ids`).
-    ArgmaxPartials {
-        /// Reduction block size (e.g. `256`).
-        block_threads: usize,
     },
     /// First-class inline `.lam` scalar kernel (`map` / `reduce_rows`) lowered directly to
     /// 4-pass-verified [`BlockIr`](super::block_ir) for CUDA, Metal, Vulkan, Keel, CPU, and FP64 oracle.
@@ -851,16 +693,12 @@ impl KernelBody {
         match self {
             Self::QuantGemv { .. } => "quant_gemv",
             Self::TiledGemm { .. } => "tiled_gemm",
-            Self::RmsNorm { .. } => "rms_norm",
             Self::SwiGluFused { .. } => "swiglu_fused",
             Self::MoeCombine { .. } => "moe_combine",
             Self::AttentionDecode { .. } => "attention_decode",
-            Self::AttentionSplitReduce { .. } => "attention_split_reduce",
             Self::AttentionPrefill { .. } => "attention_prefill",
-            Self::MlaDecode { .. } => "mla_decode",
             Self::RecurrentGdnStep { .. } => "recurrent_gdn_step",
             Self::CausalConv1dStep { .. } => "causal_conv1d_step",
-            Self::RecurrentSsmStep { .. } => "recurrent_ssm_step",
             Self::RopeQkNormKvWrite { .. } => "rope_qknorm_kv_write",
             Self::CrossEntropyLoss { .. } => "cross_entropy_loss",
             Self::RmsNormBwd { .. } => "rms_norm_bwd",
@@ -868,21 +706,11 @@ impl KernelBody {
             Self::RopeBwd { .. } => "rope_bwd",
             Self::AttentionBwd { .. } => "attention_bwd",
             Self::AdamWStep { .. } => "adamw_step",
-            Self::FusedElementwise { .. } => "fused_elementwise",
-            Self::EmbedLookup { .. } => "embed_lookup",
             Self::EmbedBwd { .. } => "embed_bwd",
             Self::GradClipNorm { .. } => "grad_clip_norm",
-            Self::LayerNorm { .. } => "layer_norm",
             Self::LayerNormBwd { .. } => "layer_norm_bwd",
-            Self::Softmax { .. } => "softmax",
-            Self::QuantizeMxfp8 { .. } => "quantize_mxfp8",
-            Self::HyperConnectionsMix { .. } => "hyper_connections",
-            Self::PleGatherAdd { .. } => "ple_gather_add",
-            Self::H256QuantB256f { .. } => "h256_quant_b256f",
             Self::Hint4XlGemm { .. } => "hint4xl_gemm",
             Self::Hint4XlMoe { .. } => "hint4xl_moe",
-            Self::MoeRouter { .. } => "moe_router",
-            Self::ArgmaxPartials { .. } => "argmax_partials",
             Self::ScalarKernel(_) => "scalar_kernel",
             Self::BlockKernel(_) => "block_kernel",
             Self::Contract(_) => "contract",
@@ -903,35 +731,22 @@ impl KernelBody {
             Self::QuantGemv { weight_enc, .. }
             | Self::TiledGemm { weight_enc, .. }
             | Self::SwiGluFused { weight_enc, .. }
-            | Self::MoeCombine { weight_enc, .. }
-            | Self::EmbedLookup { weight_enc, .. } => *weight_enc,
-            Self::RmsNorm { act_enc, .. } => act_enc.unwrap_or(QuantEncoding::Bf16),
+            | Self::MoeCombine { weight_enc, .. } => *weight_enc,
             Self::AttentionPrefill { .. } => QuantEncoding::Bf16,
-            Self::AttentionDecode { kv_enc, .. }
-            | Self::MlaDecode { kv_enc, .. }
-            | Self::RopeQkNormKvWrite { kv_enc, .. } => *kv_enc,
-            Self::AttentionSplitReduce { out_enc, .. } => *out_enc,
-            Self::RecurrentGdnStep { state_enc, .. } | Self::RecurrentSsmStep { state_enc, .. } => {
-                *state_enc
+            Self::AttentionDecode { kv_enc, .. } | Self::RopeQkNormKvWrite { kv_enc, .. } => {
+                *kv_enc
             }
+            Self::RecurrentGdnStep { state_enc, .. } => *state_enc,
             Self::CausalConv1dStep { act_enc, .. }
             | Self::CrossEntropyLoss { act_enc, .. }
             | Self::RmsNormBwd { act_enc, .. }
             | Self::SiluMulBwd { act_enc, .. }
             | Self::RopeBwd { act_enc, .. }
             | Self::AttentionBwd { act_enc, .. }
-            | Self::FusedElementwise { act_enc, .. }
             | Self::EmbedBwd { act_enc, .. }
             | Self::GradClipNorm { act_enc, .. }
-            | Self::LayerNorm { act_enc, .. }
-            | Self::LayerNormBwd { act_enc, .. }
-            | Self::Softmax { act_enc, .. }
-            | Self::HyperConnectionsMix { act_enc, .. }
-            | Self::PleGatherAdd { act_enc, .. }
-            | Self::H256QuantB256f { act_enc, .. } => *act_enc,
-            Self::QuantizeMxfp8 { .. } => QuantEncoding::Mxfp8,
+            | Self::LayerNormBwd { act_enc, .. } => *act_enc,
             Self::Hint4XlGemm { .. } | Self::Hint4XlMoe { .. } => QuantEncoding::Int8,
-            Self::MoeRouter { .. } | Self::ArgmaxPartials { .. } => QuantEncoding::F32,
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::ScalarKernel(s) => s.primary_encoding(),
             Self::BlockKernel(bk) => bk
@@ -949,19 +764,6 @@ impl KernelBody {
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
-}
-
-/// Hyper-Connections residual broadcast-inject mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HcInjectMode {
-    /// Standard Hyper-Connections up-mix or down-mix (selected by `is_down`).
-    #[default]
-    None,
-    /// In-place residual broadcast-inject (`hyper[r,s,d] += block_out[r,d] * inj_w[r,s]`).
-    Inject,
-    /// Fused in-place residual broadcast-inject + 1-centered RMSNorm with PDL preload.
-    InjectRmsNorm1p,
 }
 
 const fn default_true() -> bool {
@@ -1162,21 +964,9 @@ impl KernelProgram {
                     out.insert("topk_weights".to_owned());
                 }
             }
-            KernelBody::HyperConnectionsMix { inject_mode, .. } => {
-                out.insert("norm_w".to_owned());
-                if *inject_mode == HcInjectMode::InjectRmsNorm1p {
-                    out.insert("hyper".to_owned());
-                    out.insert("inj_w".to_owned());
-                }
-            }
-            KernelBody::RmsNorm { .. }
-            | KernelBody::LayerNorm { .. }
-            | KernelBody::CausalConv1dStep { .. }
+            KernelBody::CausalConv1dStep { .. }
             | KernelBody::RecurrentGdnStep { .. }
-            | KernelBody::RecurrentSsmStep { .. }
-            | KernelBody::RopeQkNormKvWrite { .. }
-            | KernelBody::FusedElementwise { .. }
-            | KernelBody::EmbedLookup { .. } => {
+            | KernelBody::RopeQkNormKvWrite { .. } => {
                 for name in [
                     "weight",
                     "w",

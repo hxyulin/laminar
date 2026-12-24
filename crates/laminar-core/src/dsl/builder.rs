@@ -314,25 +314,24 @@ impl KernelBuilder {
         }
     }
 
-    /// Starts an RMSNorm kernel (`hidden`, `eps`).
+    /// Starts an RMSNorm kernel (`hidden`, `eps`) backed by a portable [`ScalarKernelSpec`].
     #[must_use]
-    pub fn rms_norm(name: impl Into<String>, hidden: usize, eps: f32) -> Self {
+    pub fn rms_norm(name: impl Into<String>, hidden: usize, _eps: f32) -> Self {
         let mut schedule = base_schedule(256);
         schedule.reduce_scope = ReduceScope::Block;
+        schedule.tile_n = u32::try_from(hidden).unwrap_or(2048);
+        schedule.tile_k = u32::try_from(hidden).unwrap_or(2048);
         Self {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
                 entry_symbol: None,
-                body: KernelBody::RmsNorm {
-                    hidden,
-                    eps,
-                    one_plus_weight: false,
-                    residual_add: false,
-                    act_enc: None,
-                    grouped: false,
-                    round_normed_bf16: false,
-                },
+                body: KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
+                    false,
+                    false,
+                    QuantEncoding::Bf16,
+                    QuantEncoding::Bf16,
+                )),
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -452,17 +451,16 @@ impl KernelBuilder {
         self
     }
 
-    /// Sets `(1 + weight)` offset and fused residual add options on `RmsNorm`.
+    /// Sets `(1 + weight)` offset and fused residual add options on an RMSNorm [`ScalarKernel`](KernelBody::ScalarKernel).
     #[must_use]
     pub fn rms_options(mut self, one_plus_weight: bool, residual_add: bool) -> Self {
-        if let KernelBody::RmsNorm {
-            one_plus_weight: opw,
-            residual_add: ra,
-            ..
-        } = &mut self.program.body
-        {
-            *opw = one_plus_weight;
-            *ra = residual_add;
+        if matches!(self.program.body, KernelBody::ScalarKernel(_)) {
+            self.program.body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm(
+                one_plus_weight,
+                residual_add,
+                QuantEncoding::Bf16,
+                QuantEncoding::Bf16,
+            ));
         }
         self
     }

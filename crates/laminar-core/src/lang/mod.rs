@@ -343,32 +343,6 @@ mod tests {
                 tune_space: None,
             },
             KernelProgram {
-                name: "op_rms_norm".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::RmsNorm {
-                    hidden: 2048,
-                    eps: 1e-6,
-                    one_plus_weight: true,
-                    residual_add: true,
-                    act_enc: None,
-                    grouped: false,
-                    round_normed_bf16: false,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Block,
-                    MmaInst::CudaM16n8k16F16,
-                    PdlPolicy {
-                        enabled: true,
-                        wait_after_preload: false,
-                        trigger: PdlTrigger::BeforeEpilogue,
-                    },
-                ),
-                epilogue: vec![EpilogueOp::QuantizeOut(QuantEncoding::Mxfp8)],
-                description: "RMSNorm test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
                 name: "op_swiglu".to_owned(),
                 entry_symbol: None,
                 body: KernelBody::SwiGluFused {
@@ -439,81 +413,6 @@ mod tests {
                 tune_space: None,
             },
             KernelProgram {
-                name: "op_attention_split_reduce".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::AttentionSplitReduce {
-                    head_dim: 256,
-                    num_q_heads: 24,
-                    split_kv: 4,
-                    out_enc: QuantEncoding::Bf16,
-                    output_gate: true,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "Attention split reduce test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_hyper_connections_up".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::HyperConnectionsMix {
-                    hidden: 2048,
-                    streams: 4,
-                    is_down: false,
-                    eps: 1e-6,
-                    act_enc: QuantEncoding::Bf16,
-                    inject_mode: crate::dsl::HcInjectMode::None,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Block,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "Hyper-Connections up-mix test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_ple_gather_add".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::PleGatherAdd {
-                    hidden: 2048,
-                    act_enc: QuantEncoding::Bf16,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "PLE gather-add test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_h256_quant_b256f".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::H256QuantB256f {
-                    cols: 2048,
-                    act_enc: QuantEncoding::Bf16,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "H256 FWHT quantizer test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
                 name: "op_hint4xl_gemm".to_owned(),
                 entry_symbol: None,
                 body: KernelBody::Hint4XlGemm {
@@ -578,27 +477,6 @@ mod tests {
                 tune_space: None,
             },
             KernelProgram {
-                name: "op_mla_decode".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::MlaDecode {
-                    kv_lora_rank: 512,
-                    qk_rope_head_dim: 64,
-                    v_head_dim: 128,
-                    num_q_heads: 128,
-                    kv_enc: QuantEncoding::Fp8E4m3,
-                    split_kv: 4,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "MLA decode test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
                 name: "op_recurrent_gdn".to_owned(),
                 entry_symbol: None,
                 body: KernelBody::RecurrentGdnStep {
@@ -639,25 +517,6 @@ mod tests {
                 ),
                 epilogue: Vec::new(),
                 description: "Causal conv1d test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_recurrent_ssm".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::RecurrentSsmStep {
-                    num_heads: 64,
-                    head_dim: 64,
-                    d_state: 128,
-                    state_enc: QuantEncoding::F32,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "SSM test".to_owned(),
                 tune_space: None,
             },
             KernelProgram {

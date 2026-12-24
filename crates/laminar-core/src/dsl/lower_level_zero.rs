@@ -416,11 +416,20 @@ pub fn emit_level_zero(
 
     let mut src = String::with_capacity(4096);
     let (launch_grid, launch_block) = match &program.body {
-        KernelBody::Contract(spec) => emit_l0_contract(&mut src, &entry_symbol, spec, target)?,
+        KernelBody::Contract(spec) if matches!(spec.geometry, ContractGeometry::Conv2d { .. }) => {
+            emit_l0_contract(&mut src, &entry_symbol, spec, target)?
+        }
+        KernelBody::Contract(spec) => {
+            if crate::dsl::try_lower_to_block_ir(program).is_some() {
+                emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+            } else {
+                emit_l0_contract(&mut src, &entry_symbol, spec, target)?
+            }
+        }
         KernelBody::ScalarKernel(spec) => {
             emit_l0_scalar_kernel(&mut src, &entry_symbol, spec, program, target)?
         }
-        KernelBody::BlockKernel(_) => {
+        KernelBody::BlockKernel(_) | KernelBody::DflashDesc(_) => {
             emit_l0_block_program(&mut src, &entry_symbol, program, target)?
         }
         KernelBody::TiledGemmDesc(spec) => {
@@ -444,20 +453,20 @@ pub fn emit_level_zero(
                 emit_l0_moe_desc(&mut src, &entry_symbol, spec, target)
             }
         }
-        KernelBody::UtilityDesc(spec)
-            if matches!(
-                spec.op,
-                crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
-                    | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
-            ) =>
-        {
-            emit_l0_block_program(&mut src, &entry_symbol, program, target)?
-        }
         KernelBody::UtilityDesc(spec) => {
-            emit_l0_utility_desc(&mut src, &entry_symbol, spec, target)
+            if crate::dsl::try_lower_to_block_ir(program).is_some() {
+                emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+            } else {
+                emit_l0_utility_desc(&mut src, &entry_symbol, spec, target)
+            }
         }
-        KernelBody::DflashDesc(spec) => emit_l0_dflash_desc(&mut src, &entry_symbol, spec, target),
-        KernelBody::Scan(spec) => emit_l0_scan(&mut src, &entry_symbol, spec, target),
+        KernelBody::Scan(spec) => {
+            if crate::dsl::try_lower_to_block_ir(program).is_some() {
+                emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+            } else {
+                emit_l0_scan(&mut src, &entry_symbol, spec, target)
+            }
+        }
         KernelBody::Custom(custom) => {
             if let Some(fallback) = &custom.fallback_op {
                 let mut fb = program.clone();
@@ -1604,29 +1613,6 @@ fn emit_l0_utility_desc(
     let _ = writeln!(
         out,
         "// Level Zero OpenCL-C 2.0 baseline: Utility ({})\n\
-         __attribute__((intel_reqd_sub_group_size(16)))\n\
-         kernel void {sym}(\n    {sig}\n) {{\n\
-             const uint gid = (uint)get_global_id(0);\n\
-             (void)gid;\n\
-         }}",
-        spec.op.keyword()
-    );
-    ([1, 1, 1], [16, 1, 1])
-}
-
-fn emit_l0_dflash_desc(
-    out: &mut String,
-    sym: &str,
-    spec: &crate::dsl::dflash_ir::DflashSpec,
-    target: &TargetSpec,
-) -> ([u32; 3], [u32; 3]) {
-    emit_opencl_preamble(out, target, sym, false);
-    out.push_str(L0_CANONICAL_HELPERS);
-    let params = spec.full_cuda_params();
-    let sig = format_l0_params(&params);
-    let _ = writeln!(
-        out,
-        "// Level Zero OpenCL-C 2.0 baseline: DFlash ({})\n\
          __attribute__((intel_reqd_sub_group_size(16)))\n\
          kernel void {sym}(\n    {sig}\n) {{\n\
              const uint gid = (uint)get_global_id(0);\n\

@@ -959,11 +959,19 @@ impl AttentionSpec {
             "attention_desc `kv_enc` ({}) must be one of bf16, f16, fp8_e4m3, nvfp4, int4_g32",
             self.kv_enc
         );
-        ensure!(
-            self.head_dim > 0 && self.head_dim.is_multiple_of(16),
-            "attention_desc `head_dim` ({}) must be a positive multiple of 16",
-            self.head_dim
-        );
+        if matches!(self.op, AttentionOp::SplitkReduce) {
+            ensure!(
+                self.head_dim > 0,
+                "attention_desc `head_dim` ({}) must be positive",
+                self.head_dim
+            );
+        } else {
+            ensure!(
+                self.head_dim > 0 && self.head_dim.is_multiple_of(16),
+                "attention_desc `head_dim` ({}) must be a positive multiple of 16",
+                self.head_dim
+            );
+        }
         ensure!(
             self.num_q_heads > 0 && self.num_kv_heads > 0,
             "attention_desc `num_q_heads` ({}) and `num_kv_heads` ({}) must be positive",

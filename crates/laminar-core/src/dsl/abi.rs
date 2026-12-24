@@ -13,9 +13,7 @@ use crate::dsl::{
     epilogue_expr::TileParam,
     ext::CustomKernelOp,
     schedule::TargetArch,
-    spec::{
-        ArgRole, HcInjectMode, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding,
-    },
+    spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding},
 };
 
 /// Strongly-typed scalar kernel parameter pairing identifier and element encoding.
@@ -443,10 +441,6 @@ impl KernelProgram {
     /// Returns the strongly-typed [`KernelAbi`] for this kernel program, if its body exposes a
     /// canonical parameter signature.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Maps all 8 declarative IRs, CustomKernelOp, and legacy structured ABI variants into KernelAbi."
-    )]
     pub fn kernel_abi(&self) -> Option<KernelAbi> {
         let mk_arg =
             |name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool| KernelArgSpec {
@@ -513,134 +507,6 @@ impl KernelProgram {
                     ScalarParam::new("top_k", QuantEncoding::I32),
                     ScalarParam::new("inter", QuantEncoding::I32),
                     ScalarParam::new("hidden", QuantEncoding::I32),
-                ],
-                &[],
-            )),
-            KernelBody::RmsNorm { grouped: true, .. } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
-                    mk_arg("w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
-                    mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
-                ],
-                &[
-                    ScalarParam::new("total_groups", QuantEncoding::I32),
-                    ScalarParam::new("group_size", QuantEncoding::I32),
-                    ScalarParam::new("weight_len", QuantEncoding::I32),
-                    ScalarParam::new("eps", QuantEncoding::F32),
-                ],
-                &[],
-            )),
-            KernelBody::HyperConnectionsMix {
-                inject_mode: HcInjectMode::Inject,
-                ..
-            } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("hyper", ArgRole::Output, QuantEncoding::Bf16, false),
-                    mk_arg(
-                        "block_out",
-                        ArgRole::ActivationIn,
-                        QuantEncoding::Bf16,
-                        true,
-                    ),
-                    mk_arg("inj_w", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                ],
-                &[
-                    ScalarParam::new("rows", QuantEncoding::I32),
-                    ScalarParam::new("hidden", QuantEncoding::I32),
-                    ScalarParam::new("hc_count", QuantEncoding::I32),
-                ],
-                &[],
-            )),
-            KernelBody::HyperConnectionsMix {
-                inject_mode: HcInjectMode::InjectRmsNorm1p,
-                ..
-            } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("hyper", ArgRole::State, QuantEncoding::Bf16, false),
-                    mk_arg(
-                        "block_out",
-                        ArgRole::ActivationIn,
-                        QuantEncoding::Bf16,
-                        true,
-                    ),
-                    mk_arg("inj_w", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                    mk_arg("norm_w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
-                    mk_arg("hyper_normed", ArgRole::Output, QuantEncoding::Bf16, false),
-                ],
-                &[
-                    ScalarParam::new("rows", QuantEncoding::I32),
-                    ScalarParam::new("hidden", QuantEncoding::I32),
-                    ScalarParam::new("hc_count", QuantEncoding::I32),
-                    ScalarParam::new("weight_len", QuantEncoding::I32),
-                    ScalarParam::new("eps", QuantEncoding::F32),
-                ],
-                &[],
-            )),
-            KernelBody::RmsNorm {
-                round_normed_bf16: true,
-                ..
-            } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
-                    mk_arg("weight", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
-                    mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
-                ],
-                &[ScalarParam::new("eps", QuantEncoding::F32)],
-                &[],
-            )),
-            KernelBody::MoeRouter { .. } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("logits", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                    mk_arg("bias", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
-                    mk_arg("indices", ArgRole::Output, QuantEncoding::I32, false),
-                    mk_arg("weights", ArgRole::Output, QuantEncoding::F32, false),
-                ],
-                &[
-                    ScalarParam::new("rows", QuantEncoding::I32),
-                    ScalarParam::new("route_scale", QuantEncoding::F32),
-                ],
-                &[],
-            )),
-            KernelBody::ArgmaxPartials { .. } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("vals", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                    mk_arg("idxs", ArgRole::ActivationIn, QuantEncoding::I32, true),
-                    mk_arg("out_ids", ArgRole::Output, QuantEncoding::U32, false),
-                ],
-                &[
-                    ScalarParam::new("rows", QuantEncoding::I32),
-                    ScalarParam::new("count", QuantEncoding::I32),
-                    ScalarParam::new("stride", QuantEncoding::I32),
-                ],
-                &[],
-            )),
-            KernelBody::H256QuantB256f { act_enc, .. } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("x_in", ArgRole::ActivationIn, *act_enc, true),
-                    mk_arg("x_i8", ArgRole::Output, QuantEncoding::Int8, false),
-                    mk_arg("x_scales", ArgRole::Output, QuantEncoding::F32, false),
-                ],
-                &[
-                    ScalarParam::new("rows", QuantEncoding::U32),
-                    ScalarParam::new("K", QuantEncoding::U32),
-                ],
-                &[],
-            )),
-            KernelBody::AttentionSplitReduce {
-                output_gate: true,
-                out_enc,
-                ..
-            } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("part_m", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                    mk_arg("part_l", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                    mk_arg("part_o", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                    mk_arg("gate", ArgRole::ActivationIn, *out_enc, true),
-                    mk_arg("attn_out", ArgRole::Output, *out_enc, false),
-                ],
-                &[
-                    ScalarParam::new("rows", QuantEncoding::I32),
-                    ScalarParam::new("num_q_heads", QuantEncoding::I32),
                 ],
                 &[],
             )),

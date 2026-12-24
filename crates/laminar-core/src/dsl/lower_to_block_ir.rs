@@ -450,11 +450,6 @@ pub fn try_lower_to_block_ir(
             }
             _ => return None,
         },
-        KernelBody::H256QuantB256f { cols, act_enc } => {
-            super::lower_to_block_ir_horizon2::build_h256_quant_b256f(
-                sym, abi, launch, *cols, *act_enc,
-            )
-        }
         KernelBody::AttentionDesc(a) if a.params.is_empty() => match a.op {
             AttentionOp::SplitkReduce => build_gqa_attn_splitk_reduce(sym, abi, launch),
             AttentionOp::QkNormKvAppend if a.kv_enc == QuantEncoding::Nvfp4 => {
@@ -554,6 +549,22 @@ pub fn try_lower_to_block_ir(
             } else {
                 return None;
             }
+        }
+        KernelBody::Scan(s) => super::lower_to_block_ir_scan::try_build_scan_block_kernel(
+            sym,
+            abi,
+            launch,
+            s,
+            program.schedule.pdl,
+        )?,
+        KernelBody::Contract(c) => {
+            super::lower_to_block_ir_contract::try_build_contract_block_kernel(
+                sym,
+                abi,
+                launch,
+                c,
+                &program.schedule,
+            )?
         }
         _ => return None,
     };
@@ -1386,17 +1397,6 @@ pub(crate) fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
             1,
             1,
         ],
-        KernelBody::H256QuantB256f { cols, .. } => {
-            let warps = (sched.block_threads.max(32) / 32).max(1);
-            [
-                u32::try_from(*cols / 256)
-                    .unwrap_or(1)
-                    .div_ceil(warps)
-                    .max(1),
-                1,
-                1,
-            ]
-        }
         KernelBody::ScalarKernel(spec) => {
             let min_threads = if sched.reduce_scope == ReduceScope::Warp {
                 32
@@ -3303,12 +3303,18 @@ mod tests {
         };
 
         // 1. Parse/print round-trip of all 6 Exo-style schedule transforms inside `schedule { ... }`
-        let lam_src = r"kernel sched_demo {
-    op rms_norm(
-        hidden = 1024,
-        eps = 1e-6,
-        act = bf16,
-    );
+        let lam_src = r"kernel sched_demo(
+    act x: bf16,
+    weight w: bf16,
+    out out: bf16,
+    param rows: i32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..1024 {
+        let xv = x[r, c];
+        let inv = rsqrt(mean(xv * xv) + eps);
+        out[r, c] = xv * inv * w[c];
+    }
     schedule {
         threads: 128,
         rows_per_warp: 1,

@@ -71,33 +71,99 @@ kernel qwen4_gdn_conv1d_update_state(
     );
 }
 
-#[doc("Declarative Scan IR Qwen 4 GDN recurrence (f32 state, exact 10-arg ABI, PDL).")]
+#[doc("Composable Scan IR Qwen 4 GDN speculative-verify causal conv1d + SiLU with history recording (exact 8-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    state state: f32,
-    out core_out: bf16,
+kernel qwen4_gdn_conv1d_silu_verify(
+    act x: bf16,
+    weight weight: bf16,
+    act conv_in: bf16,
+    out conv_hist: bf16,
+    out out: bf16,
+    act branch_parent_ptr: i32,
     param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
+    param channels: i32,
 ) {
-    scan delta_rule(
-        nominal_channels = 32,
-        channels = num_v_heads,
+    scan causal_conv1d(
+        mode = verify_history,
+        kernel_size = 4,
+        nominal_channels = 6144,
+        channels = channels,
         rows = rows,
-        input = conv_qkv,
-        decay = a_in,
-        state = state,
-        output = core_out,
-    );
+        input = x,
+        weight = weight,
+        state = conv_in,
+        output = out,
+        hist = conv_hist,
+        branch_parent = branch_parent_ptr,
+    ) {
+        epilogue {
+            silu(acc)
+        }
+    }
+}
 
-    schedule {
-        threads: 256,
+#[doc("Composable Scan IR Qwen 4 GDN batched indirect causal conv1d + SiLU (exact 7-arg ABI, 8-ch uint4 fast path, PDL).")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_gdn_conv1d_silu_batch(
+    act x: bf16,
+    weight weight: bf16,
+    weight conv_ptrs: u64,
+    weight slot_ids: i32,
+    out out: bf16,
+    param batch: i32,
+    param channels: i32,
+) {
+    scan causal_conv1d(
+        mode = batch_indirect(y),
+        kernel_size = 4,
+        nominal_channels = 6144,
+        channels = channels,
+        batch = batch,
+        input = x,
+        weight = weight,
+        output = out,
+        ptrs = conv_ptrs,
+        slot_ids = slot_ids,
+    ) {
+        epilogue {
+            silu(acc)
+        }
+    }
+}
+
+#[doc("Composable Scan IR Qwen 4 GDN batched verify causal conv1d + SiLU (exact 9-arg ABI, 8-ch uint4 fast path, PDL).")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_gdn_conv1d_silu_batch_verify(
+    act x: bf16,
+    weight weight: bf16,
+    weight conv_ptrs: u64,
+    weight slot_ids: i32,
+    out raw_qkv_hist: bf16,
+    out out: bf16,
+    param batch: i32,
+    param w: i32,
+    param channels: i32,
+) {
+    scan causal_conv1d(
+        mode = batch_verify_indirect(y),
+        kernel_size = 4,
+        nominal_channels = 6144,
+        channels = channels,
+        batch = batch,
+        window = w,
+        input = x,
+        weight = weight,
+        output = out,
+        hist = raw_qkv_hist,
+        ptrs = conv_ptrs,
+        slot_ids = slot_ids,
+    ) {
+        epilogue {
+            silu(acc)
+        }
     }
 }
 
@@ -1105,110 +1171,6 @@ kernel qwen4_gdn_chunk64_wy<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_chunk64_state` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_gdn_chunk64_state<N: dim = 1>(
-    weight q_norm_buf: Tensor<[N], bf16>,
-    weight k_norm_buf: Tensor<[N], bf16>,
-    weight w_buf: Tensor<[N], bf16>,
-    out u_buf: Tensor<[N], bf16>,
-    out qs_buf: Tensor<[N], bf16>,
-    weight exp_g_buf: Tensor<[N], f32>,
-    weight exp_tail_buf: Tensor<[N], f32>,
-    out state: Tensor<[N], f32>,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_chunk64_state_impl<0>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
-                              state, rows, num_k_heads, num_v_heads);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_gdn_chunk64_state_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_gdn_chunk64_state_fp16<N: dim = 1>(
-    weight q_norm_buf: Tensor<[N], bf16>,
-    weight k_norm_buf: Tensor<[N], bf16>,
-    weight w_buf: Tensor<[N], bf16>,
-    out u_buf: Tensor<[N], bf16>,
-    out qs_buf: Tensor<[N], bf16>,
-    weight exp_g_buf: Tensor<[N], f32>,
-    weight exp_tail_buf: Tensor<[N], f32>,
-    out state: Tensor<[N], u16>,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_chunk64_state_impl<1>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
-                              state, rows, num_k_heads, num_v_heads);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_gdn_chunk64_state_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_gdn_chunk64_state_bf16<N: dim = 1>(
-    weight q_norm_buf: Tensor<[N], bf16>,
-    weight k_norm_buf: Tensor<[N], bf16>,
-    weight w_buf: Tensor<[N], bf16>,
-    out u_buf: Tensor<[N], bf16>,
-    out qs_buf: Tensor<[N], bf16>,
-    weight exp_g_buf: Tensor<[N], f32>,
-    weight exp_tail_buf: Tensor<[N], f32>,
-    out state: Tensor<[N], u16>,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_chunk64_state_impl<2>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
-                              state, rows, num_k_heads, num_v_heads);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_gdn_chunk64_state_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_gdn_chunk64_state_fp8<N: dim = 1>(
-    weight q_norm_buf: Tensor<[N], bf16>,
-    weight k_norm_buf: Tensor<[N], bf16>,
-    weight w_buf: Tensor<[N], bf16>,
-    out u_buf: Tensor<[N], bf16>,
-    out qs_buf: Tensor<[N], bf16>,
-    weight exp_g_buf: Tensor<[N], f32>,
-    weight exp_tail_buf: Tensor<[N], f32>,
-    out state: Tensor<[N], fp8_e4m3>,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_chunk64_state_impl<3>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
-                              state, rows, num_k_heads, num_v_heads);"#;
-    }
-}
-
 #[doc("Qwen 4 kernel `qwen4_gdn_chunk64_out` migrated from Siphon CUDA into Laminar stdlib.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel qwen4_gdn_chunk64_out<N: dim = 1>(
@@ -1548,38 +1510,6 @@ kernel qwen4_rms_norm_gated_vec4<N: dim = 1>(
     }
 }
 
-#[doc("Composable Scan IR Qwen 4 GDN speculative-verify causal conv1d + SiLU with history recording (exact 8-arg ABI, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_conv1d_silu_verify(
-    act x: bf16,
-    weight weight: bf16,
-    act conv_in: bf16,
-    out conv_hist: bf16,
-    out out: bf16,
-    act branch_parent_ptr: i32,
-    param rows: i32,
-    param channels: i32,
-) {
-    scan causal_conv1d(
-        mode = verify_history,
-        kernel_size = 4,
-        nominal_channels = 6144,
-        channels = channels,
-        rows = rows,
-        input = x,
-        weight = weight,
-        state = conv_in,
-        output = out,
-        hist = conv_hist,
-        branch_parent = branch_parent_ptr,
-    ) {
-        epilogue {
-            silu(acc)
-        }
-    }
-}
-
 #[doc("Declarative Scan IR Qwen 4 GDN verify recurrence saving full F32 state history (exact 11-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_recurrence_verify(
@@ -1675,111 +1605,57 @@ kernel qwen4_gdn_commit_replay(
     }
 }
 
-#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (f32 state, exact 9-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch(
-    weight layer_ptrs: u64,
-    param num_layers: i32,
-    param slot: i32,
-    param conv_elems: i32,
-    param keep: i32,
-    param leaf_row: i32,
+#[doc("Qwen 4 kernel `qwen4_gdn_chunk64_state{Suffix}` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_gdn_chunk64_state_tmpl<N: dim = 1, StateT: dtype, comptime Enc: u32, comptime Suffix: str>(
+    weight q_norm_buf: Tensor<[N], bf16>,
+    weight k_norm_buf: Tensor<[N], bf16>,
+    weight w_buf: Tensor<[N], bf16>,
+    out u_buf: Tensor<[N], bf16>,
+    out qs_buf: Tensor<[N], bf16>,
+    weight exp_g_buf: Tensor<[N], f32>,
+    weight exp_tail_buf: Tensor<[N], f32>,
+    out state: Tensor<[N], StateT>,
+    param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
-    weight slot_ptr: i32,
 ) {
-    scan delta_rule(
-        mode = commit_replay_batch,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        input = layer_ptrs,
-    );
-
     schedule {
         threads: 256,
     }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    using namespace siphon_qwen4_gdn;
+    gdn_chunk64_state_impl<{Enc}>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
+                              state, rows, num_k_heads, num_v_heads);"#;
+    }
 }
 
-#[doc("Composable Scan IR Qwen 4 GDN batched indirect causal conv1d + SiLU (exact 7-arg ABI, 8-ch uint4 fast path, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[doc("Declarative Scan IR Qwen 4 GDN recurrence ({EncDesc} state, exact 10-arg ABI, PDL).")]
+#[pdl(wait_after_preload = WaitPreload, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_conv1d_silu_batch(
-    act x: bf16,
-    weight weight: bf16,
-    weight conv_ptrs: u64,
-    weight slot_ids: i32,
-    out out: bf16,
-    param batch: i32,
-    param channels: i32,
+kernel qwen4_gdn_recurrence_tmpl<
+    StateT: dtype,
+    comptime HasEnc: bool,
+    comptime StateEnc: ident,
+    comptime WaitPreload: bool,
+    comptime EncDesc: str,
+>(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    state state: StateT,
+    out core_out: bf16,
+    param rows: i32,
+    param num_k_heads: i32,
+    param num_v_heads: i32,
 ) {
-    scan causal_conv1d(
-        mode = batch_indirect(y),
-        kernel_size = 4,
-        nominal_channels = 6144,
-        channels = channels,
-        batch = batch,
-        input = x,
-        weight = weight,
-        output = out,
-        ptrs = conv_ptrs,
-        slot_ids = slot_ids,
-    ) {
-        epilogue {
-            silu(acc)
+    scan delta_rule(
+        comptime if HasEnc {
+            state_enc = StateEnc,
         }
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 batched indirect GDN recurrence (f32 state, exact 11-arg ABI, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_batch(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    weight state_ptrs: u64,
-    weight slot_ids: i32,
-    out core_out: bf16,
-    param batch: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = batch_indirect(y),
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        input = conv_qkv,
-        decay = a_in,
-        output = core_out,
-        ptrs = state_ptrs,
-        slot_ids = slot_ids,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 GDN recurrence (f16 state, exact 10-arg ABI, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_fp16(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    state state: u16,
-    out core_out: bf16,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        state_enc = f16,
         nominal_channels = 32,
         channels = num_v_heads,
         rows = rows,
@@ -1794,41 +1670,10 @@ kernel qwen4_gdn_recurrence_fp16(
     }
 }
 
-#[doc("Declarative Scan IR Qwen 4 GDN recurrence (bf16 state, exact 10-arg ABI, PDL).")]
+#[doc("Declarative Scan IR Qwen 4 GDN verify-record recurrence ({StateEnc} state, exact 14-arg ABI).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_bf16(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    state state: u16,
-    out core_out: bf16,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        state_enc = bf16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        rows = rows,
-        input = conv_qkv,
-        decay = a_in,
-        state = state,
-        output = core_out,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 GDN verify-record recurrence (f16 state, exact 14-arg ABI).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_fp16(
+kernel qwen4_gdn_recurrence_verify_record_u16_tmpl<comptime StateEnc: ident>(
     act conv_qkv: bf16,
     act b_in: bf16,
     act a_in: bf16,
@@ -1846,7 +1691,7 @@ kernel qwen4_gdn_recurrence_verify_record_fp16(
 ) {
     scan delta_rule(
         mode = verify_record,
-        state_enc = f16,
+        state_enc = StateEnc,
         nominal_channels = 32,
         channels = num_v_heads,
         rows = rows,
@@ -1863,47 +1708,9 @@ kernel qwen4_gdn_recurrence_verify_record_fp16(
     }
 }
 
-#[doc("Declarative Scan IR Qwen 4 GDN verify-record recurrence (bf16 state, exact 14-arg ABI).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay ({EncDesc} state, exact 9-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_bf16(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    weight state_in: u16,
-    out rec_k: f32,
-    out rec_v: f32,
-    out rec_db: f32,
-    out core_out: bf16,
-    meta branch_parent_ptr: i32,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = verify_record,
-        state_enc = bf16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        rows = rows,
-        input = conv_qkv,
-        decay = a_in,
-        state = state_in,
-        output = core_out,
-        hist = rec_k,
-        branch_parent = branch_parent_ptr,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (f16 state, exact 9-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch_fp16(
+kernel qwen4_gdn_commit_replay_batch_tmpl<comptime HasEnc: bool, comptime StateEnc: ident, comptime EncDesc: str>(
     weight layer_ptrs: u64,
     param num_layers: i32,
     param slot: i32,
@@ -1916,7 +1723,9 @@ kernel qwen4_gdn_commit_replay_batch_fp16(
 ) {
     scan delta_rule(
         mode = commit_replay_batch,
-        state_enc = f16,
+        comptime if HasEnc {
+            state_enc = StateEnc,
+        }
         nominal_channels = 32,
         channels = num_v_heads,
         input = layer_ptrs,
@@ -1927,36 +1736,15 @@ kernel qwen4_gdn_commit_replay_batch_fp16(
     }
 }
 
-#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (bf16 state, exact 9-arg ABI).")]
+#[doc("Declarative Scan IR Qwen 4 batched indirect GDN recurrence ({EncDesc} state, exact 11-arg ABI, PDL).")]
+#[pdl(wait_after_preload = WaitPreload, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch_bf16(
-    weight layer_ptrs: u64,
-    param num_layers: i32,
-    param slot: i32,
-    param conv_elems: i32,
-    param keep: i32,
-    param leaf_row: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-    weight slot_ptr: i32,
-) {
-    scan delta_rule(
-        mode = commit_replay_batch,
-        state_enc = bf16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        input = layer_ptrs,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 batched indirect GDN recurrence (f16 state, exact 11-arg ABI, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_batch_fp16(
+kernel qwen4_gdn_recurrence_batch_tmpl<
+    comptime HasEnc: bool,
+    comptime StateEnc: ident,
+    comptime WaitPreload: bool,
+    comptime EncDesc: str,
+>(
     act conv_qkv: bf16,
     act b_in: bf16,
     act a_in: bf16,
@@ -1971,7 +1759,9 @@ kernel qwen4_gdn_recurrence_batch_fp16(
 ) {
     scan delta_rule(
         mode = batch_indirect(y),
-        state_enc = f16,
+        comptime if HasEnc {
+            state_enc = StateEnc,
+        }
         nominal_channels = 32,
         channels = num_v_heads,
         batch = batch,
@@ -1987,44 +1777,10 @@ kernel qwen4_gdn_recurrence_batch_fp16(
     }
 }
 
-#[doc("Declarative Scan IR Qwen 4 batched indirect GDN recurrence (bf16 state, exact 11-arg ABI, PDL).")]
+#[doc("Qwen 4 kernel `qwen4_gdn_fused_step_{Suffix}` migrated from Siphon CUDA into Laminar stdlib.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_batch_bf16(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    weight state_ptrs: u64,
-    weight slot_ids: i32,
-    out core_out: bf16,
-    param batch: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = batch_indirect(y),
-        state_enc = bf16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        input = conv_qkv,
-        decay = a_in,
-        output = core_out,
-        ptrs = state_ptrs,
-        slot_ids = slot_ids,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_gdn_fused_step_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_fused_step_fp16<N: dim = 1>(
+kernel qwen4_gdn_fused_step_u16_tmpl<N: dim = 1, comptime IsBf16: bool, comptime Suffix: str>(
     act raw_qkv: Tensor<[N], bf16>,
     weight conv_w: Tensor<[N], bf16>,
     state conv_state: Tensor<[N], bf16>,
@@ -2053,163 +1809,41 @@ kernel qwen4_gdn_fused_step_fp16<N: dim = 1>(
 
     intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_gdn;
-    gdn_fused_step_u16_impl<false>(raw_qkv, conv_w, conv_state, b_in, a_in, x_mixed, w_b, w_a,
+    gdn_fused_step_u16_impl<{IsBf16}>(raw_qkv, conv_w, conv_state, b_in, a_in, x_mixed, w_b, w_a,
                                    a_log, dt_bias, z_in, norm_w, state, core_out, normed_out,
                                    qk_done, head_done, num_k_heads, num_v_heads, eps, use_sigmoid);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_fused_step_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence ({EncDesc} state, exact 15-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_fused_step_bf16<N: dim = 1>(
-    act raw_qkv: Tensor<[N], bf16>,
-    weight conv_w: Tensor<[N], bf16>,
-    state conv_state: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    act x_mixed: Tensor<[N], bf16>,
-    weight w_b: Tensor<[N], bf16>,
-    weight w_a: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    act z_in: Tensor<[N], bf16>,
-    weight norm_w: Tensor<[N], bf16>,
-    state state: Tensor<[N], u16>,
-    state core_out: Tensor<[N], bf16>,
-    out normed_out: Tensor<[N], bf16>,
-    state qk_done: Tensor<[N], u32>,
-    state head_done: Tensor<[N], u32>,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-    param eps: f32,
-    param use_sigmoid: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_fused_step_u16_impl<true>(raw_qkv, conv_w, conv_state, b_in, a_in, x_mixed, w_b, w_a,
-                                  a_log, dt_bias, z_in, norm_w, state, core_out, normed_out,
-                                  qk_done, head_done, num_k_heads, num_v_heads, eps, use_sigmoid);"#;
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 GDN recurrence (fp8_e4m3 state, exact 10-arg ABI, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_fp8(
+kernel qwen4_gdn_recurrence_verify_record_batch_tmpl<
+    comptime HasEnc: bool,
+    comptime StateEnc: ident,
+    comptime EncDesc: str,
+>(
     act conv_qkv: bf16,
     act b_in: bf16,
     act a_in: bf16,
     weight a_log: f32,
     weight dt_bias: f32,
-    state state: fp8_e4m3,
-    out core_out: bf16,
-    param rows: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        state_enc = fp8_e4m3,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        rows = rows,
-        input = conv_qkv,
-        decay = a_in,
-        state = state,
-        output = core_out,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (fp8_e4m3 state, exact 9-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch_fp8(
-    weight layer_ptrs: u64,
-    param num_layers: i32,
-    param slot: i32,
-    param conv_elems: i32,
-    param keep: i32,
-    param leaf_row: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-    weight slot_ptr: i32,
-) {
-    scan delta_rule(
-        mode = commit_replay_batch,
-        state_enc = fp8_e4m3,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        input = layer_ptrs,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Composable Scan IR Qwen 4 GDN batched verify causal conv1d + SiLU (exact 9-arg ABI, 8-ch uint4 fast path, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_conv1d_silu_batch_verify(
-    act x: bf16,
-    weight weight: bf16,
-    weight conv_ptrs: u64,
+    weight state_ptrs: u64,
     weight slot_ids: i32,
-    out raw_qkv_hist: bf16,
-    out out: bf16,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
     param batch: i32,
     param w: i32,
-    param channels: i32,
+    param num_k_heads: i32,
+    param num_v_heads: i32,
 ) {
-    scan causal_conv1d(
+    scan delta_rule(
         mode = batch_verify_indirect(y),
-        kernel_size = 4,
-        nominal_channels = 6144,
-        channels = channels,
-        batch = batch,
-        window = w,
-        input = x,
-        weight = weight,
-        output = out,
-        hist = raw_qkv_hist,
-        ptrs = conv_ptrs,
-        slot_ids = slot_ids,
-    ) {
-        epilogue {
-            silu(acc)
+        comptime if HasEnc {
+            state_enc = StateEnc,
         }
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (f32 state, exact 15-arg ABI, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_f32(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    weight state_ptrs: u64,
-    weight slot_ids: i32,
-    out rec_k: f32,
-    out rec_v: f32,
-    out rec_db: f32,
-    out core_out: bf16,
-    param batch: i32,
-    param w: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = batch_verify_indirect(y),
         nominal_channels = 32,
         channels = num_v_heads,
         batch = batch,
@@ -2227,129 +1861,13 @@ kernel qwen4_gdn_recurrence_verify_record_batch_f32(
     }
 }
 
-#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (f16 state, exact 15-arg ABI, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay ({EncDesc} state, exact 8-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_fp16(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    weight state_ptrs: u64,
-    weight slot_ids: i32,
-    out rec_k: f32,
-    out rec_v: f32,
-    out rec_db: f32,
-    out core_out: bf16,
-    param batch: i32,
-    param w: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = batch_verify_indirect(y),
-        state_enc = f16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        window = w,
-        input = conv_qkv,
-        decay = a_in,
-        output = core_out,
-        hist = rec_k,
-        ptrs = state_ptrs,
-        slot_ids = slot_ids,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (bf16 state, exact 15-arg ABI, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_bf16(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    weight state_ptrs: u64,
-    weight slot_ids: i32,
-    out rec_k: f32,
-    out rec_v: f32,
-    out rec_db: f32,
-    out core_out: bf16,
-    param batch: i32,
-    param w: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = batch_verify_indirect(y),
-        state_enc = bf16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        window = w,
-        input = conv_qkv,
-        decay = a_in,
-        output = core_out,
-        hist = rec_k,
-        ptrs = state_ptrs,
-        slot_ids = slot_ids,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (fp8_e4m3 state, exact 15-arg ABI, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_fp8(
-    act conv_qkv: bf16,
-    act b_in: bf16,
-    act a_in: bf16,
-    weight a_log: f32,
-    weight dt_bias: f32,
-    weight state_ptrs: u64,
-    weight slot_ids: i32,
-    out rec_k: f32,
-    out rec_v: f32,
-    out rec_db: f32,
-    out core_out: bf16,
-    param batch: i32,
-    param w: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = batch_verify_indirect(y),
-        state_enc = fp8_e4m3,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        window = w,
-        input = conv_qkv,
-        decay = a_in,
-        output = core_out,
-        hist = rec_k,
-        ptrs = state_ptrs,
-        slot_ids = slot_ids,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (f32 state, exact 8-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_f32(
+kernel qwen4_gdn_commit_replay_multi_slot_tmpl<
+    comptime HasEnc: bool,
+    comptime StateEnc: ident,
+    comptime EncDesc: str,
+>(
     weight layer_ptrs: u64,
     weight slot_ids: i32,
     weight keep_per_stream: i32,
@@ -2361,6 +1879,9 @@ kernel qwen4_gdn_commit_replay_multi_slot_f32(
 ) {
     scan delta_rule(
         mode = commit_replay_multi_slot,
+        comptime if HasEnc {
+            state_enc = StateEnc,
+        }
         nominal_channels = 32,
         channels = num_v_heads,
         batch = batch,
@@ -2374,86 +1895,63 @@ kernel qwen4_gdn_commit_replay_multi_slot_f32(
     }
 }
 
-#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (f16 state, exact 8-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_fp16(
-    weight layer_ptrs: u64,
-    weight slot_ids: i32,
-    weight keep_per_stream: i32,
-    param batch: i32,
-    param w: i32,
-    param conv_dim: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = commit_replay_multi_slot,
-        state_enc = f16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        window = w,
-        input = layer_ptrs,
-        slot_ids = slot_ids,
-    );
-
-    schedule {
-        threads: 256,
-    }
+for comptime (Slug, StateT, Enc, Suffix) in [
+    ("qwen4_gdn_chunk64_state", f32, 0, ""),
+    ("qwen4_gdn_chunk64_state_fp16", u16, 1, "_fp16"),
+    ("qwen4_gdn_chunk64_state_bf16", u16, 2, "_bf16"),
+    ("qwen4_gdn_chunk64_state_fp8", fp8_e4m3, 3, "_fp8"),
+] {
+    export qwen4_gdn_chunk64_state_tmpl<StateT, Enc, Suffix> as "{Slug}";
 }
 
-#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (bf16 state, exact 8-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_bf16(
-    weight layer_ptrs: u64,
-    weight slot_ids: i32,
-    weight keep_per_stream: i32,
-    param batch: i32,
-    param w: i32,
-    param conv_dim: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = commit_replay_multi_slot,
-        state_enc = bf16,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        window = w,
-        input = layer_ptrs,
-        slot_ids = slot_ids,
-    );
-
-    schedule {
-        threads: 256,
-    }
+for comptime (Slug, StateT, HasEnc, StateEnc, WaitPreload, EncDesc) in [
+    ("qwen4_gdn_recurrence", f32, false, f32, false, "f32"),
+    ("qwen4_gdn_recurrence_fp16", u16, true, f16, true, "f16"),
+    ("qwen4_gdn_recurrence_bf16", u16, true, bf16, true, "bf16"),
+    ("qwen4_gdn_recurrence_fp8", fp8_e4m3, true, fp8_e4m3, false, "fp8_e4m3"),
+] {
+    export qwen4_gdn_recurrence_tmpl<StateT, HasEnc, StateEnc, WaitPreload, EncDesc> as "{Slug}";
 }
 
-#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (fp8_e4m3 state, exact 8-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_fp8(
-    weight layer_ptrs: u64,
-    weight slot_ids: i32,
-    weight keep_per_stream: i32,
-    param batch: i32,
-    param w: i32,
-    param conv_dim: i32,
-    param num_k_heads: i32,
-    param num_v_heads: i32,
-) {
-    scan delta_rule(
-        mode = commit_replay_multi_slot,
-        state_enc = fp8_e4m3,
-        nominal_channels = 32,
-        channels = num_v_heads,
-        batch = batch,
-        window = w,
-        input = layer_ptrs,
-        slot_ids = slot_ids,
-    );
+for comptime (Slug, StateEnc) in [("qwen4_gdn_recurrence_verify_record_fp16", f16), ("qwen4_gdn_recurrence_verify_record_bf16", bf16)] {
+    export qwen4_gdn_recurrence_verify_record_u16_tmpl<StateEnc> as "{Slug}";
+}
 
-    schedule {
-        threads: 256,
-    }
+for comptime (Slug, HasEnc, StateEnc, EncDesc) in [
+    ("qwen4_gdn_commit_replay_batch", false, f32, "f32"),
+    ("qwen4_gdn_commit_replay_batch_fp16", true, f16, "f16"),
+    ("qwen4_gdn_commit_replay_batch_bf16", true, bf16, "bf16"),
+    ("qwen4_gdn_commit_replay_batch_fp8", true, fp8_e4m3, "fp8_e4m3"),
+] {
+    export qwen4_gdn_commit_replay_batch_tmpl<HasEnc, StateEnc, EncDesc> as "{Slug}";
+}
+
+for comptime (Slug, HasEnc, StateEnc, WaitPreload, EncDesc) in [
+    ("qwen4_gdn_recurrence_batch", false, f32, false, "f32"),
+    ("qwen4_gdn_recurrence_batch_fp16", true, f16, true, "f16"),
+    ("qwen4_gdn_recurrence_batch_bf16", true, bf16, true, "bf16"),
+] {
+    export qwen4_gdn_recurrence_batch_tmpl<HasEnc, StateEnc, WaitPreload, EncDesc> as "{Slug}";
+}
+
+for comptime (Slug, IsBf16, Suffix) in [("qwen4_gdn_fused_step_fp16", false, "fp16"), ("qwen4_gdn_fused_step_bf16", true, "bf16")] {
+    export qwen4_gdn_fused_step_u16_tmpl<IsBf16, Suffix> as "{Slug}";
+}
+
+for comptime (Slug, HasEnc, StateEnc, EncDesc) in [
+    ("qwen4_gdn_recurrence_verify_record_batch_f32", false, f32, "f32"),
+    ("qwen4_gdn_recurrence_verify_record_batch_fp16", true, f16, "f16"),
+    ("qwen4_gdn_recurrence_verify_record_batch_bf16", true, bf16, "bf16"),
+    ("qwen4_gdn_recurrence_verify_record_batch_fp8", true, fp8_e4m3, "fp8_e4m3"),
+] {
+    export qwen4_gdn_recurrence_verify_record_batch_tmpl<HasEnc, StateEnc, EncDesc> as "{Slug}";
+}
+
+for comptime (Slug, HasEnc, StateEnc, EncDesc) in [
+    ("qwen4_gdn_commit_replay_multi_slot_f32", false, f32, "f32"),
+    ("qwen4_gdn_commit_replay_multi_slot_fp16", true, f16, "f16"),
+    ("qwen4_gdn_commit_replay_multi_slot_bf16", true, bf16, "bf16"),
+    ("qwen4_gdn_commit_replay_multi_slot_fp8", true, fp8_e4m3, "fp8_e4m3"),
+] {
+    export qwen4_gdn_commit_replay_multi_slot_tmpl<HasEnc, StateEnc, EncDesc> as "{Slug}";
 }

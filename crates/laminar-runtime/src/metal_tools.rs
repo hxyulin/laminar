@@ -689,66 +689,6 @@ fn build_synthetic_metal_launch(
                 check_bytes: c_bytes.min(64 * 1024),
             }))
         }
-        KernelBody::HyperConnectionsMix {
-            hidden,
-            streams,
-            is_down,
-            eps,
-            act_enc,
-            ..
-        } => {
-            let rows = 1usize;
-            let elem_bytes = act_enc.payload_bits().div_ceil(8).max(2);
-            let h_bytes = (rows * (*streams) * (*hidden) * elem_bytes).max(64);
-            let row_bytes = (rows * (*hidden) * elem_bytes).max(64);
-            if *is_down {
-                let mut bh = rt.alloc_buffer(h_bytes)?;
-                let mut bbr = rt.alloc_buffer(row_bytes)?;
-                let mut bhr = rt.alloc_buffer((rows * (*streams) * (*streams) * 4).max(64))?;
-                let mut bhp = rt.alloc_buffer((rows * (*streams) * 4).max(64))?;
-                fill_bf16_buf(bh.as_bytes_mut(), |i| {
-                    (((i * 17) % 23) as f32 - 11.0) * 0.05
-                });
-                fill_bf16_buf(bbr.as_bytes_mut(), |i| {
-                    (((i * 11) % 19) as f32 - 9.0) * 0.05
-                });
-                fill_f32_buf(bhr.as_bytes_mut(), |i| 0.2 + (i % 5) as f32 * 0.05);
-                fill_f32_buf(bhp.as_bytes_mut(), |i| 0.3 + (i % 4) as f32 * 0.05);
-                let params = [(rows as u32).to_le_bytes(), (*hidden as u32).to_le_bytes()].concat();
-                Ok(Some(MetalSyntheticLaunch {
-                    buffers: vec![bh, bbr, bhr, bhp],
-                    params,
-                    grid: [grid[0], rows as u32, 1],
-                    block,
-                    out_buf_idx: 0,
-                    check_bytes: h_bytes.min(64 * 1024),
-                }))
-            } else {
-                let mut bh = rt.alloc_buffer(h_bytes)?;
-                let mut bp = rt.alloc_buffer((rows * (*streams) * 4).max(64))?;
-                let mut bnw = rt.alloc_buffer(row_bytes)?;
-                let out_buf = rt.alloc_buffer(row_bytes)?;
-                fill_bf16_buf(bh.as_bytes_mut(), |i| {
-                    (((i * 13) % 23) as f32 - 11.0) * 0.05
-                });
-                fill_f32_buf(bp.as_bytes_mut(), |i| 0.25 + (i % 4) as f32 * 0.05);
-                fill_bf16_buf(bnw.as_bytes_mut(), |i| ((i % 7) as f32 - 3.0) * 0.02);
-                let params = [
-                    (rows as u32).to_le_bytes(),
-                    (*hidden as u32).to_le_bytes(),
-                    eps.to_le_bytes(),
-                ]
-                .concat();
-                Ok(Some(MetalSyntheticLaunch {
-                    buffers: vec![bh, bp, bnw, out_buf],
-                    params,
-                    grid: [rows as u32, 1, 1],
-                    block,
-                    out_buf_idx: 3,
-                    check_bytes: row_bytes.min(64 * 1024),
-                }))
-            }
-        }
         KernelBody::Hint4XlMoe {
             hidden,
             intermediate,
@@ -1252,6 +1192,7 @@ fn build_synthetic_metal_launch(
                     }
                     TileParam::Scalar { name, encoding } => {
                         if name == "pdl_active" {
+                            params.extend_from_slice(&0u32.to_le_bytes());
                             continue;
                         }
                         let lower = name.to_ascii_lowercase();

@@ -169,10 +169,6 @@ pub fn emit_wgsl(
                 src.push_str(WGSL_Q4_0_MATVEC);
                 ([1, 1, 1], [64, 1, 1])
             }
-            KernelBody::RmsNorm { .. } => {
-                src.push_str(WGSL_RMSNORM);
-                ([1, 1, 1], [256, 1, 1])
-            }
             KernelBody::Custom(custom) => {
                 if let Some(fallback) = &custom.fallback_op {
                     let mut fb = program.clone();

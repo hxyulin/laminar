@@ -157,191 +157,6 @@ kernel qwen4_moe_router_gemv_top8_bf16<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_linear_fp8_k2048_warp_rows_b8` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_linear_fp8_k2048_warp_rows_b8<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-#if SIPHON_SM89
-    linear_fp8_mma_128b_rows_impl<2048, 2, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#else
-    linear_fp8_mma_kt2_b8_impl<2048, 2, 2>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#endif"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_linear_fp8_k2048_warp_rows16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_linear_fp8_k2048_warp_rows16<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-#if SIPHON_SM89
-    linear_fp8_mma_128b_rows16_split_impl<2048, 2, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#else
-    linear_fp8_mma_kt2_rows16_split_impl<2048, 2, 2>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#endif"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_linear_fp8_k4096_warp_rows` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_linear_fp8_k4096_warp_rows<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-#if SIPHON_SM89
-    linear_fp8_mma_128b_rows_impl<4096, 4, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#else
-    linear_fp8_mma_rows_impl<4096, 4, 3, 8, 1>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#endif"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_linear_fp8_k4096_warp_rows_b8` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_linear_fp8_k4096_warp_rows_b8<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-#if SIPHON_SM89
-    linear_fp8_mma_128b_rows_impl<4096, 4, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#else
-    linear_fp8_mma_rows_impl<4096, 4, 3, 16, 1>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#endif"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_linear_fp8_k4096_warp_rows16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_linear_fp8_k4096_warp_rows16<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-#if SIPHON_SM89
-    linear_fp8_mma_128b_rows16_split_impl<4096, 4, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#else
-    linear_fp8_mma_rows16_split_impl<4096, 4, 3>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
-#endif"#;
-    }
-}
-
 #[doc("Declarative ScalarKernel Qwen 4 BF16 SwiGLU elementwise activation (exact 4-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
@@ -489,203 +304,6 @@ kernel qwen4_experts_reduce_shared(
     }
 }
 
-#[doc("Declarative MoeSpec Qwen 4 multi-row NVFP4 routed expert Gate+Up+SwiGLU (exact 13-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_gate_up_nvfp4_rows(
-    weight x: bf16,
-    weight topk_ids: i32,
-    weight gate_w: fp8_e4m3,
-    weight gate_s: fp8_e4m3,
-    weight gate_s2: f32,
-    weight up_w: fp8_e4m3,
-    weight up_s: fp8_e4m3,
-    weight up_s2: f32,
-    out mid: bf16,
-    param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_gate_up,
-        weight = nvfp4,
-        activation = swiglu,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative MoeSpec Qwen 4 multi-row NVFP4 routed expert Down+Combine+Shared (exact 13-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_down_combine_nvfp4_rows(
-    weight mid: bf16,
-    weight topk_ids: i32,
-    weight topk_weights: f32,
-    weight down_w: fp8_e4m3,
-    weight down_s: fp8_e4m3,
-    weight down_s2: f32,
-    weight shared_out: bf16,
-    weight shared_gate: bf16,
-    out out: bf16,
-    param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_down_combine,
-        weight = nvfp4,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative UtilitySpec Qwen 4 SMEM-staged per-row FP8 E4M3 GEMV (exact 7-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gemv_fp8 {
-    utility_desc(
-        op = gemv_fp8,
-    );
-}
-
-#[doc("Declarative UtilitySpec Qwen 4 small-batch 1..=8 FP8 E4M3 GEMV (exact 7-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gemv_fp8_rows(
-    weight w: fp8_e4m3,
-    weight scale: f32,
-    weight x: bf16,
-    out out: bf16,
-    param rows: i32,
-    param n: i32,
-    param k: i32,
-) {
-    utility_desc(
-        op = gemv_fp8,
-    );
-}
-
-#[doc("Declarative MoeSpec Qwen 4 MTP per-row FP8 routed expert Gate+Up+SwiGLU (exact 11-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_mtp_experts_gate_up_fp8(
-    weight x: bf16,
-    weight topk_ids: i32,
-    weight gate_q: fp8_e4m3,
-    weight gate_s: f32,
-    weight up_q: fp8_e4m3,
-    weight up_s: f32,
-    out mid: bf16,
-    param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_gate_up,
-        weight = fp8_e4m3,
-        activation = swiglu,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative MoeSpec Qwen 4 MTP per-row FP8 routed expert Down+Combine+Shared (exact 12-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_mtp_experts_down_combine_fp8(
-    weight mid: bf16,
-    weight topk_ids: i32,
-    weight topk_weights: f32,
-    weight down_q: fp8_e4m3,
-    weight down_s: f32,
-    weight shared_out: bf16,
-    weight shared_gate: bf16,
-    out out: bf16,
-    param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_down_combine,
-        weight = fp8_e4m3,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative MoeSpec Qwen 4 decode BF16 routed expert Gate+Up+SwiGLU (exact 6-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_gate_up_bf16_decode(
-    weight x: bf16,
-    weight topk_ids: i32,
-    weight gate_up_w: bf16,
-    out mid: bf16,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_gate_up,
-        activation = swiglu,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative MoeSpec Qwen 4 multi-row BF16 routed expert Gate+Up+SwiGLU (exact 8-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_gate_up_bf16_rows(
-    weight x: bf16,
-    weight topk_ids: i32,
-    weight gate_up_w: bf16,
-    out mid: bf16,
-    param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_gate_up,
-        activation = swiglu,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
 #[doc("Composable Contract IR Qwen 4 BF16 MoE down-projection + gated shared expert combine (exact 10-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_experts_down_combine_bf16_decode(
@@ -711,307 +329,28 @@ kernel qwen4_experts_down_combine_bf16_decode(
     }
 }
 
-#[doc("Declarative MoeSpec Qwen 4 multi-row BF16 routed expert Down+Combine+Shared (exact 11-arg ABI).")]
+#[doc("Declarative UtilitySpec Qwen 4 SMEM-staged per-row FP8 E4M3 GEMV (exact 7-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_down_combine_bf16_rows(
-    weight mid: bf16,
-    weight topk_ids: i32,
-    weight topk_weights: f32,
-    weight down_w: bf16,
-    weight shared_out: bf16,
-    weight shared_gate: bf16,
-    out out: bf16,
-    param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_down_combine,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
+kernel qwen4_gemv_fp8 {
+    utility_desc(
+        op = gemv_fp8,
     );
-
-    schedule {
-        threads: 256,
-    }
 }
 
-#[doc("Declarative MoeSpec Qwen 4 decode block-128 FP8 routed expert Gate+Up+SwiGLU (exact 9-arg ABI).")]
+#[doc("Declarative UtilitySpec Qwen 4 small-batch 1..=8 FP8 E4M3 GEMV (exact 7-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_gate_up_fp8_b128_decode(
+kernel qwen4_gemv_fp8_rows(
+    weight w: fp8_e4m3,
+    weight scale: f32,
     weight x: bf16,
-    weight topk_ids: i32,
-    weight gate_w: fp8_e4m3,
-    weight gate_s: f32,
-    weight up_w: fp8_e4m3,
-    weight up_s: f32,
-    out mid: bf16,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_gate_up,
-        weight = fp8_b128,
-        activation = swiglu,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative MoeSpec Qwen 4 multi-row block-128 FP8 routed expert Gate+Up+SwiGLU (exact 11-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_gate_up_fp8_b128_rows(
-    weight x: bf16,
-    weight topk_ids: i32,
-    weight gate_w: fp8_e4m3,
-    weight gate_s: f32,
-    weight up_w: fp8_e4m3,
-    weight up_s: f32,
-    out mid: bf16,
-    param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_gate_up,
-        weight = fp8_b128,
-        activation = swiglu,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative MoeSpec Qwen 4 decode block-128 FP8 routed expert Down+Combine+Shared (exact 11-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_down_combine_fp8_b128_decode(
-    weight mid: bf16,
-    weight topk_ids: i32,
-    weight topk_weights: f32,
-    weight down_w: fp8_e4m3,
-    weight down_s: f32,
-    weight shared_out: bf16,
-    weight shared_gate: bf16,
-    out out: bf16,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    moe_desc(
-        op = expert_down_combine,
-        weight = fp8_b128,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
-    );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Declarative MoeSpec Qwen 4 multi-row block-128 FP8 routed expert Down+Combine+Shared (exact 12-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_down_combine_fp8_b128_rows(
-    weight mid: bf16,
-    weight topk_ids: i32,
-    weight topk_weights: f32,
-    weight down_w: fp8_e4m3,
-    weight down_s: f32,
-    weight shared_out: bf16,
-    weight shared_gate: bf16,
     out out: bf16,
     param rows: i32,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
+    param n: i32,
+    param k: i32,
 ) {
-    moe_desc(
-        op = expert_down_combine,
-        weight = fp8_b128,
-        num_experts = 256,
-        top_k = 8,
-        hidden_dim = 2048,
-        intermediate_dim = 512,
+    utility_desc(
+        op = gemv_fp8,
     );
-
-    schedule {
-        threads: 256,
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_linear_nvfp4_k256_rows` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 8, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k256_rows<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], fp8_e4m3>,
-    weight s2_0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], fp8_e4m3>,
-    weight s2_1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], fp8_e4m3>,
-    weight s2_2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], fp8_e4m3>,
-    weight s2_3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 32,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-    linear_nvfp4_mma_rows_impl<256, 1, 1, 16, 1>(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
-                                                 w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_linear_nvfp4_k256_rows16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 8, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k256_rows16<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], fp8_e4m3>,
-    weight s2_0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], fp8_e4m3>,
-    weight s2_1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], fp8_e4m3>,
-    weight s2_2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], fp8_e4m3>,
-    weight s2_3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 32,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-    linear_nvfp4_mma_rows_impl<256, 1, 1, 16, 2>(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
-                                                 w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_linear_nvfp4_k8192_rows16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k8192_rows16<N: dim = 1>(
-    weight w0: Tensor<[N], fp8_e4m3>,
-    weight s0: Tensor<[N], fp8_e4m3>,
-    weight s2_0: Tensor<[N], f32>,
-    out o0: Tensor<[N], bf16>,
-    param n0: i32,
-    weight w1: Tensor<[N], fp8_e4m3>,
-    weight s1: Tensor<[N], fp8_e4m3>,
-    weight s2_1: Tensor<[N], f32>,
-    out o1: Tensor<[N], bf16>,
-    param n1: i32,
-    weight w2: Tensor<[N], fp8_e4m3>,
-    weight s2: Tensor<[N], fp8_e4m3>,
-    weight s2_2: Tensor<[N], f32>,
-    out o2: Tensor<[N], bf16>,
-    param n2: i32,
-    weight w3: Tensor<[N], fp8_e4m3>,
-    weight s3: Tensor<[N], fp8_e4m3>,
-    weight s2_3: Tensor<[N], f32>,
-    out o3: Tensor<[N], bf16>,
-    param n3: i32,
-    act x: Tensor<[N], bf16>,
-    param rows: i32,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-    linear_nvfp4_mma_rows16_split_impl<8192, 4, 2>(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
-                                                   w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_hc_down_splitk_nvfp4_rows` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_hc_down_splitk_nvfp4_rows<N: dim = 1>(
-    weight down_w: Tensor<[N], fp8_e4m3>,
-    weight down_s: Tensor<[N], fp8_e4m3>,
-    weight inject_w: Tensor<[N], bf16>,
-    act hn: Tensor<[N], bf16>,
-    out partials: Tensor<[N], f32>,
-    param rows: i32,
-    param stride: i32,
-) {
-    schedule {
-        threads: 128,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-    hc_down_splitk_nvfp4_rows_impl<8, 1>(down_w, down_s, inject_w, hn, partials, rows, stride);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_hc_down_splitk_nvfp4_rows16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_hc_down_splitk_nvfp4_rows16<N: dim = 1>(
-    weight down_w: Tensor<[N], fp8_e4m3>,
-    weight down_s: Tensor<[N], fp8_e4m3>,
-    weight inject_w: Tensor<[N], bf16>,
-    act hn: Tensor<[N], bf16>,
-    out partials: Tensor<[N], f32>,
-    param rows: i32,
-    param stride: i32,
-) {
-    schedule {
-        threads: 128,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    using namespace siphon_qwen4_moe;
-    hc_down_splitk_nvfp4_rows_impl<16, 2>(down_w, down_s, inject_w, hn, partials, rows, stride);"#;
-    }
 }
 
 #[doc("Qwen 4 kernel `qwen4_hc_up_mix_nvfp4_rows` migrated from Siphon CUDA into Laminar stdlib.")]
@@ -1158,4 +497,271 @@ kernel qwen4_gemm_int8_tc_64x128(
             acc * load_scalar(x_scale, row) * load_scalar(w_scale, elem)
         }
     }
+}
+
+#[doc("Qwen 4 kernel `{Slug}` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_linear_fp8_warp_rows_tmpl<
+    N: dim = 1,
+    comptime Slug: str,
+    comptime Sm89Call: str,
+    comptime Sm120Call: str,
+>(
+    weight w0: Tensor<[N], fp8_e4m3>,
+    weight s0: Tensor<[N], f32>,
+    out o0: Tensor<[N], bf16>,
+    param n0: i32,
+    weight w1: Tensor<[N], fp8_e4m3>,
+    weight s1: Tensor<[N], f32>,
+    out o1: Tensor<[N], bf16>,
+    param n1: i32,
+    weight w2: Tensor<[N], fp8_e4m3>,
+    weight s2: Tensor<[N], f32>,
+    out o2: Tensor<[N], bf16>,
+    param n2: i32,
+    weight w3: Tensor<[N], fp8_e4m3>,
+    weight s3: Tensor<[N], f32>,
+    out o3: Tensor<[N], bf16>,
+    param n3: i32,
+    act x: Tensor<[N], bf16>,
+    param rows: i32,
+) {
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    using namespace siphon_qwen4_moe;
+#if SIPHON_SM89
+    {Sm89Call}(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
+#else
+    {Sm120Call}(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
+#endif"#;
+    }
+}
+
+#[doc("Declarative MoeSpec Qwen 4 {ModeDesc} {WDesc} routed expert Gate+Up+SwiGLU.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_experts_gate_up_desc_tmpl<
+    comptime HasWeight: bool,
+    comptime WeightKind: ident,
+    comptime IsBf16: bool,
+    comptime IsNvfp4: bool,
+    comptime HasRows: bool,
+    comptime ModeDesc: str,
+    comptime WDesc: str,
+>(
+    weight x: bf16,
+    weight topk_ids: i32,
+    comptime if IsBf16 {
+        weight gate_up_w: bf16,
+    } else if IsNvfp4 {
+        weight gate_w: fp8_e4m3,
+        weight gate_s: fp8_e4m3,
+        weight gate_s2: f32,
+        weight up_w: fp8_e4m3,
+        weight up_s: fp8_e4m3,
+        weight up_s2: f32,
+    } else if WeightKind == fp8_e4m3 {
+        weight gate_q: fp8_e4m3,
+        weight gate_s: f32,
+        weight up_q: fp8_e4m3,
+        weight up_s: f32,
+    } else {
+        weight gate_w: fp8_e4m3,
+        weight gate_s: f32,
+        weight up_w: fp8_e4m3,
+        weight up_s: f32,
+    }
+    out mid: bf16,
+    comptime if HasRows {
+        param rows: i32,
+        param top_k: i32,
+    }
+    param inter: i32,
+    param hidden: i32,
+) {
+    moe_desc(
+        op = expert_gate_up,
+        comptime if HasWeight {
+            weight = WeightKind,
+        }
+        activation = swiglu,
+        num_experts = 256,
+        top_k = 8,
+        hidden_dim = 2048,
+        intermediate_dim = 512,
+    );
+
+    schedule {
+        threads: 256,
+    }
+}
+
+#[doc("Declarative MoeSpec Qwen 4 {ModeDesc} {WDesc} routed expert Down+Combine+Shared.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_experts_down_combine_desc_tmpl<
+    comptime HasWeight: bool,
+    comptime WeightKind: ident,
+    comptime IsBf16: bool,
+    comptime IsNvfp4: bool,
+    comptime HasRows: bool,
+    comptime ModeDesc: str,
+    comptime WDesc: str,
+>(
+    weight mid: bf16,
+    weight topk_ids: i32,
+    weight topk_weights: f32,
+    comptime if IsBf16 {
+        weight down_w: bf16,
+    } else if IsNvfp4 {
+        weight down_w: fp8_e4m3,
+        weight down_s: fp8_e4m3,
+        weight down_s2: f32,
+    } else if WeightKind == fp8_e4m3 {
+        weight down_q: fp8_e4m3,
+        weight down_s: f32,
+    } else {
+        weight down_w: fp8_e4m3,
+        weight down_s: f32,
+    }
+    weight shared_out: bf16,
+    weight shared_gate: bf16,
+    out out: bf16,
+    comptime if HasRows {
+        param rows: i32,
+    }
+    param top_k: i32,
+    param inter: i32,
+    param hidden: i32,
+) {
+    moe_desc(
+        op = expert_down_combine,
+        comptime if HasWeight {
+            weight = WeightKind,
+        }
+        num_experts = 256,
+        top_k = 8,
+        hidden_dim = 2048,
+        intermediate_dim = 512,
+    );
+
+    schedule {
+        threads: 256,
+    }
+}
+
+#[doc("Qwen 4 kernel `{Slug}` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = MinBlocks, max_spills = 0)]
+kernel qwen4_linear_nvfp4_rows_tmpl<
+    N: dim = 1,
+    comptime Slug: str,
+    comptime MinBlocks: u32,
+    comptime Threads: u32,
+    comptime CallExpr: str,
+>(
+    weight w0: Tensor<[N], fp8_e4m3>,
+    weight s0: Tensor<[N], fp8_e4m3>,
+    weight s2_0: Tensor<[N], f32>,
+    out o0: Tensor<[N], bf16>,
+    param n0: i32,
+    weight w1: Tensor<[N], fp8_e4m3>,
+    weight s1: Tensor<[N], fp8_e4m3>,
+    weight s2_1: Tensor<[N], f32>,
+    out o1: Tensor<[N], bf16>,
+    param n1: i32,
+    weight w2: Tensor<[N], fp8_e4m3>,
+    weight s2: Tensor<[N], fp8_e4m3>,
+    weight s2_2: Tensor<[N], f32>,
+    out o2: Tensor<[N], bf16>,
+    param n2: i32,
+    weight w3: Tensor<[N], fp8_e4m3>,
+    weight s3: Tensor<[N], fp8_e4m3>,
+    weight s2_3: Tensor<[N], f32>,
+    out o3: Tensor<[N], bf16>,
+    param n3: i32,
+    act x: Tensor<[N], bf16>,
+    param rows: i32,
+) {
+    schedule {
+        threads: Threads,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    using namespace siphon_qwen4_moe;
+    {CallExpr}(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
+                                                 w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `{Slug}` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_hc_down_splitk_nvfp4_rows_tmpl<
+    N: dim = 1,
+    comptime Slug: str,
+    comptime RowTile: u32,
+    comptime NT: u32,
+>(
+    weight down_w: Tensor<[N], fp8_e4m3>,
+    weight down_s: Tensor<[N], fp8_e4m3>,
+    weight inject_w: Tensor<[N], bf16>,
+    act hn: Tensor<[N], bf16>,
+    out partials: Tensor<[N], f32>,
+    param rows: i32,
+    param stride: i32,
+) {
+    schedule {
+        threads: 128,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    using namespace siphon_qwen4_moe;
+    hc_down_splitk_nvfp4_rows_impl<{RowTile}, {NT}>(down_w, down_s, inject_w, hn, partials, rows, stride);"#;
+    }
+}
+
+for comptime (Slug, Sm89Call, Sm120Call) in [
+    ("qwen4_linear_fp8_k2048_warp_rows_b8", "linear_fp8_mma_128b_rows_impl<2048, 2, 2, 16>", "linear_fp8_mma_kt2_b8_impl<2048, 2, 2>"),
+    ("qwen4_linear_fp8_k2048_warp_rows16", "linear_fp8_mma_128b_rows16_split_impl<2048, 2, 2, 16>", "linear_fp8_mma_kt2_rows16_split_impl<2048, 2, 2>"),
+    ("qwen4_linear_fp8_k4096_warp_rows", "linear_fp8_mma_128b_rows_impl<4096, 4, 2, 16>", "linear_fp8_mma_rows_impl<4096, 4, 3, 8, 1>"),
+    ("qwen4_linear_fp8_k4096_warp_rows_b8", "linear_fp8_mma_128b_rows_impl<4096, 4, 2, 16>", "linear_fp8_mma_rows_impl<4096, 4, 3, 16, 1>"),
+    ("qwen4_linear_fp8_k4096_warp_rows16", "linear_fp8_mma_128b_rows16_split_impl<4096, 4, 2, 16>", "linear_fp8_mma_rows16_split_impl<4096, 4, 3>"),
+] {
+    export qwen4_linear_fp8_warp_rows_tmpl<Slug, Sm89Call, Sm120Call> as "{Slug}";
+}
+
+for comptime (Slug, HasWeight, WeightKind, IsBf16, IsNvfp4, HasRows, ModeDesc, WDesc) in [
+    ("qwen4_experts_gate_up_nvfp4_rows", true, nvfp4, false, true, true, "multi-row", "NVFP4"),
+    ("qwen4_mtp_experts_gate_up_fp8", true, fp8_e4m3, false, false, true, "MTP per-row", "FP8"),
+    ("qwen4_experts_gate_up_bf16_decode", false, bf16, true, false, false, "decode", "BF16"),
+    ("qwen4_experts_gate_up_bf16_rows", false, bf16, true, false, true, "multi-row", "BF16"),
+    ("qwen4_experts_gate_up_fp8_b128_decode", true, fp8_b128, false, false, false, "decode", "block-128 FP8"),
+    ("qwen4_experts_gate_up_fp8_b128_rows", true, fp8_b128, false, false, true, "multi-row", "block-128 FP8"),
+] {
+    export qwen4_experts_gate_up_desc_tmpl<HasWeight, WeightKind, IsBf16, IsNvfp4, HasRows, ModeDesc, WDesc> as "{Slug}";
+}
+
+for comptime (Slug, HasWeight, WeightKind, IsBf16, IsNvfp4, HasRows, ModeDesc, WDesc) in [
+    ("qwen4_experts_down_combine_nvfp4_rows", true, nvfp4, false, true, true, "multi-row", "NVFP4"),
+    ("qwen4_mtp_experts_down_combine_fp8", true, fp8_e4m3, false, false, true, "MTP per-row", "FP8"),
+    ("qwen4_experts_down_combine_bf16_rows", false, bf16, true, false, true, "multi-row", "BF16"),
+    ("qwen4_experts_down_combine_fp8_b128_decode", true, fp8_b128, false, false, false, "decode", "block-128 FP8"),
+    ("qwen4_experts_down_combine_fp8_b128_rows", true, fp8_b128, false, false, true, "multi-row", "block-128 FP8"),
+] {
+    export qwen4_experts_down_combine_desc_tmpl<HasWeight, WeightKind, IsBf16, IsNvfp4, HasRows, ModeDesc, WDesc> as "{Slug}";
+}
+
+for comptime (Slug, MinBlocks, Threads, CallExpr) in [
+    ("qwen4_linear_nvfp4_k256_rows", 8, 32, "linear_nvfp4_mma_rows_impl<256, 1, 1, 16, 1>"),
+    ("qwen4_linear_nvfp4_k256_rows16", 8, 32, "linear_nvfp4_mma_rows_impl<256, 1, 1, 16, 2>"),
+    ("qwen4_linear_nvfp4_k8192_rows16", 2, 256, "linear_nvfp4_mma_rows16_split_impl<8192, 4, 2>"),
+] {
+    export qwen4_linear_nvfp4_rows_tmpl<Slug, MinBlocks, Threads, CallExpr> as "{Slug}";
+}
+
+for comptime (Slug, RowTile, NT) in [("qwen4_hc_down_splitk_nvfp4_rows", 8, 1), ("qwen4_hc_down_splitk_nvfp4_rows16", 16, 2)] {
+    export qwen4_hc_down_splitk_nvfp4_rows_tmpl<Slug, RowTile, NT> as "{Slug}";
 }

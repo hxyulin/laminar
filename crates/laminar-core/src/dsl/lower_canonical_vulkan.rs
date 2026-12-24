@@ -11,7 +11,6 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     attention_ir::{AttentionOp, AttentionSpec},
-    dflash_ir::DflashSpec,
     epilogue_expr::TileParam,
     moe_ir::{
         MoeActivation, MoeBatchMode, MoeOp, MoeQuantDecodeSpec, MoeRouterMode, MoeSpec,
@@ -424,14 +423,13 @@ float dot16_nvfp4(uvec2 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
 /// Emits Vulkan 1.3 GLSL 4.60 compute shader for [`UtilitySpec`].
 #[expect(
     clippy::too_many_lines,
-    reason = "Covers QuantActInt8, EmbedWideInit, Mamba2Conv1dSilu, Mamba2SsdScan, MambaRmsnormGated, and legacy utility stubs."
+    reason = "Covers non-BlockIr utility ops (GemvInt8RowwiseF32, AbsVQ/LDLQ quantizers) and stubs."
 )]
 pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> [u32; 3] {
     let params = spec.full_cuda_params();
     let local_x = if matches!(
         spec.op,
-        UtilityOp::Mamba2SsdScan
-            | UtilityOp::GemvInt8RowwiseF32
+        UtilityOp::GemvInt8RowwiseF32
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::QuantNvfp4ToAbsvq8d256
@@ -451,10 +449,6 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
     } else {
         256
     };
-    let use_subgroups = matches!(
-        spec.op,
-        UtilityOp::Mamba2SsdScan | UtilityOp::MambaRmsnormGated
-    );
     emit_vk_canonical_header_ex(
         out,
         &format!(
@@ -464,7 +458,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
         &params,
         local_x,
         1,
-        use_subgroups,
+        false,
         |_, enc| glsl_buf_type(enc),
     );
 
@@ -487,212 +481,12 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
         | UtilityOp::Fwht256Bf16
         | UtilityOp::QuantActInt8
         | UtilityOp::EmbedWideInit
-        | UtilityOp::TopkF32I32 => unreachable!("lowered by BlockIr"),
+        | UtilityOp::TopkF32I32
+        | UtilityOp::Mamba2Conv1dSilu
+        | UtilityOp::Mamba2SsdScan
+        | UtilityOp::MambaRmsnormGated => unreachable!("lowered by BlockIr"),
         UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {
             let _ = writeln!(out, "void main() {{}}");
-        }
-        UtilityOp::Mamba2Conv1dSilu => {
-            let _ = writeln!(
-                out,
-                "void main() {{\n\
-                     uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;\n\
-                     if (c >= pc.channels || pc.n_toks == 0u || pc.kernel_size == 0u) return;\n\
-                     float bias = (pc.has_bias != 0u) ? conv_b[c] : 0.0;\n\
-                     if (pc.kernel_size == 4u) {{\n\
-                         uint st_base = c * 3u;\n\
-                         uint w_base = c * 4u;\n\
-                         float s0 = conv_state[st_base + 0u];\n\
-                         float s1 = conv_state[st_base + 1u];\n\
-                         float s2 = conv_state[st_base + 2u];\n\
-                         float w0 = conv_w[w_base + 0u];\n\
-                         float w1 = conv_w[w_base + 1u];\n\
-                         float w2 = conv_w[w_base + 2u];\n\
-                         float w3 = conv_w[w_base + 3u];\n\
-                         for (uint t = 0u; t < pc.n_toks; ++t) {{\n\
-                             float x_t = bf16_to_f32(x_in[t * pc.in_stride + pc.in_offset + c]);\n\
-                             float acc = fma(x_t, w3, bias);\n\
-                             acc = fma(s2, w2, acc);\n\
-                             acc = fma(s1, w1, acc);\n\
-                             acc = fma(s0, w0, acc);\n\
-                             s0 = s1; s1 = s2; s2 = x_t;\n\
-                             out_y[t * pc.channels + c] = f32_to_bf16(silu_f32(acc));\n\
-                         }}\n\
-                         conv_state[st_base + 0u] = s0;\n\
-                         conv_state[st_base + 1u] = s1;\n\
-                         conv_state[st_base + 2u] = s2;\n\
-                     }} else {{\n\
-                         uint state_len = pc.kernel_size - 1u;\n\
-                         uint st_base = c * state_len;\n\
-                         uint w_base = c * pc.kernel_size;\n\
-                         for (uint t = 0u; t < pc.n_toks; ++t) {{\n\
-                             float x_t = bf16_to_f32(x_in[t * pc.in_stride + pc.in_offset + c]);\n\
-                             float acc = bias;\n\
-                             for (uint k = 0u; k < state_len; ++k) {{\n\
-                                 acc = fma(conv_state[st_base + k], conv_w[w_base + k], acc);\n\
-                             }}\n\
-                             acc = fma(x_t, conv_w[w_base + state_len], acc);\n\
-                             if (state_len > 0u) {{\n\
-                                 for (uint k = 0u; k + 1u < state_len; ++k) {{\n\
-                                     conv_state[st_base + k] = conv_state[st_base + k + 1u];\n\
-                                 }}\n\
-                                 conv_state[st_base + state_len - 1u] = x_t;\n\
-                             }}\n\
-                             out_y[t * pc.channels + c] = f32_to_bf16(silu_f32(acc));\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        UtilityOp::Mamba2SsdScan => {
-            let _ = writeln!(
-                out,
-                "shared float s_red[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint p_idx = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint h = gl_WorkGroupID.y;\n\
-                     if (h >= pc.n_heads || pc.n_toks == 0u || pc.head_dim == 0u || pc.d_state == 0u || pc.n_groups == 0u) return;\n\
-                     bool is_active = (p_idx < pc.head_dim);\n\
-                     uint heads_per_group = pc.n_heads / pc.n_groups;\n\
-                     uint g = h / heads_per_group;\n\
-                     uint d_inner = pc.n_heads * pc.head_dim;\n\
-                     uint ng_ds = pc.n_groups * pc.d_state;\n\
-                     uint x_bc_stride = d_inner + 2u * ng_ds;\n\
-                     float bias_h = dt_bias[h];\n\
-                     float aneg_h = a_neg[h];\n\
-                     float dskip_h = d_skip[h];\n\
-                     uint st_base = is_active ? ((h * pc.head_dim + p_idx) * pc.d_state) : 0u;\n\
-                     if (pc.d_state == 128u) {{\n\
-                         float st0 = is_active ? ssm_state[st_base + lane] : 0.0;\n\
-                         float st1 = is_active ? ssm_state[st_base + lane + 32u] : 0.0;\n\
-                         float st2 = is_active ? ssm_state[st_base + lane + 64u] : 0.0;\n\
-                         float st3 = is_active ? ssm_state[st_base + lane + 96u] : 0.0;\n\
-                         for (uint t = 0u; t < pc.n_toks; ++t) {{\n\
-                             float raw = bf16_to_f32(dt_in[t * pc.dt_stride + pc.dt_offset + h]) + bias_h;\n\
-                             float sp = (raw > 20.0) ? raw : ((raw < -20.0) ? exp(raw) : log(1.0 + exp(raw)));\n\
-                             float dt = clamp(sp, pc.dt_min, pc.dt_max);\n\
-                             float dA = exp(dt * aneg_h);\n\
-                             uint xbc_row = t * x_bc_stride;\n\
-                             float x_val = is_active ? bf16_to_f32(x_bc[xbc_row + h * pc.head_dim + p_idx]) : 0.0;\n\
-                             float dtx = dt * x_val;\n\
-                             uint b_base = xbc_row + d_inner + g * 128u;\n\
-                             uint c_base = b_base + ng_ds;\n\
-                             float dot_p = 0.0;\n\
-                             if (is_active) {{\n\
-                                 st0 = fma(st0, dA, dtx * bf16_to_f32(x_bc[b_base + lane]));\n\
-                                 st1 = fma(st1, dA, dtx * bf16_to_f32(x_bc[b_base + lane + 32u]));\n\
-                                 st2 = fma(st2, dA, dtx * bf16_to_f32(x_bc[b_base + lane + 64u]));\n\
-                                 st3 = fma(st3, dA, dtx * bf16_to_f32(x_bc[b_base + lane + 96u]));\n\
-                                 dot_p = st0 * bf16_to_f32(x_bc[c_base + lane]);\n\
-                                 dot_p = fma(st1, bf16_to_f32(x_bc[c_base + lane + 32u]), dot_p);\n\
-                                 dot_p = fma(st2, bf16_to_f32(x_bc[c_base + lane + 64u]), dot_p);\n\
-                                 dot_p = fma(st3, bf16_to_f32(x_bc[c_base + lane + 96u]), dot_p);\n\
-                             }}\n\
-                             float sum_y;\n\
-                             if (gl_SubgroupSize >= 32u) {{\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 16u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 8u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 4u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 2u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 1u);\n\
-                                 sum_y = dot_p;\n\
-                             }} else {{\n\
-                                 s_red[tid] = dot_p;\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 if (lane < 16u) s_red[tid] += s_red[tid + 16u]; memoryBarrierShared(); barrier();\n\
-                                 if (lane < 8u)  s_red[tid] += s_red[tid + 8u];  memoryBarrierShared(); barrier();\n\
-                                 if (lane < 4u)  s_red[tid] += s_red[tid + 4u];  memoryBarrierShared(); barrier();\n\
-                                 if (lane < 2u)  s_red[tid] += s_red[tid + 2u];  memoryBarrierShared(); barrier();\n\
-                                 sum_y = s_red[grp * 32u] + s_red[grp * 32u + 1u];\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                             if (is_active && lane == 0u) {{\n\
-                                 y_out[t * d_inner + h * pc.head_dim + p_idx] = f32_to_bf16(fma(dskip_h, x_val, sum_y));\n\
-                             }}\n\
-                         }}\n\
-                         if (is_active) {{\n\
-                             ssm_state[st_base + lane] = st0;\n\
-                             ssm_state[st_base + lane + 32u] = st1;\n\
-                             ssm_state[st_base + lane + 64u] = st2;\n\
-                             ssm_state[st_base + lane + 96u] = st3;\n\
-                         }}\n\
-                     }} else {{\n\
-                         for (uint t = 0u; t < pc.n_toks; ++t) {{\n\
-                             float raw = bf16_to_f32(dt_in[t * pc.dt_stride + pc.dt_offset + h]) + bias_h;\n\
-                             float sp = (raw > 20.0) ? raw : ((raw < -20.0) ? exp(raw) : log(1.0 + exp(raw)));\n\
-                             float dt = clamp(sp, pc.dt_min, pc.dt_max);\n\
-                             float dA = exp(dt * aneg_h);\n\
-                             uint xbc_row = t * x_bc_stride;\n\
-                             float x_val = is_active ? bf16_to_f32(x_bc[xbc_row + h * pc.head_dim + p_idx]) : 0.0;\n\
-                             float dtx = dt * x_val;\n\
-                             uint b_base = xbc_row + d_inner + g * pc.d_state;\n\
-                             uint c_base = b_base + ng_ds;\n\
-                             float dot_p = 0.0;\n\
-                             if (is_active) {{\n\
-                                 for (uint s = lane; s < pc.d_state; s += 32u) {{\n\
-                                     float ns = fma(ssm_state[st_base + s], dA, dtx * bf16_to_f32(x_bc[b_base + s]));\n\
-                                     ssm_state[st_base + s] = ns;\n\
-                                     dot_p = fma(ns, bf16_to_f32(x_bc[c_base + s]), dot_p);\n\
-                                 }}\n\
-                             }}\n\
-                             float sum_y;\n\
-                             if (gl_SubgroupSize >= 32u) {{\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 16u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 8u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 4u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 2u);\n\
-                                 dot_p += subgroupShuffleXor(dot_p, 1u);\n\
-                                 sum_y = dot_p;\n\
-                             }} else {{\n\
-                                 s_red[tid] = dot_p;\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 if (lane < 16u) s_red[tid] += s_red[tid + 16u]; memoryBarrierShared(); barrier();\n\
-                                 if (lane < 8u)  s_red[tid] += s_red[tid + 8u];  memoryBarrierShared(); barrier();\n\
-                                 if (lane < 4u)  s_red[tid] += s_red[tid + 4u];  memoryBarrierShared(); barrier();\n\
-                                 if (lane < 2u)  s_red[tid] += s_red[tid + 2u];  memoryBarrierShared(); barrier();\n\
-                                 sum_y = s_red[grp * 32u] + s_red[grp * 32u + 1u];\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                             if (is_active && lane == 0u) {{\n\
-                                 y_out[t * d_inner + h * pc.head_dim + p_idx] = f32_to_bf16(fma(dskip_h, x_val, sum_y));\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        UtilityOp::MambaRmsnormGated => {
-            let _ = writeln!(
-                out,
-                "shared float s_red[32];\n\
-                 void main() {{\n\
-                     uint g = gl_WorkGroupID.x;\n\
-                     uint t = gl_WorkGroupID.y;\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     if (g >= pc.n_groups || t >= pc.n_toks || pc.group_size == 0u) return;\n\
-                     uint d_inner = pc.n_groups * pc.group_size;\n\
-                     uint y_base = t * d_inner + g * pc.group_size;\n\
-                     uint z_base = t * pc.gate_stride + pc.gate_offset + g * pc.group_size;\n\
-                     uint w_base = g * pc.group_size;\n\
-                     float ss = 0.0;\n\
-                     for (uint i = tid; i < pc.group_size; i += 256u) {{\n\
-                         float gv = bf16_to_f32(y[y_base + i]) * silu_f32(bf16_to_f32(z_in[z_base + i]));\n\
-                         ss = fma(gv, gv, ss);\n\
-                     }}\n\
-                     float sg_ss = subgroupAdd(ss);\n\
-                     if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg_ss;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     float total_ss = 0.0;\n\
-                     for (uint s = 0u; s < gl_NumSubgroups; ++s) total_ss += s_red[s];\n\
-                     float inv_rms = inversesqrt(total_ss / float(pc.group_size) + pc.eps);\n\
-                     for (uint i = tid; i < pc.group_size; i += 256u) {{\n\
-                         float gv = bf16_to_f32(y[y_base + i]) * silu_f32(bf16_to_f32(z_in[z_base + i]));\n\
-                         out_y[y_base + i] = f32_to_bf16(gv * inv_rms * w[w_base + i]);\n\
-                     }}\n\
-                 }}"
-            );
         }
         UtilityOp::GemvInt8RowwiseF32 => {
             let _ = writeln!(
@@ -2563,12 +2357,4 @@ fn emit_vk_moe_w2_combine_csr(out: &mut String, spec: &MoeSpec) {
             let _ = writeln!(out, "void main() {{}}");
         }
     }
-}
-
-/// Emits Vulkan 1.3 GLSL 4.60 compute shader for [`DflashSpec`].
-pub(crate) fn emit_dflash_desc_vulkan(_out: &mut String, spec: &DflashSpec) -> [u32; 3] {
-    unreachable!(
-        "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
-        spec.op
-    )
 }

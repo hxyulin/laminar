@@ -737,28 +737,17 @@ impl KernelStdlib {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Classifies every KernelBody operator family into stdlib category and search tags."
-)]
 fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let category = match &program.body {
         KernelBody::QuantGemv { .. } => "gemv",
         KernelBody::TiledGemm { .. } | KernelBody::Hint4XlGemm { .. } => "gemm",
-        KernelBody::RmsNorm { .. } => "norm",
         KernelBody::SwiGluFused { .. } => "swiglu",
-        KernelBody::MoeCombine { .. }
-        | KernelBody::Hint4XlMoe { .. }
-        | KernelBody::MoeRouter { .. } => "moe",
+        KernelBody::MoeCombine { .. } | KernelBody::Hint4XlMoe { .. } => "moe",
         KernelBody::AttentionDecode { .. }
-        | KernelBody::AttentionSplitReduce { .. }
         | KernelBody::AttentionPrefill { .. }
-        | KernelBody::MlaDecode { .. }
         | KernelBody::RopeQkNormKvWrite { .. } => "attention",
-        KernelBody::RecurrentGdnStep { .. }
-        | KernelBody::CausalConv1dStep { .. }
-        | KernelBody::RecurrentSsmStep { .. } => "recurrent",
+        KernelBody::RecurrentGdnStep { .. } | KernelBody::CausalConv1dStep { .. } => "recurrent",
         KernelBody::CrossEntropyLoss { .. }
         | KernelBody::RmsNormBwd { .. }
         | KernelBody::SiluMulBwd { .. }
@@ -768,15 +757,6 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         | KernelBody::EmbedBwd { .. }
         | KernelBody::GradClipNorm { .. }
         | KernelBody::LayerNormBwd { .. } => "training",
-        KernelBody::FusedElementwise { .. }
-        | KernelBody::EmbedLookup { .. }
-        | KernelBody::LayerNorm { .. }
-        | KernelBody::Softmax { .. }
-        | KernelBody::QuantizeMxfp8 { .. }
-        | KernelBody::HyperConnectionsMix { .. }
-        | KernelBody::PleGatherAdd { .. }
-        | KernelBody::H256QuantB256f { .. }
-        | KernelBody::ArgmaxPartials { .. } => "elementwise",
         KernelBody::ScalarKernel(_) => {
             tags.push("scalar_kernel".to_owned());
             if program.name.contains("norm") {

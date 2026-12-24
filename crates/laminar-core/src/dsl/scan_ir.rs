@@ -816,7 +816,8 @@ mod tests {
                     assert!(emitted.source.contains(&name));
                     assert!(
                         emitted.source.contains(&format!("sh_k[{rank}][128]"))
-                            || emitted.source.contains(&format!("tg_k[{rank}][128]")),
+                            || emitted.source.contains(&format!("tg_k[{rank}][128]"))
+                            || emitted.source.contains(&format!("sh_k[{}]", rank * 128)),
                         "expected rank-{rank} Householder staging in {arch} output for {name}"
                     );
                 }

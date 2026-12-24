@@ -1,52 +1,50 @@
 #[doc("Pure declarative F32 RMSNorm (128-bit float4 vectorized on Metal, CUDA, Vulkan, and CPU SIMD).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel siphon_rmsnorm_f32 {
-    op rms_norm(
-        hidden = 2048,
-        eps = 1e-6,
-        one_plus_weight = false,
-        residual_add = false,
-        act = f32,
-    );
+kernel siphon_rmsnorm_f32(
+    act x: f32,
+    weight weight: f32,
+    out out: f32,
+    param rows: i32,
+    param hidden: i32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let xv = x[r, c];
+        let inv_rms = rsqrt(mean(xv * xv) + eps);
+        out[r, c] = xv * inv_rms * weight[c];
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 }
 
 #[doc("Pure declarative F32 fused residual add + RMSNorm (128-bit float4 vectorized across backends).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel siphon_fused_add_rmsnorm_f32 {
-    op rms_norm(
-        hidden = 2048,
-        eps = 1e-6,
-        one_plus_weight = false,
-        residual_add = true,
-        act = f32,
-    );
+kernel siphon_fused_add_rmsnorm_f32(
+    state x: f32,
+    weight weight: f32,
+    out out: f32,
+    act residual: f32,
+    param rows: i32,
+    param hidden: i32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..hidden {
+        x[r, c] = x[r, c] + residual[r, c];
+        let xv = x[r, c];
+        let inv_rms = rsqrt(mean(xv * xv) + eps);
+        out[r, c] = xv * inv_rms * weight[c];
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 }
 

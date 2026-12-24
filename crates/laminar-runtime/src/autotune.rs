@@ -934,10 +934,6 @@ pub(crate) fn resolve_scalar_usize(
             "top_k" | "experts" => grouped_experts.unwrap_or(1),
             _ => 1,
         },
-        KernelBody::RmsNorm { hidden, .. } => match lower.as_str() {
-            "hidden" | "k" | "cols" => *hidden,
-            _ => ctx.batch.max(1),
-        },
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -1082,12 +1078,9 @@ pub(crate) fn resolve_scalar_usize(
     }
 }
 
-pub(crate) fn resolve_scalar_f32(program: &KernelProgram, param_name: &str) -> f32 {
+pub(crate) fn resolve_scalar_f32(_program: &KernelProgram, param_name: &str) -> f32 {
     let lower = param_name.to_ascii_lowercase();
     if lower.contains("eps") {
-        if let KernelBody::RmsNorm { eps, .. } = program.body {
-            return eps;
-        }
         return 1e-6;
     }
     if lower.contains("scale") {

@@ -21,20 +21,14 @@ mod gemm_moe;
 mod norm_train;
 mod recurrent;
 
-use attention::{
-    emit_attention_decode, emit_attention_prefill, emit_attention_split_reduce, emit_mla_decode,
-};
-use contract::{emit_contract_vulkan, emit_scan_vulkan, emit_tiled_gemm_desc_vulkan};
+use attention::{emit_attention_decode, emit_attention_prefill};
+use contract::{emit_scan_vulkan, emit_tiled_gemm_desc_vulkan};
 use gemm_moe::{emit_moe_combine, emit_quant_gemv, emit_swiglu_fused, emit_tiled_gemm};
 use norm_train::{
     emit_adamw_step, emit_attention_bwd, emit_cross_entropy_loss, emit_embed_bwd,
-    emit_embed_lookup, emit_fused_elementwise, emit_grad_clip_norm, emit_layer_norm,
-    emit_layer_norm_bwd, emit_quantize_mxfp8, emit_rms_norm, emit_rms_norm_bwd, emit_rope_bwd,
-    emit_silu_mul_bwd, emit_softmax,
+    emit_grad_clip_norm, emit_layer_norm_bwd, emit_rms_norm_bwd, emit_rope_bwd, emit_silu_mul_bwd,
 };
-use recurrent::{
-    emit_causal_conv1d, emit_recurrent_gdn, emit_recurrent_ssm, emit_rope_qknorm_kv_write,
-};
+use recurrent::{emit_causal_conv1d, emit_recurrent_gdn, emit_rope_qknorm_kv_write};
 
 /// Lowers `program` into a Vulkan GLSL 4.60 compute shader.
 #[expect(
@@ -109,21 +103,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             program,
             req,
         ),
-        KernelBody::RmsNorm {
-            hidden,
-            eps,
-            one_plus_weight,
-            residual_add,
-            ..
-        } => emit_rms_norm(
-            &mut src,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *residual_add,
-            program,
-            req,
-        ),
         KernelBody::SwiGluFused {
             hidden,
             intermediate,
@@ -181,21 +160,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             program,
             req,
         ),
-        KernelBody::AttentionSplitReduce {
-            head_dim,
-            num_q_heads,
-            split_kv,
-            out_enc,
-            ..
-        } => emit_attention_split_reduce(
-            &mut src,
-            *head_dim,
-            *num_q_heads,
-            *split_kv,
-            *out_enc,
-            program,
-            req,
-        ),
         KernelBody::AttentionPrefill {
             head_dim,
             num_q_heads,
@@ -212,24 +176,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             *sliding_window,
             *logit_softcap,
             *causal,
-            program,
-            req,
-        ),
-        KernelBody::MlaDecode {
-            kv_lora_rank,
-            qk_rope_head_dim,
-            v_head_dim,
-            num_q_heads,
-            kv_enc,
-            split_kv,
-        } => emit_mla_decode(
-            &mut src,
-            *kv_lora_rank,
-            *qk_rope_head_dim,
-            *v_head_dim,
-            *num_q_heads,
-            *kv_enc,
-            *split_kv,
             program,
             req,
         ),
@@ -264,12 +210,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             program,
             req,
         ),
-        KernelBody::RecurrentSsmStep {
-            num_heads,
-            head_dim,
-            d_state,
-            ..
-        } => emit_recurrent_ssm(&mut src, *num_heads, *head_dim, *d_state, program, req),
         KernelBody::RopeQkNormKvWrite {
             head_dim,
             num_q_heads,
@@ -354,15 +294,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             *weight_decay,
             program,
         ),
-        KernelBody::FusedElementwise {
-            num_inputs,
-            steps,
-            output_steps,
-            ..
-        } => emit_fused_elementwise(&mut src, *num_inputs, steps, output_steps, program),
-        KernelBody::EmbedLookup {
-            vocab_size, hidden, ..
-        } => emit_embed_lookup(&mut src, *vocab_size, *hidden, program),
         KernelBody::EmbedBwd {
             vocab_size, hidden, ..
         } => emit_embed_bwd(&mut src, *vocab_size, *hidden, program),
@@ -371,29 +302,13 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             max_norm,
             ..
         } => emit_grad_clip_norm(&mut src, *num_elems, *max_norm, program),
-        KernelBody::LayerNorm {
-            hidden,
-            eps,
-            has_bias,
-            ..
-        } => emit_layer_norm(&mut src, *hidden, *eps, *has_bias, program),
         KernelBody::LayerNormBwd {
             hidden,
             eps,
             has_bias,
             ..
         } => emit_layer_norm_bwd(&mut src, *hidden, *eps, *has_bias, program),
-        KernelBody::Softmax { cols, backward, .. } => {
-            emit_softmax(&mut src, *cols, *backward, program)
-        }
-        KernelBody::QuantizeMxfp8 { cols, .. } => emit_quantize_mxfp8(&mut src, *cols, program),
-        KernelBody::HyperConnectionsMix { .. }
-        | KernelBody::PleGatherAdd { .. }
-        | KernelBody::H256QuantB256f { .. }
-        | KernelBody::Hint4XlGemm { .. }
-        | KernelBody::Hint4XlMoe { .. }
-        | KernelBody::MoeRouter { .. }
-        | KernelBody::ArgmaxPartials { .. } => {
+        KernelBody::Hint4XlGemm { .. } | KernelBody::Hint4XlMoe { .. } => {
             let _ = writeln!(
                 src,
                 "layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\nvoid main() {{}}",
@@ -404,7 +319,12 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
             unreachable!("ScalarKernel/BlockKernel is always lowered via try_lower_to_block_ir")
         }
-        KernelBody::Contract(c) => emit_contract_vulkan(&mut src, c, program),
+        KernelBody::Contract(c) => {
+            unreachable!(
+                "ContractSpec ({}) is lowered via universal BlockIr (try_lower_to_block_ir)",
+                c.geometry.keyword()
+            )
+        }
         KernelBody::TiledGemmDesc(g) => {
             if let Some(grid) =
                 crate::dsl::lower_canonical_vulkan::emit_canonical_tiled_gemm_vulkan(&mut src, g)
@@ -419,7 +339,10 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             crate::dsl::lower_canonical_vulkan::emit_attention_desc_vulkan(&mut src, a)
         }
         KernelBody::DflashDesc(d) => {
-            crate::dsl::lower_canonical_vulkan::emit_dflash_desc_vulkan(&mut src, d)
+            unreachable!(
+                "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
+                d.op
+            )
         }
         KernelBody::UtilityDesc(u) => {
             crate::dsl::lower_canonical_vulkan::emit_utility_desc_vulkan(&mut src, u)

@@ -1,80 +1,305 @@
+prelude cuda qwen4_hot_linear_nvfp4 {
+    r#"template <int TileM>
+struct __align__(16) LamHotNvfp4StageBuf {
+    uint2 w[TileM][16];
+    uint8_t s[TileM][16];
+};
+
+template <int K, int Warps, int TileM, int Slots, int Preload>
+__device__ __forceinline__ void lam_hot_linear_nvfp4_rows_impl(
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0, const float* __restrict__ s2_0,
+    __nv_bfloat16* __restrict__ o0, int n0,
+    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1, const float* __restrict__ s2_1,
+    __nv_bfloat16* __restrict__ o1, int n1,
+    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ s2, const float* __restrict__ s2_2,
+    __nv_bfloat16* __restrict__ o2, int n2,
+    const uint8_t* __restrict__ w3, const uint8_t* __restrict__ s3, const float* __restrict__ s2_3,
+    __nv_bfloat16* __restrict__ o3, int n3,
+    const __nv_bfloat16* x, int rows) {
+    constexpr int kStagesPerWarp = (K / 256) / Warps;
+    constexpr int kQ = TileM / 4;
+    constexpr int kRedCols = (TileM == 16) ? 4 : 2;
+    const int g_row0 = static_cast<int>(blockIdx.x) * TileM;
+    const int row_base = static_cast<int>(blockIdx.y) * 8;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    __shared__ union {
+        LamHotNvfp4StageBuf<TileM> st[Warps][Slots];
+        float red[Warps][32][kRedCols];
+    } smem;
+
+    const int total_n = n0 + n1 + n2 + n3;
+    auto select_w_row = [&](int r) -> const uint8_t* {
+        const int cr = min(r, total_n - 1);
+        const uint8_t* wb = w0;
+        int lr = cr;
+        if (cr >= n0) { wb = w1; lr = cr - n0; }
+        if (cr >= n0 + n1) { wb = w2; lr = cr - (n0 + n1); }
+        if (cr >= n0 + n1 + n2) { wb = w3; lr = cr - (n0 + n1 + n2); }
+        return wb + static_cast<uint64_t>(lr) * (K / 2);
+    };
+    auto select_s_row = [&](int r) -> const uint8_t* {
+        const int cr = min(r, total_n - 1);
+        const uint8_t* sb = s0;
+        int lr = cr;
+        if (cr >= n0) { sb = s1; lr = cr - n0; }
+        if (cr >= n0 + n1) { sb = s2; lr = cr - (n0 + n1); }
+        if (cr >= n0 + n1 + n2) { sb = s3; lr = cr - (n0 + n1 + n2); }
+        return sb + static_cast<uint64_t>(lr) * (K / 16);
+    };
+    auto load_s2 = [&](int r) -> float {
+        const int cr = min(r, total_n - 1);
+        const float* sb = s2_0;
+        int lr = cr;
+        if (cr >= n0) { sb = s2_1; lr = cr - n0; }
+        if (cr >= n0 + n1) { sb = s2_2; lr = cr - (n0 + n1); }
+        if (cr >= n0 + n1 + n2) { sb = s2_3; lr = cr - (n0 + n1 + n2); }
+        return __ldg(sb + lr);
+    };
+
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const int c_w = lane & 7;
+    const int r_w = lane >> 3;
+    const uint8_t* w_ptrs[kQ];
+#pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        w_ptrs[q] = select_w_row(g_row0 + q * 4 + r_w) + c_w * 16;
+    }
+    const uint8_t* s_ptr = (lane < TileM) ? select_s_row(g_row0 + lane) : nullptr;
+
+    auto issue = [&](int si) {
+        const int stage = warp + si * Warps;
+        const int sl = (Slots == 1) ? 0 : (si % Slots);
+#pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            const int r = q * 4 + r_w;
+            siphon_dsl::cp_async16_cg_w(
+                &smem.st[warp][sl].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + stage * 128, pol);
+        }
+        if (lane < TileM) {
+            siphon_dsl::cp_async16_cg_w(&smem.st[warp][sl].s[lane][0], s_ptr + stage * 16, pol);
+        }
+        siphon_dsl::cp_async_commit();
+    };
+#pragma unroll
+    for (int pi = 0; pi < Preload; ++pi) {
+        issue(pi);
+    }
+
+    const int out_ra = g_row0 + g;
+    const int out_rb = g_row0 + g + 8;
+    const float sc_a = (warp == 0) ? load_s2(out_ra) : 0.0f;
+    const float sc_b = (TileM == 16 && warp == 0) ? load_s2(out_rb) : 0.0f;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const int r_idx = row_base + g;
+    const bool live = r_idx < rows;
+    const uint4* xv4 =
+        live ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+    for (int si = 0; si < kStagesPerWarp; ++si) {
+        if constexpr (Preload < kStagesPerWarp) {
+            if (si + Preload < kStagesPerWarp) {
+                issue(si + Preload);
+            }
+        }
+        const int stage = warp + si * Warps;
+        const int sl = (Slots == 1) ? 0 : (si % Slots);
+        uint4 xa[4], xb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = 4 * j + t;
+            const int x_off = stage * 32 + 2 * c;
+            xa[j] = live ? xv4[x_off] : make_uint4(0u, 0u, 0u, 0u);
+            xb[j] = live ? xv4[x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        const int pending = min(kStagesPerWarp - 1 - si, Slots - 1);
+        if (pending >= 1) {
+            siphon_dsl::cp_async_wait<1>();
+        } else {
+            siphon_dsl::cp_async_wait<0>();
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = 4 * j + t;
+            const uint2 wa = smem.st[warp][sl].w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
+            const uint32_t sa = smem.st[warp][sl].s[g][c];
+            if constexpr (TileM == 16) {
+                const uint2 wb = smem.st[warp][sl].w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
+                const uint32_t sb = smem.st[warp][sl].s[g + 8][c];
+                uint32_t sc_ap, sc_bp;
+                siphon_dsl::e4m3x2_bf16_pairs(sa | (sb << 8), sc_ap, sc_bp);
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const uint4 dwa = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wa.x : wa.y);
+                    const uint4 dwb = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wb.x : wb.y);
+                    const uint4 xv = (half == 0) ? xa[j] : xb[j];
+                    siphon_dsl::mma_bf16_m16n8k16(
+                        acc, siphon_dsl::bf16x2_mul(dwa.x, sc_ap), siphon_dsl::bf16x2_mul(dwb.x, sc_bp),
+                        siphon_dsl::bf16x2_mul(dwa.y, sc_ap), siphon_dsl::bf16x2_mul(dwb.y, sc_bp),
+                        xv.x, xv.y);
+                    siphon_dsl::mma_bf16_m16n8k16(
+                        acc, siphon_dsl::bf16x2_mul(dwa.z, sc_ap), siphon_dsl::bf16x2_mul(dwb.z, sc_bp),
+                        siphon_dsl::bf16x2_mul(dwa.w, sc_ap), siphon_dsl::bf16x2_mul(dwb.w, sc_bp),
+                        xv.z, xv.w);
+                }
+            } else {
+                uint32_t sc_ap, sc_unused;
+                siphon_dsl::e4m3x2_bf16_pairs(sa, sc_ap, sc_unused);
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const uint4 dwa = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wa.x : wa.y);
+                    const uint4 xv = (half == 0) ? xa[j] : xb[j];
+                    siphon_dsl::mma_bf16_m16n8k16(
+                        acc, siphon_dsl::bf16x2_mul(dwa.x, sc_ap), 0u,
+                        siphon_dsl::bf16x2_mul(dwa.y, sc_ap), 0u, xv.x, xv.y);
+                    siphon_dsl::mma_bf16_m16n8k16(
+                        acc, siphon_dsl::bf16x2_mul(dwa.z, sc_ap), 0u,
+                        siphon_dsl::bf16x2_mul(dwa.w, sc_ap), 0u, xv.z, xv.w);
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    auto store_out = [&](int tok, int r, float val) {
+        const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
+        if (r < n0) { o0[static_cast<uint64_t>(tok) * n0 + r] = bv; }
+        else if (r < n0 + n1) { o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv; }
+        else if (r < n0 + n1 + n2) { o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv; }
+        else if (r < n0 + n1 + n2 + n3) { o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv; }
+    };
+
+    __syncthreads();
+    smem.red[warp][lane][0] = acc[0];
+    smem.red[warp][lane][1] = acc[1];
+    if constexpr (TileM == 16) {
+        smem.red[warp][lane][2] = acc[2];
+        smem.red[warp][lane][3] = acc[3];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float sum0 = smem.red[0][lane][0];
+        float sum1 = smem.red[0][lane][1];
+        float sum2 = (TileM == 16) ? smem.red[0][lane][2] : 0.0f;
+        float sum3 = (TileM == 16) ? smem.red[0][lane][3] : 0.0f;
+#pragma unroll
+        for (int w = 1; w < Warps; ++w) {
+            sum0 += smem.red[w][lane][0];
+            sum1 += smem.red[w][lane][1];
+            if constexpr (TileM == 16) {
+                sum2 += smem.red[w][lane][2];
+                sum3 += smem.red[w][lane][3];
+            }
+        }
+        const int tok0 = row_base + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) {
+            store_out(tok0, out_ra, sum0 * sc_a);
+            if constexpr (TileM == 16) store_out(tok0, out_rb, sum2 * sc_b);
+        }
+        if (tok1 < rows) {
+            store_out(tok1, out_ra, sum1 * sc_a);
+            if constexpr (TileM == 16) store_out(tok1, out_rb, sum3 * sc_b);
+        }
+    }
+}"#;
+}
+
 #[doc("Exact-ABI Qwen 4 Gemma-style 1-centered RMSNorm (`x * rsqrt(ms + eps) * (1 + w)`) with 2048-elem single-pass register path and PDL trigger.")]
 #[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_rms_norm_1p {
-    op rms_norm(
-        hidden = 2048,
-        eps = 1e-6,
-        one_plus_weight = true,
-        residual_add = false,
-        grouped = true,
-    );
+kernel qwen4_rms_norm_1p(
+    act x: bf16,
+    weight w: bf16,
+    out out: bf16,
+    param total_groups: i32,
+    param group_size: i32,
+    param weight_len: i32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..total_groups, c in 0..group_size {
+        let w_base = r * u32(group_size) % u32(weight_len);
+        let xv = x[r, c];
+        let inv_rms = rsqrt(mean(xv * xv) + eps);
+        out[r, c] = xv * inv_rms * (1.0 + w[w_base + c]);
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 }
 
 #[doc("Exact-ABI Qwen 4 Hyper-Connections residual broadcast-inject (`hyper[r,s,d] += block_out[r,d] * inj_w[r,s]`).")]
 #[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_hc_inject {
-    op hyper_connections(
-        hidden = 2048,
-        streams = 4,
-        mode = inject,
-        act = bf16,
-    );
+kernel qwen4_hc_inject(
+    state hyper: bf16,
+    act block_out: bf16,
+    act inj_w: f32,
+    param rows: i32,
+    param hidden: i32,
+    param hc_count: i32,
+) {
+    reduce_rows g in 0..hc_count, r in 0..rows, c in 0..hidden {
+        let iw = inj_w[r * u32(hc_count) + g];
+        let h_base = (r * u32(hc_count) + g) * u32(hidden);
+        hyper[h_base + c] = fma(block_out[r, c], iw, hyper[h_base + c]);
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
+        reduce: block,
     }
 }
 
 #[doc("Exact-ABI Qwen 4 fused Hyper-Connections residual inject + 1-centered RMSNorm with PDL preload of norm_w/hyper/inj_w.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_hc_inject_rms_norm_1p {
-    op hyper_connections(
-        hidden = 2048,
-        streams = 4,
-        mode = inject_rms_norm,
-        eps = 1e-6,
-        act = bf16,
-    );
+kernel qwen4_hc_inject_rms_norm_1p(
+    state hyper: bf16,
+    act block_out: bf16,
+    act inj_w: f32,
+    weight norm_w: bf16,
+    out hyper_normed: bf16,
+    param rows: i32,
+    param hidden: i32,
+    param hc_count: i32,
+    param weight_len: i32,
+    param eps: f32,
+) {
+    reduce_rows g in 0..hc_count, r in 0..rows, c in 0..hidden {
+        let w_base = g * u32(hidden) % u32(weight_len);
+        let iw = inj_w[r * u32(hc_count) + g];
+        let h_base = (r * u32(hc_count) + g) * u32(hidden);
+        hyper[h_base + c] = fma(block_out[r, c], iw, hyper[h_base + c]);
+        let nh = hyper[h_base + c];
+        let inv_rms = rsqrt(mean(nh * nh) + eps);
+        hyper_normed[h_base + c] = nh * inv_rms * (1.0 + norm_w[w_base + c]);
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
         preload: 1,
         reduce: block,
-        mma: none,
     }
 }
 
@@ -542,590 +767,6 @@ kernel qwen4_moe_router_gemv_top8_bf16_1row<E: dim = 256, H: dim = 2048, K: dim 
         const float inv = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
         topk_ids[lane] = my_id;
         topk_weights[lane] = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(my_w * inv));
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 4-segment fused NVFP4 Tensor Core linear (K=512, 2 warps, 8 rows/CTA, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k512_rows<B: dim = 1, N0: dim = 2048>(
-    weight w0: Tensor<[N0, 256], nvfp4>,
-    weight s0: Tensor<[N0, 32], fp8_e4m3>,
-    weight s2_0: Tensor<[N0], f32>,
-    out o0: Tensor<[B, N0], bf16>,
-    param n0: i32,
-    weight w1: nvfp4,
-    weight s1: fp8_e4m3,
-    weight s2_1: f32,
-    out o1: bf16,
-    param n1: i32,
-    weight w2: nvfp4,
-    weight s2: fp8_e4m3,
-    weight s2_2: f32,
-    out o2: bf16,
-    param n2: i32,
-    weight w3: nvfp4,
-    weight s3: fp8_e4m3,
-    weight s2_3: f32,
-    out o3: bf16,
-    param n3: i32,
-    act x: Tensor<[B, 512], bf16>,
-    param rows: i32,
-) {
-    grid (ceil_div(N0, 8), ceil_div(B, 8), 1);
-
-    schedule {
-        threads: 64,
-        rows_per_warp: 4,
-        tile: (8, 8, 512),
-        unroll: 4,
-        load: cp_async,
-        preload: 1,
-        reduce: block,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) Nvfp4StageBuf8 {
-    uint2 w[8][16];
-    uint8_t s[8][16];
-};"#;
-        body r#"    constexpr int K = 512;
-    const int g_row0 = static_cast<int>(blockIdx.x) * 8;
-    const int row_base = static_cast<int>(blockIdx.y) * 8;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    __shared__ union {
-        Nvfp4StageBuf8 st[2][1];
-        float red[2][32][2];
-    } smem;
-
-    const int total_n = n0 + n1 + n2 + n3;
-    auto select_w_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* wb = w0;
-        int lr = cr;
-        if (cr >= n0) { wb = w1; lr = cr - n0; }
-        if (cr >= n0 + n1) { wb = w2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { wb = w3; lr = cr - (n0 + n1 + n2); }
-        return wb + static_cast<uint64_t>(lr) * (K / 2);
-    };
-    auto select_s_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* sb = s0;
-        int lr = cr;
-        if (cr >= n0) { sb = s1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s3; lr = cr - (n0 + n1 + n2); }
-        return sb + static_cast<uint64_t>(lr) * (K / 16);
-    };
-    auto load_s2 = [&](int r) -> float {
-        const int cr = min(r, total_n - 1);
-        const float* sb = s2_0;
-        int lr = cr;
-        if (cr >= n0) { sb = s2_1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2_2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s2_3; lr = cr - (n0 + n1 + n2); }
-        return __ldg(sb + lr);
-    };
-
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const uint8_t* w_ptrs[2];
-    w_ptrs[0] = select_w_row(g_row0 + r_w) + c_w * 16;
-    w_ptrs[1] = select_w_row(g_row0 + 4 + r_w) + c_w * 16;
-    const uint8_t* s_ptr = (lane < 8) ? select_s_row(g_row0 + lane) : nullptr;
-
-    siphon_dsl::cp_async16_cg_w(&smem.st[warp][0].w[r_w][2 * (c_w ^ (r_w & 7))], w_ptrs[0] + warp * 128, pol);
-    siphon_dsl::cp_async16_cg_w(&smem.st[warp][0].w[4 + r_w][2 * (c_w ^ ((4 + r_w) & 7))], w_ptrs[1] + warp * 128, pol);
-    if (lane < 8) {
-        siphon_dsl::cp_async16_cg_w(&smem.st[warp][0].s[lane][0], s_ptr + warp * 16, pol);
-    }
-    siphon_dsl::cp_async_commit();
-
-    const int out_ra = g_row0 + g;
-    const float sc_a = (warp == 0) ? load_s2(out_ra) : 0.0f;
-
-    if (rows > 0) {
-        siphon_dsl::pdl_wait();
-    }
-    siphon_dsl::pdl_trigger();
-
-    const int r_idx = row_base + g;
-    const bool live = r_idx < rows;
-    const uint4* xv4 = live ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    uint4 xa[4], xb[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int c = 4 * j + t;
-        const int x_off = warp * 32 + 2 * c;
-        xa[j] = live ? xv4[x_off] : make_uint4(0u, 0u, 0u, 0u);
-        xb[j] = live ? xv4[x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-    }
-    siphon_dsl::cp_async_wait<0>();
-    __syncwarp();
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int c = 4 * j + t;
-        const uint2 wa = smem.st[warp][0].w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-        const uint32_t sa = smem.st[warp][0].s[g][c];
-        uint32_t sc_ap, sc_unused;
-        siphon_dsl::e4m3x2_bf16_pairs(sa, sc_ap, sc_unused);
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const uint4 dwa = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wa.x : wa.y);
-            const uint32_t a0_0 = siphon_dsl::bf16x2_mul(dwa.x, sc_ap);
-            const uint32_t a2_0 = siphon_dsl::bf16x2_mul(dwa.y, sc_ap);
-            const uint32_t a0_1 = siphon_dsl::bf16x2_mul(dwa.z, sc_ap);
-            const uint32_t a2_1 = siphon_dsl::bf16x2_mul(dwa.w, sc_ap);
-            const uint4 xv = (half == 0) ? xa[j] : xb[j];
-            siphon_dsl::mma_bf16_m16n8k16(acc, a0_0, 0u, a2_0, 0u, xv.x, xv.y);
-            siphon_dsl::mma_bf16_m16n8k16(acc, a0_1, 0u, a2_1, 0u, xv.z, xv.w);
-        }
-    }
-    __syncwarp();
-
-    auto store_out = [&](int tok, int r, float val) {
-        const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
-        if (r < n0) { o0[static_cast<uint64_t>(tok) * n0 + r] = bv; }
-        else if (r < n0 + n1) { o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv; }
-        else if (r < n0 + n1 + n2) { o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv; }
-        else if (r < n0 + n1 + n2 + n3) { o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv; }
-    };
-
-    __syncthreads();
-    smem.red[warp][lane][0] = acc[0];
-    smem.red[warp][lane][1] = acc[1];
-    __syncthreads();
-
-    if (warp == 0) {
-        float sum0 = smem.red[0][lane][0] + smem.red[1][lane][0];
-        float sum1 = smem.red[0][lane][1] + smem.red[1][lane][1];
-        const int tok0 = row_base + 2 * t;
-        const int tok1 = tok0 + 1;
-        if (tok0 < rows) store_out(tok0, out_ra, sum0 * sc_a);
-        if (tok1 < rows) store_out(tok1, out_ra, sum1 * sc_a);
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 4-segment fused NVFP4 Tensor Core linear (K=2048, 4 warps, 16 rows/CTA, 2-slot cp.async, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k2048_rows<B: dim = 1, N0: dim = 4096>(
-    weight w0: Tensor<[N0, 1024], nvfp4>,
-    weight s0: Tensor<[N0, 128], fp8_e4m3>,
-    weight s2_0: Tensor<[N0], f32>,
-    out o0: Tensor<[B, N0], bf16>,
-    param n0: i32,
-    weight w1: nvfp4,
-    weight s1: fp8_e4m3,
-    weight s2_1: f32,
-    out o1: bf16,
-    param n1: i32,
-    weight w2: nvfp4,
-    weight s2: fp8_e4m3,
-    weight s2_2: f32,
-    out o2: bf16,
-    param n2: i32,
-    weight w3: nvfp4,
-    weight s3: fp8_e4m3,
-    weight s2_3: f32,
-    out o3: bf16,
-    param n3: i32,
-    act x: Tensor<[B, 2048], bf16>,
-    param rows: i32,
-) {
-    grid (ceil_div(N0, 16), ceil_div(B, 8), 1);
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 4,
-        tile: (16, 8, 2048),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 2,
-        reduce: block,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) Nvfp4StageBuf16 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};"#;
-        body r#"    constexpr int K = 2048;
-    constexpr int Warps = 4;
-    const int g_row0 = static_cast<int>(blockIdx.x) * 16;
-    const int row_base = static_cast<int>(blockIdx.y) * 8;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    __shared__ union {
-        Nvfp4StageBuf16 st[4][2];
-        float red[4][32][4];
-    } smem;
-
-    const int total_n = n0 + n1 + n2 + n3;
-    auto select_w_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* wb = w0;
-        int lr = cr;
-        if (cr >= n0) { wb = w1; lr = cr - n0; }
-        if (cr >= n0 + n1) { wb = w2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { wb = w3; lr = cr - (n0 + n1 + n2); }
-        return wb + static_cast<uint64_t>(lr) * (K / 2);
-    };
-    auto select_s_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* sb = s0;
-        int lr = cr;
-        if (cr >= n0) { sb = s1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s3; lr = cr - (n0 + n1 + n2); }
-        return sb + static_cast<uint64_t>(lr) * (K / 16);
-    };
-    auto load_s2 = [&](int r) -> float {
-        const int cr = min(r, total_n - 1);
-        const float* sb = s2_0;
-        int lr = cr;
-        if (cr >= n0) { sb = s2_1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2_2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s2_3; lr = cr - (n0 + n1 + n2); }
-        return __ldg(sb + lr);
-    };
-
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const uint8_t* w_ptrs[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        w_ptrs[q] = select_w_row(g_row0 + q * 4 + r_w) + c_w * 16;
-    }
-    const uint8_t* s_ptr = (lane < 16) ? select_s_row(g_row0 + lane) : nullptr;
-
-    auto issue = [&](int si) {
-        const int stage = warp + si * Warps;
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int r = q * 4 + r_w;
-            siphon_dsl::cp_async16_cg_w(
-                &smem.st[warp][si].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + stage * 128, pol);
-        }
-        if (lane < 16) {
-            siphon_dsl::cp_async16_cg_w(&smem.st[warp][si].s[lane][0], s_ptr + stage * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    };
-    issue(0);
-    issue(1);
-
-    const int out_ra = g_row0 + g;
-    const int out_rb = g_row0 + g + 8;
-    const float sc_a = (warp == 0) ? load_s2(out_ra) : 0.0f;
-    const float sc_b = (warp == 0) ? load_s2(out_rb) : 0.0f;
-
-    if (rows > 0) {
-        siphon_dsl::pdl_wait();
-    }
-    siphon_dsl::pdl_trigger();
-
-    const int r_idx = row_base + g;
-    const bool live = r_idx < rows;
-    const uint4* xv4 = live ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-    for (int si = 0; si < 2; ++si) {
-        const int stage = warp + si * Warps;
-        uint4 xa[4], xb[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const int x_off = stage * 32 + 2 * c;
-            xa[j] = live ? xv4[x_off] : make_uint4(0u, 0u, 0u, 0u);
-            xb[j] = live ? xv4[x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-        }
-        if (si == 0) {
-            siphon_dsl::cp_async_wait<1>();
-        } else {
-            siphon_dsl::cp_async_wait<0>();
-        }
-        __syncwarp();
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const uint2 wa = smem.st[warp][si].w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-            const uint32_t sa = smem.st[warp][si].s[g][c];
-            const uint2 wb = smem.st[warp][si].w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
-            const uint32_t sb = smem.st[warp][si].s[g + 8][c];
-            uint32_t sc_ap, sc_bp;
-            siphon_dsl::e4m3x2_bf16_pairs(sa | (sb << 8), sc_ap, sc_bp);
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const uint4 dwa = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wa.x : wa.y);
-                const uint4 dwb = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wb.x : wb.y);
-                const uint32_t a0_0 = siphon_dsl::bf16x2_mul(dwa.x, sc_ap);
-                const uint32_t a1_0 = siphon_dsl::bf16x2_mul(dwb.x, sc_bp);
-                const uint32_t a2_0 = siphon_dsl::bf16x2_mul(dwa.y, sc_ap);
-                const uint32_t a3_0 = siphon_dsl::bf16x2_mul(dwb.y, sc_bp);
-                const uint32_t a0_1 = siphon_dsl::bf16x2_mul(dwa.z, sc_ap);
-                const uint32_t a1_1 = siphon_dsl::bf16x2_mul(dwb.z, sc_bp);
-                const uint32_t a2_1 = siphon_dsl::bf16x2_mul(dwa.w, sc_ap);
-                const uint32_t a3_1 = siphon_dsl::bf16x2_mul(dwb.w, sc_bp);
-                const uint4 xv = (half == 0) ? xa[j] : xb[j];
-                siphon_dsl::mma_bf16_m16n8k16(acc, a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
-                siphon_dsl::mma_bf16_m16n8k16(acc, a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
-            }
-        }
-        __syncwarp();
-    }
-
-    auto store_out = [&](int tok, int r, float val) {
-        const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
-        if (r < n0) { o0[static_cast<uint64_t>(tok) * n0 + r] = bv; }
-        else if (r < n0 + n1) { o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv; }
-        else if (r < n0 + n1 + n2) { o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv; }
-        else if (r < n0 + n1 + n2 + n3) { o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv; }
-    };
-
-    __syncthreads();
-    smem.red[warp][lane][0] = acc[0];
-    smem.red[warp][lane][1] = acc[1];
-    smem.red[warp][lane][2] = acc[2];
-    smem.red[warp][lane][3] = acc[3];
-    __syncthreads();
-
-    if (warp == 0) {
-        float sum0 = smem.red[0][lane][0];
-        float sum1 = smem.red[0][lane][1];
-        float sum2 = smem.red[0][lane][2];
-        float sum3 = smem.red[0][lane][3];
-#pragma unroll
-        for (int w = 1; w < Warps; ++w) {
-            sum0 += smem.red[w][lane][0];
-            sum1 += smem.red[w][lane][1];
-            sum2 += smem.red[w][lane][2];
-            sum3 += smem.red[w][lane][3];
-        }
-        const int tok0 = row_base + 2 * t;
-        const int tok1 = tok0 + 1;
-        if (tok0 < rows) {
-            store_out(tok0, out_ra, sum0 * sc_a);
-            store_out(tok0, out_rb, sum2 * sc_b);
-        }
-        if (tok1 < rows) {
-            store_out(tok1, out_ra, sum1 * sc_a);
-            store_out(tok1, out_rb, sum3 * sc_b);
-        }
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 4-segment fused NVFP4 Tensor Core linear (K=4096, 4 warps, 8 rows/CTA, 2-slot pipelined cp.async, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k4096_rows<B: dim = 1, N0: dim = 2048>(
-    weight w0: Tensor<[N0, 2048], nvfp4>,
-    weight s0: Tensor<[N0, 256], fp8_e4m3>,
-    weight s2_0: Tensor<[N0], f32>,
-    out o0: Tensor<[B, N0], bf16>,
-    param n0: i32,
-    weight w1: nvfp4,
-    weight s1: fp8_e4m3,
-    weight s2_1: f32,
-    out o1: bf16,
-    param n1: i32,
-    weight w2: nvfp4,
-    weight s2: fp8_e4m3,
-    weight s2_2: f32,
-    out o2: bf16,
-    param n2: i32,
-    weight w3: nvfp4,
-    weight s3: fp8_e4m3,
-    weight s2_3: f32,
-    out o3: bf16,
-    param n3: i32,
-    act x: Tensor<[B, 4096], bf16>,
-    param rows: i32,
-) {
-    grid (ceil_div(N0, 8), ceil_div(B, 8), 1);
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 2,
-        tile: (8, 8, 4096),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 1,
-        reduce: block,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) Nvfp4StageBuf8 {
-    uint2 w[8][16];
-    uint8_t s[8][16];
-};"#;
-        body r#"    constexpr int K = 4096;
-    constexpr int Warps = 4;
-    const int g_row0 = static_cast<int>(blockIdx.x) * 8;
-    const int row_base = static_cast<int>(blockIdx.y) * 8;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    __shared__ union {
-        Nvfp4StageBuf8 st[4][2];
-        float red[4][32][2];
-    } smem;
-
-    const int total_n = n0 + n1 + n2 + n3;
-    auto select_w_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* wb = w0;
-        int lr = cr;
-        if (cr >= n0) { wb = w1; lr = cr - n0; }
-        if (cr >= n0 + n1) { wb = w2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { wb = w3; lr = cr - (n0 + n1 + n2); }
-        return wb + static_cast<uint64_t>(lr) * (K / 2);
-    };
-    auto select_s_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* sb = s0;
-        int lr = cr;
-        if (cr >= n0) { sb = s1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s3; lr = cr - (n0 + n1 + n2); }
-        return sb + static_cast<uint64_t>(lr) * (K / 16);
-    };
-    auto load_s2 = [&](int r) -> float {
-        const int cr = min(r, total_n - 1);
-        const float* sb = s2_0;
-        int lr = cr;
-        if (cr >= n0) { sb = s2_1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2_2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s2_3; lr = cr - (n0 + n1 + n2); }
-        return __ldg(sb + lr);
-    };
-
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const uint8_t* w_ptrs[2];
-    w_ptrs[0] = select_w_row(g_row0 + r_w) + c_w * 16;
-    w_ptrs[1] = select_w_row(g_row0 + 4 + r_w) + c_w * 16;
-    const uint8_t* s_ptr = (lane < 8) ? select_s_row(g_row0 + lane) : nullptr;
-
-    auto issue = [&](int si) {
-        const int stage = warp + si * Warps;
-        const int sl = si & 1;
-        siphon_dsl::cp_async16_cg_w(&smem.st[warp][sl].w[r_w][2 * (c_w ^ (r_w & 7))], w_ptrs[0] + stage * 128, pol);
-        siphon_dsl::cp_async16_cg_w(&smem.st[warp][sl].w[4 + r_w][2 * (c_w ^ ((4 + r_w) & 7))], w_ptrs[1] + stage * 128, pol);
-        if (lane < 8) {
-            siphon_dsl::cp_async16_cg_w(&smem.st[warp][sl].s[lane][0], s_ptr + stage * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    };
-    issue(0);
-
-    const int out_ra = g_row0 + g;
-    const float sc_a = (warp == 0) ? load_s2(out_ra) : 0.0f;
-
-    if (rows > 0) {
-        siphon_dsl::pdl_wait();
-    }
-    siphon_dsl::pdl_trigger();
-
-    const int r_idx = row_base + g;
-    const bool live = r_idx < rows;
-    const uint4* xv4 = live ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-    for (int si = 0; si < 4; ++si) {
-        if (si + 1 < 4) {
-            issue(si + 1);
-        }
-        const int stage = warp + si * Warps;
-        const int sl = si & 1;
-        uint4 xa[4], xb[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const int x_off = stage * 32 + 2 * c;
-            xa[j] = live ? xv4[x_off] : make_uint4(0u, 0u, 0u, 0u);
-            xb[j] = live ? xv4[x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-        }
-        if (si < 3) {
-            siphon_dsl::cp_async_wait<1>();
-        } else {
-            siphon_dsl::cp_async_wait<0>();
-        }
-        __syncwarp();
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const uint2 wa = smem.st[warp][sl].w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-            const uint32_t sa = smem.st[warp][sl].s[g][c];
-            uint32_t sc_ap, sc_unused;
-            siphon_dsl::e4m3x2_bf16_pairs(sa, sc_ap, sc_unused);
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const uint4 dwa = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wa.x : wa.y);
-                const uint32_t a0_0 = siphon_dsl::bf16x2_mul(dwa.x, sc_ap);
-                const uint32_t a2_0 = siphon_dsl::bf16x2_mul(dwa.y, sc_ap);
-                const uint32_t a0_1 = siphon_dsl::bf16x2_mul(dwa.z, sc_ap);
-                const uint32_t a2_1 = siphon_dsl::bf16x2_mul(dwa.w, sc_ap);
-                const uint4 xv = (half == 0) ? xa[j] : xb[j];
-                siphon_dsl::mma_bf16_m16n8k16(acc, a0_0, 0u, a2_0, 0u, xv.x, xv.y);
-                siphon_dsl::mma_bf16_m16n8k16(acc, a0_1, 0u, a2_1, 0u, xv.z, xv.w);
-            }
-        }
-        __syncwarp();
-    }
-
-    auto store_out = [&](int tok, int r, float val) {
-        const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
-        if (r < n0) { o0[static_cast<uint64_t>(tok) * n0 + r] = bv; }
-        else if (r < n0 + n1) { o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv; }
-        else if (r < n0 + n1 + n2) { o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv; }
-        else if (r < n0 + n1 + n2 + n3) { o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv; }
-    };
-
-    __syncthreads();
-    smem.red[warp][lane][0] = acc[0];
-    smem.red[warp][lane][1] = acc[1];
-    __syncthreads();
-
-    if (warp == 0) {
-        float sum0 = smem.red[0][lane][0];
-        float sum1 = smem.red[0][lane][1];
-#pragma unroll
-        for (int w = 1; w < Warps; ++w) {
-            sum0 += smem.red[w][lane][0];
-            sum1 += smem.red[w][lane][1];
-        }
-        const int tok0 = row_base + 2 * t;
-        const int tok1 = tok0 + 1;
-        if (tok0 < rows) store_out(tok0, out_ra, sum0 * sc_a);
-        if (tok1 < rows) store_out(tok1, out_ra, sum1 * sc_a);
     }"#;
     }
 }
@@ -2328,31 +1969,64 @@ kernel qwen4_qsa_attention_fp8_split_gqa8<B: dim = 1, KVH: dim = 2, QH: dim = 16
 }
 
 #[doc("Pure declarative Qwen 4 64-split QSA attention deterministic ascending-split reduction + sigmoid output gate (PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 16, max_spills = 0)]
-kernel qwen4_qsa_attention_fp8_split_reduce {
-    op attention_split_reduce(
-        head_dim = 256,
-        q_heads = 16,
-        split_kv = 64,
-        out = bf16,
-        output_gate = true,
-    );
+kernel qwen4_qsa_attention_fp8_split_reduce(
+    act part_m: f32,
+    act part_l: f32,
+    act part_o: f32,
+    act gate: bf16,
+    out attn_out: bf16,
+    param rows: i32,
+    param num_q_heads: i32,
+) {
+    block {
+        shared s_w: [f32; 64];
 
+        pdl_wait();
+        pdl_trigger();
+        let r: u32 = bid_x();
+        let qh: u32 = bid_y();
+        let dtile: u32 = bid_z();
+        let tid: u32 = tid_x();
+        if_uniform (r >= u32(rows) || qh >= u32(num_q_heads) || dtile >= 8u) { return; }
+        let head_idx: u64 = u64(r) * u64(u32(num_q_heads)) + u64(qh);
+        let ml_base: u64 = head_idx * 64u64;
+        let m0: f32 = part_m[ml_base + u64(tid)];
+        let l0: f32 = part_l[ml_base + u64(tid)];
+        let m1: f32 = part_m[ml_base + 32u64 + u64(tid)];
+        let l1: f32 = part_l[ml_base + 32u64 + u64(tid)];
+        let a0: bool = l0 > 0.0;
+        let a1: bool = l1 > 0.0;
+        let neg_max: f32 = -3.4028235e38;
+        let m_all: f32 = max(warp_reduce_max(select(a0, m0, neg_max)), warp_reduce_max(select(a1, m1, neg_max)));
+        let ln2: f32 = 0.6931472;
+        let w0: f32 = select(a0, exp((m0 - m_all) * ln2), 0.0);
+        let w1: f32 = select(a1, exp((m1 - m_all) * ln2), 0.0);
+        s_w[tid] = w0;
+        s_w[32u + tid] = w1;
+        sync(cta, shared);
+        let l_all: f32 = warp_reduce_sum(l0 * w0) + warp_reduce_sum(l1 * w1);
+        let inv_l: f32 = select(l_all > 0.0, 1.0 / l_all, 0.0);
+        let d: u32 = dtile * 32u + tid;
+        let po_base: u64 = ml_base * 256u64 + u64(d);
+        let o_all: f32 = 0.0;
+        lane_for s in 0u..64u {
+            let ws: f32 = s_w[s];
+            lane_if (ws > 0.0) {
+                o_all = fma(ws, part_o[po_base + u64(s) * 256u64], o_all);
+            }
+        }
+        let q_off: u64 = head_idx * 256u64 + u64(d);
+        let gv: f32 = bf16_to_f32(gate[q_off]);
+        attn_out[q_off] = f32_to_bf16(o_all * inv_l * sigmoid(gv));
+    }
     schedule {
         threads: 32,
-        rows_per_warp: 1,
-        tile: (1, 1, 32),
-        split_k: 64,
-        vec_bytes: 16,
-        unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
+        min_blocks: 16,
+        pdl: true,
+        pdl_trigger: early_stage(0),
     }
 }
+
 
 #[doc("Exact-ABI Qwen 4 QSA Q/K RMSNorm + partial FP64-freq RoPE + per-32 FP8 KV cache quantization (PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
@@ -2560,24 +2234,171 @@ kernel qwen4_qsa_indexer_update_k<B: dim = 1>(
 }
 
 #[doc("Exact-ABI Qwen 4 deterministic NaN-aware partial argmax final reduction (PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_argmax_partials {
-    op argmax_partials(
-        block_threads = 256,
-    );
+kernel qwen4_argmax_partials(
+    act vals: f32,
+    act idxs: i32,
+    out out_ids: u32,
+    param rows: i32,
+    param count: i32,
+    param stride: i32,
+) {
+    block {
+        shared s_val: [f32; 8];
+        shared s_idx: [i32; 8];
 
+        let r: u32 = bid_x();
+        if_uniform (r >= u32(rows)) { return; }
+        let tid: u32 = tid_x();
+        let warp: u32 = warp_id();
+        let lane: u32 = lane_id();
+        pdl_wait();
+        pdl_trigger();
+        let row_base: u64 = u64(r) * u64(u32(stride));
+        let neg_inf: f32 = u32_bits_to_f32(4286578688u);
+        let int_max: i32 = 2147483647i;
+        let best_v: f32 = neg_inf;
+        let best_i: i32 = int_max;
+        lane_for i in tid..u32(count) step 256u {
+            let v: f32 = vals[row_base + u64(i)];
+            let idx: i32 = idxs[row_base + u64(i)];
+            let na: bool = v != v;
+            let nb: bool = best_v != best_v;
+            let better: bool = select(na || nb, select(na && nb, idx < best_i, na), v > best_v || v == best_v && idx < best_i);
+            lane_if (better) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        let ov16: f32 = warp_shuffle_xor(best_v, 16u);
+        let oi16: i32 = warp_shuffle_xor(best_i, 16u);
+        let b16: bool = select(ov16 != ov16 || best_v != best_v, select(ov16 != ov16 && best_v != best_v, oi16 < best_i, ov16 != ov16), ov16 > best_v || ov16 == best_v && oi16 < best_i);
+        best_v = select(b16, ov16, best_v);
+        best_i = select(b16, oi16, best_i);
+        let ov8: f32 = warp_shuffle_xor(best_v, 8u);
+        let oi8: i32 = warp_shuffle_xor(best_i, 8u);
+        let b8: bool = select(ov8 != ov8 || best_v != best_v, select(ov8 != ov8 && best_v != best_v, oi8 < best_i, ov8 != ov8), ov8 > best_v || ov8 == best_v && oi8 < best_i);
+        best_v = select(b8, ov8, best_v);
+        best_i = select(b8, oi8, best_i);
+        let ov4: f32 = warp_shuffle_xor(best_v, 4u);
+        let oi4: i32 = warp_shuffle_xor(best_i, 4u);
+        let b4: bool = select(ov4 != ov4 || best_v != best_v, select(ov4 != ov4 && best_v != best_v, oi4 < best_i, ov4 != ov4), ov4 > best_v || ov4 == best_v && oi4 < best_i);
+        best_v = select(b4, ov4, best_v);
+        best_i = select(b4, oi4, best_i);
+        let ov2: f32 = warp_shuffle_xor(best_v, 2u);
+        let oi2: i32 = warp_shuffle_xor(best_i, 2u);
+        let b2: bool = select(ov2 != ov2 || best_v != best_v, select(ov2 != ov2 && best_v != best_v, oi2 < best_i, ov2 != ov2), ov2 > best_v || ov2 == best_v && oi2 < best_i);
+        best_v = select(b2, ov2, best_v);
+        best_i = select(b2, oi2, best_i);
+        let ov1: f32 = warp_shuffle_xor(best_v, 1u);
+        let oi1: i32 = warp_shuffle_xor(best_i, 1u);
+        let b1: bool = select(ov1 != ov1 || best_v != best_v, select(ov1 != ov1 && best_v != best_v, oi1 < best_i, ov1 != ov1), ov1 > best_v || ov1 == best_v && oi1 < best_i);
+        best_v = select(b1, ov1, best_v);
+        best_i = select(b1, oi1, best_i);
+        lane_if (lane == 0u) {
+            s_val[warp] = best_v;
+            s_idx[warp] = best_i;
+        }
+        sync(cta, shared);
+        let bv: f32 = select(lane < 8u, s_val[lane & 7u], neg_inf);
+        let bi: i32 = select(lane < 8u, s_idx[lane & 7u], int_max);
+        let wv4: f32 = warp_shuffle_xor(bv, 4u);
+        let wi4: i32 = warp_shuffle_xor(bi, 4u);
+        let wb4: bool = select(wv4 != wv4 || bv != bv, select(wv4 != wv4 && bv != bv, wi4 < bi, wv4 != wv4), wv4 > bv || wv4 == bv && wi4 < bi);
+        bv = select(wb4, wv4, bv);
+        bi = select(wb4, wi4, bi);
+        let wv2: f32 = warp_shuffle_xor(bv, 2u);
+        let wi2: i32 = warp_shuffle_xor(bi, 2u);
+        let wb2: bool = select(wv2 != wv2 || bv != bv, select(wv2 != wv2 && bv != bv, wi2 < bi, wv2 != wv2), wv2 > bv || wv2 == bv && wi2 < bi);
+        bv = select(wb2, wv2, bv);
+        bi = select(wb2, wi2, bi);
+        let wv1: f32 = warp_shuffle_xor(bv, 1u);
+        let wi1: i32 = warp_shuffle_xor(bi, 1u);
+        let wb1: bool = select(wv1 != wv1 || bv != bv, select(wv1 != wv1 && bv != bv, wi1 < bi, wv1 != wv1), wv1 > bv || wv1 == bv && wi1 < bi);
+        bi = select(wb1, wi1, bi);
+        lane_if (tid == 0u) {
+            out_ids[u64(r)] = u32(bi);
+        }
+    }
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: block,
-        mma: none,
+        min_blocks: 1,
+        pdl: true,
+        pdl_trigger: early_stage(0),
     }
+}
+
+
+#[doc("Exact-ABI Qwen 4 4-segment fused NVFP4 Tensor Core linear (K={K}, {Warps} warps, {TileM} rows/CTA, PDL).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = MinBlocks, max_spills = 0)]
+kernel qwen4_linear_nvfp4_rows_tmpl<
+    B: dim = 1,
+    N0: dim = 2048,
+    comptime K: u32,
+    comptime KHalf: u32,
+    comptime KSc: u32,
+    comptime Warps: u32,
+    comptime TileM: u32,
+    comptime Slots: u32,
+    comptime Preload: u32,
+    comptime Threads: u32,
+    comptime RowsPerWarp: u32,
+    comptime MinBlocks: u32,
+>(
+    weight w0: Tensor<[N0, KHalf], nvfp4>,
+    weight s0: Tensor<[N0, KSc], fp8_e4m3>,
+    weight s2_0: Tensor<[N0], f32>,
+    out o0: Tensor<[B, N0], bf16>,
+    param n0: i32,
+    weight w1: nvfp4,
+    weight s1: fp8_e4m3,
+    weight s2_1: f32,
+    out o1: bf16,
+    param n1: i32,
+    weight w2: nvfp4,
+    weight s2: fp8_e4m3,
+    weight s2_2: f32,
+    out o2: bf16,
+    param n2: i32,
+    weight w3: nvfp4,
+    weight s3: fp8_e4m3,
+    weight s2_3: f32,
+    out o3: bf16,
+    param n3: i32,
+    act x: Tensor<[B, K], bf16>,
+    param rows: i32,
+) {
+    grid (ceil_div(N0, TileM), ceil_div(B, 8), 1);
+    uses qwen4_hot_linear_nvfp4;
+
+    schedule {
+        threads: Threads,
+        rows_per_warp: RowsPerWarp,
+        tile: (TileM, 8, K),
+        unroll: 4,
+        load: cp_async,
+        comptime if Slots > 1 {
+            stages: Slots,
+        }
+        preload: Preload,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    lam_hot_linear_nvfp4_rows_impl<{K}, {Warps}, {TileM}, {Slots}, {Preload}>(
+        w0, s0, s2_0, o0, n0,
+        w1, s1, s2_1, o1, n1,
+        w2, s2, s2_2, o2, n2,
+        w3, s3, s2_3, o3, n3,
+        x, rows);"#;
+    }
+}
+
+for comptime (Slug, K, KHalf, KSc, Warps, TileM, Slots, Preload, Threads, RowsPerWarp, MinBlocks) in [
+    ("qwen4_linear_nvfp4_k512_rows", 512, 256, 32, 2, 8, 1, 1, 64, 4, 4),
+    ("qwen4_linear_nvfp4_k2048_rows", 2048, 1024, 128, 4, 16, 2, 2, 128, 4, 4),
+    ("qwen4_linear_nvfp4_k4096_rows", 4096, 2048, 256, 4, 8, 2, 1, 128, 2, 0),
+] {
+    export qwen4_linear_nvfp4_rows_tmpl<K, KHalf, KSc, Warps, TileM, Slots, Preload, Threads, RowsPerWarp, MinBlocks> as "{Slug}";
 }

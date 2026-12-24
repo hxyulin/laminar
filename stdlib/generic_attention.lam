@@ -75,29 +75,22 @@ kernel generic_gqa_swa_softcap_decode {
     }
 }
 
-#[doc("Generic FlashDecoding stage-2 log-sum-exp reduction combining out_partial and lse_partial across KV splits.")]
+#[doc("Generic FlashDecoding stage-2 log-sum-exp reduction combining part_o and part_ml across KV splits.")]
 #[pdl(wait_after_preload = false, trigger = after_store)]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel generic_attention_split_reduce {
-    op attention_split_reduce(
+    attention_desc(
+        op = splitk_reduce,
+        kv_enc = bf16,
         head_dim = 256,
-        q_heads = 24,
-        split_kv = 32,
-        out = bf16,
+        num_q_heads = 24,
+        num_splits = 32,
     );
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 256, 32),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 2,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
     tune {
@@ -139,37 +132,28 @@ kernel generic_attention_prefill_gqa {
     }
 }
 
-#[doc("DeepSeek-V2/V3/R1 absorbed Multi-Head Latent Attention (MLA) decode over compressed c_kv (rank 512) and k_pe (dim 64) across 128 query heads.")]
+#[doc("DeepSeek-style absorbed Multi-Query Latent Attention (MQA) decode over compressed latent KV across 128 query heads.")]
 #[pdl(wait_after_preload = false, trigger = after_store)]
 #[occupancy(min_blocks = 2, max_spills = 0, max_smem = 12288)]
 kernel generic_mla_decode_deepseek {
-    op mla_decode(
-        kv_lora_rank = 512,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        q_heads = 128,
-        kv = fp8_e4m3,
-        split_kv = 16,
+    attention_desc(
+        op = mqa_attn,
+        kv_enc = bf16,
+        mask = sparse_topk,
+        head_dim = 256,
+        num_q_heads = 128,
+        num_kv_heads = 1,
     );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 512, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 2,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
     tune {
         threads in [128, 256] default 256;
         min_blocks in [1, 2, 4] default 2;
-        split_kv in [4, 8, 16, 32] default 16;
         use_pdl in [false, true];
         where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
         where 12288 <= target.max_smem;
@@ -244,29 +228,18 @@ kernel generic_causal_conv1d_silu {
     }
 }
 
-#[doc("Generic Mamba-2 / SSD recurrent state-space step (64 heads, head_dim=64, d_state=128) with softplus dt and skip D.")]
+#[doc("Generic Mamba-2 / SSD recurrent state-space scan step with softplus dt and skip D.")]
 #[pdl(wait_after_preload = false, trigger = after_store)]
 #[occupancy(min_blocks = 2, max_spills = 0, max_smem = 2048)]
 kernel generic_mamba2_ssd_step {
-    op recurrent_ssm_step(
-        heads = 64,
-        head_dim = 64,
-        d_state = 128,
-        state = f32,
+    utility_desc(
+        op = mamba2_ssd_scan,
     );
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (64, 128, 128),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 2,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
     tune {

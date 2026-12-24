@@ -778,7 +778,6 @@ impl TileSchedule {
                 };
                 stages * (a_tile + b_tile + scale_tile)
             }
-            KernelBody::RmsNorm { .. } => warps * 4 + 64,
             KernelBody::SwiGluFused {
                 hidden,
                 act_enc,
@@ -808,19 +807,11 @@ impl TileSchedule {
                     2 * (*head_dim) * 4 + warps * 8
                 }
             }
-            KernelBody::AttentionSplitReduce { .. }
-            | KernelBody::CrossEntropyLoss { .. }
+            KernelBody::CrossEntropyLoss { .. }
             | KernelBody::RmsNormBwd { .. }
             | KernelBody::GradClipNorm { .. }
-            | KernelBody::LayerNorm { .. }
-            | KernelBody::LayerNormBwd { .. }
-            | KernelBody::Softmax { .. } => warps * 8 + 64,
+            | KernelBody::LayerNormBwd { .. } => warps * 8 + 64,
             KernelBody::AttentionPrefill { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8,
-            KernelBody::MlaDecode {
-                kv_lora_rank,
-                qk_rope_head_dim,
-                ..
-            } => (2 * (*kv_lora_rank) + *qk_rope_head_dim) * 4 + warps * 8,
             KernelBody::RecurrentGdnStep {
                 head_dim,
                 gated_rmsnorm,
@@ -833,15 +824,7 @@ impl TileSchedule {
             | KernelBody::SiluMulBwd { .. }
             | KernelBody::RopeBwd { .. }
             | KernelBody::AdamWStep { .. }
-            | KernelBody::FusedElementwise { .. }
-            | KernelBody::EmbedLookup { .. }
             | KernelBody::EmbedBwd { .. }
-            | KernelBody::QuantizeMxfp8 { .. }
-            | KernelBody::HyperConnectionsMix { .. }
-            | KernelBody::PleGatherAdd { .. }
-            | KernelBody::H256QuantB256f { .. }
-            | KernelBody::MoeRouter { .. }
-            | KernelBody::ArgmaxPartials { .. }
             | KernelBody::Contract(_) => 0,
             KernelBody::Scan(s) => s.estimated_smem_bytes(),
             KernelBody::TiledGemmDesc(g) => g.estimated_smem_bytes(),
@@ -857,7 +840,6 @@ impl TileSchedule {
                     4096
                 }
             }
-            KernelBody::RecurrentSsmStep { d_state, .. } => (*d_state) * 4 * 2 + warps * 4,
             KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
             KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
             KernelBody::ScalarKernel(s) => {
@@ -1776,13 +1758,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 "TiledGemm dimensions ({m}, {n}, {k}) must be > 0"
             );
         }
-        KernelBody::RmsNorm { hidden, eps, .. } => {
-            ensure!(*hidden > 0, "RmsNorm hidden ({hidden}) must be > 0");
-            ensure!(
-                eps.is_finite() && *eps > 0.0,
-                "RmsNorm eps ({eps}) must be finite and > 0"
-            );
-        }
         KernelBody::SwiGluFused {
             hidden,
             intermediate,
@@ -1835,17 +1810,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 );
             }
         }
-        KernelBody::AttentionSplitReduce {
-            head_dim,
-            num_q_heads,
-            split_kv,
-            ..
-        } => {
-            ensure!(
-                *head_dim > 0 && *num_q_heads > 0 && *split_kv > 0,
-                "AttentionSplitReduce head_dim ({head_dim}), num_q_heads ({num_q_heads}), and split_kv ({split_kv}) must be > 0"
-            );
-        }
         KernelBody::AttentionPrefill {
             head_dim,
             num_q_heads,
@@ -1868,23 +1832,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                     "AttentionPrefill logit_softcap ({cap}) must be finite and > 0"
                 );
             }
-        }
-        KernelBody::MlaDecode {
-            kv_lora_rank,
-            qk_rope_head_dim,
-            v_head_dim,
-            num_q_heads,
-            split_kv,
-            ..
-        } => {
-            ensure!(
-                *kv_lora_rank > 0
-                    && *qk_rope_head_dim > 0
-                    && *v_head_dim > 0
-                    && *num_q_heads > 0
-                    && *split_kv > 0,
-                "MlaDecode dimensions (kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim}, v_head_dim={v_head_dim}, num_q_heads={num_q_heads}, split_kv={split_kv}) must all be > 0"
-            );
         }
         KernelBody::RecurrentGdnStep {
             head_dim,
@@ -1911,17 +1858,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
             ensure!(
                 *channels > 0 && *kernel_size > 0,
                 "CausalConv1dStep channels ({channels}) and kernel_size ({kernel_size}) must be > 0"
-            );
-        }
-        KernelBody::RecurrentSsmStep {
-            num_heads,
-            head_dim,
-            d_state,
-            ..
-        } => {
-            ensure!(
-                *num_heads > 0 && *head_dim > 0 && *d_state > 0,
-                "RecurrentSsmStep num_heads ({num_heads}), head_dim ({head_dim}), and d_state ({d_state}) must be > 0"
             );
         }
         KernelBody::RopeQkNormKvWrite {
@@ -2018,37 +1954,7 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 "AdamWStep beta1 ({beta1}) and beta2 ({beta2}) must be in [0, 1)"
             );
         }
-        KernelBody::FusedElementwise {
-            num_inputs,
-            steps,
-            output_steps,
-            ..
-        } => {
-            ensure!(
-                !steps.is_empty() && !output_steps.is_empty(),
-                "FusedElementwise requires >= 1 step and >= 1 output"
-            );
-            for (i, step) in steps.iter().enumerate() {
-                let max_idx = num_inputs + i;
-                for &arg in &step.args {
-                    ensure!(
-                        arg < max_idx,
-                        "FusedElementwise step {i} references out-of-range arg {arg} (limit {max_idx})"
-                    );
-                }
-            }
-            for &o in output_steps {
-                ensure!(
-                    o < steps.len(),
-                    "FusedElementwise output_step {o} out of range ({})",
-                    steps.len()
-                );
-            }
-        }
-        KernelBody::EmbedLookup {
-            vocab_size, hidden, ..
-        }
-        | KernelBody::EmbedBwd {
+        KernelBody::EmbedBwd {
             vocab_size, hidden, ..
         } => {
             ensure!(
@@ -2066,54 +1972,10 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 "GradClipNorm num_elems ({num_elems}) and max_norm ({max_norm}) must be > 0"
             );
         }
-        KernelBody::LayerNorm { hidden, eps, .. }
-        | KernelBody::LayerNormBwd { hidden, eps, .. } => {
+        KernelBody::LayerNormBwd { hidden, eps, .. } => {
             ensure!(
                 *hidden > 0 && eps.is_finite() && *eps > 0.0,
                 "LayerNorm hidden ({hidden}) and eps ({eps}) must be > 0"
-            );
-        }
-        KernelBody::Softmax { cols, .. } => {
-            ensure!(*cols > 0, "Softmax cols ({cols}) must be > 0");
-        }
-        KernelBody::QuantizeMxfp8 { cols, .. } => {
-            ensure!(
-                *cols > 0 && cols.is_multiple_of(32),
-                "QuantizeMxfp8 cols ({cols}) must be a positive multiple of 32"
-            );
-        }
-        KernelBody::HyperConnectionsMix {
-            hidden,
-            streams,
-            eps,
-            ..
-        } => {
-            ensure!(
-                *hidden > 0 && hidden.is_multiple_of(4) && *streams > 0 && *eps > 0.0,
-                "HyperConnectionsMix requires hidden % 4 == 0 ({hidden}), streams > 0 ({streams}), eps > 0 ({eps})"
-            );
-        }
-        KernelBody::PleGatherAdd { hidden, .. } => {
-            ensure!(*hidden > 0, "PleGatherAdd hidden ({hidden}) must be > 0");
-        }
-        KernelBody::MoeRouter {
-            num_experts, top_k, ..
-        } => {
-            ensure!(
-                *num_experts > 0 && *top_k > 0 && *top_k <= *num_experts,
-                "MoeRouter requires 0 < top_k ({top_k}) <= num_experts ({num_experts})"
-            );
-        }
-        KernelBody::ArgmaxPartials { block_threads } => {
-            ensure!(
-                *block_threads >= 32 && block_threads.is_multiple_of(32),
-                "ArgmaxPartials block_threads ({block_threads}) must be a positive multiple of 32"
-            );
-        }
-        KernelBody::H256QuantB256f { cols, .. } => {
-            ensure!(
-                *cols > 0 && cols.is_multiple_of(256),
-                "H256QuantB256f cols ({cols}) must be a positive multiple of 256"
             );
         }
         KernelBody::Hint4XlGemm { m, n, k, .. } => {

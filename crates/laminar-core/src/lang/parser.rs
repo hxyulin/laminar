@@ -2967,16 +2967,12 @@ impl Parser {
         let body = match kind.as_str() {
             "quant_gemv" => self.parse_op_quant_gemv(kind_span)?,
             "tiled_gemm" => self.parse_op_tiled_gemm(kind_span)?,
-            "rms_norm" => self.parse_op_rms_norm(kind_span)?,
             "swiglu_fused" => self.parse_op_swiglu_fused(kind_span)?,
             "moe_combine" => self.parse_op_moe_combine(kind_span)?,
             "attention_decode" => self.parse_op_attention_decode(kind_span)?,
-            "attention_split_reduce" => self.parse_op_attention_split_reduce(kind_span)?,
             "attention_prefill" => self.parse_op_attention_prefill(kind_span)?,
-            "mla_decode" => self.parse_op_mla_decode(kind_span)?,
             "recurrent_gdn_step" => self.parse_op_recurrent_gdn_step(kind_span)?,
             "causal_conv1d_step" => self.parse_op_causal_conv1d_step(kind_span)?,
-            "recurrent_ssm_step" => self.parse_op_recurrent_ssm_step(kind_span)?,
             "rope_qknorm_kv_write" => self.parse_op_rope_qknorm_kv_write(kind_span)?,
             "cross_entropy_loss" => self.parse_op_cross_entropy_loss(kind_span)?,
             "rms_norm_bwd" => self.parse_op_rms_norm_bwd(kind_span)?,
@@ -2984,19 +2980,13 @@ impl Parser {
             "rope_bwd" => self.parse_op_rope_bwd(kind_span)?,
             "attention_bwd" => self.parse_op_attention_bwd(kind_span)?,
             "adamw_step" => self.parse_op_adamw_step(kind_span)?,
-            "quantize_mxfp8" => self.parse_op_quantize_mxfp8(kind_span)?,
-            "hyper_connections" => self.parse_op_hyper_connections(kind_span)?,
-            "ple_gather_add" => self.parse_op_ple_gather_add(kind_span)?,
-            "h256_quant_b256f" => self.parse_op_h256_quant_b256f(kind_span)?,
             "hint4xl_gemm" => self.parse_op_hint4xl_gemm(kind_span)?,
             "hint4xl_moe" => self.parse_op_hint4xl_moe(kind_span)?,
-            "moe_router" => self.parse_op_moe_router(kind_span)?,
-            "argmax_partials" => self.parse_op_argmax_partials(kind_span)?,
             other => {
                 return Err(ParseError::new(
                     kind_span,
                     format!(
-                        "unknown op kind `{other}`; expected `quant_gemv`, `tiled_gemm`, `rms_norm`, `swiglu_fused`, `moe_combine`, `attention_decode`, `attention_split_reduce`, `attention_prefill`, `mla_decode`, `recurrent_gdn_step`, `causal_conv1d_step`, `recurrent_ssm_step`, `rope_qknorm_kv_write`, `hyper_connections`, `ple_gather_add`, `h256_quant_b256f`, `hint4xl_gemm`, or `hint4xl_moe`"
+                        "unknown op kind `{other}`; expected `quant_gemv`, `tiled_gemm`, `swiglu_fused`, `moe_combine`, `attention_decode`, `attention_prefill`, `recurrent_gdn_step`, `causal_conv1d_step`, `rope_qknorm_kv_write`, `hint4xl_gemm`, or `hint4xl_moe`"
                     ),
                 ));
             }
@@ -3133,70 +3123,6 @@ impl Parser {
             trans_a: trans_a.unwrap_or(false),
             trans_b: trans_b.unwrap_or(true),
             accumulate: accumulate.unwrap_or(false),
-        })
-    }
-
-    fn parse_op_rms_norm(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut hidden = None;
-        let mut eps = None;
-        let mut one_plus_weight = None;
-        let mut residual_add = None;
-        let mut act = None;
-        let mut grouped = None;
-        let mut round_normed_bf16 = None;
-
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("rms_norm field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
-                "eps" => set_once(&mut eps, self.expect_f32("eps")?, "eps", fspan)?,
-                "one_plus_weight" => set_once(
-                    &mut one_plus_weight,
-                    self.expect_bool("one_plus_weight")?,
-                    "one_plus_weight",
-                    fspan,
-                )?,
-                "residual_add" => set_once(
-                    &mut residual_add,
-                    self.expect_bool("residual_add")?,
-                    "residual_add",
-                    fspan,
-                )?,
-                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
-                "grouped" => {
-                    set_once(&mut grouped, self.expect_bool("grouped")?, "grouped", fspan)?;
-                }
-                "round_normed_bf16" => {
-                    set_once(
-                        &mut round_normed_bf16,
-                        self.expect_bool("round_normed_bf16")?,
-                        "round_normed_bf16",
-                        fspan,
-                    )?;
-                }
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `rms_norm` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-
-        Ok(KernelBody::RmsNorm {
-            hidden: require_field(hidden, "hidden", "rms_norm", op_span)?,
-            eps: eps.unwrap_or(1e-6),
-            one_plus_weight: one_plus_weight.unwrap_or(false),
-            residual_add: residual_add.unwrap_or(false),
-            act_enc: act,
-            grouped: grouped.unwrap_or(false),
-            round_normed_bf16: round_normed_bf16.unwrap_or(false),
         })
     }
 
@@ -3429,65 +3355,6 @@ impl Parser {
         })
     }
 
-    fn parse_op_attention_split_reduce(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut head_dim = None;
-        let mut q_heads = None;
-        let mut split_kv = None;
-        let mut out = None;
-        let mut output_gate = None;
-
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("attention_split_reduce field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "head_dim" => set_once(
-                    &mut head_dim,
-                    self.expect_usize("head_dim")?,
-                    "head_dim",
-                    fspan,
-                )?,
-                "q_heads" => set_once(
-                    &mut q_heads,
-                    self.expect_usize("q_heads")?,
-                    "q_heads",
-                    fspan,
-                )?,
-                "split_kv" => set_once(
-                    &mut split_kv,
-                    self.expect_usize("split_kv")?,
-                    "split_kv",
-                    fspan,
-                )?,
-                "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
-                "output_gate" => set_once(
-                    &mut output_gate,
-                    self.expect_bool("output_gate")?,
-                    "output_gate",
-                    fspan,
-                )?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `attention_split_reduce` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-
-        Ok(KernelBody::AttentionSplitReduce {
-            head_dim: require_field(head_dim, "head_dim", "attention_split_reduce", op_span)?,
-            num_q_heads: require_field(q_heads, "q_heads", "attention_split_reduce", op_span)?,
-            split_kv: require_field(split_kv, "split_kv", "attention_split_reduce", op_span)?,
-            out_enc: require_field(out, "out", "attention_split_reduce", op_span)?,
-            output_gate: output_gate.unwrap_or(false),
-        })
-    }
-
     fn parse_op_attention_prefill(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
         let mut head_dim = None;
         let mut q_heads = None;
@@ -3575,78 +3442,6 @@ impl Parser {
             save_lse: save_lse.unwrap_or(false),
             varlen: varlen.unwrap_or(false),
             out_enc,
-        })
-    }
-
-    fn parse_op_mla_decode(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut kv_lora_rank = None;
-        let mut qk_rope_head_dim = None;
-        let mut v_head_dim = None;
-        let mut q_heads = None;
-        let mut kv = None;
-        let mut split_kv = None;
-
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("mla_decode field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "kv_lora_rank" => set_once(
-                    &mut kv_lora_rank,
-                    self.expect_usize("kv_lora_rank")?,
-                    "kv_lora_rank",
-                    fspan,
-                )?,
-                "qk_rope_head_dim" => set_once(
-                    &mut qk_rope_head_dim,
-                    self.expect_usize("qk_rope_head_dim")?,
-                    "qk_rope_head_dim",
-                    fspan,
-                )?,
-                "v_head_dim" => set_once(
-                    &mut v_head_dim,
-                    self.expect_usize("v_head_dim")?,
-                    "v_head_dim",
-                    fspan,
-                )?,
-                "q_heads" => set_once(
-                    &mut q_heads,
-                    self.expect_usize("q_heads")?,
-                    "q_heads",
-                    fspan,
-                )?,
-                "kv" => set_once(&mut kv, self.expect_encoding()?, "kv", fspan)?,
-                "split_kv" => set_once(
-                    &mut split_kv,
-                    self.expect_usize("split_kv")?,
-                    "split_kv",
-                    fspan,
-                )?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `mla_decode` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-
-        Ok(KernelBody::MlaDecode {
-            kv_lora_rank: require_field(kv_lora_rank, "kv_lora_rank", "mla_decode", op_span)?,
-            qk_rope_head_dim: require_field(
-                qk_rope_head_dim,
-                "qk_rope_head_dim",
-                "mla_decode",
-                op_span,
-            )?,
-            v_head_dim: require_field(v_head_dim, "v_head_dim", "mla_decode", op_span)?,
-            num_q_heads: require_field(q_heads, "q_heads", "mla_decode", op_span)?,
-            kv_enc: require_field(kv, "kv", "mla_decode", op_span)?,
-            split_kv: split_kv.unwrap_or(1),
         })
     }
 
@@ -3757,54 +3552,6 @@ impl Parser {
             kernel_size: require_field(kernel_size, "kernel_size", "causal_conv1d_step", op_span)?,
             silu: silu.unwrap_or(false),
             act_enc: require_field(act, "act", "causal_conv1d_step", op_span)?,
-        })
-    }
-
-    fn parse_op_recurrent_ssm_step(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut heads = None;
-        let mut head_dim = None;
-        let mut d_state = None;
-        let mut state = None;
-
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("recurrent_ssm_step field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "heads" | "num_heads" => {
-                    set_once(&mut heads, self.expect_usize("heads")?, "heads", fspan)?;
-                }
-                "head_dim" => set_once(
-                    &mut head_dim,
-                    self.expect_usize("head_dim")?,
-                    "head_dim",
-                    fspan,
-                )?,
-                "d_state" => set_once(
-                    &mut d_state,
-                    self.expect_usize("d_state")?,
-                    "d_state",
-                    fspan,
-                )?,
-                "state" => set_once(&mut state, self.expect_encoding()?, "state", fspan)?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `recurrent_ssm_step` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-
-        Ok(KernelBody::RecurrentSsmStep {
-            num_heads: require_field(heads, "heads", "recurrent_ssm_step", op_span)?,
-            head_dim: require_field(head_dim, "head_dim", "recurrent_ssm_step", op_span)?,
-            d_state: require_field(d_state, "d_state", "recurrent_ssm_step", op_span)?,
-            state_enc: require_field(state, "state", "recurrent_ssm_step", op_span)?,
         })
     }
 
@@ -4188,243 +3935,6 @@ impl Parser {
             weight_decay: weight_decay.unwrap_or(0.01),
             param_enc: param.unwrap_or(QuantEncoding::F32),
             state_enc: state.unwrap_or(QuantEncoding::F32),
-        })
-    }
-
-    fn parse_op_quantize_mxfp8(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut cols = None;
-        let mut act = None;
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("quantize_mxfp8 field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "cols" => set_once(&mut cols, self.expect_usize("cols")?, "cols", fspan)?,
-                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `quantize_mxfp8` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok(KernelBody::QuantizeMxfp8 {
-            cols: require_field(cols, "cols", "quantize_mxfp8", op_span)?,
-            act_enc: act.unwrap_or(QuantEncoding::Bf16),
-        })
-    }
-
-    fn parse_op_hyper_connections(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut hidden = None;
-        let mut streams = None;
-        let mut is_down = None;
-        let mut eps = None;
-        let mut act = None;
-        let mut inject_mode = None;
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("hyper_connections field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
-                "streams" => {
-                    set_once(
-                        &mut streams,
-                        self.expect_usize("streams")?,
-                        "streams",
-                        fspan,
-                    )?;
-                }
-                "is_down" => {
-                    set_once(&mut is_down, self.expect_bool("is_down")?, "is_down", fspan)?;
-                }
-                "direction" => {
-                    let (dir, dspan) = self.expect_ident("direction (`up` or `down`)")?;
-                    let down = match dir.as_str() {
-                        "up" => false,
-                        "down" => true,
-                        other => {
-                            return Err(ParseError::new(
-                                dspan,
-                                format!("unknown `direction` `{other}`; expected `up` or `down`"),
-                            ));
-                        }
-                    };
-                    set_once(&mut is_down, down, "direction", fspan)?;
-                }
-                "eps" => set_once(&mut eps, self.expect_f32("eps")?, "eps", fspan)?,
-                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
-                "mode" => {
-                    let (m, mspan) =
-                        self.expect_ident("mode (`mix`, `inject`, or `inject_rms_norm`)")?;
-                    let mode = match m.as_str() {
-                        "mix" | "none" => crate::dsl::HcInjectMode::None,
-                        "inject" => crate::dsl::HcInjectMode::Inject,
-                        "inject_rms_norm" | "inject_rms_norm_1p" => {
-                            crate::dsl::HcInjectMode::InjectRmsNorm1p
-                        }
-                        other => {
-                            return Err(ParseError::new(
-                                mspan,
-                                format!(
-                                    "unknown `mode` `{other}`; expected `mix`, `inject`, or `inject_rms_norm`"
-                                ),
-                            ));
-                        }
-                    };
-                    set_once(&mut inject_mode, mode, "mode", fspan)?;
-                }
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `hyper_connections` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok(KernelBody::HyperConnectionsMix {
-            hidden: require_field(hidden, "hidden", "hyper_connections", op_span)?,
-            streams: streams.unwrap_or(4),
-            is_down: is_down.unwrap_or(false),
-            eps: eps.unwrap_or(1e-6),
-            act_enc: act.unwrap_or(QuantEncoding::Bf16),
-            inject_mode: inject_mode.unwrap_or_default(),
-        })
-    }
-
-    fn parse_op_ple_gather_add(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut hidden = None;
-        let mut act = None;
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("ple_gather_add field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
-                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `ple_gather_add` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok(KernelBody::PleGatherAdd {
-            hidden: require_field(hidden, "hidden", "ple_gather_add", op_span)?,
-            act_enc: act.unwrap_or(QuantEncoding::Bf16),
-        })
-    }
-
-    fn parse_op_moe_router(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut num_experts = None;
-        let mut top_k = None;
-        let mut sigmoid_bias = None;
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("moe_router field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "num_experts" => set_once(
-                    &mut num_experts,
-                    self.expect_usize("num_experts")?,
-                    "num_experts",
-                    fspan,
-                )?,
-                "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
-                "sigmoid_bias" => set_once(
-                    &mut sigmoid_bias,
-                    self.expect_bool("sigmoid_bias")?,
-                    "sigmoid_bias",
-                    fspan,
-                )?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `moe_router` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok(KernelBody::MoeRouter {
-            num_experts: require_field(num_experts, "num_experts", "moe_router", op_span)?,
-            top_k: require_field(top_k, "top_k", "moe_router", op_span)?,
-            sigmoid_bias: sigmoid_bias.unwrap_or(false),
-        })
-    }
-
-    fn parse_op_argmax_partials(&mut self, _op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut block_threads = None;
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("argmax_partials field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "block_threads" | "threads" => set_once(
-                    &mut block_threads,
-                    self.expect_usize("block_threads")?,
-                    "block_threads",
-                    fspan,
-                )?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `argmax_partials` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok(KernelBody::ArgmaxPartials {
-            block_threads: block_threads.unwrap_or(256),
-        })
-    }
-
-    fn parse_op_h256_quant_b256f(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
-        let mut cols = None;
-        let mut act = None;
-        while !self.at(&TokenKind::RParen) {
-            let (field, fspan) = self.expect_ident("h256_quant_b256f field")?;
-            self.expect(&TokenKind::Eq)?;
-            match field.as_str() {
-                "cols" => set_once(&mut cols, self.expect_usize("cols")?, "cols", fspan)?,
-                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
-                other => {
-                    return Err(ParseError::new(
-                        fspan,
-                        format!("unknown `h256_quant_b256f` field `{other}`"),
-                    ));
-                }
-            }
-            if self.at(&TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok(KernelBody::H256QuantB256f {
-            cols: require_field(cols, "cols", "h256_quant_b256f", op_span)?,
-            act_enc: act.unwrap_or(QuantEncoding::Bf16),
         })
     }
 

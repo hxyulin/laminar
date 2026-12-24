@@ -837,31 +837,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             }
             out.push_str("    );\n");
         }
-        KernelBody::RmsNorm {
-            hidden,
-            eps,
-            one_plus_weight,
-            residual_add,
-            act_enc,
-            grouped,
-            round_normed_bf16,
-        } => {
-            out.push_str("    op rms_norm(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
-            let _ = writeln!(out, "        one_plus_weight = {one_plus_weight},");
-            let _ = writeln!(out, "        residual_add = {residual_add},");
-            if let Some(act) = act_enc {
-                let _ = writeln!(out, "        act = {act},");
-            }
-            if *grouped {
-                out.push_str("        grouped = true,\n");
-            }
-            if *round_normed_bf16 {
-                out.push_str("        round_normed_bf16 = true,\n");
-            }
-            out.push_str("    );\n");
-        }
         KernelBody::SwiGluFused {
             hidden,
             intermediate,
@@ -935,23 +910,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             }
             out.push_str("    );\n");
         }
-        KernelBody::AttentionSplitReduce {
-            head_dim,
-            num_q_heads,
-            split_kv,
-            out_enc,
-            output_gate,
-        } => {
-            out.push_str("    op attention_split_reduce(\n");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        q_heads = {num_q_heads},");
-            let _ = writeln!(out, "        split_kv = {split_kv},");
-            let _ = writeln!(out, "        out = {out_enc},");
-            if *output_gate {
-                out.push_str("        output_gate = true,\n");
-            }
-            out.push_str("    );\n");
-        }
         KernelBody::AttentionPrefill {
             head_dim,
             num_q_heads,
@@ -983,23 +941,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             if let Some(enc) = out_enc {
                 let _ = writeln!(out, "        out = {enc},");
             }
-            out.push_str("    );\n");
-        }
-        KernelBody::MlaDecode {
-            kv_lora_rank,
-            qk_rope_head_dim,
-            v_head_dim,
-            num_q_heads,
-            kv_enc,
-            split_kv,
-        } => {
-            out.push_str("    op mla_decode(\n");
-            let _ = writeln!(out, "        kv_lora_rank = {kv_lora_rank},");
-            let _ = writeln!(out, "        qk_rope_head_dim = {qk_rope_head_dim},");
-            let _ = writeln!(out, "        v_head_dim = {v_head_dim},");
-            let _ = writeln!(out, "        q_heads = {num_q_heads},");
-            let _ = writeln!(out, "        kv = {kv_enc},");
-            let _ = writeln!(out, "        split_kv = {split_kv},");
             out.push_str("    );\n");
         }
         KernelBody::RecurrentGdnStep {
@@ -1036,19 +977,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        kernel_size = {kernel_size},");
             let _ = writeln!(out, "        silu = {silu},");
             let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::RecurrentSsmStep {
-            num_heads,
-            head_dim,
-            d_state,
-            state_enc,
-        } => {
-            out.push_str("    op recurrent_ssm_step(\n");
-            let _ = writeln!(out, "        heads = {num_heads},");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        d_state = {d_state},");
-            let _ = writeln!(out, "        state = {state_enc},");
             out.push_str("    );\n");
         }
         KernelBody::RopeQkNormKvWrite {
@@ -1171,32 +1099,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        state = {state_enc},");
             out.push_str("    );\n");
         }
-        KernelBody::FusedElementwise {
-            num_inputs,
-            steps,
-            output_steps,
-            act_enc,
-        } => {
-            out.push_str("    op fused_elementwise(\n");
-            let _ = writeln!(out, "        num_inputs = {num_inputs},");
-            let _ = writeln!(out, "        num_steps = {},", steps.len());
-            let _ = writeln!(out, "        num_outputs = {},", output_steps.len());
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::EmbedLookup {
-            vocab_size,
-            hidden,
-            weight_enc,
-            out_enc,
-        } => {
-            out.push_str("    op embed_lookup(\n");
-            let _ = writeln!(out, "        vocab_size = {vocab_size},");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        weight = {weight_enc},");
-            let _ = writeln!(out, "        out = {out_enc},");
-            out.push_str("    );\n");
-        }
         KernelBody::EmbedBwd {
             vocab_size,
             hidden,
@@ -1219,19 +1121,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        act = {act_enc},");
             out.push_str("    );\n");
         }
-        KernelBody::LayerNorm {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => {
-            out.push_str("    op layer_norm(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
-            let _ = writeln!(out, "        has_bias = {has_bias},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
         KernelBody::LayerNormBwd {
             hidden,
             eps,
@@ -1242,88 +1131,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        hidden = {hidden},");
             let _ = writeln!(out, "        eps = {},", format_f32(*eps));
             let _ = writeln!(out, "        has_bias = {has_bias},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::Softmax {
-            cols,
-            act_enc,
-            backward,
-        } => {
-            out.push_str("    op softmax(\n");
-            let _ = writeln!(out, "        cols = {cols},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            if *backward {
-                out.push_str("        backward = true,\n");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
-            out.push_str("    op quantize_mxfp8(\n");
-            let _ = writeln!(out, "        cols = {cols},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::HyperConnectionsMix {
-            hidden,
-            streams,
-            is_down,
-            eps,
-            act_enc,
-            inject_mode,
-        } => {
-            out.push_str("    op hyper_connections(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        streams = {streams},");
-            match inject_mode {
-                crate::dsl::HcInjectMode::None => {
-                    let _ = writeln!(
-                        out,
-                        "        direction = {},",
-                        if *is_down { "down" } else { "up" }
-                    );
-                    if !*is_down {
-                        let _ = writeln!(out, "        eps = {eps:?},");
-                    }
-                }
-                crate::dsl::HcInjectMode::Inject => {
-                    out.push_str("        mode = inject,\n");
-                }
-                crate::dsl::HcInjectMode::InjectRmsNorm1p => {
-                    out.push_str("        mode = inject_rms_norm,\n");
-                    let _ = writeln!(out, "        eps = {eps:?},");
-                }
-            }
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::PleGatherAdd { hidden, act_enc } => {
-            out.push_str("    op ple_gather_add(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::MoeRouter {
-            num_experts,
-            top_k,
-            sigmoid_bias,
-        } => {
-            out.push_str("    op moe_router(\n");
-            let _ = writeln!(out, "        num_experts = {num_experts},");
-            let _ = writeln!(out, "        top_k = {top_k},");
-            if *sigmoid_bias {
-                out.push_str("        sigmoid_bias = true,\n");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::ArgmaxPartials { block_threads } => {
-            out.push_str("    op argmax_partials(\n");
-            let _ = writeln!(out, "        block_threads = {block_threads},");
-            out.push_str("    );\n");
-        }
-        KernelBody::H256QuantB256f { cols, act_enc } => {
-            out.push_str("    op h256_quant_b256f(\n");
-            let _ = writeln!(out, "        cols = {cols},");
             let _ = writeln!(out, "        act = {act_enc},");
             out.push_str("    );\n");
         }

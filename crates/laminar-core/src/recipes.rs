@@ -46,7 +46,6 @@ impl RecipeOpKind {
                 Self::AttentionDecode
             }
             KernelBody::AttentionPrefill { .. } => Self::AttentionPrefill,
-            KernelBody::RmsNorm { .. } => Self::RmsNorm,
             KernelBody::MoeCombine { .. } | KernelBody::MoeDesc(_) => Self::MoeCombine,
             KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => Self::TileProgram,
             KernelBody::Contract(_) => Self::Contract,
@@ -226,7 +225,6 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
             intermediate,
             ..
         } => (1, intermediate, hidden),
-        KernelBody::RmsNorm { hidden, .. } => (1, hidden, hidden),
         KernelBody::AttentionDecode {
             num_q_heads,
             head_dim,

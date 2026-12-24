@@ -1,51 +1,69 @@
 #[doc("Pure declarative Qwen 4 4-stream Hyper-Connections up-mix + fused (1+w) RMSNorm in BF16.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_metal_hc_up_mix_bf16 {
-    op hyper_connections(
-        hidden = 2048,
-        streams = 4,
-        direction = up,
-        eps = 1e-6,
-        act = bf16,
-    );
+kernel qwen4_metal_hc_up_mix_bf16(
+    act hyper: bf16,
+    act h_pre: f32,
+    weight norm_w: bf16,
+    out out_norm: bf16,
+    param rows: i32,
+    param hidden: i32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let h_u = u32(hidden);
+        let hp0 = h_pre[r * 4];
+        let hp1 = h_pre[r * 4 + 1];
+        let hp2 = h_pre[r * 4 + 2];
+        let hp3 = h_pre[r * 4 + 3];
+        let b0 = r * 4 * h_u;
+        let b1 = (r * 4 + 1) * h_u;
+        let b2 = (r * 4 + 2) * h_u;
+        let b3 = (r * 4 + 3) * h_u;
+        let m = fma(hyper[b3 + c], hp3, fma(hyper[b2 + c], hp2, fma(hyper[b1 + c], hp1, hyper[b0 + c] * hp0)));
+        let inv = rsqrt(mean(m * m) + eps);
+        out_norm[r, c] = m * inv * (1.0 + norm_w[c]);
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 128, 128),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 }
 
 #[doc("Pure declarative Qwen 4 4-stream Hyper-Connections residual down-mix in BF16 (in-place hyper update).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_metal_hc_down_mix_bf16 {
-    op hyper_connections(
-        hidden = 2048,
-        streams = 4,
-        direction = down,
-        act = bf16,
-    );
+kernel qwen4_metal_hc_down_mix_bf16(
+    state hyper: bf16,
+    act branch_out: bf16,
+    act h_res: f32,
+    act h_post: f32,
+    param rows: i32,
+    param hidden: i32,
+) {
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let h_u = u32(hidden);
+        let b0 = r * 4 * h_u;
+        let b1 = (r * 4 + 1) * h_u;
+        let b2 = (r * 4 + 2) * h_u;
+        let b3 = (r * 4 + 3) * h_u;
+        let s0 = hyper[b0 + c];
+        let s1 = hyper[b1 + c];
+        let s2 = hyper[b2 + c];
+        let s3 = hyper[b3 + c];
+        let br = branch_out[r, c];
+        let rb = r * 16;
+        let pb = r * 4;
+        hyper[b0 + c] = fma(h_res[rb + 3], s3, fma(h_res[rb + 2], s2, fma(h_res[rb + 1], s1, fma(h_res[rb], s0, h_post[pb] * br))));
+        hyper[b1 + c] = fma(h_res[rb + 7], s3, fma(h_res[rb + 6], s2, fma(h_res[rb + 5], s1, fma(h_res[rb + 4], s0, h_post[pb + 1] * br))));
+        hyper[b2 + c] = fma(h_res[rb + 11], s3, fma(h_res[rb + 10], s2, fma(h_res[rb + 9], s1, fma(h_res[rb + 8], s0, h_post[pb + 2] * br))));
+        hyper[b3 + c] = fma(h_res[rb + 15], s3, fma(h_res[rb + 14], s2, fma(h_res[rb + 13], s1, fma(h_res[rb + 12], s0, h_post[pb + 3] * br))));
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 128, 128),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 }
 
@@ -110,27 +128,222 @@ kernel qwen4_metal_moe_down_combine_nvfp4_decode {
 }
 
 #[doc("Pure declarative Qwen 4 H256 randomized FWHT + per-256-block INT8 activation quantizer.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_metal_h256_quant_b256f_bf16 {
-    op h256_quant_b256f(
-        cols = 2048,
-        act = bf16,
-    );
+kernel qwen4_metal_h256_quant_b256f_bf16(
+    act x_in: bf16,
+    out x_i8: int8,
+    out x_scales: f32,
+    param rows: u32,
+    param K: u32,
+) {
+    block {
+        shared s_sign16: [u32; 512] = [47243.0, 547.0, 54845.0, 45893.0, 42727.0, 29003.0, 49711.0, 22740.0, 56086.0, 38038.0, 17380.0, 59627.0, 37306.0, 28380.0, 55143.0, 26804.0, 48081.0, 47040.0, 753.0, 31685.0, 7396.0, 175.0, 21403.0, 30216.0, 52585.0, 39025.0, 21464.0, 7915.0, 13883.0, 10823.0, 26088.0, 23100.0, 12834.0, 58669.0, 60776.0, 20877.0, 44984.0, 65280.0, 35197.0, 35543.0, 40708.0, 33098.0, 42701.0, 22203.0, 37950.0, 42066.0, 30391.0, 42817.0, 22831.0, 29792.0, 43006.0, 38945.0, 36040.0, 23450.0, 39691.0, 42721.0, 2945.0, 9922.0, 34092.0, 24436.0, 47296.0, 13511.0, 58405.0, 47812.0, 1766.0, 50765.0, 53593.0, 40641.0, 49182.0, 34453.0, 33273.0, 20632.0, 4159.0, 59345.0, 1971.0, 15002.0, 7907.0, 5494.0, 7566.0, 12550.0, 44544.0, 59533.0, 16159.0, 46899.0, 30901.0, 30588.0, 20934.0, 15689.0, 57758.0, 55683.0, 35148.0, 22350.0, 54645.0, 5214.0, 17393.0, 54494.0, 28921.0, 42494.0, 25798.0, 42721.0, 23648.0, 22876.0, 42123.0, 55063.0, 34037.0, 64388.0, 21632.0, 45107.0, 39012.0, 34645.0, 59333.0, 19611.0, 61751.0, 35368.0, 7816.0, 42829.0, 59961.0, 41753.0, 53482.0, 6411.0, 24741.0, 43262.0, 9600.0, 8131.0, 60679.0, 41417.0, 42979.0, 7801.0, 21486.0, 2309.0, 48579.0, 17527.0, 58175.0, 54115.0, 44741.0, 1849.0, 8856.0, 39885.0, 8127.0, 32160.0, 4325.0, 1435.0, 36287.0, 15173.0, 25534.0, 21965.0, 8368.0, 53125.0, 20648.0, 19389.0, 61867.0, 17570.0, 32113.0, 5205.0, 3355.0, 53851.0, 47630.0, 50015.0, 60436.0, 45040.0, 5854.0, 51501.0, 26159.0, 1631.0, 63779.0, 18639.0, 49229.0, 52478.0, 40255.0, 26530.0, 12882.0, 51986.0, 12443.0, 41457.0, 23498.0, 40293.0, 12046.0, 65214.0, 21068.0, 42958.0, 64982.0, 64595.0, 60248.0, 5367.0, 60421.0, 61988.0, 25787.0, 59012.0, 56326.0, 7793.0, 50382.0, 13907.0, 45406.0, 59760.0, 50542.0, 13357.0, 948.0, 20884.0, 31378.0, 58501.0, 52546.0, 28560.0, 26175.0, 17442.0, 26569.0, 55179.0, 53439.0, 2225.0, 18632.0, 29874.0, 5949.0, 43328.0, 33695.0, 32631.0, 13821.0, 56119.0, 36406.0, 23321.0, 616.0, 32562.0, 31644.0, 29637.0, 56050.0, 43584.0, 30119.0, 38470.0, 56727.0, 64636.0, 25453.0, 62647.0, 44173.0, 35455.0, 54296.0, 6967.0, 45258.0, 36513.0, 59168.0, 30410.0, 38490.0, 41616.0, 8161.0, 26143.0, 12477.0, 10736.0, 2280.0, 63941.0, 38089.0, 62017.0, 8925.0, 34237.0, 55234.0, 8870.0, 10328.0, 58152.0, 20986.0, 65092.0, 12351.0, 41976.0, 59761.0, 35749.0, 14993.0, 14503.0, 4115.0, 41961.0, 48841.0, 40143.0, 19369.0, 59994.0, 30188.0, 27988.0, 9229.0, 39002.0, 64442.0, 6161.0, 35475.0, 16032.0, 32071.0, 7057.0, 32376.0, 19030.0, 41068.0, 3766.0, 30306.0, 30687.0, 61026.0, 22820.0, 55181.0, 11673.0, 41522.0, 37566.0, 29359.0, 17924.0, 31545.0, 11989.0, 30906.0, 36415.0, 815.0, 37330.0, 29622.0, 24788.0, 18497.0, 25435.0, 15892.0, 40978.0, 41208.0, 35042.0, 61347.0, 43494.0, 12332.0, 25691.0, 22738.0, 21759.0, 25168.0, 90.0, 40145.0, 58063.0, 12003.0, 64856.0, 24043.0, 16701.0, 26791.0, 14516.0, 46219.0, 49505.0, 41437.0, 7503.0, 21054.0, 48882.0, 36335.0, 61320.0, 16714.0, 18870.0, 37327.0, 54134.0, 26950.0, 57273.0, 22154.0, 20613.0, 63647.0, 32689.0, 6007.0, 6023.0, 16829.0, 36667.0, 25330.0, 20230.0, 29801.0, 30825.0, 63455.0, 44281.0, 36064.0, 44096.0, 30630.0, 3418.0, 28721.0, 230.0, 12847.0, 53389.0, 20229.0, 26597.0, 3903.0, 26316.0, 18673.0, 2709.0, 16596.0, 60838.0, 40462.0, 63881.0, 45895.0, 61152.0, 48814.0, 7339.0, 22978.0, 6063.0, 40338.0, 51824.0, 38296.0, 49720.0, 56822.0, 9832.0, 15935.0, 58215.0, 3550.0, 3366.0, 61419.0, 3503.0, 21256.0, 23870.0, 37082.0, 55320.0, 35907.0, 45440.0, 5664.0, 22378.0, 64420.0, 7912.0, 30312.0, 13000.0, 62773.0, 51882.0, 27219.0, 17478.0, 59156.0, 49510.0, 8477.0, 54130.0, 54015.0, 6799.0, 42099.0, 36368.0, 3129.0, 23149.0, 46727.0, 14365.0, 27681.0, 61506.0, 28336.0, 59588.0, 59444.0, 51751.0, 5558.0, 50248.0, 48693.0, 52733.0, 64692.0, 55523.0, 58951.0, 57563.0, 24637.0, 2898.0, 31191.0, 48899.0, 19329.0, 4248.0, 38125.0, 46255.0, 32948.0, 64949.0, 34296.0, 8893.0, 12296.0, 20310.0, 4460.0, 62122.0, 12195.0, 34014.0, 39451.0, 37748.0, 63684.0, 24883.0, 13819.0, 14180.0, 50354.0, 35328.0, 6669.0, 24466.0, 39175.0, 40067.0, 63399.0, 64724.0, 31828.0, 42768.0, 13173.0, 57492.0, 55321.0, 49438.0, 32748.0, 47287.0, 63789.0, 14113.0, 63224.0, 3842.0, 60635.0, 50549.0, 37815.0, 29807.0, 64132.0, 40214.0, 41428.0, 62135.0, 50919.0, 6975.0, 62253.0, 46460.0, 57103.0, 38644.0, 43069.0, 38155.0, 17741.0, 63701.0, 34681.0, 20901.0, 26017.0, 10781.0, 23519.0, 1598.0, 14851.0, 12813.0, 22486.0, 6680.0, 35880.0, 5593.0, 56294.0, 50233.0, 64669.0, 3155.0, 41204.0, 28094.0, 59754.0, 43064.0, 34474.0, 51604.0];
 
+        let num_hblks: u32 = K >> 8u;
+        let total_blks: u32 = rows * num_hblks;
+        let lane: u32 = lane_id();
+        let gb: u32 = bid_x() * 4u + warp_id();
+        let in_bounds: bool = gb < total_blks;
+        let v0: f32 = 0.0;
+        let v1: f32 = 0.0;
+        let v2: f32 = 0.0;
+        let v3: f32 = 0.0;
+        let v4: f32 = 0.0;
+        let v5: f32 = 0.0;
+        let v6: f32 = 0.0;
+        let v7: f32 = 0.0;
+        lane_if (in_bounds) {
+            let row: u32 = gb / num_hblks;
+            let hb: u32 = gb - row * num_hblks;
+            let k_base: u32 = (hb << 8u) + (lane << 3u);
+            let elem_base: u64 = u64(row) * u64(K) + u64(k_base);
+            let sign_word: u32 = s_sign16[(k_base >> 4u) % 512u];
+            let bit_base: u32 = (lane & 1u) << 3u;
+            let raw_0: f32 = bf16_to_f32(x_in[elem_base]);
+            v0 = select(sign_word >> bit_base + 0u & 1u != 0u, -raw_0, raw_0);
+            let raw_1: f32 = bf16_to_f32(x_in[elem_base + 1u64]);
+            v1 = select(sign_word >> bit_base + 1u & 1u != 0u, -raw_1, raw_1);
+            let raw_2: f32 = bf16_to_f32(x_in[elem_base + 2u64]);
+            v2 = select(sign_word >> bit_base + 2u & 1u != 0u, -raw_2, raw_2);
+            let raw_3: f32 = bf16_to_f32(x_in[elem_base + 3u64]);
+            v3 = select(sign_word >> bit_base + 3u & 1u != 0u, -raw_3, raw_3);
+            let raw_4: f32 = bf16_to_f32(x_in[elem_base + 4u64]);
+            v4 = select(sign_word >> bit_base + 4u & 1u != 0u, -raw_4, raw_4);
+            let raw_5: f32 = bf16_to_f32(x_in[elem_base + 5u64]);
+            v5 = select(sign_word >> bit_base + 5u & 1u != 0u, -raw_5, raw_5);
+            let raw_6: f32 = bf16_to_f32(x_in[elem_base + 6u64]);
+            v6 = select(sign_word >> bit_base + 6u & 1u != 0u, -raw_6, raw_6);
+            let raw_7: f32 = bf16_to_f32(x_in[elem_base + 7u64]);
+            v7 = select(sign_word >> bit_base + 7u & 1u != 0u, -raw_7, raw_7);
+            let s1_a0: f32 = v0;
+            let s1_b1: f32 = v1;
+            v0 = s1_a0 + s1_b1;
+            v1 = s1_a0 - s1_b1;
+            let s1_a2: f32 = v2;
+            let s1_b3: f32 = v3;
+            v2 = s1_a2 + s1_b3;
+            v3 = s1_a2 - s1_b3;
+            let s1_a4: f32 = v4;
+            let s1_b5: f32 = v5;
+            v4 = s1_a4 + s1_b5;
+            v5 = s1_a4 - s1_b5;
+            let s1_a6: f32 = v6;
+            let s1_b7: f32 = v7;
+            v6 = s1_a6 + s1_b7;
+            v7 = s1_a6 - s1_b7;
+            let s2_a0: f32 = v0;
+            let s2_b2: f32 = v2;
+            v0 = s2_a0 + s2_b2;
+            v2 = s2_a0 - s2_b2;
+            let s2_a1: f32 = v1;
+            let s2_b3: f32 = v3;
+            v1 = s2_a1 + s2_b3;
+            v3 = s2_a1 - s2_b3;
+            let s2_a4: f32 = v4;
+            let s2_b6: f32 = v6;
+            v4 = s2_a4 + s2_b6;
+            v6 = s2_a4 - s2_b6;
+            let s2_a5: f32 = v5;
+            let s2_b7: f32 = v7;
+            v5 = s2_a5 + s2_b7;
+            v7 = s2_a5 - s2_b7;
+            let s3_a0: f32 = v0;
+            let s3_b4: f32 = v4;
+            v0 = s3_a0 + s3_b4;
+            v4 = s3_a0 - s3_b4;
+            let s3_a1: f32 = v1;
+            let s3_b5: f32 = v5;
+            v1 = s3_a1 + s3_b5;
+            v5 = s3_a1 - s3_b5;
+            let s3_a2: f32 = v2;
+            let s3_b6: f32 = v6;
+            v2 = s3_a2 + s3_b6;
+            v6 = s3_a2 - s3_b6;
+            let s3_a3: f32 = v3;
+            let s3_b7: f32 = v7;
+            v3 = s3_a3 + s3_b7;
+            v7 = s3_a3 - s3_b7;
+        }
+        let lo_1: bool = lane & 1u == 0u;
+        let o_1_0: f32 = warp_shuffle_xor(v0, 1u);
+        v0 = select(lo_1, v0 + o_1_0, o_1_0 - v0);
+        let o_1_1: f32 = warp_shuffle_xor(v1, 1u);
+        v1 = select(lo_1, v1 + o_1_1, o_1_1 - v1);
+        let o_1_2: f32 = warp_shuffle_xor(v2, 1u);
+        v2 = select(lo_1, v2 + o_1_2, o_1_2 - v2);
+        let o_1_3: f32 = warp_shuffle_xor(v3, 1u);
+        v3 = select(lo_1, v3 + o_1_3, o_1_3 - v3);
+        let o_1_4: f32 = warp_shuffle_xor(v4, 1u);
+        v4 = select(lo_1, v4 + o_1_4, o_1_4 - v4);
+        let o_1_5: f32 = warp_shuffle_xor(v5, 1u);
+        v5 = select(lo_1, v5 + o_1_5, o_1_5 - v5);
+        let o_1_6: f32 = warp_shuffle_xor(v6, 1u);
+        v6 = select(lo_1, v6 + o_1_6, o_1_6 - v6);
+        let o_1_7: f32 = warp_shuffle_xor(v7, 1u);
+        v7 = select(lo_1, v7 + o_1_7, o_1_7 - v7);
+        let lo_2: bool = lane & 2u == 0u;
+        let o_2_0: f32 = warp_shuffle_xor(v0, 2u);
+        v0 = select(lo_2, v0 + o_2_0, o_2_0 - v0);
+        let o_2_1: f32 = warp_shuffle_xor(v1, 2u);
+        v1 = select(lo_2, v1 + o_2_1, o_2_1 - v1);
+        let o_2_2: f32 = warp_shuffle_xor(v2, 2u);
+        v2 = select(lo_2, v2 + o_2_2, o_2_2 - v2);
+        let o_2_3: f32 = warp_shuffle_xor(v3, 2u);
+        v3 = select(lo_2, v3 + o_2_3, o_2_3 - v3);
+        let o_2_4: f32 = warp_shuffle_xor(v4, 2u);
+        v4 = select(lo_2, v4 + o_2_4, o_2_4 - v4);
+        let o_2_5: f32 = warp_shuffle_xor(v5, 2u);
+        v5 = select(lo_2, v5 + o_2_5, o_2_5 - v5);
+        let o_2_6: f32 = warp_shuffle_xor(v6, 2u);
+        v6 = select(lo_2, v6 + o_2_6, o_2_6 - v6);
+        let o_2_7: f32 = warp_shuffle_xor(v7, 2u);
+        v7 = select(lo_2, v7 + o_2_7, o_2_7 - v7);
+        let lo_4: bool = lane & 4u == 0u;
+        let o_4_0: f32 = warp_shuffle_xor(v0, 4u);
+        v0 = select(lo_4, v0 + o_4_0, o_4_0 - v0);
+        let o_4_1: f32 = warp_shuffle_xor(v1, 4u);
+        v1 = select(lo_4, v1 + o_4_1, o_4_1 - v1);
+        let o_4_2: f32 = warp_shuffle_xor(v2, 4u);
+        v2 = select(lo_4, v2 + o_4_2, o_4_2 - v2);
+        let o_4_3: f32 = warp_shuffle_xor(v3, 4u);
+        v3 = select(lo_4, v3 + o_4_3, o_4_3 - v3);
+        let o_4_4: f32 = warp_shuffle_xor(v4, 4u);
+        v4 = select(lo_4, v4 + o_4_4, o_4_4 - v4);
+        let o_4_5: f32 = warp_shuffle_xor(v5, 4u);
+        v5 = select(lo_4, v5 + o_4_5, o_4_5 - v5);
+        let o_4_6: f32 = warp_shuffle_xor(v6, 4u);
+        v6 = select(lo_4, v6 + o_4_6, o_4_6 - v6);
+        let o_4_7: f32 = warp_shuffle_xor(v7, 4u);
+        v7 = select(lo_4, v7 + o_4_7, o_4_7 - v7);
+        let lo_8: bool = lane & 8u == 0u;
+        let o_8_0: f32 = warp_shuffle_xor(v0, 8u);
+        v0 = select(lo_8, v0 + o_8_0, o_8_0 - v0);
+        let o_8_1: f32 = warp_shuffle_xor(v1, 8u);
+        v1 = select(lo_8, v1 + o_8_1, o_8_1 - v1);
+        let o_8_2: f32 = warp_shuffle_xor(v2, 8u);
+        v2 = select(lo_8, v2 + o_8_2, o_8_2 - v2);
+        let o_8_3: f32 = warp_shuffle_xor(v3, 8u);
+        v3 = select(lo_8, v3 + o_8_3, o_8_3 - v3);
+        let o_8_4: f32 = warp_shuffle_xor(v4, 8u);
+        v4 = select(lo_8, v4 + o_8_4, o_8_4 - v4);
+        let o_8_5: f32 = warp_shuffle_xor(v5, 8u);
+        v5 = select(lo_8, v5 + o_8_5, o_8_5 - v5);
+        let o_8_6: f32 = warp_shuffle_xor(v6, 8u);
+        v6 = select(lo_8, v6 + o_8_6, o_8_6 - v6);
+        let o_8_7: f32 = warp_shuffle_xor(v7, 8u);
+        v7 = select(lo_8, v7 + o_8_7, o_8_7 - v7);
+        let lo_16: bool = lane & 16u == 0u;
+        let o_16_0: f32 = warp_shuffle_xor(v0, 16u);
+        v0 = select(lo_16, v0 + o_16_0, o_16_0 - v0);
+        let o_16_1: f32 = warp_shuffle_xor(v1, 16u);
+        v1 = select(lo_16, v1 + o_16_1, o_16_1 - v1);
+        let o_16_2: f32 = warp_shuffle_xor(v2, 16u);
+        v2 = select(lo_16, v2 + o_16_2, o_16_2 - v2);
+        let o_16_3: f32 = warp_shuffle_xor(v3, 16u);
+        v3 = select(lo_16, v3 + o_16_3, o_16_3 - v3);
+        let o_16_4: f32 = warp_shuffle_xor(v4, 16u);
+        v4 = select(lo_16, v4 + o_16_4, o_16_4 - v4);
+        let o_16_5: f32 = warp_shuffle_xor(v5, 16u);
+        v5 = select(lo_16, v5 + o_16_5, o_16_5 - v5);
+        let o_16_6: f32 = warp_shuffle_xor(v6, 16u);
+        v6 = select(lo_16, v6 + o_16_6, o_16_6 - v6);
+        let o_16_7: f32 = warp_shuffle_xor(v7, 16u);
+        v7 = select(lo_16, v7 + o_16_7, o_16_7 - v7);
+        v0 = v0 * 0.0625;
+        v1 = v1 * 0.0625;
+        v2 = v2 * 0.0625;
+        v3 = v3 * 0.0625;
+        v4 = v4 * 0.0625;
+        v5 = v5 * 0.0625;
+        v6 = v6 * 0.0625;
+        v7 = v7 * 0.0625;
+        let amax_l: f32 = max(max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))), max(max(abs(v4), abs(v5)), max(abs(v6), abs(v7))));
+        let amax: f32 = warp_reduce_max(amax_l);
+        lane_if (in_bounds) {
+            let row: u32 = gb / num_hblks;
+            let hb: u32 = gb - row * num_hblks;
+            let k_base: u32 = (hb << 8u) + (lane << 3u);
+            let elem_base: u64 = u64(row) * u64(K) + u64(k_base);
+            let inv: f32 = select(amax > 1e-8, 127.0 / amax, 0.0);
+            lane_if (lane == 0u) {
+                x_scales[u64(gb)] = amax / 127.0;
+            }
+            x_i8[elem_base] = i8(i32(min(max(round_even(v0 * inv), -127.0), 127.0)));
+            x_i8[elem_base + 1u64] = i8(i32(min(max(round_even(v1 * inv), -127.0), 127.0)));
+            x_i8[elem_base + 2u64] = i8(i32(min(max(round_even(v2 * inv), -127.0), 127.0)));
+            x_i8[elem_base + 3u64] = i8(i32(min(max(round_even(v3 * inv), -127.0), 127.0)));
+            x_i8[elem_base + 4u64] = i8(i32(min(max(round_even(v4 * inv), -127.0), 127.0)));
+            x_i8[elem_base + 5u64] = i8(i32(min(max(round_even(v5 * inv), -127.0), 127.0)));
+            x_i8[elem_base + 6u64] = i8(i32(min(max(round_even(v6 * inv), -127.0), 127.0)));
+            x_i8[elem_base + 7u64] = i8(i32(min(max(round_even(v7 * inv), -127.0), 127.0)));
+        }
+    }
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 256, 256),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
+        grid: [2, 1, 1],
+        min_blocks: 2,
     }
 }
+
 
 #[doc("Pure declarative Qwen 4 256-expert top-8 HINT4XL MoE Gate+Up+SwiGLU decode (smem_lut + uint2 codes).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
@@ -466,51 +679,72 @@ kernel qwen4_metal_qsa_gqa8_decode_splitkv {
     }
 }
 
-#[doc("Pure declarative Qwen 4 QSA GQA-8 Split-KV Stage 2 Gated Reduce (SIMD softmax + float4 + sigmoid gate).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_metal_qsa_gqa8_reduce_gated_bf16 {
-    op attention_split_reduce(
-        head_dim = 256,
-        q_heads = 16,
-        split_kv = 32,
-        out = bf16,
-        output_gate = true,
-    );
+#[doc("Pure declarative Qwen 4 QSA GQA-8 Split-KV Stage 2 Gated Reduce (SIMD softmax + sigmoid gate).")]
+kernel qwen4_metal_qsa_gqa8_reduce_gated_bf16(
+    scratch out_partial: f32,
+    scratch lse_partial: f32,
+    out out: bf16,
+    act gate: bf16,
+    param num_splits: u32,
+) {
+    block {
+        shared w_smem: [f32; 64];
 
+        let q_head: u32 = bid_x();
+        if_uniform (q_head >= 16u) { return; }
+        let tid: u32 = tid_x();
+        let lane: u32 = lane_id();
+        let splits: u32 = select(num_splits > 0u, num_splits, 32u);
+        let l0: f32 = select(lane < splits, lse_partial[u64(lane * 16u + q_head)], -1e30);
+        let l1: f32 = select(lane + 32u < splits, lse_partial[u64((lane + 32u) * 16u + q_head)], -1e30);
+        let m_max: f32 = warp_reduce_max(max(l0, l1));
+        let e0: f32 = select(lane < splits && l0 > -1e29, exp(l0 - m_max), 0.0);
+        let e1: f32 = select(lane + 32u < splits && l1 > -1e29, exp(l1 - m_max), 0.0);
+        let sum_exp: f32 = warp_reduce_sum(e0 + e1);
+        let inv_sum: f32 = select(sum_exp > 0.0, 1.0 / sum_exp, 0.0);
+        let w_me: f32 = select(tid < 32u, e0, e1) * inv_sum;
+        lane_if (tid < splits) {
+            w_smem[tid] = w_me;
+        }
+        sync(cta, shared);
+        lane_for d in tid..256u step 64u {
+            let acc: f32 = 0.0;
+            lane_for s in 0u..splits {
+                let po_idx: u64 = u64((s * 16u + q_head) * 256u + d);
+                acc = fma(w_smem[s], out_partial[po_idx], acc);
+            }
+            let out_idx: u64 = u64(q_head * 256u + d);
+            let gv: f32 = bf16_to_f32(gate[out_idx]);
+            out[out_idx] = f32_to_bf16(acc * sigmoid(gv));
+        }
+    }
     schedule {
         threads: 64,
-        rows_per_warp: 1,
-        tile: (1, 256, 32),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: block,
-        mma: none,
+        grid: [16, 1, 1],
+        min_blocks: 2,
     }
 }
 
+
 #[doc("Pure declarative Qwen 4 Per-Layer Embedding (PLE) residual gather-add in BF16.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_metal_ple_gather_add_bf16 {
-    op ple_gather_add(
-        hidden = 2048,
-        act = bf16,
-    );
+kernel qwen4_metal_ple_gather_add_bf16(
+    state x: bf16,
+    weight ple_table: bf16,
+    meta ple_ids: i32,
+    param rows: i32,
+    param hidden: i32,
+    param scale: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let pid = u32(ple_ids[r]);
+        let pv = ple_table[pid * u32(hidden) + c];
+        x[r, c] = fma(pv, scale, x[r, c]);
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 256, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
+        reduce: block,
     }
 }

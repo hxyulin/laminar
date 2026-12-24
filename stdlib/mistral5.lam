@@ -154,141 +154,6 @@ kernel ml5_layernorm_bf16(
     }
 }
 
-#[doc("Mistral 5 multi-row BF16 GEMV -> BF16 (M = 1..8, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemv_bf16 {
-    tiled_gemm(
-        m = 1,
-        n = 3072,
-        k = 3072,
-        tile = (1, 4, 256),
-        weight = bf16,
-        act = bf16,
-        out = bf16,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 multi-row BF16 GEMV -> F32 (8-row strips; router & LM head, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemv_bf16_f32 {
-    tiled_gemm(
-        m = 8,
-        n = 3072,
-        k = 3072,
-        tile = (8, 4, 256),
-        weight = bf16,
-        act = bf16,
-        out = f32,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 tiled BF16 GEMM (Metal simdgroup_float8x8, CUDA BF16 Tensor Core m16n8k16, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemm_bf16 {
-    tiled_gemm(
-        m = 32,
-        n = 3072,
-        k = 3072,
-        tile = (32, 32, 32),
-        weight = bf16,
-        act = bf16,
-        out = bf16,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 multi-row OCP MXFP8 GEMV -> BF16 (M = 1..8, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemv_mxfp8 {
-    tiled_gemm(
-        m = 1,
-        n = 3072,
-        k = 3072,
-        tile = (1, 4, 256),
-        weight = mxfp8,
-        act = bf16,
-        out = bf16,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 multi-row OCP MXFP8 GEMV -> F32 (8-row strips; LM head verify, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemv_mxfp8_f32 {
-    tiled_gemm(
-        m = 8,
-        n = 3072,
-        k = 3072,
-        tile = (8, 4, 256),
-        weight = mxfp8,
-        act = bf16,
-        out = f32,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 tiled OCP MXFP8 GEMM (Metal simdgroup_float8x8, CUDA BF16 Tensor Core m16n8k16, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemm_mxfp8 {
-    tiled_gemm(
-        m = 32,
-        n = 3072,
-        k = 3072,
-        tile = (32, 32, 32),
-        weight = mxfp8,
-        act = bf16,
-        out = bf16,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 multi-row per-row symmetric INT8 GEMV -> BF16 (decode & MTP verify, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemv_int8 {
-    tiled_gemm(
-        m = 1,
-        n = 3072,
-        k = 3072,
-        tile = (1, 4, 256),
-        weight = int8,
-        act = bf16,
-        out = bf16,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 multi-row per-row symmetric INT8 GEMV -> F32 (8-row strips; LM head, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemv_int8_f32 {
-    tiled_gemm(
-        m = 8,
-        n = 3072,
-        k = 3072,
-        tile = (8, 4, 256),
-        weight = int8,
-        act = bf16,
-        out = f32,
-        strided_io = true,
-    );
-}
-
-#[doc("Mistral 5 tiled per-row symmetric INT8 GEMM (Metal simdgroup_float8x8, CUDA BF16 Tensor Core m16n8k16, declarative strided TiledGemmSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_gemm_int8 {
-    tiled_gemm(
-        m = 32,
-        n = 3072,
-        k = 3072,
-        tile = (32, 32, 32),
-        weight = int8,
-        act = bf16,
-        out = bf16,
-        strided_io = true,
-    );
-}
-
 #[doc("Mistral 5 GDP causal depthwise conv1d (kernel_size=4) + SiLU + optional per-token snapshots (declarative ScanSpec).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_gdp_conv1d_silu(
@@ -382,30 +247,6 @@ kernel ml5_gdp_mamba2_gated_rmsnorm(
     }
 }
 
-#[doc("Mistral 5 DSA KV cache append (MQA single KV head, head_dim = 256).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_kv_append {
-    attention_desc(
-        op = dsa_kv_append,
-        kv_enc = bf16,
-        head_dim = 256,
-        num_q_heads = 16,
-        num_kv_heads = 1,
-    );
-}
-
-#[doc("Mistral 5 DSA NVFP4 KV cache append (block-16 E2M1 nibbles + F16 scales, 3.2x compression, head_dim = 256).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_kv_append_nvfp4 {
-    attention_desc(
-        op = dsa_kv_append,
-        kv_enc = nvfp4,
-        head_dim = 256,
-        num_q_heads = 16,
-        num_kv_heads = 1,
-    );
-}
-
 #[doc("Mistral 5 DSA lightning indexer K LayerNorm + cache append (idx_dim = 128, declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_dsa_idx_k_norm_append(
@@ -434,17 +275,6 @@ kernel ml5_dsa_idx_k_norm_append(
     }
 }
 
-#[doc("Mistral 5 DSA lightning indexer causal score computation (4 heads x 128 dim, declarative AttentionSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_indexer_scores {
-    attention_desc(
-        op = dsa_indexer_scores,
-        kv_enc = bf16,
-        num_q_heads = 4,
-        num_kv_heads = 1,
-    );
-}
-
 #[doc("Mistral 5 exact GPU top-k selection via 32-bit monotonic ordered-float binary search + compaction (declarative AttentionSpec).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_dsa_indexer_topk {
@@ -452,32 +282,6 @@ kernel ml5_dsa_indexer_topk {
         op = dsa_indexer_topk,
         kv_enc = bf16,
         num_q_heads = 4,
-        num_kv_heads = 1,
-    );
-}
-
-#[doc("Mistral 5 online FlashAttention-style sparse/dense MQA (16 Q heads, 1 KV head, head_dim = 256).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_mqa_attention {
-    attention_desc(
-        op = mqa_attn,
-        kv_enc = bf16,
-        mask = sparse_topk,
-        head_dim = 256,
-        num_q_heads = 16,
-        num_kv_heads = 1,
-    );
-}
-
-#[doc("Mistral 5 online FlashAttention-style sparse/dense MQA over NVFP4 KV cache (16 Q heads, 1 KV head, head_dim = 256).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_mqa_attention_nvfp4 {
-    attention_desc(
-        op = mqa_attn,
-        kv_enc = nvfp4,
-        mask = sparse_topk,
-        head_dim = 256,
-        num_q_heads = 16,
         num_kv_heads = 1,
     );
 }
@@ -494,120 +298,6 @@ kernel ml5_clamped_relu2_inplace(
         let v = x[idx];
         let c = round_to(bf16, clamp_scale * tanh(clamp(v * inv_clamp_scale, -10.0, 10.0)));
         x[idx] = relu2(c);
-    }
-}
-
-#[doc("Mistral 5 fused AbsVQ-8D-4096 (2.5625/2.625 bpw, 80B/256w 12-bit idx + 8-bit signs + F16 g128/g256 scales + 32 KB LUT) routed expert W1 + clamped squared-ReLU.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq4096_w1_act {
-    moe_desc(
-        op = expert_w1_act,
-        weight = absvq_4096,
-        activation = clamped_relu2,
-    );
-}
-
-#[doc("Mistral 5 fused AbsVQ-8D-16 (1.5625/1.625 bpw, 48B/256w: 16B nibbles + 32B signs + F16 g128/g256 scales + 128 B LUT) routed expert W1 + clamped squared-ReLU.")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_moe_absvq8d16_w1_act {
-    moe_desc(
-        op = expert_w1_act,
-        weight = absvq_8d16,
-        activation = clamped_relu2,
-    );
-}
-
-#[doc("Mistral 5 fast pre-rotated AbsVQ-4D-256 W1 + clamped squared-ReLU (declarative Contract IR, SMEM LUT, autotuned on RTX 5090).")]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel ml5_moe_absvq4d256_w1_act_rot(
-    param clamp_scale: f32,
-    param inv_clamp_scale: f32,
-) {
-    contract grouped_moe_absvq_w1(
-        hidden = 768,
-        intermediate = 4096,
-        top_k = 10,
-        variant = absvq_4d256,
-        act = f32,
-        out = bf16,
-    ) {
-        epilogue {
-            relu2(round_to(bf16, clamp_scale * tanh(min(max(acc * inv_clamp_scale, -10.0), 10.0))))
-        }
-    }
-
-    tune {
-        threads in [64, 128, 256] default 128;
-        min_blocks in [1, 2, 4] default 4;
-        load in [cached_ca, evict_first_l2] default cached_ca;
-    }
-}
-
-#[doc("Mistral 5 fast pre-rotated AbsVQ-8D-16 W2 + weighted combine (declarative Contract IR, 512 B SMEM LUT, autotuned split-slot on RTX 5090).")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel ml5_moe_absvq8d16_w2_combine_rot {
-    contract grouped_moe_absvq_w2_combine(
-        hidden = 768,
-        intermediate = 4096,
-        top_k = 10,
-        variant = absvq_8d16,
-        act = f32,
-        out = bf16,
-    );
-
-    tune {
-        threads in [128, 160, 256, 320] default 160;
-        split_k in [1, 2, 4, 5, 10] default 5;
-        min_blocks in [1, 2, 4] default 1;
-        load in [cached_ca, evict_first_l2] default cached_ca;
-        where threads / 32 % split_k == 0;
-    }
-}
-
-#[doc("Mistral 5 fast pre-rotated AbsVQ-8D-256 W1 + clamped squared-ReLU (declarative Contract IR, 8 KiB SMEM LUT, autotuned).")]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel ml5_moe_absvq256_w1_act_rot(
-    param clamp_scale: f32,
-    param inv_clamp_scale: f32,
-) {
-    contract grouped_moe_absvq_w1(
-        hidden = 768,
-        intermediate = 4096,
-        top_k = 10,
-        variant = absvq_256,
-        act = f32,
-        out = bf16,
-    ) {
-        epilogue {
-            relu2(round_to(bf16, clamp_scale * tanh(min(max(acc * inv_clamp_scale, -10.0), 10.0))))
-        }
-    }
-
-    tune {
-        threads in [64, 128, 256] default 128;
-        min_blocks in [1, 2, 4] default 4;
-        load in [cached_ca, evict_first_l2] default cached_ca;
-    }
-}
-
-#[doc("Mistral 5 fast pre-rotated AbsVQ-8D-256 W2 + weighted combine (declarative Contract IR, 8 KiB SMEM LUT, autotuned split-slot).")]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel ml5_moe_absvq256_w2_combine_rot {
-    contract grouped_moe_absvq_w2_combine(
-        hidden = 768,
-        intermediate = 4096,
-        top_k = 10,
-        variant = absvq_256,
-        act = f32,
-        out = bf16,
-    );
-
-    tune {
-        threads in [128, 160, 256, 320] default 160;
-        split_k in [1, 2, 4, 5, 10] default 5;
-        min_blocks in [1, 2, 4] default 1;
-        load in [cached_ca, evict_first_l2] default cached_ca;
-        where threads / 32 % split_k == 0;
     }
 }
 
@@ -644,17 +334,6 @@ kernel ml5_dsa_idx_k_norm_append_fp8(
         tile: (1, 1, 128),
         reduce: block,
     }
-}
-
-#[doc("Mistral 5 DSA lightning indexer causal score computation from FP8 E4M3 indexer K cache (declarative AttentionSpec).")]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_indexer_scores_fp8 {
-    attention_desc(
-        op = dsa_indexer_scores,
-        kv_enc = fp8_e4m3,
-        num_q_heads = 4,
-        num_kv_heads = 1,
-    );
 }
 
 #[doc("Mistral 5 GPU F32 slice copy helper for GDP snapshot rollback (declarative ScalarKernel).")]
@@ -767,13 +446,156 @@ kernel ml5_dsa_idx_k_norm_append_int4 {
     );
 }
 
-#[doc("Mistral 5 DSA lightning indexer causal score computation from block-32 symmetric INT4 indexer K cache (declarative AttentionSpec).")]
+#[doc("Mistral 5 strided {W} {Kind} -> {Out} (declarative strided TiledGemmSpec).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_dsa_indexer_scores_int4 {
+kernel ml5_strided_gemm_tmpl<
+    W: dtype,
+    Out: dtype,
+    comptime M: u32,
+    comptime TM: u32,
+    comptime TN: u32,
+    comptime TK: u32,
+    comptime Kind: str,
+> {
+    tiled_gemm(
+        m = M,
+        n = 3072,
+        k = 3072,
+        tile = (TM, TN, TK),
+        weight = W,
+        act = bf16,
+        out = Out,
+        strided_io = true,
+    );
+}
+
+#[doc("Mistral 5 DSA KV cache append ({KvEnc}, MQA single KV head, head_dim = 256).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_dsa_kv_append_tmpl<KvEnc: dtype> {
+    attention_desc(
+        op = dsa_kv_append,
+        kv_enc = KvEnc,
+        head_dim = 256,
+        num_q_heads = 16,
+        num_kv_heads = 1,
+    );
+}
+
+#[doc("Mistral 5 DSA lightning indexer causal score computation ({KvEnc}, declarative AttentionSpec).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_dsa_indexer_scores_tmpl<KvEnc: dtype> {
     attention_desc(
         op = dsa_indexer_scores,
-        kv_enc = int4_g32,
+        kv_enc = KvEnc,
         num_q_heads = 4,
         num_kv_heads = 1,
     );
+}
+
+#[doc("Mistral 5 online FlashAttention-style sparse/dense MQA ({KvEnc}, 16 Q heads, 1 KV head, head_dim = 256).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_dsa_mqa_attention_tmpl<KvEnc: dtype> {
+    attention_desc(
+        op = mqa_attn,
+        kv_enc = KvEnc,
+        mask = sparse_topk,
+        head_dim = 256,
+        num_q_heads = 16,
+        num_kv_heads = 1,
+    );
+}
+
+#[doc("Mistral 5 fused {W} routed expert W1 + clamped squared-ReLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_moe_absvq_w1_act_tmpl<comptime W: ident> {
+    moe_desc(
+        op = expert_w1_act,
+        weight = W,
+        activation = clamped_relu2,
+    );
+}
+
+#[doc("Mistral 5 fast pre-rotated {Variant} W1 + clamped squared-ReLU (declarative Contract IR, autotuned).")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel ml5_moe_absvq_w1_act_rot_tmpl<comptime Variant: ident>(
+    param clamp_scale: f32,
+    param inv_clamp_scale: f32,
+) {
+    contract grouped_moe_absvq_w1(
+        hidden = 768,
+        intermediate = 4096,
+        top_k = 10,
+        variant = Variant,
+        act = f32,
+        out = bf16,
+    ) {
+        epilogue {
+            relu2(round_to(bf16, clamp_scale * tanh(min(max(acc * inv_clamp_scale, -10.0), 10.0))))
+        }
+    }
+
+    tune {
+        threads in [64, 128, 256] default 128;
+        min_blocks in [1, 2, 4] default 4;
+        load in [cached_ca, evict_first_l2] default cached_ca;
+    }
+}
+
+#[doc("Mistral 5 fast pre-rotated {Variant} W2 + weighted combine (declarative Contract IR, autotuned split-slot).")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel ml5_moe_absvq_w2_combine_rot_tmpl<comptime Variant: ident> {
+    contract grouped_moe_absvq_w2_combine(
+        hidden = 768,
+        intermediate = 4096,
+        top_k = 10,
+        variant = Variant,
+        act = f32,
+        out = bf16,
+    );
+
+    tune {
+        threads in [128, 160, 256, 320] default 160;
+        split_k in [1, 2, 4, 5, 10] default 5;
+        min_blocks in [1, 2, 4] default 1;
+        load in [cached_ca, evict_first_l2] default cached_ca;
+        where threads / 32 % split_k == 0;
+    }
+}
+
+for comptime (W, Slug) in [
+    (bf16, "bf16"),
+    (mxfp8, "mxfp8"),
+    (int8, "int8"),
+] {
+    export ml5_strided_gemm_tmpl<W, bf16, 1, 1, 4, 256, "GEMV"> as "ml5_gemv_{Slug}";
+    export ml5_strided_gemm_tmpl<W, f32, 8, 8, 4, 256, "GEMV"> as "ml5_gemv_{Slug}_f32";
+    export ml5_strided_gemm_tmpl<W, bf16, 32, 32, 32, 32, "GEMM"> as "ml5_gemm_{Slug}";
+}
+
+for comptime (Slug, KvEnc) in [("ml5_dsa_kv_append", bf16), ("ml5_dsa_kv_append_nvfp4", nvfp4)] {
+    export ml5_dsa_kv_append_tmpl<KvEnc> as "{Slug}";
+}
+
+for comptime (Slug, KvEnc) in [
+    ("ml5_dsa_indexer_scores", bf16),
+    ("ml5_dsa_indexer_scores_fp8", fp8_e4m3),
+    ("ml5_dsa_indexer_scores_int4", int4_g32),
+] {
+    export ml5_dsa_indexer_scores_tmpl<KvEnc> as "{Slug}";
+}
+
+for comptime (Slug, KvEnc) in [("ml5_dsa_mqa_attention", bf16), ("ml5_dsa_mqa_attention_nvfp4", nvfp4)] {
+    export ml5_dsa_mqa_attention_tmpl<KvEnc> as "{Slug}";
+}
+
+for comptime (Slug, W) in [("ml5_moe_absvq4096_w1_act", absvq_4096), ("ml5_moe_absvq8d16_w1_act", absvq_8d16)] {
+    export ml5_moe_absvq_w1_act_tmpl<W> as "{Slug}";
+}
+
+for comptime (Slug, Variant) in [("ml5_moe_absvq4d256_w1_act_rot", absvq_4d256), ("ml5_moe_absvq256_w1_act_rot", absvq_256)] {
+    export ml5_moe_absvq_w1_act_rot_tmpl<Variant> as "{Slug}";
+}
+
+for comptime (Slug, Variant) in [("ml5_moe_absvq8d16_w2_combine_rot", absvq_8d16), ("ml5_moe_absvq256_w2_combine_rot", absvq_256)] {
+    export ml5_moe_absvq_w2_combine_rot_tmpl<Variant> as "{Slug}";
 }

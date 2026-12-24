@@ -1,33 +1,5 @@
-#[doc("Exact-ABI Qwen 4 deduplicated multi-row (T=2..8 MTP verify) NVFP4 routed expert gate+up+SwiGLU (0-ULP bit-exact with B=1 decode, 2-token paired SMEM on sm_120a, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_experts_gate_up_nvfp4_dedup<U: dim = 64, I: dim = 512, H: dim = 2048>(
-    act x: Tensor<[8, H], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight gate_w: Tensor<[256, I, 1024], nvfp4>,
-    weight gate_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight gate_s2: Tensor<[256], f32>,
-    weight up_w: Tensor<[256, I, 1024], nvfp4>,
-    weight up_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight up_s2: Tensor<[256], f32>,
-    out mid: Tensor<[64, I], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(I, 8), U, 1);
-
-    schedule {
-        threads: 256,
-        tile: (8, 2, 2048),
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 1,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"__device__ __forceinline__ float lam_dot16_e2m1_bf16_dedup(
+prelude cuda qwen4_bv_dedup_common {
+    r#"__device__ __forceinline__ float lam_dot16_e2m1_bf16_dedup(
     const uint32_t* x_bf16x2, uint32_t w0, uint32_t w1) {
 #if SIPHON_SM89
     asm volatile("" : "+r"(w0), "+r"(w1));
@@ -125,523 +97,47 @@ __device__ __forceinline__ void lam_decode_dedup_meta(
             s_active_pair[off] = r * 8 + sl;
         }
     }
-}"#;
-        body r#"    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-    const int u = static_cast<int>(blockIdx.y);
-    if (u >= dedup_count[0]) return;
-
-#if SIPHON_SM89
-    __shared__ __align__(16) uint32_t sx[1024];
-#else
-    __shared__ __align__(16) uint32_t sx[2][1024];
-#endif
-    __shared__ int s_active_r[64];
-    __shared__ int s_active_pair[64];
-    __shared__ int s_k_act;
-    __shared__ int s_expert;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_dedup_meta(dedup_meta, u, tid, s_active_r, s_active_pair, s_k_act, s_expert);
-    __syncthreads();
-
-    const int k_act = s_k_act;
-    const int e = s_expert;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int n = static_cast<int>(blockIdx.x) * 8 + warp;
-
-    const uint64_t row_idx = static_cast<uint64_t>(e) * inter + min(n, inter - 1);
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-    const uint4* gw4 = reinterpret_cast<const uint4*>(gate_w + row_idx * 1024);
-    const uint4* uw4 = reinterpret_cast<const uint4*>(up_w + row_idx * 1024);
-    const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(gate_s + row_idx * 128);
-    const uint16_t* us2 = reinterpret_cast<const uint16_t*>(up_s + row_idx * 128);
-
-    const uint4 gw0 = siphon_dsl::load_weight_evict_256b(gw4 + lane, pol);
-    const uint4 gw1 = siphon_dsl::load_weight_evict_256b(gw4 + lane + 32, pol);
-    const uint4 uw0 = siphon_dsl::load_weight_evict_256b(uw4 + lane, pol);
-    const uint4 uw1 = siphon_dsl::load_weight_evict_256b(uw4 + lane + 32, pol);
-    const uint16_t gsc0 = __ldg(gs2 + lane);
-    const uint16_t gsc1 = __ldg(gs2 + lane + 32);
-    const uint16_t usc0 = __ldg(us2 + lane);
-    const uint16_t usc1 = __ldg(us2 + lane + 32);
-    const float g_s2 = __ldg(gate_s2 + e);
-    const float u_s2 = __ldg(up_s2 + e);
-
-    const int g0 = lane * 2;
-    const int g1 = (lane + 32) * 2;
-#if SIPHON_SM89
-    uint4* sx_v4 = reinterpret_cast<uint4*>(sx);
-
-#pragma unroll 1
-    for (int a = 0; a < k_act; ++a) {
-        const uint4* x_v4 =
-            reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(s_active_r[a]) * hidden);
-        sx_v4[tid] = x_v4[tid];
-        __syncthreads();
-
-        if (n < inter) {
-            float g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g0 * 8], gw0.x, gw0.y),
-                               siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 & 0xffu)), 0.0f);
-            asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], gw0.z, gw0.w),
-                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 >> 8)), g_acc);
-            asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g1 * 8], gw1.x, gw1.y),
-                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 & 0xffu)), g_acc);
-            asm volatile("" : "+f"(g_acc));
-            g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], gw1.z, gw1.w),
-                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 >> 8)), g_acc);
-            asm volatile("" : "+f"(g_acc));
-
-            float u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g0 * 8], uw0.x, uw0.y),
-                               siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 & 0xffu)), 0.0f);
-            asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], uw0.z, uw0.w),
-                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 >> 8)), u_acc);
-            asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g1 * 8], uw1.x, uw1.y),
-                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 & 0xffu)), u_acc);
-            asm volatile("" : "+f"(u_acc));
-            u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], uw1.z, uw1.w),
-                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 >> 8)), u_acc);
-
-            g_acc = siphon_dsl::warp_reduce_sum(g_acc) * g_s2;
-            u_acc = siphon_dsl::warp_reduce_sum(u_acc) * u_s2;
-            if (lane == 0) {
-                const float g_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(g_acc));
-                const float u_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u_acc));
-                mid[static_cast<uint64_t>(s_active_pair[a]) * inter + n] =
-                    siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf) * u_bf);
-            }
-        }
-        if (a + 1 < k_act) {
-            __syncthreads();
-        }
-    }
-#else
-    uint4* sx0_v4 = reinterpret_cast<uint4*>(sx[0]);
-    uint4* sx1_v4 = reinterpret_cast<uint4*>(sx[1]);
-
-#pragma unroll 1
-    for (int a = 0; a < k_act; a += 2) {
-        const bool has2 = (a + 1) < k_act;
-        const uint4* x0_v4 =
-            reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(s_active_r[a]) * hidden);
-        sx0_v4[tid] = x0_v4[tid];
-        if (has2) {
-            const uint4* x1_v4 = reinterpret_cast<const uint4*>(
-                x + static_cast<uint64_t>(s_active_r[a + 1]) * hidden);
-            sx1_v4[tid] = x1_v4[tid];
-        }
-        __syncthreads();
-
-        if (n < inter) {
-            if (has2) {
-                float d0, d1;
-                lam_dot16_e2m1_bf16_x2(&sx[0][g0 * 8], &sx[1][g0 * 8], gw0.x, gw0.y, d0, d1);
-                float sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 & 0xffu));
-                float ga0 = fmaf(d0, sc, 0.0f);
-                float ga1 = fmaf(d1, sc, 0.0f);
-                lam_dot16_e2m1_bf16_x2(&sx[0][(g0 + 1) * 8], &sx[1][(g0 + 1) * 8], gw0.z, gw0.w, d0, d1);
-                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 >> 8));
-                ga0 = fmaf(d0, sc, ga0);
-                ga1 = fmaf(d1, sc, ga1);
-                lam_dot16_e2m1_bf16_x2(&sx[0][g1 * 8], &sx[1][g1 * 8], gw1.x, gw1.y, d0, d1);
-                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 & 0xffu));
-                ga0 = fmaf(d0, sc, ga0);
-                ga1 = fmaf(d1, sc, ga1);
-                lam_dot16_e2m1_bf16_x2(&sx[0][(g1 + 1) * 8], &sx[1][(g1 + 1) * 8], gw1.z, gw1.w, d0, d1);
-                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 >> 8));
-                ga0 = fmaf(d0, sc, ga0);
-                ga1 = fmaf(d1, sc, ga1);
-
-                lam_dot16_e2m1_bf16_x2(&sx[0][g0 * 8], &sx[1][g0 * 8], uw0.x, uw0.y, d0, d1);
-                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 & 0xffu));
-                float ua0 = fmaf(d0, sc, 0.0f);
-                float ua1 = fmaf(d1, sc, 0.0f);
-                lam_dot16_e2m1_bf16_x2(&sx[0][(g0 + 1) * 8], &sx[1][(g0 + 1) * 8], uw0.z, uw0.w, d0, d1);
-                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 >> 8));
-                ua0 = fmaf(d0, sc, ua0);
-                ua1 = fmaf(d1, sc, ua1);
-                lam_dot16_e2m1_bf16_x2(&sx[0][g1 * 8], &sx[1][g1 * 8], uw1.x, uw1.y, d0, d1);
-                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 & 0xffu));
-                ua0 = fmaf(d0, sc, ua0);
-                ua1 = fmaf(d1, sc, ua1);
-                lam_dot16_e2m1_bf16_x2(&sx[0][(g1 + 1) * 8], &sx[1][(g1 + 1) * 8], uw1.z, uw1.w, d0, d1);
-                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 >> 8));
-                ua0 = fmaf(d0, sc, ua0);
-                ua1 = fmaf(d1, sc, ua1);
-
-                ga0 = siphon_dsl::warp_reduce_sum(ga0) * g_s2;
-                ga1 = siphon_dsl::warp_reduce_sum(ga1) * g_s2;
-                ua0 = siphon_dsl::warp_reduce_sum(ua0) * u_s2;
-                ua1 = siphon_dsl::warp_reduce_sum(ua1) * u_s2;
-                if (lane == 0) {
-                    const float g_bf0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ga0));
-                    const float u_bf0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ua0));
-                    mid[static_cast<uint64_t>(s_active_pair[a]) * inter + n] =
-                        siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf0) * u_bf0);
-                    const float g_bf1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ga1));
-                    const float u_bf1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ua1));
-                    mid[static_cast<uint64_t>(s_active_pair[a + 1]) * inter + n] =
-                        siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf1) * u_bf1);
-                }
-            } else {
-                float g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g0 * 8], gw0.x, gw0.y),
-                                   siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 & 0xffu)), 0.0f);
-                g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g0 + 1) * 8], gw0.z, gw0.w),
-                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 >> 8)), g_acc);
-                g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g1 * 8], gw1.x, gw1.y),
-                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 & 0xffu)), g_acc);
-                g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g1 + 1) * 8], gw1.z, gw1.w),
-                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 >> 8)), g_acc);
-
-                float u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g0 * 8], uw0.x, uw0.y),
-                                   siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 & 0xffu)), 0.0f);
-                u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g0 + 1) * 8], uw0.z, uw0.w),
-                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 >> 8)), u_acc);
-                u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g1 * 8], uw1.x, uw1.y),
-                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 & 0xffu)), u_acc);
-                u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g1 + 1) * 8], uw1.z, uw1.w),
-                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 >> 8)), u_acc);
-
-                g_acc = siphon_dsl::warp_reduce_sum(g_acc) * g_s2;
-                u_acc = siphon_dsl::warp_reduce_sum(u_acc) * u_s2;
-                if (lane == 0) {
-                    const float g_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(g_acc));
-                    const float u_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u_acc));
-                    mid[static_cast<uint64_t>(s_active_pair[a]) * inter + n] =
-                        siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf) * u_bf);
-                }
-            }
-        }
-        if (a + 2 < k_act) {
-            __syncthreads();
-        }
-    }
-#endif"#;
-    }
 }
 
-#[doc("Exact-ABI Qwen 4 deduplicated multi-row (T=2..8 MTP verify) NVFP4 routed expert down projection with pre-pdl_wait() 8-row weight preload (0-ULP bit-exact with B=1 decode, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_experts_down_nvfp4_dedup<U: dim = 64, I: dim = 512, H: dim = 2048>(
-    act mid: Tensor<[64, I], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight down_w: Tensor<[256, H, 256], nvfp4>,
-    weight down_s: Tensor<[256, H, 32], fp8_e4m3>,
-    weight down_s2: Tensor<[256], f32>,
-    out down_part: Tensor<[64, H], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(H, 32), U, 1);
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 8,
-        tile: (32, 8, 512),
-        unroll: 4,
-        load: evict_first_l2,
-        stages: 2,
-        preload: 1,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"__device__ __forceinline__ uint32_t lam_pack_bf16x2_f32(float lo, float hi) {
+__device__ __forceinline__ uint32_t lam_pack_bf16x2_f32(float lo, float hi) {
     const uint16_t a = __bfloat16_as_ushort(siphon_dsl::f32_to_bf16(lo));
     const uint16_t b = __bfloat16_as_ushort(siphon_dsl::f32_to_bf16(hi));
     return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 16);
 }
 
-__device__ __forceinline__ void lam_dot16_e2m1_bf16_x2_down(
-    const uint32_t* x0_bf16x2,
-    const uint32_t* x1_bf16x2,
-    const uint32_t w0,
-    const uint32_t w1,
-    float& out0,
-    float& out1) {
+struct __align__(16) LamDedupNvfp4Stage {
+    uint2 w[16][16];
+    uint8_t s[16][16];
+};
+
+__device__ __forceinline__ uint32_t lam_e2m1x2_to_scaled_bf16x2(uint32_t byte) {
 #if SIPHON_SM89
-    uint32_t rw0 = w0;
-    uint32_t rw1 = w1;
-    asm volatile("" : "+r"(rw0), "+r"(rw1));
-    const uint4 bw0 = siphon_dsl::e2m1x8_to_bf16x8(rw0);
-    const uint4 x0a = reinterpret_cast<const uint4*>(x0_bf16x2)[0];
-    const uint4 x1a = reinterpret_cast<const uint4*>(x1_bf16x2)[0];
-    float a0 = fmaf(siphon_dsl::bf16_lo(x0a.x), siphon_dsl::bf16_lo(bw0.x), 0.0f);
-    float a1 = fmaf(siphon_dsl::bf16_hi(x0a.x), siphon_dsl::bf16_hi(bw0.x), 0.0f);
-    float a2 = fmaf(siphon_dsl::bf16_lo(x0a.y), siphon_dsl::bf16_lo(bw0.y), 0.0f);
-    float a3 = fmaf(siphon_dsl::bf16_hi(x0a.y), siphon_dsl::bf16_hi(bw0.y), 0.0f);
-    float b0 = fmaf(siphon_dsl::bf16_lo(x1a.x), siphon_dsl::bf16_lo(bw0.x), 0.0f);
-    float b1 = fmaf(siphon_dsl::bf16_hi(x1a.x), siphon_dsl::bf16_hi(bw0.x), 0.0f);
-    float b2 = fmaf(siphon_dsl::bf16_lo(x1a.y), siphon_dsl::bf16_lo(bw0.y), 0.0f);
-    float b3 = fmaf(siphon_dsl::bf16_hi(x1a.y), siphon_dsl::bf16_hi(bw0.y), 0.0f);
-    a0 = fmaf(siphon_dsl::bf16_lo(x0a.z), siphon_dsl::bf16_lo(bw0.z), a0);
-    a1 = fmaf(siphon_dsl::bf16_hi(x0a.z), siphon_dsl::bf16_hi(bw0.z), a1);
-    a2 = fmaf(siphon_dsl::bf16_lo(x0a.w), siphon_dsl::bf16_lo(bw0.w), a2);
-    a3 = fmaf(siphon_dsl::bf16_hi(x0a.w), siphon_dsl::bf16_hi(bw0.w), a3);
-    b0 = fmaf(siphon_dsl::bf16_lo(x1a.z), siphon_dsl::bf16_lo(bw0.z), b0);
-    b1 = fmaf(siphon_dsl::bf16_hi(x1a.z), siphon_dsl::bf16_hi(bw0.z), b1);
-    b2 = fmaf(siphon_dsl::bf16_lo(x1a.w), siphon_dsl::bf16_lo(bw0.w), b2);
-    b3 = fmaf(siphon_dsl::bf16_hi(x1a.w), siphon_dsl::bf16_hi(bw0.w), b3);
-
-    const uint4 bw1 = siphon_dsl::e2m1x8_to_bf16x8(rw1);
-    const uint4 x0b = reinterpret_cast<const uint4*>(x0_bf16x2)[1];
-    const uint4 x1b = reinterpret_cast<const uint4*>(x1_bf16x2)[1];
-    a0 = fmaf(siphon_dsl::bf16_lo(x0b.x), siphon_dsl::bf16_lo(bw1.x), a0);
-    a1 = fmaf(siphon_dsl::bf16_hi(x0b.x), siphon_dsl::bf16_hi(bw1.x), a1);
-    a2 = fmaf(siphon_dsl::bf16_lo(x0b.y), siphon_dsl::bf16_lo(bw1.y), a2);
-    a3 = fmaf(siphon_dsl::bf16_hi(x0b.y), siphon_dsl::bf16_hi(bw1.y), a3);
-    b0 = fmaf(siphon_dsl::bf16_lo(x1b.x), siphon_dsl::bf16_lo(bw1.x), b0);
-    b1 = fmaf(siphon_dsl::bf16_hi(x1b.x), siphon_dsl::bf16_hi(bw1.x), b1);
-    b2 = fmaf(siphon_dsl::bf16_lo(x1b.y), siphon_dsl::bf16_lo(bw1.y), b2);
-    b3 = fmaf(siphon_dsl::bf16_hi(x1b.y), siphon_dsl::bf16_hi(bw1.y), b3);
-    a0 = fmaf(siphon_dsl::bf16_lo(x0b.z), siphon_dsl::bf16_lo(bw1.z), a0);
-    a1 = fmaf(siphon_dsl::bf16_hi(x0b.z), siphon_dsl::bf16_hi(bw1.z), a1);
-    a2 = fmaf(siphon_dsl::bf16_lo(x0b.w), siphon_dsl::bf16_lo(bw1.w), a2);
-    a3 = fmaf(siphon_dsl::bf16_hi(x0b.w), siphon_dsl::bf16_hi(bw1.w), a3);
-    b0 = fmaf(siphon_dsl::bf16_lo(x1b.z), siphon_dsl::bf16_lo(bw1.z), b0);
-    b1 = fmaf(siphon_dsl::bf16_hi(x1b.z), siphon_dsl::bf16_hi(bw1.z), b1);
-    b2 = fmaf(siphon_dsl::bf16_lo(x1b.w), siphon_dsl::bf16_lo(bw1.w), b2);
-    b3 = fmaf(siphon_dsl::bf16_hi(x1b.w), siphon_dsl::bf16_hi(bw1.w), b3);
-    out0 = (a0 + a1) + (a2 + a3);
-    out1 = (b0 + b1) + (b2 + b3);
+    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
+    uint32_t h;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
+    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
 #else
-    uint32_t rw0 = w0;
-    uint32_t rw1 = w1;
-    asm volatile("" : "+r"(rw0), "+r"(rw1));
-    const float2 w00 = siphon_dsl::e2m1x2_to_float2(rw0 & 0xffu);
-    const float2 w01 = siphon_dsl::e2m1x2_to_float2((rw0 >> 8) & 0xffu);
-    const float2 w02 = siphon_dsl::e2m1x2_to_float2((rw0 >> 16) & 0xffu);
-    const float2 w03 = siphon_dsl::e2m1x2_to_float2(rw0 >> 24);
-    const uint4 x0a = reinterpret_cast<const uint4*>(x0_bf16x2)[0];
-    const uint4 x1a = reinterpret_cast<const uint4*>(x1_bf16x2)[0];
-    float a0 = fmaf(siphon_dsl::bf16_lo(x0a.x), w00.x, 0.0f);
-    float a1 = fmaf(siphon_dsl::bf16_hi(x0a.x), w00.y, 0.0f);
-    float a2 = fmaf(siphon_dsl::bf16_lo(x0a.y), w01.x, 0.0f);
-    float a3 = fmaf(siphon_dsl::bf16_hi(x0a.y), w01.y, 0.0f);
-    float b0 = fmaf(siphon_dsl::bf16_lo(x1a.x), w00.x, 0.0f);
-    float b1 = fmaf(siphon_dsl::bf16_hi(x1a.x), w00.y, 0.0f);
-    float b2 = fmaf(siphon_dsl::bf16_lo(x1a.y), w01.x, 0.0f);
-    float b3 = fmaf(siphon_dsl::bf16_hi(x1a.y), w01.y, 0.0f);
-    a0 = fmaf(siphon_dsl::bf16_lo(x0a.z), w02.x, a0);
-    a1 = fmaf(siphon_dsl::bf16_hi(x0a.z), w02.y, a1);
-    a2 = fmaf(siphon_dsl::bf16_lo(x0a.w), w03.x, a2);
-    a3 = fmaf(siphon_dsl::bf16_hi(x0a.w), w03.y, a3);
-    b0 = fmaf(siphon_dsl::bf16_lo(x1a.z), w02.x, b0);
-    b1 = fmaf(siphon_dsl::bf16_hi(x1a.z), w02.y, b1);
-    b2 = fmaf(siphon_dsl::bf16_lo(x1a.w), w03.x, b2);
-    b3 = fmaf(siphon_dsl::bf16_hi(x1a.w), w03.y, b3);
-
-    const float2 w10 = siphon_dsl::e2m1x2_to_float2(rw1 & 0xffu);
-    const float2 w11 = siphon_dsl::e2m1x2_to_float2((rw1 >> 8) & 0xffu);
-    const float2 w12 = siphon_dsl::e2m1x2_to_float2((rw1 >> 16) & 0xffu);
-    const float2 w13 = siphon_dsl::e2m1x2_to_float2(rw1 >> 24);
-    const uint4 x0b = reinterpret_cast<const uint4*>(x0_bf16x2)[1];
-    const uint4 x1b = reinterpret_cast<const uint4*>(x1_bf16x2)[1];
-    a0 = fmaf(siphon_dsl::bf16_lo(x0b.x), w10.x, a0);
-    a1 = fmaf(siphon_dsl::bf16_hi(x0b.x), w10.y, a1);
-    a2 = fmaf(siphon_dsl::bf16_lo(x0b.y), w11.x, a2);
-    a3 = fmaf(siphon_dsl::bf16_hi(x0b.y), w11.y, a3);
-    b0 = fmaf(siphon_dsl::bf16_lo(x1b.x), w10.x, b0);
-    b1 = fmaf(siphon_dsl::bf16_hi(x1b.x), w10.y, b1);
-    b2 = fmaf(siphon_dsl::bf16_lo(x1b.y), w11.x, b2);
-    b3 = fmaf(siphon_dsl::bf16_hi(x1b.y), w11.y, b3);
-    a0 = fmaf(siphon_dsl::bf16_lo(x0b.z), w12.x, a0);
-    a1 = fmaf(siphon_dsl::bf16_hi(x0b.z), w12.y, a1);
-    a2 = fmaf(siphon_dsl::bf16_lo(x0b.w), w13.x, a2);
-    a3 = fmaf(siphon_dsl::bf16_hi(x0b.w), w13.y, a3);
-    b0 = fmaf(siphon_dsl::bf16_lo(x1b.z), w12.x, b0);
-    b1 = fmaf(siphon_dsl::bf16_hi(x1b.z), w12.y, b1);
-    b2 = fmaf(siphon_dsl::bf16_lo(x1b.w), w13.x, b2);
-    b3 = fmaf(siphon_dsl::bf16_hi(x1b.w), w13.y, b3);
-    out0 = (a0 + a1) + (a2 + a3);
-    out1 = (b0 + b1) + (b2 + b3);
+    uint32_t u;
+    asm("{ .reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(u) : "r"(byte));
+    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
 #endif
 }
 
-__device__ __forceinline__ void lam_decode_dedup_meta_down(
-    const uint32_t* dedup_meta, int u, int tid,
-    int* s_active_pair, int& s_k_act, int& s_expert) {
-    if (tid < 32) {
-        const uint4* m4 = reinterpret_cast<const uint4*>(dedup_meta) + 3 * u;
-        const uint4 v0 = m4[0];
-        const uint4 v1 = m4[1];
-        const uint4 v2 = m4[2];
-        const uint32_t mask_lo = v0.y;
-        const uint32_t mask_hi = v0.z;
-        const uint32_t below = (1u << tid) - 1u;
-        if (tid == 0) {
-            s_expert = static_cast<int>(v0.x & 0xffffu);
-            s_k_act = static_cast<int>(v0.x >> 16);
-        }
-        if ((mask_lo >> tid) & 1u) {
-            const int off = __popc(mask_lo & below);
-            const uint32_t word = (tid < 8) ? v1.x : (tid < 16) ? v1.y : (tid < 24) ? v1.z : v1.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_pair[off] = tid * 8 + sl;
-        }
-        if (mask_hi != 0u && ((mask_hi >> tid) & 1u)) {
-            const int off = __popc(mask_lo) + __popc(mask_hi & below);
-            const uint32_t word = (tid < 8) ? v2.x : (tid < 16) ? v2.y : (tid < 24) ? v2.z : v2.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            const int r = 32 + tid;
-            s_active_pair[off] = r * 8 + sl;
-        }
-    }
+__device__ __forceinline__ void lam_e4m3x2_scale_pairs(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);
+    const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
+    const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
+    const uint32_t lifted = siphon_dsl::bf16x2_mul(
+        siphon_dsl::bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
+    const uint32_t lo = lifted & 0xffffu;
+    const uint32_t hi = lifted >> 16;
+    lo_pair = lo | (lo << 16);
+    hi_pair = hi | (hi << 16);
 }"#;
-        body r#"    const int u = static_cast<int>(blockIdx.y);
-    if (u >= dedup_count[0]) return;
-
-    __shared__ __align__(16) uint32_t smid[8][256];
-    __shared__ int s_active_pair[64];
-    __shared__ int s_k_act;
-    __shared__ int s_expert;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_dedup_meta_down(dedup_meta, u, tid, s_active_pair, s_k_act, s_expert);
-    __syncthreads();
-
-    const int k_act = s_k_act;
-    const int e = static_cast<int>(dedup_meta[12 * u] & 0xffffu);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int d_base = static_cast<int>(blockIdx.x) * 32 + warp * 8;
-    const bool active_d = d_base < hidden;
-
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-    const uint64_t row_base = static_cast<uint64_t>(e) * hidden + min(d_base, hidden - 8);
-    uint2 dw[8];
-    uint8_t ds[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        dw[j] = siphon_dsl::load_weight_u2_evict(
-            reinterpret_cast<const uint2*>(down_w + (row_base + j) * 256) + lane, pol);
-        ds[j] = down_s[(row_base + j) * 32 + lane];
-    }
-    const float s2 = down_s2[e];
-    asm volatile(""
-                 :
-                 : "r"(dw[0].x), "r"(dw[1].x), "r"(dw[2].x), "r"(dw[3].x),
-                   "r"(dw[4].x), "r"(dw[5].x), "r"(dw[6].x), "r"(dw[7].x), "f"(s2));
-
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-
-    for (int a0 = 0; a0 < k_act; a0 += 8) {
-        const int chunk = min(8, k_act - a0);
-        const int total_u4 = chunk * 64;
-        for (int idx = tid; idx < total_u4; idx += 128) {
-            const int ca = idx >> 6;
-            const int v = idx & 63;
-            const uint4* mv = reinterpret_cast<const uint4*>(
-                mid + static_cast<uint64_t>(s_active_pair[a0 + ca]) * inter);
-            reinterpret_cast<uint4*>(smid[ca])[v] = mv[v];
-        }
-        __syncthreads();
-
-        if (active_d) {
-#pragma unroll 1
-            for (int ca = 0; ca < chunk; ca += 2) {
-                if (ca + 1 < chunk) {
-                    const uint32_t* mp0 = &smid[ca][lane * 8];
-                    const uint32_t* mp1 = &smid[ca + 1][lane * 8];
-                    const uint64_t dst0 =
-                        static_cast<uint64_t>(s_active_pair[a0 + ca]) * hidden + d_base;
-                    const uint64_t dst1 =
-                        static_cast<uint64_t>(s_active_pair[a0 + ca + 1]) * hidden + d_base;
-                    float out0[8], out1[8];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        float d0, d1;
-                        lam_dot16_e2m1_bf16_x2_down(mp0, mp1, dw[j].x, dw[j].y, d0, d1);
-                        const float dsf = siphon_dsl::e4m3_to_f32(ds[j]);
-                        out0[j] = siphon_dsl::warp_reduce_sum(d0 * dsf) * s2;
-                        out1[j] = siphon_dsl::warp_reduce_sum(d1 * dsf) * s2;
-                    }
-                    if (lane == 0) {
-                        *reinterpret_cast<uint4*>(down_part + dst0) = make_uint4(
-                            lam_pack_bf16x2_f32(out0[0], out0[1]), lam_pack_bf16x2_f32(out0[2], out0[3]),
-                            lam_pack_bf16x2_f32(out0[4], out0[5]), lam_pack_bf16x2_f32(out0[6], out0[7]));
-                        *reinterpret_cast<uint4*>(down_part + dst1) = make_uint4(
-                            lam_pack_bf16x2_f32(out1[0], out1[1]), lam_pack_bf16x2_f32(out1[2], out1[3]),
-                            lam_pack_bf16x2_f32(out1[4], out1[5]), lam_pack_bf16x2_f32(out1[6], out1[7]));
-                    }
-                } else {
-                    const uint32_t* mp = &smid[ca][lane * 8];
-                    const uint64_t dst_base =
-                        static_cast<uint64_t>(s_active_pair[a0 + ca]) * hidden + d_base;
-                    float out8[8];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        uint2 dwj = dw[j];
-                        asm volatile("" : "+r"(dwj.x), "+r"(dwj.y));
-                        const float dot = siphon_dsl::dot16_e2m1_bf16(mp, dwj.x, dwj.y);
-                        out8[j] = siphon_dsl::warp_reduce_sum(dot * siphon_dsl::e4m3_to_f32(ds[j])) * s2;
-                    }
-                    if (lane == 0) {
-                        const uint4 packed = make_uint4(
-                            lam_pack_bf16x2_f32(out8[0], out8[1]), lam_pack_bf16x2_f32(out8[2], out8[3]),
-                            lam_pack_bf16x2_f32(out8[4], out8[5]), lam_pack_bf16x2_f32(out8[6], out8[7]));
-                        *reinterpret_cast<uint4*>(down_part + dst_base) = packed;
-                    }
-                }
-            }
-        }
-        if (a0 + 8 < k_act) {
-            __syncthreads();
-        }
-    }"#;
-    }
 }
 
-#[doc("Exact-ABI Qwen 4 batched/prefill 4-segment fused NVFP4 Tensor Core linear (K=512, 16 rows/tile, 2 K-warps x 2 N-tiles = 128 threads, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k512_rows16<B: dim = 16, N0: dim = 2048>(
-    weight w0: Tensor<[N0, 256], nvfp4>,
-    weight s0: Tensor<[N0, 32], fp8_e4m3>,
-    weight s2_0: Tensor<[N0], f32>,
-    out o0: Tensor<[B, N0], bf16>,
-    param n0: i32,
-    weight w1: nvfp4,
-    weight s1: fp8_e4m3,
-    weight s2_1: f32,
-    out o1: bf16,
-    param n1: i32,
-    weight w2: nvfp4,
-    weight s2: fp8_e4m3,
-    weight s2_2: f32,
-    out o2: bf16,
-    param n2: i32,
-    weight w3: nvfp4,
-    weight s3: fp8_e4m3,
-    weight s2_3: f32,
-    out o3: bf16,
-    param n3: i32,
-    act x: Tensor<[B, 512], bf16>,
-    param rows: i32,
-) {
-    grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 4,
-        tile: (16, 16, 512),
-        split_k: 2,
-        unroll: 4,
-        load: cp_async,
-        preload: 1,
-        reduce: block,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamNvfp4StageBuf16 {
+prelude cuda qwen4_bv_linear_rows16 {
+    r#"struct __align__(16) LamNvfp4StageBuf16 {
     uint2 w[16][16];
     uint8_t s[16][16];
 };
@@ -871,589 +367,14 @@ __device__ __forceinline__ void lam_linear_nvfp4_rows16_impl(
         }
     }
 }"#;
-        body r#"    lam_linear_nvfp4_rows16_impl<512, 2, 1>(
-        w0, s0, s2_0, o0, n0,
-        w1, s1, s2_1, o1, n1,
-        w2, s2, s2_2, o2, n2,
-        w3, s3, s2_3, o3, n3,
-        x, rows);"#;
-    }
 }
 
-#[doc("Exact-ABI Qwen 4 batched/prefill 4-segment fused NVFP4 Tensor Core linear (K=2048, 16 rows/tile, 4 K-warps x 2 N-tiles = 256 threads, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k2048_rows16<B: dim = 16, N0: dim = 4096>(
-    weight w0: Tensor<[N0, 1024], nvfp4>,
-    weight s0: Tensor<[N0, 128], fp8_e4m3>,
-    weight s2_0: Tensor<[N0], f32>,
-    out o0: Tensor<[B, N0], bf16>,
-    param n0: i32,
-    weight w1: nvfp4,
-    weight s1: fp8_e4m3,
-    weight s2_1: f32,
-    out o1: bf16,
-    param n1: i32,
-    weight w2: nvfp4,
-    weight s2: fp8_e4m3,
-    weight s2_2: f32,
-    out o2: bf16,
-    param n2: i32,
-    weight w3: nvfp4,
-    weight s3: fp8_e4m3,
-    weight s2_3: f32,
-    out o3: bf16,
-    param n3: i32,
-    act x: Tensor<[B, 2048], bf16>,
-    param rows: i32,
-) {
-    grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 4,
-        tile: (16, 16, 2048),
-        split_k: 4,
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 1,
-        reduce: block,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamNvfp4StageBuf16K2048 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ void lam_sync_pair_bar4_k2048(int kw) {
-    if ((kw & 2) == 0) {
-        if ((kw & 1) == 0) { asm volatile("bar.sync 1, 64;" ::: "memory"); }
-        else { asm volatile("bar.sync 2, 64;" ::: "memory"); }
-    } else {
-        if ((kw & 1) == 0) { asm volatile("bar.sync 3, 64;" ::: "memory"); }
-        else { asm volatile("bar.sync 4, 64;" ::: "memory"); }
-    }
-}"#;
-        body r#"    constexpr int K = 2048;
-    constexpr int KWarps = 4;
-    constexpr int kSlots = 2;
-    constexpr int kStagesPerWarp = (K / 256) / KWarps;
-    const int g_row0 = static_cast<int>(blockIdx.x) * 16;
-    const int row_base = static_cast<int>(blockIdx.y) * 16;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int nt = (warp >= KWarps) ? 1 : 0;
-    const int kw = warp - nt * KWarps;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    __shared__ union {
-        LamNvfp4StageBuf16K2048 st[KWarps][kSlots];
-        float red[2][KWarps][32][4];
-    } smem;
-
-    const int total_n = n0 + n1 + n2 + n3;
-    auto select_w_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* wb = w0;
-        int lr = cr;
-        if (cr >= n0) { wb = w1; lr = cr - n0; }
-        if (cr >= n0 + n1) { wb = w2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { wb = w3; lr = cr - (n0 + n1 + n2); }
-        return wb + static_cast<uint64_t>(lr) * (K / 2);
-    };
-    auto select_s_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* sb = s0;
-        int lr = cr;
-        if (cr >= n0) { sb = s1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s3; lr = cr - (n0 + n1 + n2); }
-        return sb + static_cast<uint64_t>(lr) * (K / 16);
-    };
-    auto load_s2 = [&](int r) -> float {
-        const int cr = min(r, total_n - 1);
-        const float* sb = s2_0;
-        int lr = cr;
-        if (cr >= n0) { sb = s2_1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2_2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s2_3; lr = cr - (n0 + n1 + n2); }
-        return __ldg(sb + lr);
-    };
-
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const int row_half_base = nt * 8;
-    const uint8_t* w_ptrs[2];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const int r = row_half_base + q * 4 + r_w;
-        w_ptrs[q] = select_w_row(g_row0 + r) + c_w * 16;
-    }
-    const uint8_t* s_ptr = (lane < 8) ? select_s_row(g_row0 + row_half_base + lane) : nullptr;
-
-    auto issue = [&](int si) {
-        const int stage = kw + si * KWarps;
-        const int sl = si % kSlots;
-#pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const int r = row_half_base + q * 4 + r_w;
-            siphon_dsl::cp_async16_cg_w(&smem.st[kw][sl].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + stage * 128, pol);
-        }
-        if (lane < 8) {
-            siphon_dsl::cp_async16_cg_w(&smem.st[kw][sl].s[row_half_base + lane][0], s_ptr + stage * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    };
-    issue(0);
-
-    const int out_ra = g_row0 + g;
-    const int out_rb = g_row0 + g + 8;
-    const float sc_a = (kw == 0) ? load_s2(out_ra) : 0.0f;
-    const float sc_b = (kw == 0) ? load_s2(out_rb) : 0.0f;
-
-    if (rows > 0) {
-        siphon_dsl::pdl_wait();
-    }
-    siphon_dsl::pdl_trigger();
-
-    const int r_idx = row_base + nt * 8 + g;
-    const bool live = r_idx < rows;
-    const uint4* xv4 =
-        live ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-    for (int si = 0; si < kStagesPerWarp; ++si) {
-        if (si + 1 < kStagesPerWarp) {
-            issue(si + 1);
-        }
-        const int stage = kw + si * KWarps;
-        const int sl = si % kSlots;
-        uint4 xa[4], xb[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const int x_off = stage * 32 + 2 * c;
-            xa[j] = live ? xv4[x_off] : make_uint4(0u, 0u, 0u, 0u);
-            xb[j] = live ? xv4[x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-        }
-        if (si == 0) {
-            siphon_dsl::cp_async_wait<1>();
-        } else {
-            siphon_dsl::cp_async_wait<0>();
-        }
-        lam_sync_pair_bar4_k2048(kw);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const uint2 wa = smem.st[kw][sl].w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-            const uint2 wb = smem.st[kw][sl].w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
-            const uint32_t sa = smem.st[kw][sl].s[g][c];
-            const uint32_t sb = smem.st[kw][sl].s[g + 8][c];
-            uint32_t sc_ap, sc_bp;
-            siphon_dsl::e4m3x2_bf16_pairs(sa | (sb << 8), sc_ap, sc_bp);
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const uint4 dwa = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wa.x : wa.y);
-                const uint4 dwb = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wb.x : wb.y);
-                const uint4 xv = (half == 0) ? xa[j] : xb[j];
-                siphon_dsl::mma_bf16_m16n8k16(
-                    acc, siphon_dsl::bf16x2_mul(dwa.x, sc_ap), siphon_dsl::bf16x2_mul(dwb.x, sc_bp),
-                    siphon_dsl::bf16x2_mul(dwa.y, sc_ap), siphon_dsl::bf16x2_mul(dwb.y, sc_bp),
-                    xv.x, xv.y);
-                siphon_dsl::mma_bf16_m16n8k16(
-                    acc, siphon_dsl::bf16x2_mul(dwa.z, sc_ap), siphon_dsl::bf16x2_mul(dwb.z, sc_bp),
-                    siphon_dsl::bf16x2_mul(dwa.w, sc_ap), siphon_dsl::bf16x2_mul(dwb.w, sc_bp),
-                    xv.z, xv.w);
-            }
-        }
-        if (si + 1 < kStagesPerWarp) {
-            lam_sync_pair_bar4_k2048(kw);
-        }
-    }
-
-    __syncthreads();
-    smem.red[nt][kw][lane][0] = acc[0];
-    smem.red[nt][kw][lane][1] = acc[1];
-    smem.red[nt][kw][lane][2] = acc[2];
-    smem.red[nt][kw][lane][3] = acc[3];
-    __syncthreads();
-
-    if (kw == 0) {
-        auto store_out = [&](int tok, int r, float val) {
-            const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
-            if (r < n0) { o0[static_cast<uint64_t>(tok) * n0 + r] = bv; }
-            else if (r < n0 + n1) { o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv; }
-            else if (r < n0 + n1 + n2) { o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv; }
-            else if (r < n0 + n1 + n2 + n3) { o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv; }
-        };
-        float sum0 = smem.red[nt][0][lane][0];
-        float sum1 = smem.red[nt][0][lane][1];
-        float sum2 = smem.red[nt][0][lane][2];
-        float sum3 = smem.red[nt][0][lane][3];
-#pragma unroll
-        for (int w = 1; w < KWarps; ++w) {
-            sum0 += smem.red[nt][w][lane][0];
-            sum1 += smem.red[nt][w][lane][1];
-            sum2 += smem.red[nt][w][lane][2];
-            sum3 += smem.red[nt][w][lane][3];
-        }
-        const int tok0 = row_base + nt * 8 + 2 * t;
-        const int tok1 = tok0 + 1;
-        if (tok0 < rows) {
-            store_out(tok0, out_ra, sum0 * sc_a);
-            store_out(tok0, out_rb, sum2 * sc_b);
-        }
-        if (tok1 < rows) {
-            store_out(tok1, out_ra, sum1 * sc_a);
-            store_out(tok1, out_rb, sum3 * sc_b);
-        }
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 batched/prefill 4-segment fused NVFP4 Tensor Core linear (K=4096, 16 rows/tile, 4 K-warps x 2 N-tiles = 256 threads, PDL).")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_linear_nvfp4_k4096_rows16<B: dim = 16, N0: dim = 2048>(
-    weight w0: Tensor<[N0, 2048], nvfp4>,
-    weight s0: Tensor<[N0, 256], fp8_e4m3>,
-    weight s2_0: Tensor<[N0], f32>,
-    out o0: Tensor<[B, N0], bf16>,
-    param n0: i32,
-    weight w1: nvfp4,
-    weight s1: fp8_e4m3,
-    weight s2_1: f32,
-    out o1: bf16,
-    param n1: i32,
-    weight w2: nvfp4,
-    weight s2: fp8_e4m3,
-    weight s2_2: f32,
-    out o2: bf16,
-    param n2: i32,
-    weight w3: nvfp4,
-    weight s3: fp8_e4m3,
-    weight s2_3: f32,
-    out o3: bf16,
-    param n3: i32,
-    act x: Tensor<[B, 4096], bf16>,
-    param rows: i32,
-) {
-    grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 4,
-        tile: (16, 16, 4096),
-        split_k: 4,
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 1,
-        reduce: block,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamNvfp4StageBuf16K4096 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ void lam_sync_pair_bar4_k4096(int kw) {
-    if ((kw & 2) == 0) {
-        if ((kw & 1) == 0) { asm volatile("bar.sync 1, 64;" ::: "memory"); }
-        else { asm volatile("bar.sync 2, 64;" ::: "memory"); }
-    } else {
-        if ((kw & 1) == 0) { asm volatile("bar.sync 3, 64;" ::: "memory"); }
-        else { asm volatile("bar.sync 4, 64;" ::: "memory"); }
-    }
-}"#;
-        body r#"    constexpr int K = 4096;
-    constexpr int KWarps = 4;
-    constexpr int kSlots = 2;
-    constexpr int kStagesPerWarp = (K / 256) / KWarps;
-    const int g_row0 = static_cast<int>(blockIdx.x) * 16;
-    const int row_base = static_cast<int>(blockIdx.y) * 16;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int nt = (warp >= KWarps) ? 1 : 0;
-    const int kw = warp - nt * KWarps;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    __shared__ union {
-        LamNvfp4StageBuf16K4096 st[KWarps][kSlots];
-        float red[2][KWarps][32][4];
-    } smem;
-
-    const int total_n = n0 + n1 + n2 + n3;
-    auto select_w_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* wb = w0;
-        int lr = cr;
-        if (cr >= n0) { wb = w1; lr = cr - n0; }
-        if (cr >= n0 + n1) { wb = w2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { wb = w3; lr = cr - (n0 + n1 + n2); }
-        return wb + static_cast<uint64_t>(lr) * (K / 2);
-    };
-    auto select_s_row = [&](int r) -> const uint8_t* {
-        const int cr = min(r, total_n - 1);
-        const uint8_t* sb = s0;
-        int lr = cr;
-        if (cr >= n0) { sb = s1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s3; lr = cr - (n0 + n1 + n2); }
-        return sb + static_cast<uint64_t>(lr) * (K / 16);
-    };
-    auto load_s2 = [&](int r) -> float {
-        const int cr = min(r, total_n - 1);
-        const float* sb = s2_0;
-        int lr = cr;
-        if (cr >= n0) { sb = s2_1; lr = cr - n0; }
-        if (cr >= n0 + n1) { sb = s2_2; lr = cr - (n0 + n1); }
-        if (cr >= n0 + n1 + n2) { sb = s2_3; lr = cr - (n0 + n1 + n2); }
-        return __ldg(sb + lr);
-    };
-
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const int row_half_base = nt * 8;
-    const uint8_t* w_ptrs[2];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const int r = row_half_base + q * 4 + r_w;
-        w_ptrs[q] = select_w_row(g_row0 + r) + c_w * 16;
-    }
-    const uint8_t* s_ptr = (lane < 8) ? select_s_row(g_row0 + row_half_base + lane) : nullptr;
-
-    auto issue = [&](int si) {
-        const int stage = kw + si * KWarps;
-        const int sl = si % kSlots;
-#pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const int r = row_half_base + q * 4 + r_w;
-            siphon_dsl::cp_async16_cg_w(&smem.st[kw][sl].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + stage * 128, pol);
-        }
-        if (lane < 8) {
-            siphon_dsl::cp_async16_cg_w(&smem.st[kw][sl].s[row_half_base + lane][0], s_ptr + stage * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    };
-    issue(0);
-
-    const int out_ra = g_row0 + g;
-    const int out_rb = g_row0 + g + 8;
-    const float sc_a = (kw == 0) ? load_s2(out_ra) : 0.0f;
-    const float sc_b = (kw == 0) ? load_s2(out_rb) : 0.0f;
-
-    if (rows > 0) {
-        siphon_dsl::pdl_wait();
-    }
-    siphon_dsl::pdl_trigger();
-
-    const int r_idx = row_base + nt * 8 + g;
-    const bool live = r_idx < rows;
-    const uint4* xv4 =
-        live ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-    for (int si = 0; si < kStagesPerWarp; ++si) {
-        if (si + 1 < kStagesPerWarp) {
-            issue(si + 1);
-        }
-        const int stage = kw + si * KWarps;
-        const int sl = si % kSlots;
-        uint4 xa[4], xb[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const int x_off = stage * 32 + 2 * c;
-            xa[j] = live ? xv4[x_off] : make_uint4(0u, 0u, 0u, 0u);
-            xb[j] = live ? xv4[x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-        }
-        if (si + 1 < kStagesPerWarp) {
-            siphon_dsl::cp_async_wait<1>();
-        } else {
-            siphon_dsl::cp_async_wait<0>();
-        }
-        lam_sync_pair_bar4_k4096(kw);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = 4 * j + t;
-            const uint2 wa = smem.st[kw][sl].w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-            const uint2 wb = smem.st[kw][sl].w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
-            const uint32_t sa = smem.st[kw][sl].s[g][c];
-            const uint32_t sb = smem.st[kw][sl].s[g + 8][c];
-            uint32_t sc_ap, sc_bp;
-            siphon_dsl::e4m3x2_bf16_pairs(sa | (sb << 8), sc_ap, sc_bp);
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const uint4 dwa = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wa.x : wa.y);
-                const uint4 dwb = siphon_dsl::e2m1x8_to_bf16x8(half == 0 ? wb.x : wb.y);
-                const uint4 xv = (half == 0) ? xa[j] : xb[j];
-                siphon_dsl::mma_bf16_m16n8k16(
-                    acc, siphon_dsl::bf16x2_mul(dwa.x, sc_ap), siphon_dsl::bf16x2_mul(dwb.x, sc_bp),
-                    siphon_dsl::bf16x2_mul(dwa.y, sc_ap), siphon_dsl::bf16x2_mul(dwb.y, sc_bp),
-                    xv.x, xv.y);
-                siphon_dsl::mma_bf16_m16n8k16(
-                    acc, siphon_dsl::bf16x2_mul(dwa.z, sc_ap), siphon_dsl::bf16x2_mul(dwb.z, sc_bp),
-                    siphon_dsl::bf16x2_mul(dwa.w, sc_ap), siphon_dsl::bf16x2_mul(dwb.w, sc_bp),
-                    xv.z, xv.w);
-            }
-        }
-        if (si + 1 < kStagesPerWarp) {
-            lam_sync_pair_bar4_k4096(kw);
-        }
-    }
-
-    __syncthreads();
-    smem.red[nt][kw][lane][0] = acc[0];
-    smem.red[nt][kw][lane][1] = acc[1];
-    smem.red[nt][kw][lane][2] = acc[2];
-    smem.red[nt][kw][lane][3] = acc[3];
-    __syncthreads();
-
-    if (kw == 0) {
-        auto store_out = [&](int tok, int r, float val) {
-            const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
-            if (r < n0) { o0[static_cast<uint64_t>(tok) * n0 + r] = bv; }
-            else if (r < n0 + n1) { o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv; }
-            else if (r < n0 + n1 + n2) { o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv; }
-            else if (r < n0 + n1 + n2 + n3) { o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv; }
-        };
-        float sum0 = smem.red[nt][0][lane][0];
-        float sum1 = smem.red[nt][0][lane][1];
-        float sum2 = smem.red[nt][0][lane][2];
-        float sum3 = smem.red[nt][0][lane][3];
-#pragma unroll
-        for (int w = 1; w < KWarps; ++w) {
-            sum0 += smem.red[nt][w][lane][0];
-            sum1 += smem.red[nt][w][lane][1];
-            sum2 += smem.red[nt][w][lane][2];
-            sum3 += smem.red[nt][w][lane][3];
-        }
-        const int tok0 = row_base + nt * 8 + 2 * t;
-        const int tok1 = tok0 + 1;
-        if (tok0 < rows) {
-            store_out(tok0, out_ra, sum0 * sc_a);
-            store_out(tok0, out_rb, sum2 * sc_b);
-        }
-        if (tok1 < rows) {
-            store_out(tok1, out_ra, sum1 * sc_a);
-            store_out(tok1, out_rb, sum3 * sc_b);
-        }
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 Tensor Core MMA (mma.sync.m16n8k16) deduplicated NVFP4 routed expert gate+up+SwiGLU for up to 16 active tokens/expert (PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_experts_gate_up_nvfp4_dedup_mma16<U: dim = 128, I: dim = 512, H: dim = 2048>(
-    act x: Tensor<[16, H], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight gate_w: Tensor<[256, I, 1024], nvfp4>,
-    weight gate_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight gate_s2: Tensor<[256], f32>,
-    weight up_w: Tensor<[256, I, 1024], nvfp4>,
-    weight up_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight up_s2: Tensor<[256], f32>,
-    out mid: Tensor<[128, I], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(I, 32), U, 1);
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 8,
-        tile: (32, 16, 256),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 1,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamDedupNvfp4Stage {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ uint32_t lam_e2m1x2_to_scaled_bf16x2(uint32_t byte) {
-#if SIPHON_SM89
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
-    uint32_t h;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
-    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
-#else
-    uint32_t u;
-    asm("{ .reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(u) : "r"(byte));
-    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-#endif
-}
-
-__device__ __forceinline__ void lam_e4m3x2_scale_pairs(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);
-    const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
-    const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    const uint32_t lifted = siphon_dsl::bf16x2_mul(
-        siphon_dsl::bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
-    const uint32_t lo = lifted & 0xffffu;
-    const uint32_t hi = lifted >> 16;
-    lo_pair = lo | (lo << 16);
-    hi_pair = hi | (hi << 16);
-}
-
-__device__ __forceinline__ void lam_decode_dedup_meta_gu(
-    const uint32_t* dedup_meta, int u, int tid,
-    int* s_active_r, int* s_active_pair, int& s_k_act, int& s_expert) {
-    if (tid < 32) {
-        const uint4* m4 = reinterpret_cast<const uint4*>(dedup_meta) + 3 * u;
-        const uint4 v0 = m4[0];
-        const uint4 v1 = m4[1];
-        const uint4 v2 = m4[2];
-        const uint32_t mask_lo = v0.y;
-        const uint32_t mask_hi = v0.z;
-        const uint32_t below = (1u << tid) - 1u;
-        if (tid == 0) {
-            s_expert = static_cast<int>(v0.x & 0xffffu);
-            s_k_act = static_cast<int>(v0.x >> 16);
-        }
-        if ((mask_lo >> tid) & 1u) {
-            const int off = __popc(mask_lo & below);
-            const uint32_t word = (tid < 8) ? v1.x : (tid < 16) ? v1.y : (tid < 24) ? v1.z : v1.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_r[off] = tid;
-            s_active_pair[off] = tid * 8 + sl;
-        }
-        if ((mask_hi >> tid) & 1u) {
-            const int off = __popc(mask_lo) + __popc(mask_hi & below);
-            const uint32_t word = (tid < 8) ? v2.x : (tid < 16) ? v2.y : (tid < 24) ? v2.z : v2.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            const int r = 32 + tid;
-            s_active_r[off] = r;
-            s_active_pair[off] = r * 8 + sl;
-        }
-    }
-}
-
-template <int kFrags>
-__device__ __forceinline__ void lam_dedup_mma_stage_256(
-    const LamDedupNvfp4Stage& buf, const uint4* __restrict__ act_v4, const int (&row_off)[kFrags],
-    int g, int t, int st_off_u4, float (&acc)[kFrags][4]) {
+prelude cuda qwen4_bv_dedup_mma_gu {
+    r#"template <int kFrags, int kMaxFrags>
+__device__ __forceinline__ void lam_dedup_mma_gu_stage_256(
+    const LamDedupNvfp4Stage& buf, const uint4* __restrict__ act_v4,
+    const int* __restrict__ s_active_r, const int (&row_off)[kMaxFrags == 2 ? kFrags : 1],
+    uint32_t packed_r, int k_act, int g, int t, int st_off_u4, float (&acc)[kFrags][4]) {
     auto do_j = [&](int j) {
         const int c = 4 * j + t;
         const uint2 wa = buf.w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
@@ -1463,63 +384,94 @@ __device__ __forceinline__ void lam_dedup_mma_stage_256(
         uint32_t sc_ap, sc_bp;
         lam_e4m3x2_scale_pairs(sa | (sb << 8), sc_ap, sc_bp);
         const int x_off = st_off_u4 + 2 * c;
-        {
-            uint4 xa[kFrags];
 #pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                xa[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_off]
-                                            : make_uint4(0u, 0u, 0u, 0u);
-            }
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wa.x & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wb.x & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wa.x >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wb.x >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wa.x >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wb.x >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wa.x >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wb.x >> 24) & 0xffu), sc_bp);
+        for (int half = 0; half < 2; ++half) {
+            const uint32_t wx = (half == 0) ? wa.x : wa.y;
+            const uint32_t wy = (half == 0) ? wb.x : wb.y;
+            const int x_idx = x_off + half;
+            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wx & 0xffu), sc_ap);
+            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wy & 0xffu), sc_bp);
+            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wx >> 8) & 0xffu), sc_ap);
+            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wy >> 8) & 0xffu), sc_bp);
+            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wx >> 16) & 0xffu), sc_ap);
+            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wy >> 16) & 0xffu), sc_bp);
+            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wx >> 24) & 0xffu), sc_ap);
+            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wy >> 24) & 0xffu), sc_bp);
+            if constexpr (kMaxFrags == 2) {
+                uint4 xv[kFrags];
 #pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa[nt].x, xa[nt].y);
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa[nt].z, xa[nt].w);
-            }
-        }
-        {
-            uint4 xb[kFrags];
+                for (int nt = 0; nt < kFrags; ++nt) {
+                    xv[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_idx] : make_uint4(0u, 0u, 0u, 0u);
+                }
 #pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                xb[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_off + 1]
-                                            : make_uint4(0u, 0u, 0u, 0u);
-            }
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wa.y & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wb.y & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wa.y >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wb.y >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wa.y >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wb.y >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wa.y >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wb.y >> 24) & 0xffu), sc_bp);
+                for (int nt = 0; nt < kFrags; ++nt) {
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xv[nt].x, xv[nt].y);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xv[nt].z, xv[nt].w);
+                }
+            } else if constexpr (kMaxFrags == 4 && kFrags <= 2) {
+                uint4 xv[kFrags];
 #pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb[nt].x, xb[nt].y);
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb[nt].z, xb[nt].w);
+                for (int nt = 0; nt < kFrags; ++nt) {
+                    const int r_i = static_cast<int>((packed_r >> (nt * 8)) & 0xffu);
+                    xv[nt] = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_idx] : make_uint4(0u, 0u, 0u, 0u);
+                }
+#pragma unroll
+                for (int nt = 0; nt < kFrags; ++nt) {
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xv[nt].x, xv[nt].y);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xv[nt].z, xv[nt].w);
+                }
+            } else if constexpr (kFrags <= 4) {
+#pragma unroll
+                for (int nt = 0; nt < kFrags; ++nt) {
+                    const int r_i = static_cast<int>((packed_r >> (nt * 8)) & 0xffu);
+                    const uint4 xv = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_idx] : make_uint4(0u, 0u, 0u, 0u);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xv.x, xv.y);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xv.z, xv.w);
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < kFrags; ++nt) {
+                    const int tok = nt * 8 + g;
+                    const uint4 xv = (tok < k_act) ? act_v4[(s_active_r[tok] << 8) + x_idx] : make_uint4(0u, 0u, 0u, 0u);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xv.x, xv.y);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xv.z, xv.w);
+                }
             }
         }
     };
+    if constexpr (kFrags > 4) {
+#pragma unroll 1
+        for (int j = 0; j < 4; ++j) do_j(j);
+    } else {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) do_j(j);
+        for (int j = 0; j < 4; ++j) do_j(j);
+    }
 }
 
-template <int kFrags, int kMaxFrags, int kStages, int kRowU4, typename IssueFn>
+template <int kFrags, int kMaxFrags, typename IssueFn>
 __device__ __forceinline__ void lam_dedup_mma_gu_loop(
     LamDedupNvfp4Stage (&s_pipe)[4][2], int warp, const uint4* __restrict__ x_v4,
     const int* __restrict__ s_active_r, int k_act, int g, int t, float (&acc)[kMaxFrags][4],
     IssueFn&& issue_stage) {
-    int row_off[kFrags];
+    int row_off[kMaxFrags == 2 ? kFrags : 1];
+    uint32_t packed_r = 0u;
+    if constexpr (kMaxFrags == 2) {
 #pragma unroll
-    for (int nt = 0; nt < kFrags; ++nt) {
-        const int tok = nt * 8 + g;
-        row_off[nt] = (tok < k_act) ? (s_active_r[tok] * kRowU4) : -1;
+        for (int nt = 0; nt < kFrags; ++nt) {
+            const int tok = nt * 8 + g;
+            row_off[nt] = (tok < k_act) ? (s_active_r[tok] * 256) : -1;
+        }
+    } else {
+        row_off[0] = -1;
+        if constexpr (kFrags <= 4) {
+#pragma unroll
+            for (int nt = 0; nt < kFrags; ++nt) {
+                const int tok = nt * 8 + g;
+                if (tok < k_act) {
+                    packed_r |= (static_cast<uint32_t>(s_active_r[tok]) & 0xffu) << (nt * 8);
+                }
+            }
+        }
     }
     float local_acc[kFrags][4];
 #pragma unroll
@@ -1527,28 +479,40 @@ __device__ __forceinline__ void lam_dedup_mma_gu_loop(
         local_acc[j][0] = 0.0f; local_acc[j][1] = 0.0f; local_acc[j][2] = 0.0f; local_acc[j][3] = 0.0f;
     }
 #pragma unroll 1
-    for (int st = 0; st < kStages; ++st) {
+    for (int st = 0; st < 8; ++st) {
         const int cur = st & 1;
-        if (st + 1 < kStages) {
+        if (st + 1 < 8) {
             issue_stage(st + 1, cur ^ 1);
             siphon_dsl::cp_async_wait<1>();
         } else {
             siphon_dsl::cp_async_wait<0>();
         }
         __syncwarp();
-        lam_dedup_mma_stage_256<kFrags>(s_pipe[warp][cur], x_v4, row_off, g, t, st * 32, local_acc);
+        lam_dedup_mma_gu_stage_256<kFrags, kMaxFrags>(
+            s_pipe[warp][cur], x_v4, s_active_r, row_off, packed_r, k_act, g, t, st * 32, local_acc);
         __syncwarp();
     }
 #pragma unroll
     for (int j = 0; j < kFrags; ++j) {
         acc[j][0] = local_acc[j][0]; acc[j][1] = local_acc[j][1]; acc[j][2] = local_acc[j][2]; acc[j][3] = local_acc[j][3];
     }
-}"#;
-        body r#"    (void)hidden;
-    constexpr int kMaxFrags = 2;
-    constexpr int kStages = 8;
-    constexpr int kRowU4 = 256;
+}
 
+template <int kMaxFrags>
+__device__ __forceinline__ void lam_experts_gate_up_nvfp4_dedup_mma_impl(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ dedup_meta,
+    const int* __restrict__ dedup_count,
+    const uint8_t* __restrict__ gate_w,
+    const uint8_t* __restrict__ gate_s,
+    const float* __restrict__ gate_s2,
+    const uint8_t* __restrict__ up_w,
+    const uint8_t* __restrict__ up_s,
+    const float* __restrict__ up_s2,
+    __nv_bfloat16* __restrict__ mid,
+    int inter,
+    int hidden) {
+    (void)hidden;
     siphon_dsl::pdl_wait();
     siphon_dsl::pdl_trigger();
     const int u = static_cast<int>(blockIdx.y);
@@ -1561,7 +525,7 @@ __device__ __forceinline__ void lam_dedup_mma_gu_loop(
     __shared__ int s_expert;
 
     const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_dedup_meta_gu(dedup_meta, u, tid, s_active_r, s_active_pair, s_k_act, s_expert);
+    lam_decode_dedup_meta(dedup_meta, u, tid, s_active_r, s_active_pair, s_k_act, s_expert);
     __syncthreads();
 
     const int k_act = s_k_act;
@@ -1614,10 +578,36 @@ __device__ __forceinline__ void lam_dedup_mma_gu_loop(
 
     const int fragments = (k_act + 7) >> 3;
     const uint4* const x_v4 = reinterpret_cast<const uint4*>(x);
-    if (fragments <= 1) {
-        lam_dedup_mma_gu_loop<1, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+    if constexpr (kMaxFrags == 2) {
+        if (fragments <= 1) {
+            lam_dedup_mma_gu_loop<1, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else {
+            lam_dedup_mma_gu_loop<2, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        }
+    } else if constexpr (kMaxFrags == 4) {
+        if (fragments <= 1) {
+            lam_dedup_mma_gu_loop<1, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else if (fragments <= 2) {
+            lam_dedup_mma_gu_loop<2, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else if (fragments <= 3) {
+            lam_dedup_mma_gu_loop<3, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else {
+            lam_dedup_mma_gu_loop<4, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        }
     } else {
-        lam_dedup_mma_gu_loop<2, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        if (fragments <= 1) {
+            lam_dedup_mma_gu_loop<1, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else if (fragments <= 2) {
+            lam_dedup_mma_gu_loop<2, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else if (fragments <= 3) {
+            lam_dedup_mma_gu_loop<3, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else if (fragments <= 4) {
+            lam_dedup_mma_gu_loop<4, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else if (fragments <= 6) {
+            lam_dedup_mma_gu_loop<6, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        } else {
+            lam_dedup_mma_gu_loop<8, kMaxFrags>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
+        }
     }
 
     const float g_s2 = __ldg(gate_s2 + e);
@@ -1645,1364 +635,58 @@ __device__ __forceinline__ void lam_dedup_mma_gu_loop(
     for (int a = lane; a < k_act; a += 32) {
         const uint4 v = reinterpret_cast<const uint4*>(w_out)[a];
         *reinterpret_cast<uint4*>(mid + static_cast<uint64_t>(s_active_pair[a]) * inter + n_warp) = v;
-    }"#;
     }
+}"#;
 }
 
-#[doc("Exact-ABI Qwen 4 Tensor Core MMA (mma.sync.m16n8k16) deduplicated NVFP4 routed expert gate+up+SwiGLU for up to 32 active tokens/expert (PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_experts_gate_up_nvfp4_dedup_mma32<U: dim = 256, I: dim = 512, H: dim = 2048>(
-    act x: Tensor<[32, H], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight gate_w: Tensor<[256, I, 1024], nvfp4>,
-    weight gate_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight gate_s2: Tensor<[256], f32>,
-    weight up_w: Tensor<[256, I, 1024], nvfp4>,
-    weight up_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight up_s2: Tensor<[256], f32>,
-    out mid: Tensor<[256, I], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(I, 32), U, 1);
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 8,
-        tile: (32, 32, 256),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 1,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamDedupNvfp4Stage32 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ uint32_t lam_e2m1x2_to_scaled_bf16x2_32(uint32_t byte) {
-#if SIPHON_SM89
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
-    uint32_t h;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
-    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
-#else
-    uint32_t u;
-    asm("{ .reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(u) : "r"(byte));
-    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-#endif
-}
-
-__device__ __forceinline__ void lam_e4m3x2_scale_pairs_32(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);
-    const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
-    const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    const uint32_t lifted = siphon_dsl::bf16x2_mul(
-        siphon_dsl::bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
-    const uint32_t lo = lifted & 0xffffu;
-    const uint32_t hi = lifted >> 16;
-    lo_pair = lo | (lo << 16);
-    hi_pair = hi | (hi << 16);
-}
-
-__device__ __forceinline__ void lam_decode_dedup_meta_gu32(
-    const uint32_t* dedup_meta, int u, int tid,
-    int* s_active_r, int* s_active_pair, int& s_k_act, int& s_expert) {
-    if (tid < 32) {
-        const uint4* m4 = reinterpret_cast<const uint4*>(dedup_meta) + 3 * u;
-        const uint4 v0 = m4[0];
-        const uint4 v1 = m4[1];
-        const uint4 v2 = m4[2];
-        const uint32_t mask_lo = v0.y;
-        const uint32_t mask_hi = v0.z;
-        const uint32_t below = (1u << tid) - 1u;
-        if (tid == 0) {
-            s_expert = static_cast<int>(v0.x & 0xffffu);
-            s_k_act = static_cast<int>(v0.x >> 16);
-        }
-        if ((mask_lo >> tid) & 1u) {
-            const int off = __popc(mask_lo & below);
-            const uint32_t word = (tid < 8) ? v1.x : (tid < 16) ? v1.y : (tid < 24) ? v1.z : v1.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_r[off] = tid;
-            s_active_pair[off] = tid * 8 + sl;
-        }
-        if ((mask_hi >> tid) & 1u) {
-            const int off = __popc(mask_lo) + __popc(mask_hi & below);
-            const uint32_t word = (tid < 8) ? v2.x : (tid < 16) ? v2.y : (tid < 24) ? v2.z : v2.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            const int r = 32 + tid;
-            s_active_r[off] = r;
-            s_active_pair[off] = r * 8 + sl;
-        }
-    }
-}
-
-template <int kFrags>
-__device__ __forceinline__ void lam_dedup_mma_stage_256_32(
-    const LamDedupNvfp4Stage32& buf, const uint4* __restrict__ act_v4, uint32_t packed_r,
+prelude cuda qwen4_bv_dedup_mma_dn {
+    r#"template <int kFrags, int kMaxFrags>
+__device__ __forceinline__ void lam_dedup_mma_dn_stage(
+    const LamDedupNvfp4Stage& buf, const uint4* __restrict__ act_v4,
+    const int* __restrict__ s_idx,
+    const int (&row_off)[(kMaxFrags < 8 || kFrags <= 2) ? kFrags : 1],
     int k_act, int g, int t, int st_off_u4, float (&acc)[kFrags][4]) {
-    auto do_j = [&](int j) {
-        const int c = 4 * j + t;
-        const uint2 wa = buf.w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-        const uint2 wb = buf.w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
-        const uint32_t sa = buf.s[g][c];
-        const uint32_t sb = buf.s[g + 8][c];
-        uint32_t sc_ap, sc_bp;
-        lam_e4m3x2_scale_pairs_32(sa | (sb << 8), sc_ap, sc_bp);
-        const int x_off = st_off_u4 + 2 * c;
-        {
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32(wa.x & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32(wb.x & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wa.x >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wb.x >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wa.x >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wb.x >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wa.x >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wb.x >> 24) & 0xffu), sc_bp);
-            if constexpr (kFrags <= 2) {
-                uint4 xa[kFrags];
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int r_i = static_cast<int>((packed_r >> (nt * 8)) & 0xffu);
-                    xa[nt] = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_off]
-                                                  : make_uint4(0u, 0u, 0u, 0u);
-                }
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa[nt].x, xa[nt].y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa[nt].z, xa[nt].w);
-                }
-            } else {
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int r_i = static_cast<int>((packed_r >> (nt * 8)) & 0xffu);
-                    const uint4 xa = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_off]
-                                                          : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa.x, xa.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa.z, xa.w);
-                }
-            }
-        }
-        {
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32(wa.y & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32(wb.y & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wa.y >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wb.y >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wa.y >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wb.y >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wa.y >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_32((wb.y >> 24) & 0xffu), sc_bp);
-            if constexpr (kFrags <= 2) {
-                uint4 xb[kFrags];
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int r_i = static_cast<int>((packed_r >> (nt * 8)) & 0xffu);
-                    xb[nt] = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_off + 1]
-                                                  : make_uint4(0u, 0u, 0u, 0u);
-                }
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb[nt].x, xb[nt].y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb[nt].z, xb[nt].w);
-                }
-            } else {
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int r_i = static_cast<int>((packed_r >> (nt * 8)) & 0xffu);
-                    const uint4 xb = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_off + 1]
-                                                          : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb.x, xb.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb.z, xb.w);
-                }
-            }
-        }
-    };
-#pragma unroll
-    for (int j = 0; j < 4; ++j) do_j(j);
-}
-
-template <int kFrags, int kMaxFrags, int kStages, int kRowU4, typename IssueFn>
-__device__ __forceinline__ void lam_dedup_mma_gu_loop32(
-    LamDedupNvfp4Stage32 (&s_pipe)[4][2], int warp, const uint4* __restrict__ x_v4,
-    const int* __restrict__ s_active_r, int k_act, int g, int t, float (&acc)[kMaxFrags][4],
-    IssueFn&& issue_stage) {
-    (void)kRowU4;
-    uint32_t packed_r = 0u;
-#pragma unroll
-    for (int nt = 0; nt < kFrags; ++nt) {
-        const int tok = nt * 8 + g;
-        if (tok < k_act) {
-            packed_r |= (static_cast<uint32_t>(s_active_r[tok]) & 0xffu) << (nt * 8);
-        }
-    }
-    float local_acc[kFrags][4];
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        local_acc[j][0] = 0.0f; local_acc[j][1] = 0.0f; local_acc[j][2] = 0.0f; local_acc[j][3] = 0.0f;
-    }
-#pragma unroll 1
-    for (int st = 0; st < kStages; ++st) {
-        const int cur = st & 1;
-        if (st + 1 < kStages) {
-            issue_stage(st + 1, cur ^ 1);
-            siphon_dsl::cp_async_wait<1>();
-        } else {
-            siphon_dsl::cp_async_wait<0>();
-        }
-        __syncwarp();
-        lam_dedup_mma_stage_256_32<kFrags>(s_pipe[warp][cur], x_v4, packed_r, k_act, g, t, st * 32, local_acc);
-        __syncwarp();
-    }
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        acc[j][0] = local_acc[j][0]; acc[j][1] = local_acc[j][1]; acc[j][2] = local_acc[j][2]; acc[j][3] = local_acc[j][3];
-    }
-}"#;
-        body r#"    (void)hidden;
-    constexpr int kMaxFrags = 4;
-    constexpr int kStages = 8;
-    constexpr int kRowU4 = 256;
-
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-    const int u = static_cast<int>(blockIdx.y);
-    if (u >= dedup_count[0]) return;
-
-    __shared__ __align__(16) LamDedupNvfp4Stage32 s_pipe[4][2];
-    __shared__ int s_active_r[64];
-    __shared__ int s_active_pair[64];
-    __shared__ int s_k_act;
-    __shared__ int s_expert;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_dedup_meta_gu32(dedup_meta, u, tid, s_active_r, s_active_pair, s_k_act, s_expert);
-    __syncthreads();
-
-    const int k_act = s_k_act;
-    const int e = s_expert;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int n_warp = static_cast<int>(blockIdx.x) * 32 + warp * 8;
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const uint8_t* w_ptrs[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int r = q * 4 + r_w;
-        const bool is_up = r >= 8;
-        const int lr = is_up ? (r - 8) : r;
-        const uint8_t* const wb = is_up ? up_w : gate_w;
-        w_ptrs[q] = wb + (static_cast<uint64_t>(e) * inter + n_warp + lr) * 1024 + c_w * 16;
-    }
-    const uint8_t* s_ptr = nullptr;
-    if (lane < 16) {
-        const bool is_up = lane >= 8;
-        const int lr = is_up ? (lane - 8) : lane;
-        const uint8_t* const sb = is_up ? up_s : gate_s;
-        s_ptr = sb + (static_cast<uint64_t>(e) * inter + n_warp + lr) * 128;
-    }
-
-    auto issue_stage = [&](int st, int slot) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int r = q * 4 + r_w;
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][slot].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + st * 128, pol);
-        }
-        if (lane < 16) {
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][slot].s[lane][0], s_ptr + st * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    };
-
-    issue_stage(0, 0);
-
-    float acc[kMaxFrags][4];
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        acc[j][0] = 0.0f; acc[j][1] = 0.0f; acc[j][2] = 0.0f; acc[j][3] = 0.0f;
-    }
-
-    const int fragments = (k_act + 7) >> 3;
-    const uint4* const x_v4 = reinterpret_cast<const uint4*>(x);
-    if (fragments <= 1) {
-        lam_dedup_mma_gu_loop32<1, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else if (fragments <= 2) {
-        lam_dedup_mma_gu_loop32<2, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else if (fragments <= 3) {
-        lam_dedup_mma_gu_loop32<3, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else {
-        lam_dedup_mma_gu_loop32<4, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    }
-
-    const float g_s2 = __ldg(gate_s2 + e);
-    const float u_s2 = __ldg(up_s2 + e);
-    __nv_bfloat16* const w_out = reinterpret_cast<__nv_bfloat16*>(&s_pipe[warp][0]);
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        if (j < fragments) {
-            const int tok0 = j * 8 + 2 * t;
-            const int tok1 = tok0 + 1;
-            if (tok0 < k_act) {
-                const float g0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][0] * g_s2));
-                const float u0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][2] * u_s2));
-                w_out[tok0 * 8 + g] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g0) * u0);
-            }
-            if (tok1 < k_act) {
-                const float g1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][1] * g_s2));
-                const float u1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][3] * u_s2));
-                w_out[tok1 * 8 + g] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g1) * u1);
-            }
-        }
-    }
-    __syncwarp();
-
-    for (int a = lane; a < k_act; a += 32) {
-        const uint4 v = reinterpret_cast<const uint4*>(w_out)[a];
-        *reinterpret_cast<uint4*>(mid + static_cast<uint64_t>(s_active_pair[a]) * inter + n_warp) = v;
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 Tensor Core MMA (mma.sync.m16n8k16) deduplicated NVFP4 routed expert gate+up+SwiGLU for up to 64 active tokens/expert (PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_experts_gate_up_nvfp4_dedup_mma64<U: dim = 256, I: dim = 512, H: dim = 2048>(
-    act x: Tensor<[64, H], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight gate_w: Tensor<[256, I, 1024], nvfp4>,
-    weight gate_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight gate_s2: Tensor<[256], f32>,
-    weight up_w: Tensor<[256, I, 1024], nvfp4>,
-    weight up_s: Tensor<[256, I, 128], fp8_e4m3>,
-    weight up_s2: Tensor<[256], f32>,
-    out mid: Tensor<[512, I], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(I, 32), U, 1);
-
-    schedule {
-        threads: 128,
-        rows_per_warp: 8,
-        tile: (32, 64, 256),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 1,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamDedupNvfp4Stage64 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ uint32_t lam_e2m1x2_to_scaled_bf16x2_64(uint32_t byte) {
-#if SIPHON_SM89
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
-    uint32_t h;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
-    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
-#else
-    uint32_t u;
-    asm("{ .reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(u) : "r"(byte));
-    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-#endif
-}
-
-__device__ __forceinline__ void lam_e4m3x2_scale_pairs_64(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);
-    const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
-    const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    const uint32_t lifted = siphon_dsl::bf16x2_mul(
-        siphon_dsl::bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
-    const uint32_t lo = lifted & 0xffffu;
-    const uint32_t hi = lifted >> 16;
-    lo_pair = lo | (lo << 16);
-    hi_pair = hi | (hi << 16);
-}
-
-__device__ __forceinline__ void lam_decode_dedup_meta_gu64(
-    const uint32_t* dedup_meta, int u, int tid,
-    int* s_active_r, int* s_active_pair, int& s_k_act, int& s_expert) {
-    if (tid < 32) {
-        const uint4* m4 = reinterpret_cast<const uint4*>(dedup_meta) + 3 * u;
-        const uint4 v0 = m4[0];
-        const uint4 v1 = m4[1];
-        const uint4 v2 = m4[2];
-        const uint32_t mask_lo = v0.y;
-        const uint32_t mask_hi = v0.z;
-        const uint32_t below = (1u << tid) - 1u;
-        if (tid == 0) {
-            s_expert = static_cast<int>(v0.x & 0xffffu);
-            s_k_act = static_cast<int>(v0.x >> 16);
-        }
-        if ((mask_lo >> tid) & 1u) {
-            const int off = __popc(mask_lo & below);
-            const uint32_t word = (tid < 8) ? v1.x : (tid < 16) ? v1.y : (tid < 24) ? v1.z : v1.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_r[off] = tid;
-            s_active_pair[off] = tid * 8 + sl;
-        }
-        if ((mask_hi >> tid) & 1u) {
-            const int off = __popc(mask_lo) + __popc(mask_hi & below);
-            const uint32_t word = (tid < 8) ? v2.x : (tid < 16) ? v2.y : (tid < 24) ? v2.z : v2.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            const int r = 32 + tid;
-            s_active_r[off] = r;
-            s_active_pair[off] = r * 8 + sl;
-        }
-    }
-}
-
-template <int kFrags>
-__device__ __forceinline__ void lam_dedup_mma_stage_256_64(
-    const LamDedupNvfp4Stage64& buf, const uint4* __restrict__ act_v4,
-    const int* __restrict__ s_active_r, uint32_t packed_r0, int k_act, int g, int t, int st_off_u4,
-    float (&acc)[kFrags][4]) {
-    auto do_j = [&](int j) {
-        const int c = 4 * j + t;
-        const uint2 wa = buf.w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-        const uint2 wb = buf.w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
-        const uint32_t sa = buf.s[g][c];
-        const uint32_t sb = buf.s[g + 8][c];
-        uint32_t sc_ap, sc_bp;
-        lam_e4m3x2_scale_pairs_64(sa | (sb << 8), sc_ap, sc_bp);
-        const int x_off = st_off_u4 + 2 * c;
-        {
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64(wa.x & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64(wb.x & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wa.x >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wb.x >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wa.x >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wb.x >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wa.x >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wb.x >> 24) & 0xffu), sc_bp);
-            if constexpr (kFrags <= 4) {
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int r_i = static_cast<int>((packed_r0 >> (nt * 8)) & 0xffu);
-                    const uint4 xa = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_off]
-                                                          : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa.x, xa.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa.z, xa.w);
-                }
-            } else {
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int tok = nt * 8 + g;
-                    const uint4 xa = (tok < k_act) ? act_v4[(s_active_r[tok] << 8) + x_off]
-                                                   : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa.x, xa.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa.z, xa.w);
-                }
-            }
-        }
-        {
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64(wa.y & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64(wb.y & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wa.y >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wb.y >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wa.y >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wb.y >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wa.y >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2_64((wb.y >> 24) & 0xffu), sc_bp);
-            if constexpr (kFrags <= 4) {
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int r_i = static_cast<int>((packed_r0 >> (nt * 8)) & 0xffu);
-                    const uint4 xb = (nt * 8 + g < k_act) ? act_v4[(r_i << 8) + x_off + 1]
-                                                          : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb.x, xb.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb.z, xb.w);
-                }
-            } else {
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int tok = nt * 8 + g;
-                    const uint4 xb = (tok < k_act) ? act_v4[(s_active_r[tok] << 8) + x_off + 1]
-                                                   : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb.x, xb.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb.z, xb.w);
-                }
-            }
-        }
-    };
-    if constexpr (kFrags > 4) {
-#pragma unroll 1
-        for (int j = 0; j < 4; ++j) do_j(j);
-    } else {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) do_j(j);
-    }
-}
-
-template <int kFrags, int kMaxFrags, int kStages, int kRowU4, typename IssueFn>
-__device__ __forceinline__ void lam_dedup_mma_gu_loop64(
-    LamDedupNvfp4Stage64 (&s_pipe)[4][2], int warp, const uint4* __restrict__ x_v4,
-    const int* __restrict__ s_active_r, int k_act, int g, int t, float (&acc)[kMaxFrags][4],
-    IssueFn&& issue_stage) {
-    (void)kRowU4;
-    uint32_t packed_r0 = 0u;
-    if constexpr (kFrags <= 4) {
-#pragma unroll
-        for (int nt = 0; nt < kFrags; ++nt) {
-            const int tok = nt * 8 + g;
-            if (tok < k_act) {
-                packed_r0 |= (static_cast<uint32_t>(s_active_r[tok]) & 0xffu) << (nt * 8);
-            }
-        }
-    }
-    float local_acc[kFrags][4];
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        local_acc[j][0] = 0.0f; local_acc[j][1] = 0.0f; local_acc[j][2] = 0.0f; local_acc[j][3] = 0.0f;
-    }
-#pragma unroll 1
-    for (int st = 0; st < kStages; ++st) {
-        const int cur = st & 1;
-        if (st + 1 < kStages) {
-            issue_stage(st + 1, cur ^ 1);
-            siphon_dsl::cp_async_wait<1>();
-        } else {
-            siphon_dsl::cp_async_wait<0>();
-        }
-        __syncwarp();
-        lam_dedup_mma_stage_256_64<kFrags>(s_pipe[warp][cur], x_v4, s_active_r, packed_r0, k_act, g, t, st * 32, local_acc);
-        __syncwarp();
-    }
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        acc[j][0] = local_acc[j][0]; acc[j][1] = local_acc[j][1]; acc[j][2] = local_acc[j][2]; acc[j][3] = local_acc[j][3];
-    }
-}"#;
-        body r#"    (void)hidden;
-    constexpr int kMaxFrags = 8;
-    constexpr int kStages = 8;
-    constexpr int kRowU4 = 256;
-
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-    const int u = static_cast<int>(blockIdx.y);
-    if (u >= dedup_count[0]) return;
-
-    __shared__ __align__(16) LamDedupNvfp4Stage64 s_pipe[4][2];
-    __shared__ int s_active_r[64];
-    __shared__ int s_active_pair[64];
-    __shared__ int s_k_act;
-    __shared__ int s_expert;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_dedup_meta_gu64(dedup_meta, u, tid, s_active_r, s_active_pair, s_k_act, s_expert);
-    __syncthreads();
-
-    const int k_act = s_k_act;
-    const int e = s_expert;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int n_warp = static_cast<int>(blockIdx.x) * 32 + warp * 8;
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const uint8_t* w_ptrs[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int r = q * 4 + r_w;
-        const bool is_up = r >= 8;
-        const int lr = is_up ? (r - 8) : r;
-        const uint8_t* const wb = is_up ? up_w : gate_w;
-        w_ptrs[q] = wb + (static_cast<uint64_t>(e) * inter + n_warp + lr) * 1024 + c_w * 16;
-    }
-    const uint8_t* s_ptr = nullptr;
-    if (lane < 16) {
-        const bool is_up = lane >= 8;
-        const int lr = is_up ? (lane - 8) : lane;
-        const uint8_t* const sb = is_up ? up_s : gate_s;
-        s_ptr = sb + (static_cast<uint64_t>(e) * inter + n_warp + lr) * 128;
-    }
-
-    auto issue_stage = [&](int st, int slot) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int r = q * 4 + r_w;
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][slot].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + st * 128, pol);
-        }
-        if (lane < 16) {
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][slot].s[lane][0], s_ptr + st * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    };
-
-    issue_stage(0, 0);
-
-    float acc[kMaxFrags][4];
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        acc[j][0] = 0.0f; acc[j][1] = 0.0f; acc[j][2] = 0.0f; acc[j][3] = 0.0f;
-    }
-
-    const int fragments = (k_act + 7) >> 3;
-    const uint4* const x_v4 = reinterpret_cast<const uint4*>(x);
-    if (fragments <= 1) {
-        lam_dedup_mma_gu_loop64<1, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else if (fragments <= 2) {
-        lam_dedup_mma_gu_loop64<2, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else if (fragments <= 3) {
-        lam_dedup_mma_gu_loop64<3, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else if (fragments <= 4) {
-        lam_dedup_mma_gu_loop64<4, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else if (fragments <= 6) {
-        lam_dedup_mma_gu_loop64<6, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    } else {
-        lam_dedup_mma_gu_loop64<8, kMaxFrags, kStages, kRowU4>(s_pipe, warp, x_v4, s_active_r, k_act, g, t, acc, issue_stage);
-    }
-
-    const float g_s2 = __ldg(gate_s2 + e);
-    const float u_s2 = __ldg(up_s2 + e);
-    __nv_bfloat16* const w_out = reinterpret_cast<__nv_bfloat16*>(&s_pipe[warp][0]);
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        if (j < fragments) {
-            const int tok0 = j * 8 + 2 * t;
-            const int tok1 = tok0 + 1;
-            if (tok0 < k_act) {
-                const float g0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][0] * g_s2));
-                const float u0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][2] * u_s2));
-                w_out[tok0 * 8 + g] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g0) * u0);
-            }
-            if (tok1 < k_act) {
-                const float g1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][1] * g_s2));
-                const float u1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[j][3] * u_s2));
-                w_out[tok1 * 8 + g] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g1) * u1);
-            }
-        }
-    }
-    __syncwarp();
-
-    for (int a = lane; a < k_act; a += 32) {
-        const uint4 v = reinterpret_cast<const uint4*>(w_out)[a];
-        *reinterpret_cast<uint4*>(mid + static_cast<uint64_t>(s_active_pair[a]) * inter + n_warp) = v;
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 Tensor Core MMA deduplicated NVFP4 expert down projection for up to 16 active tokens/expert with 100% pre-pdl_wait cp.async weight preload.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 8, max_spills = 0)]
-kernel qwen4_experts_down_nvfp4_dedup_mma16<U: dim = 128, I: dim = 512, H: dim = 2048>(
-    act mid: Tensor<[128, I], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight down_w: Tensor<[256, H, 256], nvfp4>,
-    weight down_s: Tensor<[256, H, 32], fp8_e4m3>,
-    weight down_s2: Tensor<[256], f32>,
-    out down_part: Tensor<[128, H], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(H, 32), U, 1);
-
-    schedule {
-        threads: 64,
-        rows_per_warp: 16,
-        tile: (32, 16, 256),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 2,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamDedupDownStage16 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ uint32_t lam_e2m1x2_scaled_dn16(uint32_t byte) {
-#if SIPHON_SM89
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
-    uint32_t h;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
-    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
-#else
-    uint32_t u;
-    asm("{ .reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(u) : "r"(byte));
-    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-#endif
-}
-
-__device__ __forceinline__ void lam_e4m3x2_scale_dn16(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);
-    const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
-    const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    const uint32_t lifted = siphon_dsl::bf16x2_mul(
-        siphon_dsl::bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
-    const uint32_t lo = lifted & 0xffffu;
-    const uint32_t hi = lifted >> 16;
-    lo_pair = lo | (lo << 16);
-    hi_pair = hi | (hi << 16);
-}
-
-__device__ __forceinline__ void lam_decode_meta_dn16(
-    const uint32_t* dedup_meta, int u, int tid,
-    int* s_active_pair, int& s_k_act) {
-    if (tid < 32) {
-        const uint4* m4 = reinterpret_cast<const uint4*>(dedup_meta) + 3 * u;
-        const uint4 v0 = m4[0];
-        const uint4 v1 = m4[1];
-        const uint4 v2 = m4[2];
-        const uint32_t mask_lo = v0.y;
-        const uint32_t mask_hi = v0.z;
-        const uint32_t below = (1u << tid) - 1u;
-        if (tid == 0) s_k_act = static_cast<int>(v0.x >> 16);
-        if ((mask_lo >> tid) & 1u) {
-            const int off = __popc(mask_lo & below);
-            const uint32_t word = (tid < 8) ? v1.x : (tid < 16) ? v1.y : (tid < 24) ? v1.z : v1.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_pair[off] = tid * 8 + sl;
-        }
-        if ((mask_hi >> tid) & 1u) {
-            const int off = __popc(mask_lo) + __popc(mask_hi & below);
-            const uint32_t word = (tid < 8) ? v2.x : (tid < 16) ? v2.y : (tid < 24) ? v2.z : v2.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_pair[off] = (32 + tid) * 8 + sl;
-        }
-    }
-}
-
-template <int kFrags>
-__device__ __forceinline__ void lam_dn16_stage(
-    const LamDedupDownStage16& buf, const uint4* __restrict__ act_v4, const int (&row_off)[kFrags],
-    int g, int t, int st_off_u4, float (&acc)[kFrags][4]) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int c = 4 * j + t;
-        const uint2 wa = buf.w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-        const uint2 wb = buf.w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
-        uint32_t sc_ap, sc_bp;
-        lam_e4m3x2_scale_dn16(static_cast<uint32_t>(buf.s[g][c]) | (static_cast<uint32_t>(buf.s[g + 8][c]) << 8), sc_ap, sc_bp);
-        const int x_off = st_off_u4 + 2 * c;
-        {
-            uint4 xa[kFrags];
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                xa[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_off] : make_uint4(0u, 0u, 0u, 0u);
-            }
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16(wa.x & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16(wb.x & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wa.x >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wb.x >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wa.x >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wb.x >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wa.x >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wb.x >> 24) & 0xffu), sc_bp);
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa[nt].x, xa[nt].y);
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa[nt].z, xa[nt].w);
-            }
-        }
-        {
-            uint4 xb[kFrags];
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                xb[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-            }
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16(wa.y & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16(wb.y & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wa.y >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wb.y >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wa.y >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wb.y >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wa.y >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn16((wb.y >> 24) & 0xffu), sc_bp);
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb[nt].x, xb[nt].y);
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb[nt].z, xb[nt].w);
-            }
-        }
-    }
-}
-
-template <int kFrags, int kMaxFrags>
-__device__ __forceinline__ void lam_dn16_loop(
-    const LamDedupDownStage16 (&s_pipe)[2][2], int warp, const uint4* __restrict__ m_v4,
-    const int* __restrict__ s_active_pair, int k_act, int g, int t, float (&acc)[kMaxFrags][4]) {
-    int row_off[kFrags];
-#pragma unroll
-    for (int nt = 0; nt < kFrags; ++nt) {
-        const int tok = nt * 8 + g;
-        row_off[nt] = (tok < k_act) ? (s_active_pair[tok] * 64) : -1;
-    }
-    float local_acc[kFrags][4];
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        local_acc[j][0] = 0.0f; local_acc[j][1] = 0.0f; local_acc[j][2] = 0.0f; local_acc[j][3] = 0.0f;
-    }
-    siphon_dsl::cp_async_wait<1>();
-    __syncwarp();
-    lam_dn16_stage<kFrags>(s_pipe[warp][0], m_v4, row_off, g, t, 0, local_acc);
-    siphon_dsl::cp_async_wait<0>();
-    __syncwarp();
-    lam_dn16_stage<kFrags>(s_pipe[warp][1], m_v4, row_off, g, t, 32, local_acc);
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        acc[j][0] = local_acc[j][0]; acc[j][1] = local_acc[j][1]; acc[j][2] = local_acc[j][2]; acc[j][3] = local_acc[j][3];
-    }
-}"#;
-        body r#"    (void)inter;
-    constexpr int kMaxFrags = 2;
-    const int u = static_cast<int>(blockIdx.y);
-    if (u >= dedup_count[0]) return;
-
-    __shared__ __align__(16) LamDedupDownStage16 s_pipe[2][2];
-    __shared__ int s_active_pair[64];
-    __shared__ int s_k_act;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_meta_dn16(dedup_meta, u, tid, s_active_pair, s_k_act);
-
-    // Pre-pdl_wait(): read expert id directly from dedup_meta and issue 100% of down_w + down_s cp.async loads
-    // so HBM streaming overlaps gate_up_nvfp4_dedup_mma16's tail waves.
-    const int e = static_cast<int>(dedup_meta[12 * u] & 0xffffu);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int d_warp = static_cast<int>(blockIdx.x) * 32 + warp * 16;
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const uint8_t* w_ptrs[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int r = q * 4 + r_w;
-        const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d_warp + r;
-        w_ptrs[q] = down_w + row_idx * 256 + c_w * 16;
-    }
-    const uint8_t* s_ptr = nullptr;
-    if (lane < 16) {
-        const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d_warp + lane;
-        s_ptr = down_s + row_idx * 32;
-    }
-#pragma unroll
-    for (int kh = 0; kh < 2; ++kh) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int r = q * 4 + r_w;
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][kh].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + kh * 128, pol);
-        }
-        if (lane < 16) {
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][kh].s[lane][0], s_ptr + kh * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    }
-    const float s2 = __ldg(down_s2 + e);
-    __syncthreads();
-
-    // Only `mid` depends on predecessor gate_up_nvfp4_dedup_mma16.
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-
-    const int k_act = s_k_act;
-    float acc[kMaxFrags][4];
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        acc[j][0] = 0.0f; acc[j][1] = 0.0f; acc[j][2] = 0.0f; acc[j][3] = 0.0f;
-    }
-
-    const int fragments = (k_act + 7) >> 3;
-    const uint4* const m_v4 = reinterpret_cast<const uint4*>(mid);
-    if (fragments <= 1) {
-        lam_dn16_loop<1, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else {
-        lam_dn16_loop<2, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    }
-    __syncwarp();
-
-    __nv_bfloat16* const w_out = reinterpret_cast<__nv_bfloat16*>(&s_pipe[warp][0]);
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        if (j < fragments) {
-            const int tok0 = j * 8 + 2 * t;
-            const int tok1 = tok0 + 1;
-            if (tok0 < k_act) {
-                w_out[tok0 * 16 + g] = siphon_dsl::f32_to_bf16(acc[j][0] * s2);
-                w_out[tok0 * 16 + g + 8] = siphon_dsl::f32_to_bf16(acc[j][2] * s2);
-            }
-            if (tok1 < k_act) {
-                w_out[tok1 * 16 + g] = siphon_dsl::f32_to_bf16(acc[j][1] * s2);
-                w_out[tok1 * 16 + g + 8] = siphon_dsl::f32_to_bf16(acc[j][3] * s2);
-            }
-        }
-    }
-    __syncwarp();
-
-    const int total_u4 = k_act * 2;
-    for (int unit = lane; unit < total_u4; unit += 32) {
-        const int a = unit >> 1;
-        const int part = unit & 1;
-        const uint4 v = reinterpret_cast<const uint4*>(w_out)[unit];
-        *reinterpret_cast<uint4*>(down_part + static_cast<uint64_t>(s_active_pair[a]) * hidden + d_warp + part * 8) = v;
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 Tensor Core MMA deduplicated NVFP4 expert down projection for up to 32 active tokens/expert with 100% pre-pdl_wait cp.async weight preload.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_experts_down_nvfp4_dedup_mma32<U: dim = 256, I: dim = 512, H: dim = 2048>(
-    act mid: Tensor<[256, I], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight down_w: Tensor<[256, H, 256], nvfp4>,
-    weight down_s: Tensor<[256, H, 32], fp8_e4m3>,
-    weight down_s2: Tensor<[256], f32>,
-    out down_part: Tensor<[256, H], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(H, 32), U, 1);
-
-    schedule {
-        threads: 64,
-        rows_per_warp: 16,
-        tile: (32, 32, 256),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 2,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamDedupDownStage32 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ uint32_t lam_e2m1x2_scaled_dn32(uint32_t byte) {
-#if SIPHON_SM89
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
-    uint32_t h;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
-    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
-#else
-    uint32_t u;
-    asm("{ .reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(u) : "r"(byte));
-    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-#endif
-}
-
-__device__ __forceinline__ void lam_e4m3x2_scale_dn32(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);
-    const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
-    const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    const uint32_t lifted = siphon_dsl::bf16x2_mul(
-        siphon_dsl::bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
-    const uint32_t lo = lifted & 0xffffu;
-    const uint32_t hi = lifted >> 16;
-    lo_pair = lo | (lo << 16);
-    hi_pair = hi | (hi << 16);
-}
-
-__device__ __forceinline__ void lam_decode_meta_dn32(
-    const uint32_t* dedup_meta, int u, int tid,
-    int* s_active_pair, int& s_k_act) {
-    if (tid < 32) {
-        const uint4* m4 = reinterpret_cast<const uint4*>(dedup_meta) + 3 * u;
-        const uint4 v0 = m4[0];
-        const uint4 v1 = m4[1];
-        const uint4 v2 = m4[2];
-        const uint32_t mask_lo = v0.y;
-        const uint32_t mask_hi = v0.z;
-        const uint32_t below = (1u << tid) - 1u;
-        if (tid == 0) s_k_act = static_cast<int>(v0.x >> 16);
-        if ((mask_lo >> tid) & 1u) {
-            const int off = __popc(mask_lo & below);
-            const uint32_t word = (tid < 8) ? v1.x : (tid < 16) ? v1.y : (tid < 24) ? v1.z : v1.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_pair[off] = tid * 8 + sl;
-        }
-        if ((mask_hi >> tid) & 1u) {
-            const int off = __popc(mask_lo) + __popc(mask_hi & below);
-            const uint32_t word = (tid < 8) ? v2.x : (tid < 16) ? v2.y : (tid < 24) ? v2.z : v2.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_pair[off] = (32 + tid) * 8 + sl;
-        }
-    }
-}
-
-template <int kFrags>
-__device__ __forceinline__ void lam_dn32_stage(
-    const LamDedupDownStage32& buf, const uint4* __restrict__ act_v4, const int (&row_off)[kFrags],
-    int g, int t, int st_off_u4, float (&acc)[kFrags][4]) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int c = 4 * j + t;
-        const uint2 wa = buf.w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
-        const uint2 wb = buf.w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
-        uint32_t sc_ap, sc_bp;
-        lam_e4m3x2_scale_dn32(static_cast<uint32_t>(buf.s[g][c]) | (static_cast<uint32_t>(buf.s[g + 8][c]) << 8), sc_ap, sc_bp);
-        const int x_off = st_off_u4 + 2 * c;
-        {
-            uint4 xa[kFrags];
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                xa[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_off] : make_uint4(0u, 0u, 0u, 0u);
-            }
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32(wa.x & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32(wb.x & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wa.x >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wb.x >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wa.x >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wb.x >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wa.x >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wb.x >> 24) & 0xffu), sc_bp);
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa[nt].x, xa[nt].y);
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa[nt].z, xa[nt].w);
-            }
-        }
-        {
-            uint4 xb[kFrags];
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                xb[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-            }
-            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32(wa.y & 0xffu), sc_ap);
-            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32(wb.y & 0xffu), sc_bp);
-            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wa.y >> 8) & 0xffu), sc_ap);
-            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wb.y >> 8) & 0xffu), sc_bp);
-            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wa.y >> 16) & 0xffu), sc_ap);
-            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wb.y >> 16) & 0xffu), sc_bp);
-            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wa.y >> 24) & 0xffu), sc_ap);
-            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn32((wb.y >> 24) & 0xffu), sc_bp);
-#pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb[nt].x, xb[nt].y);
-                siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb[nt].z, xb[nt].w);
-            }
-        }
-    }
-}
-
-template <int kFrags, int kMaxFrags>
-__device__ __forceinline__ void lam_dn32_loop(
-    const LamDedupDownStage32 (&s_pipe)[2][2], int warp, const uint4* __restrict__ m_v4,
-    const int* __restrict__ s_active_pair, int k_act, int g, int t, float (&acc)[kMaxFrags][4]) {
-    int row_off[kFrags];
-#pragma unroll
-    for (int nt = 0; nt < kFrags; ++nt) {
-        const int tok = nt * 8 + g;
-        row_off[nt] = (tok < k_act) ? (s_active_pair[tok] * 64) : -1;
-    }
-    float local_acc[kFrags][4];
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        local_acc[j][0] = 0.0f; local_acc[j][1] = 0.0f; local_acc[j][2] = 0.0f; local_acc[j][3] = 0.0f;
-    }
-    siphon_dsl::cp_async_wait<1>();
-    __syncwarp();
-    lam_dn32_stage<kFrags>(s_pipe[warp][0], m_v4, row_off, g, t, 0, local_acc);
-    siphon_dsl::cp_async_wait<0>();
-    __syncwarp();
-    lam_dn32_stage<kFrags>(s_pipe[warp][1], m_v4, row_off, g, t, 32, local_acc);
-#pragma unroll
-    for (int j = 0; j < kFrags; ++j) {
-        acc[j][0] = local_acc[j][0]; acc[j][1] = local_acc[j][1]; acc[j][2] = local_acc[j][2]; acc[j][3] = local_acc[j][3];
-    }
-}"#;
-        body r#"    (void)inter;
-    constexpr int kMaxFrags = 4;
-    const int u = static_cast<int>(blockIdx.y);
-    if (u >= dedup_count[0]) return;
-
-    __shared__ __align__(16) LamDedupDownStage32 s_pipe[2][2];
-    __shared__ int s_active_pair[64];
-    __shared__ int s_k_act;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_meta_dn32(dedup_meta, u, tid, s_active_pair, s_k_act);
-
-    // Pre-pdl_wait(): read expert id directly from dedup_meta and issue 100% of down_w + down_s cp.async loads.
-    const int e = static_cast<int>(dedup_meta[12 * u] & 0xffffu);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int d_warp = static_cast<int>(blockIdx.x) * 32 + warp * 16;
-    const uint64_t pol = siphon_dsl::evict_first_policy();
-
-    const int c_w = lane & 7;
-    const int r_w = lane >> 3;
-    const uint8_t* w_ptrs[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int r = q * 4 + r_w;
-        const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d_warp + r;
-        w_ptrs[q] = down_w + row_idx * 256 + c_w * 16;
-    }
-    const uint8_t* s_ptr = nullptr;
-    if (lane < 16) {
-        const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d_warp + lane;
-        s_ptr = down_s + row_idx * 32;
-    }
-#pragma unroll
-    for (int kh = 0; kh < 2; ++kh) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int r = q * 4 + r_w;
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][kh].w[r][2 * (c_w ^ (r & 7))], w_ptrs[q] + kh * 128, pol);
-        }
-        if (lane < 16) {
-            siphon_dsl::cp_async16_cg_w(&s_pipe[warp][kh].s[lane][0], s_ptr + kh * 16, pol);
-        }
-        siphon_dsl::cp_async_commit();
-    }
-    const float s2 = __ldg(down_s2 + e);
-    __syncthreads();
-
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-
-    const int k_act = s_k_act;
-    float acc[kMaxFrags][4];
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        acc[j][0] = 0.0f; acc[j][1] = 0.0f; acc[j][2] = 0.0f; acc[j][3] = 0.0f;
-    }
-
-    const int fragments = (k_act + 7) >> 3;
-    const uint4* const m_v4 = reinterpret_cast<const uint4*>(mid);
-    if (fragments <= 1) {
-        lam_dn32_loop<1, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else if (fragments <= 2) {
-        lam_dn32_loop<2, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else if (fragments <= 3) {
-        lam_dn32_loop<3, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else {
-        lam_dn32_loop<4, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    }
-    __syncwarp();
-
-    __nv_bfloat16* const w_out = reinterpret_cast<__nv_bfloat16*>(&s_pipe[warp][0]);
-#pragma unroll
-    for (int j = 0; j < kMaxFrags; ++j) {
-        if (j < fragments) {
-            const int tok0 = j * 8 + 2 * t;
-            const int tok1 = tok0 + 1;
-            if (tok0 < k_act) {
-                w_out[tok0 * 16 + g] = siphon_dsl::f32_to_bf16(acc[j][0] * s2);
-                w_out[tok0 * 16 + g + 8] = siphon_dsl::f32_to_bf16(acc[j][2] * s2);
-            }
-            if (tok1 < k_act) {
-                w_out[tok1 * 16 + g] = siphon_dsl::f32_to_bf16(acc[j][1] * s2);
-                w_out[tok1 * 16 + g + 8] = siphon_dsl::f32_to_bf16(acc[j][3] * s2);
-            }
-        }
-    }
-    __syncwarp();
-
-    const int total_u4 = k_act * 2;
-    for (int unit = lane; unit < total_u4; unit += 32) {
-        const int a = unit >> 1;
-        const int part = unit & 1;
-        const uint4 v = reinterpret_cast<const uint4*>(w_out)[unit];
-        *reinterpret_cast<uint4*>(down_part + static_cast<uint64_t>(s_active_pair[a]) * hidden + d_warp + part * 8) = v;
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Qwen 4 Tensor Core MMA deduplicated NVFP4 expert down projection for up to 64 active tokens/expert with 100% pre-pdl_wait cp.async weight preload.")]
-#[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
-kernel qwen4_experts_down_nvfp4_dedup_mma64<U: dim = 256, I: dim = 512, H: dim = 2048>(
-    act mid: Tensor<[512, I], bf16>,
-    meta dedup_meta: Tensor<[U, 12], u32>,
-    meta dedup_count: Tensor<[1], i32>,
-    weight down_w: Tensor<[256, H, 256], nvfp4>,
-    weight down_s: Tensor<[256, H, 32], fp8_e4m3>,
-    weight down_s2: Tensor<[256], f32>,
-    out down_part: Tensor<[512, H], bf16>,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (ceil_div(H, 32), U, 1);
-
-    schedule {
-        threads: 64,
-        rows_per_warp: 16,
-        tile: (32, 64, 256),
-        unroll: 4,
-        load: cp_async,
-        stages: 2,
-        preload: 2,
-        mma: cuda_m16n8k16_bf16,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        helper r#"struct __align__(16) LamDedupDownStage64 {
-    uint2 w[16][16];
-    uint8_t s[16][16];
-};
-
-__device__ __forceinline__ uint32_t lam_e2m1x2_scaled_dn64(uint32_t byte) {
-#if SIPHON_SM89
-    const uint32_t select = ((byte & 0x7u) << 4) | ((byte & 0x70u) << 8);
-    uint32_t h;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(0x3e3c3800u), "r"(0x46444240u), "r"(select));
-    return (h >> 3) | ((byte & 0x8u) << 12) | ((byte & 0x80u) << 24);
-#else
-    uint32_t u;
-    asm("{ .reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(u) : "r"(byte));
-    return ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-#endif
-}
-
-__device__ __forceinline__ void lam_e4m3x2_scale_dn64(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);
-    const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
-    const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);
-    const uint32_t lifted = siphon_dsl::bf16x2_mul(
-        siphon_dsl::bf16x2_mul(scaled, 0x77807780u), 0x77807780u);
-    const uint32_t lo = lifted & 0xffffu;
-    const uint32_t hi = lifted >> 16;
-    lo_pair = lo | (lo << 16);
-    hi_pair = hi | (hi << 16);
-}
-
-__device__ __forceinline__ void lam_decode_meta_dn64(
-    const uint32_t* dedup_meta, int u, int tid,
-    int* s_active_pair, int& s_k_act) {
-    if (tid < 32) {
-        const uint4* m4 = reinterpret_cast<const uint4*>(dedup_meta) + 3 * u;
-        const uint4 v0 = m4[0];
-        const uint4 v1 = m4[1];
-        const uint4 v2 = m4[2];
-        const uint32_t mask_lo = v0.y;
-        const uint32_t mask_hi = v0.z;
-        const uint32_t below = (1u << tid) - 1u;
-        if (tid == 0) s_k_act = static_cast<int>(v0.x >> 16);
-        if ((mask_lo >> tid) & 1u) {
-            const int off = __popc(mask_lo & below);
-            const uint32_t word = (tid < 8) ? v1.x : (tid < 16) ? v1.y : (tid < 24) ? v1.z : v1.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_pair[off] = tid * 8 + sl;
-        }
-        if ((mask_hi >> tid) & 1u) {
-            const int off = __popc(mask_lo) + __popc(mask_hi & below);
-            const uint32_t word = (tid < 8) ? v2.x : (tid < 16) ? v2.y : (tid < 24) ? v2.z : v2.w;
-            const int sl = static_cast<int>((word >> ((tid & 7) * 4)) & 0xfu);
-            s_active_pair[off] = (32 + tid) * 8 + sl;
-        }
-    }
-}
-
-template <int kFrags>
-__device__ __forceinline__ void lam_dn64_stage(
-    const LamDedupDownStage64& buf, const uint4* __restrict__ act_v4, const int* __restrict__ s_idx,
-    const int (&row_off)[kFrags <= 2 ? kFrags : 1], int k_act, int g, int t, int st_off_u4,
-    float (&acc)[kFrags][4]) {
-    constexpr int kRowU4 = 64;
+    constexpr bool kCachedOff = (kMaxFrags < 8 || kFrags <= 2);
     auto do_j = [&](int j) {
         const int c = 4 * j + t;
         const uint2 wa = buf.w[g][2 * ((c >> 1) ^ (g & 7)) + (c & 1)];
         const uint2 wb = buf.w[g + 8][2 * ((c >> 1) ^ ((g + 8) & 7)) + (c & 1)];
         uint32_t sc_ap, sc_bp;
-        lam_e4m3x2_scale_dn64(static_cast<uint32_t>(buf.s[g][c]) | (static_cast<uint32_t>(buf.s[g + 8][c]) << 8), sc_ap, sc_bp);
+        lam_e4m3x2_scale_pairs(
+            static_cast<uint32_t>(buf.s[g][c]) | (static_cast<uint32_t>(buf.s[g + 8][c]) << 8),
+            sc_ap, sc_bp);
         const int x_off = st_off_u4 + 2 * c;
-        if constexpr (kFrags <= 2) {
-            uint4 xa[kFrags];
-            uint4 xb[kFrags];
 #pragma unroll
-            for (int nt = 0; nt < kFrags; ++nt) {
-                const int ro = row_off[nt];
-                xa[nt] = (ro >= 0) ? act_v4[ro + x_off] : make_uint4(0u, 0u, 0u, 0u);
-                xb[nt] = (ro >= 0) ? act_v4[ro + x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-            }
-            {
-                const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wa.x & 0xffu), sc_ap);
-                const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wb.x & 0xffu), sc_bp);
-                const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.x >> 8) & 0xffu), sc_ap);
-                const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.x >> 8) & 0xffu), sc_bp);
-                const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.x >> 16) & 0xffu), sc_ap);
-                const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.x >> 16) & 0xffu), sc_bp);
-                const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.x >> 24) & 0xffu), sc_ap);
-                const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.x >> 24) & 0xffu), sc_bp);
+        for (int half = 0; half < 2; ++half) {
+            const uint32_t wx = (half == 0) ? wa.x : wa.y;
+            const uint32_t wy = (half == 0) ? wb.x : wb.y;
+            const int x_idx = x_off + half;
+            const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wx & 0xffu), sc_ap);
+            const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2(wy & 0xffu), sc_bp);
+            const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wx >> 8) & 0xffu), sc_ap);
+            const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wy >> 8) & 0xffu), sc_bp);
+            const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wx >> 16) & 0xffu), sc_ap);
+            const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wy >> 16) & 0xffu), sc_bp);
+            const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wx >> 24) & 0xffu), sc_ap);
+            const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_to_scaled_bf16x2((wy >> 24) & 0xffu), sc_bp);
+            if constexpr (kCachedOff) {
+                uint4 xv[kFrags];
 #pragma unroll
                 for (int nt = 0; nt < kFrags; ++nt) {
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa[nt].x, xa[nt].y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa[nt].z, xa[nt].w);
+                    xv[nt] = (row_off[nt] >= 0) ? act_v4[row_off[nt] + x_idx] : make_uint4(0u, 0u, 0u, 0u);
                 }
-            }
-            {
-                const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wa.y & 0xffu), sc_ap);
-                const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wb.y & 0xffu), sc_bp);
-                const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.y >> 8) & 0xffu), sc_ap);
-                const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.y >> 8) & 0xffu), sc_bp);
-                const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.y >> 16) & 0xffu), sc_ap);
-                const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.y >> 16) & 0xffu), sc_bp);
-                const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.y >> 24) & 0xffu), sc_ap);
-                const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.y >> 24) & 0xffu), sc_bp);
 #pragma unroll
                 for (int nt = 0; nt < kFrags; ++nt) {
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb[nt].x, xb[nt].y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb[nt].z, xb[nt].w);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xv[nt].x, xv[nt].y);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xv[nt].z, xv[nt].w);
                 }
-            }
-        } else {
-            {
-                const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wa.x & 0xffu), sc_ap);
-                const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wb.x & 0xffu), sc_bp);
-                const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.x >> 8) & 0xffu), sc_ap);
-                const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.x >> 8) & 0xffu), sc_bp);
-                const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.x >> 16) & 0xffu), sc_ap);
-                const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.x >> 16) & 0xffu), sc_bp);
-                const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.x >> 24) & 0xffu), sc_ap);
-                const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.x >> 24) & 0xffu), sc_bp);
+            } else {
 #pragma unroll
                 for (int nt = 0; nt < kFrags; ++nt) {
                     const int tok = nt * 8 + g;
-                    const uint4 xa = (tok < k_act) ? act_v4[s_idx[tok] * kRowU4 + x_off] : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xa.x, xa.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xa.z, xa.w);
-                }
-            }
-            {
-                const uint32_t a0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wa.y & 0xffu), sc_ap);
-                const uint32_t a1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64(wb.y & 0xffu), sc_bp);
-                const uint32_t a2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.y >> 8) & 0xffu), sc_ap);
-                const uint32_t a3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.y >> 8) & 0xffu), sc_bp);
-                const uint32_t b0 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.y >> 16) & 0xffu), sc_ap);
-                const uint32_t b1 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.y >> 16) & 0xffu), sc_bp);
-                const uint32_t b2 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wa.y >> 24) & 0xffu), sc_ap);
-                const uint32_t b3 = siphon_dsl::bf16x2_mul(lam_e2m1x2_scaled_dn64((wb.y >> 24) & 0xffu), sc_bp);
-#pragma unroll
-                for (int nt = 0; nt < kFrags; ++nt) {
-                    const int tok = nt * 8 + g;
-                    const uint4 xb = (tok < k_act) ? act_v4[s_idx[tok] * kRowU4 + x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xb.x, xb.y);
-                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xb.z, xb.w);
+                    const uint4 xv = (tok < k_act) ? act_v4[s_idx[tok] * 64 + x_idx] : make_uint4(0u, 0u, 0u, 0u);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, xv.x, xv.y);
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], b0, b1, b2, b3, xv.z, xv.w);
                 }
             }
         }
@@ -3017,11 +701,12 @@ __device__ __forceinline__ void lam_dn64_stage(
 }
 
 template <int kFrags, int kMaxFrags>
-__device__ __forceinline__ void lam_dn64_loop(
-    const LamDedupDownStage64 (&s_pipe)[2][2], int warp, const uint4* __restrict__ m_v4,
+__device__ __forceinline__ void lam_dedup_mma_dn_loop(
+    const LamDedupNvfp4Stage (&s_pipe)[2][2], int warp, const uint4* __restrict__ m_v4,
     const int* __restrict__ s_active_pair, int k_act, int g, int t, float (&acc)[kMaxFrags][4]) {
-    int row_off[kFrags <= 2 ? kFrags : 1];
-    if constexpr (kFrags <= 2) {
+    constexpr bool kCachedOff = (kMaxFrags < 8 || kFrags <= 2);
+    int row_off[kCachedOff ? kFrags : 1];
+    if constexpr (kCachedOff) {
 #pragma unroll
         for (int nt = 0; nt < kFrags; ++nt) {
             const int tok = nt * 8 + g;
@@ -3037,28 +722,39 @@ __device__ __forceinline__ void lam_dn64_loop(
     }
     siphon_dsl::cp_async_wait<1>();
     __syncwarp();
-    lam_dn64_stage<kFrags>(s_pipe[warp][0], m_v4, s_active_pair, row_off, k_act, g, t, 0, local_acc);
+    lam_dedup_mma_dn_stage<kFrags, kMaxFrags>(s_pipe[warp][0], m_v4, s_active_pair, row_off, k_act, g, t, 0, local_acc);
     siphon_dsl::cp_async_wait<0>();
     __syncwarp();
-    lam_dn64_stage<kFrags>(s_pipe[warp][1], m_v4, s_active_pair, row_off, k_act, g, t, 32, local_acc);
+    lam_dedup_mma_dn_stage<kFrags, kMaxFrags>(s_pipe[warp][1], m_v4, s_active_pair, row_off, k_act, g, t, 32, local_acc);
 #pragma unroll
     for (int j = 0; j < kFrags; ++j) {
         acc[j][0] = local_acc[j][0]; acc[j][1] = local_acc[j][1]; acc[j][2] = local_acc[j][2]; acc[j][3] = local_acc[j][3];
     }
-}"#;
-        body r#"    (void)inter;
-    constexpr int kMaxFrags = 8;
+}
+
+template <int kMaxFrags>
+__device__ __forceinline__ void lam_experts_down_nvfp4_dedup_mma_impl(
+    const __nv_bfloat16* __restrict__ mid,
+    const uint32_t* __restrict__ dedup_meta,
+    const int* __restrict__ dedup_count,
+    const uint8_t* __restrict__ down_w,
+    const uint8_t* __restrict__ down_s,
+    const float* __restrict__ down_s2,
+    __nv_bfloat16* __restrict__ down_part,
+    int inter,
+    int hidden) {
+    (void)inter;
     const int u = static_cast<int>(blockIdx.y);
     if (u >= dedup_count[0]) return;
 
-    __shared__ __align__(16) LamDedupDownStage64 s_pipe[2][2];
+    __shared__ __align__(16) LamDedupNvfp4Stage s_pipe[2][2];
     __shared__ int s_active_pair[64];
     __shared__ int s_k_act;
+    __shared__ int s_expert_unused;
 
     const int tid = static_cast<int>(threadIdx.x);
-    lam_decode_meta_dn64(dedup_meta, u, tid, s_active_pair, s_k_act);
+    lam_decode_dedup_meta(dedup_meta, u, tid, nullptr, s_active_pair, s_k_act, s_expert_unused);
 
-    // Pre-pdl_wait(): read expert id directly from dedup_meta and issue 100% of down_w + down_s cp.async loads.
     const int e = static_cast<int>(dedup_meta[12 * u] & 0xffffu);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -3108,18 +804,36 @@ __device__ __forceinline__ void lam_dn64_loop(
 
     const int fragments = (k_act + 7) >> 3;
     const uint4* const m_v4 = reinterpret_cast<const uint4*>(mid);
-    if (fragments <= 1) {
-        lam_dn64_loop<1, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else if (fragments <= 2) {
-        lam_dn64_loop<2, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else if (fragments <= 3) {
-        lam_dn64_loop<3, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else if (fragments <= 4) {
-        lam_dn64_loop<4, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
-    } else if (fragments <= 6) {
-        lam_dn64_loop<6, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+    if constexpr (kMaxFrags == 2) {
+        if (fragments <= 1) {
+            lam_dedup_mma_dn_loop<1, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else {
+            lam_dedup_mma_dn_loop<2, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        }
+    } else if constexpr (kMaxFrags == 4) {
+        if (fragments <= 1) {
+            lam_dedup_mma_dn_loop<1, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else if (fragments <= 2) {
+            lam_dedup_mma_dn_loop<2, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else if (fragments <= 3) {
+            lam_dedup_mma_dn_loop<3, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else {
+            lam_dedup_mma_dn_loop<4, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        }
     } else {
-        lam_dn64_loop<8, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        if (fragments <= 1) {
+            lam_dedup_mma_dn_loop<1, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else if (fragments <= 2) {
+            lam_dedup_mma_dn_loop<2, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else if (fragments <= 3) {
+            lam_dedup_mma_dn_loop<3, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else if (fragments <= 4) {
+            lam_dedup_mma_dn_loop<4, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else if (fragments <= 6) {
+            lam_dedup_mma_dn_loop<6, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        } else {
+            lam_dedup_mma_dn_loop<8, kMaxFrags>(s_pipe, warp, m_v4, s_active_pair, k_act, g, t, acc);
+        }
     }
     __syncwarp();
 
@@ -3147,6 +861,544 @@ __device__ __forceinline__ void lam_dn64_loop(
         const int part = unit & 1;
         const uint4 v = reinterpret_cast<const uint4*>(w_out)[unit];
         *reinterpret_cast<uint4*>(down_part + static_cast<uint64_t>(s_active_pair[a]) * hidden + d_warp + part * 8) = v;
+    }
+}"#;
+}
+
+#[doc("Exact-ABI Qwen 4 deduplicated multi-row (T=2..8 MTP verify) NVFP4 routed expert gate+up+SwiGLU (0-ULP bit-exact with B=1 decode, 2-token paired SMEM on sm_120a, PDL).")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_experts_gate_up_nvfp4_dedup<U: dim = 64, I: dim = 512, H: dim = 2048>(
+    act x: Tensor<[8, H], bf16>,
+    meta dedup_meta: Tensor<[U, 12], u32>,
+    meta dedup_count: Tensor<[1], i32>,
+    weight gate_w: Tensor<[256, I, 1024], nvfp4>,
+    weight gate_s: Tensor<[256, I, 128], fp8_e4m3>,
+    weight gate_s2: Tensor<[256], f32>,
+    weight up_w: Tensor<[256, I, 1024], nvfp4>,
+    weight up_s: Tensor<[256, I, 128], fp8_e4m3>,
+    weight up_s2: Tensor<[256], f32>,
+    out mid: Tensor<[64, I], bf16>,
+    param inter: i32,
+    param hidden: i32,
+) {
+    uses qwen4_bv_dedup_common;
+    grid (ceil_div(I, 8), U, 1);
+
+    schedule {
+        threads: 256,
+        tile: (8, 2, 2048),
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 1,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= dedup_count[0]) return;
+
+#if SIPHON_SM89
+    __shared__ __align__(16) uint32_t sx[1024];
+#else
+    __shared__ __align__(16) uint32_t sx[2][1024];
+#endif
+    __shared__ int s_active_r[64];
+    __shared__ int s_active_pair[64];
+    __shared__ int s_k_act;
+    __shared__ int s_expert;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    lam_decode_dedup_meta(dedup_meta, u, tid, s_active_r, s_active_pair, s_k_act, s_expert);
+    __syncthreads();
+
+    const int k_act = s_k_act;
+    const int e = s_expert;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = static_cast<int>(blockIdx.x) * 8 + warp;
+
+    const uint64_t row_idx = static_cast<uint64_t>(e) * inter + min(n, inter - 1);
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const uint4* gw4 = reinterpret_cast<const uint4*>(gate_w + row_idx * 1024);
+    const uint4* uw4 = reinterpret_cast<const uint4*>(up_w + row_idx * 1024);
+    const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(gate_s + row_idx * 128);
+    const uint16_t* us2 = reinterpret_cast<const uint16_t*>(up_s + row_idx * 128);
+
+    const uint4 gw0 = siphon_dsl::load_weight_evict_256b(gw4 + lane, pol);
+    const uint4 gw1 = siphon_dsl::load_weight_evict_256b(gw4 + lane + 32, pol);
+    const uint4 uw0 = siphon_dsl::load_weight_evict_256b(uw4 + lane, pol);
+    const uint4 uw1 = siphon_dsl::load_weight_evict_256b(uw4 + lane + 32, pol);
+    const uint16_t gsc0 = __ldg(gs2 + lane);
+    const uint16_t gsc1 = __ldg(gs2 + lane + 32);
+    const uint16_t usc0 = __ldg(us2 + lane);
+    const uint16_t usc1 = __ldg(us2 + lane + 32);
+    const float g_s2 = __ldg(gate_s2 + e);
+    const float u_s2 = __ldg(up_s2 + e);
+
+    const int g0 = lane * 2;
+    const int g1 = (lane + 32) * 2;
+#if SIPHON_SM89
+    uint4* sx_v4 = reinterpret_cast<uint4*>(sx);
+
+#pragma unroll 1
+    for (int a = 0; a < k_act; ++a) {
+        const uint4* x_v4 =
+            reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(s_active_r[a]) * hidden);
+        sx_v4[tid] = x_v4[tid];
+        __syncthreads();
+
+        if (n < inter) {
+            float g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g0 * 8], gw0.x, gw0.y),
+                               siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 & 0xffu)), 0.0f);
+            asm volatile("" : "+f"(g_acc));
+            g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], gw0.z, gw0.w),
+                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 >> 8)), g_acc);
+            asm volatile("" : "+f"(g_acc));
+            g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g1 * 8], gw1.x, gw1.y),
+                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 & 0xffu)), g_acc);
+            asm volatile("" : "+f"(g_acc));
+            g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], gw1.z, gw1.w),
+                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 >> 8)), g_acc);
+            asm volatile("" : "+f"(g_acc));
+
+            float u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g0 * 8], uw0.x, uw0.y),
+                               siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 & 0xffu)), 0.0f);
+            asm volatile("" : "+f"(u_acc));
+            u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g0 + 1) * 8], uw0.z, uw0.w),
+                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 >> 8)), u_acc);
+            asm volatile("" : "+f"(u_acc));
+            u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[g1 * 8], uw1.x, uw1.y),
+                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 & 0xffu)), u_acc);
+            asm volatile("" : "+f"(u_acc));
+            u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[(g1 + 1) * 8], uw1.z, uw1.w),
+                         siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 >> 8)), u_acc);
+
+            g_acc = siphon_dsl::warp_reduce_sum(g_acc) * g_s2;
+            u_acc = siphon_dsl::warp_reduce_sum(u_acc) * u_s2;
+            if (lane == 0) {
+                const float g_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(g_acc));
+                const float u_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u_acc));
+                mid[static_cast<uint64_t>(s_active_pair[a]) * inter + n] =
+                    siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf) * u_bf);
+            }
+        }
+        if (a + 1 < k_act) {
+            __syncthreads();
+        }
+    }
+#else
+    uint4* sx0_v4 = reinterpret_cast<uint4*>(sx[0]);
+    uint4* sx1_v4 = reinterpret_cast<uint4*>(sx[1]);
+
+#pragma unroll 1
+    for (int a = 0; a < k_act; a += 2) {
+        const bool has2 = (a + 1) < k_act;
+        const uint4* x0_v4 =
+            reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(s_active_r[a]) * hidden);
+        sx0_v4[tid] = x0_v4[tid];
+        if (has2) {
+            const uint4* x1_v4 = reinterpret_cast<const uint4*>(
+                x + static_cast<uint64_t>(s_active_r[a + 1]) * hidden);
+            sx1_v4[tid] = x1_v4[tid];
+        }
+        __syncthreads();
+
+        if (n < inter) {
+            if (has2) {
+                float d0, d1;
+                lam_dot16_e2m1_bf16_x2(&sx[0][g0 * 8], &sx[1][g0 * 8], gw0.x, gw0.y, d0, d1);
+                float sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 & 0xffu));
+                float ga0 = fmaf(d0, sc, 0.0f);
+                float ga1 = fmaf(d1, sc, 0.0f);
+                lam_dot16_e2m1_bf16_x2(&sx[0][(g0 + 1) * 8], &sx[1][(g0 + 1) * 8], gw0.z, gw0.w, d0, d1);
+                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 >> 8));
+                ga0 = fmaf(d0, sc, ga0);
+                ga1 = fmaf(d1, sc, ga1);
+                lam_dot16_e2m1_bf16_x2(&sx[0][g1 * 8], &sx[1][g1 * 8], gw1.x, gw1.y, d0, d1);
+                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 & 0xffu));
+                ga0 = fmaf(d0, sc, ga0);
+                ga1 = fmaf(d1, sc, ga1);
+                lam_dot16_e2m1_bf16_x2(&sx[0][(g1 + 1) * 8], &sx[1][(g1 + 1) * 8], gw1.z, gw1.w, d0, d1);
+                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 >> 8));
+                ga0 = fmaf(d0, sc, ga0);
+                ga1 = fmaf(d1, sc, ga1);
+
+                lam_dot16_e2m1_bf16_x2(&sx[0][g0 * 8], &sx[1][g0 * 8], uw0.x, uw0.y, d0, d1);
+                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 & 0xffu));
+                float ua0 = fmaf(d0, sc, 0.0f);
+                float ua1 = fmaf(d1, sc, 0.0f);
+                lam_dot16_e2m1_bf16_x2(&sx[0][(g0 + 1) * 8], &sx[1][(g0 + 1) * 8], uw0.z, uw0.w, d0, d1);
+                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 >> 8));
+                ua0 = fmaf(d0, sc, ua0);
+                ua1 = fmaf(d1, sc, ua1);
+                lam_dot16_e2m1_bf16_x2(&sx[0][g1 * 8], &sx[1][g1 * 8], uw1.x, uw1.y, d0, d1);
+                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 & 0xffu));
+                ua0 = fmaf(d0, sc, ua0);
+                ua1 = fmaf(d1, sc, ua1);
+                lam_dot16_e2m1_bf16_x2(&sx[0][(g1 + 1) * 8], &sx[1][(g1 + 1) * 8], uw1.z, uw1.w, d0, d1);
+                sc = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 >> 8));
+                ua0 = fmaf(d0, sc, ua0);
+                ua1 = fmaf(d1, sc, ua1);
+
+                ga0 = siphon_dsl::warp_reduce_sum(ga0) * g_s2;
+                ga1 = siphon_dsl::warp_reduce_sum(ga1) * g_s2;
+                ua0 = siphon_dsl::warp_reduce_sum(ua0) * u_s2;
+                ua1 = siphon_dsl::warp_reduce_sum(ua1) * u_s2;
+                if (lane == 0) {
+                    const float g_bf0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ga0));
+                    const float u_bf0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ua0));
+                    mid[static_cast<uint64_t>(s_active_pair[a]) * inter + n] =
+                        siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf0) * u_bf0);
+                    const float g_bf1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ga1));
+                    const float u_bf1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(ua1));
+                    mid[static_cast<uint64_t>(s_active_pair[a + 1]) * inter + n] =
+                        siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf1) * u_bf1);
+                }
+            } else {
+                float g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g0 * 8], gw0.x, gw0.y),
+                                   siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 & 0xffu)), 0.0f);
+                g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g0 + 1) * 8], gw0.z, gw0.w),
+                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc0 >> 8)), g_acc);
+                g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g1 * 8], gw1.x, gw1.y),
+                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 & 0xffu)), g_acc);
+                g_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g1 + 1) * 8], gw1.z, gw1.w),
+                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(gsc1 >> 8)), g_acc);
+
+                float u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g0 * 8], uw0.x, uw0.y),
+                                   siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 & 0xffu)), 0.0f);
+                u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g0 + 1) * 8], uw0.z, uw0.w),
+                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc0 >> 8)), u_acc);
+                u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][g1 * 8], uw1.x, uw1.y),
+                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 & 0xffu)), u_acc);
+                u_acc = fmaf(lam_dot16_e2m1_bf16_dedup(&sx[0][(g1 + 1) * 8], uw1.z, uw1.w),
+                             siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(usc1 >> 8)), u_acc);
+
+                g_acc = siphon_dsl::warp_reduce_sum(g_acc) * g_s2;
+                u_acc = siphon_dsl::warp_reduce_sum(u_acc) * u_s2;
+                if (lane == 0) {
+                    const float g_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(g_acc));
+                    const float u_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u_acc));
+                    mid[static_cast<uint64_t>(s_active_pair[a]) * inter + n] =
+                        siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf) * u_bf);
+                }
+            }
+        }
+        if (a + 2 < k_act) {
+            __syncthreads();
+        }
+    }
+#endif"#;
+    }
+}
+
+#[doc("Exact-ABI Qwen 4 deduplicated multi-row (T=2..8 MTP verify) NVFP4 routed expert down projection with pre-pdl_wait() 8-row weight preload (0-ULP bit-exact with B=1 decode, PDL).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_experts_down_nvfp4_dedup<U: dim = 64, I: dim = 512, H: dim = 2048>(
+    act mid: Tensor<[64, I], bf16>,
+    meta dedup_meta: Tensor<[U, 12], u32>,
+    meta dedup_count: Tensor<[1], i32>,
+    weight down_w: Tensor<[256, H, 256], nvfp4>,
+    weight down_s: Tensor<[256, H, 32], fp8_e4m3>,
+    weight down_s2: Tensor<[256], f32>,
+    out down_part: Tensor<[64, H], bf16>,
+    param inter: i32,
+    param hidden: i32,
+) {
+    uses qwen4_bv_dedup_common;
+    grid (ceil_div(H, 32), U, 1);
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 8,
+        tile: (32, 8, 512),
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 1,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    const int u = static_cast<int>(blockIdx.y);
+    if (u >= dedup_count[0]) return;
+
+    __shared__ __align__(16) uint32_t smid[8][256];
+    __shared__ int s_active_pair[64];
+    __shared__ int s_k_act;
+    __shared__ int s_expert;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    lam_decode_dedup_meta(dedup_meta, u, tid, nullptr, s_active_pair, s_k_act, s_expert);
+    __syncthreads();
+
+    const int k_act = s_k_act;
+    const int e = static_cast<int>(dedup_meta[12 * u] & 0xffffu);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d_base = static_cast<int>(blockIdx.x) * 32 + warp * 8;
+    const bool active_d = d_base < hidden;
+
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const uint64_t row_base = static_cast<uint64_t>(e) * hidden + min(d_base, hidden - 8);
+    uint2 dw[8];
+    uint8_t ds[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        dw[j] = siphon_dsl::load_weight_u2_evict(
+            reinterpret_cast<const uint2*>(down_w + (row_base + j) * 256) + lane, pol);
+        ds[j] = down_s[(row_base + j) * 32 + lane];
+    }
+    const float s2 = down_s2[e];
+    asm volatile(""
+                 :
+                 : "r"(dw[0].x), "r"(dw[1].x), "r"(dw[2].x), "r"(dw[3].x),
+                   "r"(dw[4].x), "r"(dw[5].x), "r"(dw[6].x), "r"(dw[7].x), "f"(s2));
+
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+
+    for (int a0 = 0; a0 < k_act; a0 += 8) {
+        const int chunk = min(8, k_act - a0);
+        const int total_u4 = chunk * 64;
+        for (int idx = tid; idx < total_u4; idx += 128) {
+            const int ca = idx >> 6;
+            const int v = idx & 63;
+            const uint4* mv = reinterpret_cast<const uint4*>(
+                mid + static_cast<uint64_t>(s_active_pair[a0 + ca]) * inter);
+            reinterpret_cast<uint4*>(smid[ca])[v] = mv[v];
+        }
+        __syncthreads();
+
+        if (active_d) {
+#pragma unroll 1
+            for (int ca = 0; ca < chunk; ca += 2) {
+                if (ca + 1 < chunk) {
+                    const uint32_t* mp0 = &smid[ca][lane * 8];
+                    const uint32_t* mp1 = &smid[ca + 1][lane * 8];
+                    const uint64_t dst0 =
+                        static_cast<uint64_t>(s_active_pair[a0 + ca]) * hidden + d_base;
+                    const uint64_t dst1 =
+                        static_cast<uint64_t>(s_active_pair[a0 + ca + 1]) * hidden + d_base;
+                    float out0[8], out1[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        float d0, d1;
+                        lam_dot16_e2m1_bf16_x2(mp0, mp1, dw[j].x, dw[j].y, d0, d1);
+                        const float dsf = siphon_dsl::e4m3_to_f32(ds[j]);
+                        out0[j] = siphon_dsl::warp_reduce_sum(d0 * dsf) * s2;
+                        out1[j] = siphon_dsl::warp_reduce_sum(d1 * dsf) * s2;
+                    }
+                    if (lane == 0) {
+                        *reinterpret_cast<uint4*>(down_part + dst0) = make_uint4(
+                            lam_pack_bf16x2_f32(out0[0], out0[1]), lam_pack_bf16x2_f32(out0[2], out0[3]),
+                            lam_pack_bf16x2_f32(out0[4], out0[5]), lam_pack_bf16x2_f32(out0[6], out0[7]));
+                        *reinterpret_cast<uint4*>(down_part + dst1) = make_uint4(
+                            lam_pack_bf16x2_f32(out1[0], out1[1]), lam_pack_bf16x2_f32(out1[2], out1[3]),
+                            lam_pack_bf16x2_f32(out1[4], out1[5]), lam_pack_bf16x2_f32(out1[6], out1[7]));
+                    }
+                } else {
+                    const uint32_t* mp = &smid[ca][lane * 8];
+                    const uint64_t dst_base =
+                        static_cast<uint64_t>(s_active_pair[a0 + ca]) * hidden + d_base;
+                    float out8[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        uint2 dwj = dw[j];
+                        asm volatile("" : "+r"(dwj.x), "+r"(dwj.y));
+                        const float dot = siphon_dsl::dot16_e2m1_bf16(mp, dwj.x, dwj.y);
+                        out8[j] = siphon_dsl::warp_reduce_sum(dot * siphon_dsl::e4m3_to_f32(ds[j])) * s2;
+                    }
+                    if (lane == 0) {
+                        const uint4 packed = make_uint4(
+                            lam_pack_bf16x2_f32(out8[0], out8[1]), lam_pack_bf16x2_f32(out8[2], out8[3]),
+                            lam_pack_bf16x2_f32(out8[4], out8[5]), lam_pack_bf16x2_f32(out8[6], out8[7]));
+                        *reinterpret_cast<uint4*>(down_part + dst_base) = packed;
+                    }
+                }
+            }
+        }
+        if (a0 + 8 < k_act) {
+            __syncthreads();
+        }
     }"#;
     }
+}
+
+#[doc("Exact-ABI Qwen 4 batched/prefill 4-segment fused NVFP4 Tensor Core linear (K={K}, 16 rows/tile, {KWarps} K-warps x 2 N-tiles = {Threads} threads, PDL).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = MinBlocks, max_spills = 0)]
+kernel qwen4_linear_nvfp4_rows16_tmpl<
+    B: dim = 16,
+    N0: dim = 2048,
+    comptime K: u32,
+    comptime KHalf: u32,
+    comptime KSc: u32,
+    comptime KWarps: u32,
+    comptime Slots: u32,
+    comptime Threads: u32,
+    comptime MinBlocks: u32,
+>(
+    weight w0: Tensor<[N0, KHalf], nvfp4>,
+    weight s0: Tensor<[N0, KSc], fp8_e4m3>,
+    weight s2_0: Tensor<[N0], f32>,
+    out o0: Tensor<[B, N0], bf16>,
+    param n0: i32,
+    weight w1: nvfp4,
+    weight s1: fp8_e4m3,
+    weight s2_1: f32,
+    out o1: bf16,
+    param n1: i32,
+    weight w2: nvfp4,
+    weight s2: fp8_e4m3,
+    weight s2_2: f32,
+    out o2: bf16,
+    param n2: i32,
+    weight w3: nvfp4,
+    weight s3: fp8_e4m3,
+    weight s2_3: f32,
+    out o3: bf16,
+    param n3: i32,
+    act x: Tensor<[B, K], bf16>,
+    param rows: i32,
+) {
+    grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
+    uses qwen4_bv_linear_rows16;
+
+    schedule {
+        threads: Threads,
+        rows_per_warp: 4,
+        tile: (16, 16, K),
+        split_k: KWarps,
+        unroll: 4,
+        load: cp_async,
+        comptime if Slots > 1 {
+            stages: Slots,
+        }
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    lam_linear_nvfp4_rows16_impl<{K}, {KWarps}, {Slots}>(
+        w0, s0, s2_0, o0, n0,
+        w1, s1, s2_1, o1, n1,
+        w2, s2, s2_2, o2, n2,
+        w3, s3, s2_3, o3, n3,
+        x, rows);"#;
+    }
+}
+
+#[doc("Exact-ABI Qwen 4 Tensor Core MMA (mma.sync.m16n8k16) deduplicated NVFP4 routed expert gate+up+SwiGLU for up to {MaxTok} active tokens/expert (PDL).")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = MinBlocks, max_spills = 0)]
+kernel qwen4_experts_gate_up_nvfp4_dedup_mma_tmpl<
+    U: dim = 256,
+    I: dim = 512,
+    H: dim = 2048,
+    comptime MaxTok: u32,
+    comptime MidRows: u32,
+    comptime MaxFrags: u32,
+    comptime MinBlocks: u32,
+>(
+    act x: Tensor<[MaxTok, H], bf16>,
+    meta dedup_meta: Tensor<[U, 12], u32>,
+    meta dedup_count: Tensor<[1], i32>,
+    weight gate_w: Tensor<[256, I, 1024], nvfp4>,
+    weight gate_s: Tensor<[256, I, 128], fp8_e4m3>,
+    weight gate_s2: Tensor<[256], f32>,
+    weight up_w: Tensor<[256, I, 1024], nvfp4>,
+    weight up_s: Tensor<[256, I, 128], fp8_e4m3>,
+    weight up_s2: Tensor<[256], f32>,
+    out mid: Tensor<[MidRows, I], bf16>,
+    param inter: i32,
+    param hidden: i32,
+) {
+    grid (ceil_div(I, 32), U, 1);
+    uses qwen4_bv_dedup_common, qwen4_bv_dedup_mma_gu;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 8,
+        tile: (32, MaxTok, 256),
+        unroll: 4,
+        load: cp_async,
+        stages: 2,
+        preload: 1,
+        mma: cuda_m16n8k16_bf16,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    lam_experts_gate_up_nvfp4_dedup_mma_impl<{MaxFrags}>(
+        x, dedup_meta, dedup_count, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid, inter, hidden);"#;
+    }
+}
+
+#[doc("Exact-ABI Qwen 4 Tensor Core MMA deduplicated NVFP4 expert down projection for up to {MaxTok} active tokens/expert with 100% pre-pdl_wait cp.async weight preload.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = MinBlocks, max_spills = 0)]
+kernel qwen4_experts_down_nvfp4_dedup_mma_tmpl<
+    U: dim = 256,
+    I: dim = 512,
+    H: dim = 2048,
+    comptime MaxTok: u32,
+    comptime MidRows: u32,
+    comptime MaxFrags: u32,
+    comptime MinBlocks: u32,
+>(
+    act mid: Tensor<[MidRows, I], bf16>,
+    meta dedup_meta: Tensor<[U, 12], u32>,
+    meta dedup_count: Tensor<[1], i32>,
+    weight down_w: Tensor<[256, H, 256], nvfp4>,
+    weight down_s: Tensor<[256, H, 32], fp8_e4m3>,
+    weight down_s2: Tensor<[256], f32>,
+    out down_part: Tensor<[MidRows, H], bf16>,
+    param inter: i32,
+    param hidden: i32,
+) {
+    grid (ceil_div(H, 32), U, 1);
+    uses qwen4_bv_dedup_common, qwen4_bv_dedup_mma_dn;
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 16,
+        tile: (32, MaxTok, 256),
+        unroll: 4,
+        load: cp_async,
+        stages: 2,
+        preload: 2,
+        mma: cuda_m16n8k16_bf16,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    lam_experts_down_nvfp4_dedup_mma_impl<{MaxFrags}>(
+        mid, dedup_meta, dedup_count, down_w, down_s, down_s2, down_part, inter, hidden);"#;
+    }
+}
+
+for comptime (Slug, K, KHalf, KSc, KWarps, Slots, Threads, MinBlocks) in [
+    ("qwen4_linear_nvfp4_k512_rows16", 512, 256, 32, 2, 1, 128, 4),
+    ("qwen4_linear_nvfp4_k2048_rows16", 2048, 1024, 128, 4, 2, 256, 2),
+    ("qwen4_linear_nvfp4_k4096_rows16", 4096, 2048, 256, 4, 2, 256, 2),
+] {
+    export qwen4_linear_nvfp4_rows16_tmpl<K, KHalf, KSc, KWarps, Slots, Threads, MinBlocks> as "{Slug}";
+}
+
+for comptime (Slug, MaxTok, MidRows, MaxFrags, MinBlocks) in [
+    ("qwen4_experts_gate_up_nvfp4_dedup_mma16", 16, 128, 2, 4),
+    ("qwen4_experts_gate_up_nvfp4_dedup_mma32", 32, 256, 4, 2),
+    ("qwen4_experts_gate_up_nvfp4_dedup_mma64", 64, 512, 8, 2),
+] {
+    export qwen4_experts_gate_up_nvfp4_dedup_mma_tmpl<MaxTok, MidRows, MaxFrags, MinBlocks> as "{Slug}";
+}
+
+for comptime (Slug, MaxTok, MidRows, MaxFrags, MinBlocks) in [
+    ("qwen4_experts_down_nvfp4_dedup_mma16", 16, 128, 2, 8),
+    ("qwen4_experts_down_nvfp4_dedup_mma32", 32, 256, 4, 4),
+    ("qwen4_experts_down_nvfp4_dedup_mma64", 64, 512, 8, 2),
+] {
+    export qwen4_experts_down_nvfp4_dedup_mma_tmpl<MaxTok, MidRows, MaxFrags, MinBlocks> as "{Slug}";
 }

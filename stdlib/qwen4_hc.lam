@@ -1,3 +1,130 @@
+prelude cuda qwen4_hc_ple_gather {
+    r#"template <bool kIsFp8, typename TableT>
+__device__ __forceinline__ void qwen4_ple_gather_impl(
+    const TableT* __restrict__ ple_table,
+    float ple_weight_scale,
+    const uint32_t* __restrict__ token_ids,
+    const int64_t* __restrict__ token_hist,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ head_vocab_sizes,
+    const int64_t* __restrict__ head_offsets,
+    __nv_bfloat16* __restrict__ out,
+    const int* __restrict__ branch_parent_ptr,
+    int rows,
+    int heads_per_ngram,
+    int ple_head_dim,
+    int64_t eos_id) {
+    using namespace siphon_qwen4;
+    using namespace siphon_qwen4_hc;
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    const int ngram_heads = 2 * heads_per_ngram;
+    if (r >= rows || h >= ngram_heads || d >= ple_head_dim) return;
+
+    // Virtual token_history = [hist[0], hist[1], token_ids[0], ..., token_ids[rows - 1]].
+    auto hist_at = [&](int idx) -> int64_t {
+        return idx < 2 ? token_hist[idx] : static_cast<int64_t>(token_ids[idx - 2]);
+    };
+    const int p = r + 2;
+    const int64_t t0 = hist_at(p);
+    int64_t t1;
+    int64_t t2;
+    if (branch_parent_ptr != nullptr && r == rows - 1) {
+        const int bp = branch_parent_ptr[0];
+        t1 = hist_at(bp + 2);
+        t2 = (t1 == eos_id) ? eos_id : hist_at(bp + 1);
+    } else {
+        t1 = hist_at(p - 1);
+        t2 = (t1 == eos_id) ? eos_id : hist_at(p - 2);
+    }
+
+    const int64_t m0 = multipliers[0];
+    const int64_t m1 = multipliers[1];
+    const int64_t m2 = multipliers[2];
+    int64_t mixed = (t0 * m0) ^ (t1 * m1);
+    if (h >= heads_per_ngram) {
+        mixed ^= (t2 * m2);
+    }
+    const int64_t mod = head_vocab_sizes[h];
+    int64_t rem = mixed % mod;
+    if (rem < 0) rem += mod;
+    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
+
+    if constexpr (kIsFp8) {
+        const uint8_t fp8_byte = ple_table[row_id * ple_head_dim + d];
+        const float val = e4m3_to_f32(fp8_byte) * ple_weight_scale;
+        out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
+            f32_to_bf16(val);
+    } else {
+        out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
+            ple_table[row_id * ple_head_dim + d];
+    }
+}
+
+template <bool kIsFp8, bool kIsVerify, typename TableT>
+__device__ __forceinline__ void qwen4_ple_gather_batch_impl(
+    const TableT* __restrict__ ple_table,
+    float ple_weight_scale,
+    const uint32_t* __restrict__ token_ids,
+    const uint64_t* __restrict__ hist_ptrs,
+    const int* __restrict__ slot_ids,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ head_vocab_sizes,
+    const int64_t* __restrict__ head_offsets,
+    __nv_bfloat16* __restrict__ out,
+    int batch,
+    int w,
+    int heads_per_ngram,
+    int ple_head_dim,
+    int64_t eos_id) {
+    using namespace siphon_qwen4;
+    using namespace siphon_qwen4_hc;
+    const int r = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    const int ngram_heads = 2 * heads_per_ngram;
+    const int total_r = kIsVerify ? (batch * w) : batch;
+    if (r >= total_r || h >= ngram_heads || d >= ple_head_dim) return;
+
+    int64_t t0, t1, t2;
+    if constexpr (kIsVerify) {
+        const int b = r / w;
+        const int j = r - b * w;
+        const int base = b * w;
+        const int64_t* token_hist = reinterpret_cast<const int64_t*>(hist_ptrs[slot_ids[b]]);
+        t0 = static_cast<int64_t>(token_ids[base + j]);
+        t1 = (j == 0) ? token_hist[1] : static_cast<int64_t>(token_ids[base + j - 1]);
+        t2 = (t1 == eos_id)
+                 ? eos_id
+                 : ((j == 0) ? token_hist[0]
+                             : ((j == 1) ? token_hist[1]
+                                         : static_cast<int64_t>(token_ids[base + j - 2])));
+    } else {
+        const int64_t* token_hist = reinterpret_cast<const int64_t*>(hist_ptrs[slot_ids[r]]);
+        t0 = static_cast<int64_t>(token_ids[r]);
+        t1 = token_hist[1];
+        t2 = (t1 == eos_id) ? eos_id : token_hist[0];
+    }
+
+    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
+    if (h >= heads_per_ngram) mixed ^= (t2 * multipliers[2]);
+    const int64_t mod = head_vocab_sizes[h];
+    int64_t rem = mixed % mod;
+    if (rem < 0) rem += mod;
+    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
+
+    if constexpr (kIsFp8) {
+        const uint8_t fp8_byte = ple_table[row_id * ple_head_dim + d];
+        out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
+            f32_to_bf16(e4m3_to_f32(fp8_byte) * ple_weight_scale);
+    } else {
+        out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
+            ple_table[row_id * ple_head_dim + d];
+    }
+}"#;
+}
+
 #[doc("Qwen 4 kernel `qwen4_tiny_gemv_bf16_rows` migrated from Siphon CUDA into Laminar stdlib.")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_tiny_gemv_bf16_rows<N: dim = 1>(
@@ -1108,72 +1235,6 @@ kernel qwen4_hc_up_mix_bf16<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_gather_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_gather_fp8<N: dim = 1>(
-    weight ple_table: Tensor<[N], fp8_e4m3>,
-    param ple_weight_scale: f32,
-    weight token_ids: Tensor<[N], u32>,
-    weight token_hist: Tensor<[N], i64>,
-    weight multipliers: Tensor<[N], i64>,
-    weight head_vocab_sizes: Tensor<[N], i64>,
-    weight head_offsets: Tensor<[N], i64>,
-    out out: Tensor<[N], bf16>,
-    act branch_parent_ptr: Tensor<[N], i32>,
-    param rows: i32,
-    param heads_per_ngram: i32,
-    param ple_head_dim: i32,
-    param eos_id: i64,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = blockIdx.x;
-    const int h = blockIdx.y;
-    const int d = threadIdx.x;
-    const int ngram_heads = 2 * heads_per_ngram;
-    if (r >= rows || h >= ngram_heads || d >= ple_head_dim) return;
-
-    // Virtual token_history = [hist[0], hist[1], token_ids[0], ..., token_ids[rows - 1]].
-    auto hist_at = [&](int idx) -> int64_t {
-        return idx < 2 ? token_hist[idx] : static_cast<int64_t>(token_ids[idx - 2]);
-    };
-    const int p = r + 2;
-    const int64_t t0 = hist_at(p);
-    int64_t t1;
-    int64_t t2;
-    if (branch_parent_ptr != nullptr && r == rows - 1) {
-        const int bp = branch_parent_ptr[0];
-        t1 = hist_at(bp + 2);
-        t2 = (t1 == eos_id) ? eos_id : hist_at(bp + 1);
-    } else {
-        t1 = hist_at(p - 1);
-        t2 = (t1 == eos_id) ? eos_id : hist_at(p - 2);
-    }
-
-    const int64_t m0 = multipliers[0];
-    const int64_t m1 = multipliers[1];
-    const int64_t m2 = multipliers[2];
-    int64_t mixed = (t0 * m0) ^ (t1 * m1);
-    if (h >= heads_per_ngram) {
-        mixed ^= (t2 * m2);
-    }
-    const int64_t mod = head_vocab_sizes[h];
-    int64_t rem = mixed % mod;
-    if (rem < 0) rem += mod;
-    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
-
-    const uint8_t fp8_byte = ple_table[row_id * ple_head_dim + d];
-    const float val = e4m3_to_f32(fp8_byte) * ple_weight_scale;
-    out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
-        f32_to_bf16(val);"#;
-    }
-}
-
 #[doc("Qwen 4 kernel `qwen4_ple_gather_fp8_vec4` migrated from Siphon CUDA into Laminar stdlib.")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_gather_fp8_vec4<N: dim = 1>(
@@ -1252,68 +1313,6 @@ kernel qwen4_ple_gather_fp8_vec4<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_gather_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_gather_bf16<N: dim = 1>(
-    weight ple_table: Tensor<[N], bf16>,
-    weight token_ids: Tensor<[N], u32>,
-    weight token_hist: Tensor<[N], i64>,
-    weight multipliers: Tensor<[N], i64>,
-    weight head_vocab_sizes: Tensor<[N], i64>,
-    weight head_offsets: Tensor<[N], i64>,
-    out out: Tensor<[N], bf16>,
-    act branch_parent_ptr: Tensor<[N], i32>,
-    param rows: i32,
-    param heads_per_ngram: i32,
-    param ple_head_dim: i32,
-    param eos_id: i64,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = blockIdx.x;
-    const int h = blockIdx.y;
-    const int d = threadIdx.x;
-    const int ngram_heads = 2 * heads_per_ngram;
-    if (r >= rows || h >= ngram_heads || d >= ple_head_dim) return;
-
-    auto hist_at = [&](int idx) -> int64_t {
-        return idx < 2 ? token_hist[idx] : static_cast<int64_t>(token_ids[idx - 2]);
-    };
-    const int p = r + 2;
-    const int64_t t0 = hist_at(p);
-    int64_t t1;
-    int64_t t2;
-    if (branch_parent_ptr != nullptr && r == rows - 1) {
-        const int bp = branch_parent_ptr[0];
-        t1 = hist_at(bp + 2);
-        t2 = (t1 == eos_id) ? eos_id : hist_at(bp + 1);
-    } else {
-        t1 = hist_at(p - 1);
-        t2 = (t1 == eos_id) ? eos_id : hist_at(p - 2);
-    }
-
-    const int64_t m0 = multipliers[0];
-    const int64_t m1 = multipliers[1];
-    const int64_t m2 = multipliers[2];
-    int64_t mixed = (t0 * m0) ^ (t1 * m1);
-    if (h >= heads_per_ngram) {
-        mixed ^= (t2 * m2);
-    }
-    const int64_t mod = head_vocab_sizes[h];
-    int64_t rem = mixed % mod;
-    if (rem < 0) rem += mod;
-    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
-
-    out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
-        ple_table[row_id * ple_head_dim + d];"#;
-    }
-}
-
 #[doc("Declarative ScalarKernel Qwen 4 staged FP8 E4M3 -> BF16 PLE dequantization (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dequant_staged_fp8(
@@ -1378,63 +1377,6 @@ kernel qwen4_ple_gate(
     }
 }
 
-#[doc("Composable Scan IR Qwen 4 PLE dilated causal conv1d + gated residual add (K=4, dilation=3, exact 7-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add(
-    out hidden_states: bf16,
-    weight gated_value: bf16,
-    weight x_normed: bf16,
-    weight weight: bf16,
-    out conv_state: bf16,
-    param rows: i32,
-    param channels: i32,
-) {
-    scan causal_conv1d(
-        kernel_size = 4,
-        dilation = 3,
-        nominal_channels = 8192,
-        channels = channels,
-        rows = rows,
-        input = x_normed,
-        weight = weight,
-        state = conv_state,
-        output = hidden_states,
-    ) {
-        epilogue {
-            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
-        }
-    }
-}
-
-#[doc("Composable Scan IR Qwen 4 PLE parallel dilated causal conv1d + gated residual add (K=4, dilation=3, exact 7-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_parallel(
-    out hidden_states: bf16,
-    weight gated_value: bf16,
-    weight x_normed: bf16,
-    weight weight: bf16,
-    weight conv_state: bf16,
-    param rows: i32,
-    param channels: i32,
-) {
-    scan causal_conv1d(
-        mode = parallel(8),
-        kernel_size = 4,
-        dilation = 3,
-        nominal_channels = 8192,
-        channels = channels,
-        rows = rows,
-        input = x_normed,
-        weight = weight,
-        state = conv_state,
-        output = hidden_states,
-    ) {
-        epilogue {
-            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
-        }
-    }
-}
-
 #[doc("Composable Scan IR Qwen 4 PLE dilated conv1d state update (K=4, dilation=3, exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dilated_conv_update_state(
@@ -1453,133 +1395,6 @@ kernel qwen4_ple_dilated_conv_update_state(
         input = x_normed,
         state = conv_state,
     );
-}
-
-#[doc("Composable Scan IR Qwen 4 PLE verify dilated causal conv1d + history recording (K=4, dilation=3, exact 9-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_verify(
-    out hidden_states: bf16,
-    weight gated_value: bf16,
-    weight x_normed: bf16,
-    weight weight: bf16,
-    weight conv_in: bf16,
-    out conv_hist: bf16,
-    act branch_parent_ptr: i32,
-    param rows: i32,
-    param channels: i32,
-) {
-    scan causal_conv1d(
-        mode = verify_history,
-        kernel_size = 4,
-        dilation = 3,
-        nominal_channels = 8192,
-        channels = channels,
-        rows = rows,
-        input = x_normed,
-        weight = weight,
-        state = conv_in,
-        output = hidden_states,
-        hist = conv_hist,
-        branch_parent = branch_parent_ptr,
-    ) {
-        epilogue {
-            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
-        }
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_ple_gather_fp8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_gather_fp8_batch<N: dim = 1>(
-    weight ple_table: Tensor<[N], fp8_e4m3>,
-    param ple_weight_scale: f32,
-    weight token_ids: Tensor<[N], u32>,
-    weight hist_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight multipliers: Tensor<[N], i64>,
-    weight head_vocab_sizes: Tensor<[N], i64>,
-    weight head_offsets: Tensor<[N], i64>,
-    out out: Tensor<[N], bf16>,
-    param batch: i32,
-    param heads_per_ngram: i32,
-    param ple_head_dim: i32,
-    param eos_id: i64,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = static_cast<int>(blockIdx.x);
-    const int h = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);
-    const int ngram_heads = 2 * heads_per_ngram;
-    if (r >= batch || h >= ngram_heads || d >= ple_head_dim) return;
-
-    const int64_t* token_hist = reinterpret_cast<const int64_t*>(hist_ptrs[slot_ids[r]]);
-    const int64_t t0 = static_cast<int64_t>(token_ids[r]);
-    const int64_t t1 = token_hist[1];
-    const int64_t t2 = (t1 == eos_id) ? eos_id : token_hist[0];
-
-    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
-    if (h >= heads_per_ngram) mixed ^= (t2 * multipliers[2]);
-    const int64_t mod = head_vocab_sizes[h];
-    int64_t rem = mixed % mod;
-    if (rem < 0) rem += mod;
-    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
-
-    const uint8_t fp8_byte = ple_table[row_id * ple_head_dim + d];
-    out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
-        f32_to_bf16(e4m3_to_f32(fp8_byte) * ple_weight_scale);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_ple_gather_bf16_batch` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_gather_bf16_batch<N: dim = 1>(
-    weight ple_table: Tensor<[N], bf16>,
-    weight token_ids: Tensor<[N], u32>,
-    weight hist_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight multipliers: Tensor<[N], i64>,
-    weight head_vocab_sizes: Tensor<[N], i64>,
-    weight head_offsets: Tensor<[N], i64>,
-    out out: Tensor<[N], bf16>,
-    param batch: i32,
-    param heads_per_ngram: i32,
-    param ple_head_dim: i32,
-    param eos_id: i64,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = static_cast<int>(blockIdx.x);
-    const int h = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);
-    const int ngram_heads = 2 * heads_per_ngram;
-    if (r >= batch || h >= ngram_heads || d >= ple_head_dim) return;
-
-    const int64_t* token_hist = reinterpret_cast<const int64_t*>(hist_ptrs[slot_ids[r]]);
-    const int64_t t0 = static_cast<int64_t>(token_ids[r]);
-    const int64_t t1 = token_hist[1];
-    const int64_t t2 = (t1 == eos_id) ? eos_id : token_hist[0];
-
-    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
-    if (h >= heads_per_ngram) mixed ^= (t2 * multipliers[2]);
-    const int64_t mod = head_vocab_sizes[h];
-    int64_t rem = mixed % mod;
-    if (rem < 0) rem += mod;
-    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
-
-    out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
-        ple_table[row_id * ple_head_dim + d];"#;
-    }
 }
 
 #[doc("Qwen 4 batched PLE 2-token history update via pointer table (exact 4-arg ABI).")]
@@ -1602,182 +1417,6 @@ kernel qwen4_ple_update_hist_batch<N: dim = 1>(
         hist[0] = hist[1];
         hist[1] = static_cast<int64_t>(token_ids[idx]);
     }"#;
-    }
-}
-
-#[doc("Composable Scan IR Qwen 4 PLE batched indirect dilated causal conv1d + add (K=4, dilation=3, exact 8-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_batch(
-    out hidden_states: bf16,
-    weight gated_value: bf16,
-    weight x_normed: bf16,
-    weight weight: bf16,
-    weight conv_ptrs: u64,
-    weight slot_ids: i32,
-    param batch: i32,
-    param channels: i32,
-) {
-    scan causal_conv1d(
-        mode = batch_indirect(x),
-        kernel_size = 4,
-        dilation = 3,
-        nominal_channels = 8192,
-        channels = channels,
-        batch = batch,
-        input = x_normed,
-        weight = weight,
-        output = hidden_states,
-        ptrs = conv_ptrs,
-        slot_ids = slot_ids,
-    ) {
-        epilogue {
-            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
-        }
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_ple_gather_fp8_batch_verify` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_gather_fp8_batch_verify<N: dim = 1>(
-    weight ple_table: Tensor<[N], fp8_e4m3>,
-    param ple_weight_scale: f32,
-    weight token_ids: Tensor<[N], u32>,
-    weight hist_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight multipliers: Tensor<[N], i64>,
-    weight head_vocab_sizes: Tensor<[N], i64>,
-    weight head_offsets: Tensor<[N], i64>,
-    out out: Tensor<[N], bf16>,
-    param batch: i32,
-    param w: i32,
-    param heads_per_ngram: i32,
-    param ple_head_dim: i32,
-    param eos_id: i64,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = static_cast<int>(blockIdx.x);
-    const int h = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);
-    const int ngram_heads = 2 * heads_per_ngram;
-    if (r >= batch * w || h >= ngram_heads || d >= ple_head_dim) return;
-
-    const int b = r / w;
-    const int j = r - b * w;
-    const int base = b * w;
-    const int64_t* token_hist = reinterpret_cast<const int64_t*>(hist_ptrs[slot_ids[b]]);
-    const int64_t t0 = static_cast<int64_t>(token_ids[base + j]);
-    const int64_t t1 = (j == 0) ? token_hist[1] : static_cast<int64_t>(token_ids[base + j - 1]);
-    const int64_t t2 = (t1 == eos_id)
-                           ? eos_id
-                           : ((j == 0) ? token_hist[0]
-                                       : ((j == 1) ? token_hist[1]
-                                                   : static_cast<int64_t>(token_ids[base + j - 2])));
-
-    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
-    if (h >= heads_per_ngram) mixed ^= (t2 * multipliers[2]);
-    const int64_t mod = head_vocab_sizes[h];
-    int64_t rem = mixed % mod;
-    if (rem < 0) rem += mod;
-    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
-
-    const uint8_t fp8_byte = ple_table[row_id * ple_head_dim + d];
-    out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
-        f32_to_bf16(e4m3_to_f32(fp8_byte) * ple_weight_scale);"#;
-    }
-}
-
-#[doc("Qwen 4 kernel `qwen4_ple_gather_bf16_batch_verify` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_gather_bf16_batch_verify<N: dim = 1>(
-    weight ple_table: Tensor<[N], bf16>,
-    weight token_ids: Tensor<[N], u32>,
-    weight hist_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight multipliers: Tensor<[N], i64>,
-    weight head_vocab_sizes: Tensor<[N], i64>,
-    weight head_offsets: Tensor<[N], i64>,
-    out out: Tensor<[N], bf16>,
-    param batch: i32,
-    param w: i32,
-    param heads_per_ngram: i32,
-    param ple_head_dim: i32,
-    param eos_id: i64,
-) {
-    schedule {
-        threads: 256,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = static_cast<int>(blockIdx.x);
-    const int h = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);
-    const int ngram_heads = 2 * heads_per_ngram;
-    if (r >= batch * w || h >= ngram_heads || d >= ple_head_dim) return;
-
-    const int b = r / w;
-    const int j = r - b * w;
-    const int base = b * w;
-    const int64_t* token_hist = reinterpret_cast<const int64_t*>(hist_ptrs[slot_ids[b]]);
-    const int64_t t0 = static_cast<int64_t>(token_ids[base + j]);
-    const int64_t t1 = (j == 0) ? token_hist[1] : static_cast<int64_t>(token_ids[base + j - 1]);
-    const int64_t t2 = (t1 == eos_id)
-                           ? eos_id
-                           : ((j == 0) ? token_hist[0]
-                                       : ((j == 1) ? token_hist[1]
-                                                   : static_cast<int64_t>(token_ids[base + j - 2])));
-
-    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
-    if (h >= heads_per_ngram) mixed ^= (t2 * multipliers[2]);
-    const int64_t mod = head_vocab_sizes[h];
-    int64_t rem = mixed % mod;
-    if (rem < 0) rem += mod;
-    const uint64_t row_id = static_cast<uint64_t>(rem + head_offsets[h]);
-
-    out[static_cast<uint64_t>(r) * (ngram_heads * ple_head_dim) + h * ple_head_dim + d] =
-        ple_table[row_id * ple_head_dim + d];"#;
-    }
-}
-
-#[doc("Composable Scan IR Qwen 4 PLE batched verify dilated causal conv1d + add (K=4, dilation=3, exact 10-arg ABI).")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_batch_verify(
-    out hidden_states: bf16,
-    weight gated_value: bf16,
-    weight x_normed: bf16,
-    weight weight: bf16,
-    weight conv_ptrs: u64,
-    weight slot_ids: i32,
-    out x_hist: bf16,
-    param batch: i32,
-    param w: i32,
-    param channels: i32,
-) {
-    scan causal_conv1d(
-        mode = batch_verify_indirect(x),
-        kernel_size = 4,
-        dilation = 3,
-        nominal_channels = 8192,
-        channels = channels,
-        batch = batch,
-        window = w,
-        input = x_normed,
-        weight = weight,
-        output = hidden_states,
-        hist = x_hist,
-        ptrs = conv_ptrs,
-        slot_ids = slot_ids,
-    ) {
-        epilogue {
-            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
-        }
     }
 }
 
@@ -1836,4 +1475,203 @@ kernel qwen4_ple_commit_batch<N: dim = 1>(
         }
     }"#;
     }
+}
+
+#[doc("Qwen 4 kernel `{Slug}` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_ple_gather_tmpl<N: dim = 1, TableT: dtype, comptime IsFp8: bool, comptime Slug: str>(
+    weight ple_table: Tensor<[N], TableT>,
+    comptime if IsFp8 {
+        param ple_weight_scale: f32,
+    }
+    weight token_ids: Tensor<[N], u32>,
+    weight token_hist: Tensor<[N], i64>,
+    weight multipliers: Tensor<[N], i64>,
+    weight head_vocab_sizes: Tensor<[N], i64>,
+    weight head_offsets: Tensor<[N], i64>,
+    out out: Tensor<[N], bf16>,
+    act branch_parent_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param heads_per_ngram: i32,
+    param ple_head_dim: i32,
+    param eos_id: i64,
+) {
+    uses qwen4_hc_ple_gather;
+
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        comptime if IsFp8 {
+            body r#"    qwen4_ple_gather_impl<true>(
+        ple_table, ple_weight_scale, token_ids, token_hist, multipliers, head_vocab_sizes,
+        head_offsets, out, branch_parent_ptr, rows, heads_per_ngram, ple_head_dim, eos_id);"#;
+        } else {
+            body r#"    qwen4_ple_gather_impl<false>(
+        ple_table, 1.0f, token_ids, token_hist, multipliers, head_vocab_sizes,
+        head_offsets, out, branch_parent_ptr, rows, heads_per_ngram, ple_head_dim, eos_id);"#;
+        }
+    }
+}
+
+#[doc("Qwen 4 kernel `{Slug}` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_ple_gather_batch_tmpl<
+    N: dim = 1,
+    TableT: dtype,
+    comptime IsFp8: bool,
+    comptime IsVerify: bool,
+    comptime Slug: str,
+>(
+    weight ple_table: Tensor<[N], TableT>,
+    comptime if IsFp8 {
+        param ple_weight_scale: f32,
+    }
+    weight token_ids: Tensor<[N], u32>,
+    weight hist_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight multipliers: Tensor<[N], i64>,
+    weight head_vocab_sizes: Tensor<[N], i64>,
+    weight head_offsets: Tensor<[N], i64>,
+    out out: Tensor<[N], bf16>,
+    param batch: i32,
+    comptime if IsVerify {
+        param w: i32,
+    }
+    param heads_per_ngram: i32,
+    param ple_head_dim: i32,
+    param eos_id: i64,
+) {
+    uses qwen4_hc_ple_gather;
+
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        comptime if IsFp8 {
+            comptime if IsVerify {
+                body r#"    qwen4_ple_gather_batch_impl<true, true>(
+        ple_table, ple_weight_scale, token_ids, hist_ptrs, slot_ids, multipliers, head_vocab_sizes,
+        head_offsets, out, batch, w, heads_per_ngram, ple_head_dim, eos_id);"#;
+            } else {
+                body r#"    qwen4_ple_gather_batch_impl<true, false>(
+        ple_table, ple_weight_scale, token_ids, hist_ptrs, slot_ids, multipliers, head_vocab_sizes,
+        head_offsets, out, batch, 1, heads_per_ngram, ple_head_dim, eos_id);"#;
+            }
+        } else {
+            comptime if IsVerify {
+                body r#"    qwen4_ple_gather_batch_impl<false, true>(
+        ple_table, 1.0f, token_ids, hist_ptrs, slot_ids, multipliers, head_vocab_sizes,
+        head_offsets, out, batch, w, heads_per_ngram, ple_head_dim, eos_id);"#;
+            } else {
+                body r#"    qwen4_ple_gather_batch_impl<false, false>(
+        ple_table, 1.0f, token_ids, hist_ptrs, slot_ids, multipliers, head_vocab_sizes,
+        head_offsets, out, batch, 1, heads_per_ngram, ple_head_dim, eos_id);"#;
+            }
+        }
+    }
+}
+
+#[doc("Composable Scan IR Qwen 4 PLE {Desc} dilated causal conv1d + gated residual add (K=4, dilation=3).")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_ple_dilated_conv_add_tmpl<comptime Mode: u32, comptime Desc: str>(
+    out hidden_states: bf16,
+    weight gated_value: bf16,
+    weight x_normed: bf16,
+    weight weight: bf16,
+    comptime if Mode == 0 {
+        out conv_state: bf16,
+        param rows: i32,
+    } else if Mode == 1 {
+        weight conv_state: bf16,
+        param rows: i32,
+    } else if Mode == 2 {
+        weight conv_in: bf16,
+        out conv_hist: bf16,
+        act branch_parent_ptr: i32,
+        param rows: i32,
+    } else if Mode == 3 {
+        weight conv_ptrs: u64,
+        weight slot_ids: i32,
+        param batch: i32,
+    } else {
+        weight conv_ptrs: u64,
+        weight slot_ids: i32,
+        out x_hist: bf16,
+        param batch: i32,
+        param w: i32,
+    }
+    param channels: i32,
+) {
+    scan causal_conv1d(
+        comptime if Mode == 1 {
+            mode = parallel(8),
+        } else if Mode == 2 {
+            mode = verify_history,
+        } else if Mode == 3 {
+            mode = batch_indirect(x),
+        } else if Mode == 4 {
+            mode = batch_verify_indirect(x),
+        }
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        comptime if Mode < 3 {
+            rows = rows,
+        } else {
+            batch = batch,
+        }
+        comptime if Mode == 4 {
+            window = w,
+        }
+        input = x_normed,
+        weight = weight,
+        comptime if Mode < 2 {
+            state = conv_state,
+        } else if Mode == 2 {
+            state = conv_in,
+        }
+        output = hidden_states,
+        comptime if Mode == 2 {
+            hist = conv_hist,
+            branch_parent = branch_parent_ptr,
+        } else if Mode == 3 {
+            ptrs = conv_ptrs,
+            slot_ids = slot_ids,
+        } else if Mode == 4 {
+            hist = x_hist,
+            ptrs = conv_ptrs,
+            slot_ids = slot_ids,
+        }
+    ) {
+        epilogue {
+            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
+        }
+    }
+}
+
+for comptime (Slug, TableT, IsFp8) in [("qwen4_ple_gather_fp8", fp8_e4m3, true), ("qwen4_ple_gather_bf16", bf16, false)] {
+    export qwen4_ple_gather_tmpl<TableT, IsFp8, Slug> as "{Slug}";
+}
+
+for comptime (Slug, TableT, IsFp8, IsVerify) in [
+    ("qwen4_ple_gather_fp8_batch", fp8_e4m3, true, false),
+    ("qwen4_ple_gather_bf16_batch", bf16, false, false),
+    ("qwen4_ple_gather_fp8_batch_verify", fp8_e4m3, true, true),
+    ("qwen4_ple_gather_bf16_batch_verify", bf16, false, true),
+] {
+    export qwen4_ple_gather_batch_tmpl<TableT, IsFp8, IsVerify, Slug> as "{Slug}";
+}
+
+for comptime (Slug, Mode, Desc) in [
+    ("qwen4_ple_dilated_conv_add", 0, ""),
+    ("qwen4_ple_dilated_conv_add_parallel", 1, "parallel"),
+    ("qwen4_ple_dilated_conv_add_verify", 2, "verify"),
+    ("qwen4_ple_dilated_conv_add_batch", 3, "batched indirect"),
+    ("qwen4_ple_dilated_conv_add_batch_verify", 4, "batched verify"),
+] {
+    export qwen4_ple_dilated_conv_add_tmpl<Mode, Desc> as "{Slug}";
 }

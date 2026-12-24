@@ -14,13 +14,7 @@
 //!      `BlockIr` builders (`build_moe_expert_w1_act`, `build_moe_expert_down_combine`) are
 //!      provided here and verified via `eval_block_ir` FP64 parity for future grid unification.
 //!
-//! 2. **Promoted Universal `H256QuantB256f` Activation Quantizer**:
-//!    - `KernelBody::H256QuantB256f` (`qwen4_metal_h256_quant_b256f_bf16` and any `op h256_quant_b256f`):
-//!      SplitMix64 sign flip (via portable 16-bit packed `SharedAlloc::with_init_values` LUT so
-//!      even 32-bit Vulkan/WGSL backends produce bit-exact signs) + 256-point orthonormal FWHT
-//!      (3 local radix-2 + 5 `warp_shfl_xor` stages) + block-256 symmetric INT8 quantization.
-//!
-//! 3. **Composable Universal `BlockIr` GEMV / `Dot4I8` HINT4XL / `TileMmaCompute` GEMM Templates**:
+//! 2. **Composable Universal `BlockIr` GEMV / `Dot4I8` HINT4XL / `TileMmaCompute` GEMM Templates**:
 //!    - `build_gemv_int8_rowwise_f32`: universal 4-warp multi-token (`T_TILE=4`) row-wise INT8 x
 //!      BF16 -> FP32 GEMV with `out_mul` + `softcap` (wired into ROCm's `emit_utility_desc_rocm`
 //!      while preserving CUDA's `PRMT+HADD2+L2::256B` fast path).
@@ -42,8 +36,7 @@ use crate::dsl::{
         l_store_shared_f32, l_store_shared_u32, l_when, lane_id, lane_pred, let_bool, let_f32,
         let_u32, load_bf16, load_e4m3, load_f16, load_f32, load_global, load_shared_f32,
         load_shared_u32, load_u8, load_u32, mk_kernel, select, sync_cta, tid_x, tile_mma_shared,
-        u32_lit, u64_lit, uniform_for_u32, var, warp_id, warp_reduce_max, warp_reduce_sum,
-        warp_shfl_xor,
+        u32_lit, u64_lit, uniform_for_u32, var, warp_id, warp_reduce_sum,
     },
     block_ir::{
         BlockExpr, BlockKernel, BlockQuantAccess, LaneStmt, LaunchGeometry, QuantDecodeMode,
@@ -784,7 +777,7 @@ pub fn build_gemv_int8_rowwise_f32(
 }
 
 // ============================================================================
-// 5. KernelBody::H256QuantB256f — PROMOTED
+// 5. SplitMix64 Sign Bit Reference Helper (used by H256 FWHT FP64 parity tests)
 // ============================================================================
 
 /// Exact SplitMix64 sign bit (`0` => `+1.0`, `1` => `-1.0`) matching `siphon_hint4` and
@@ -796,191 +789,6 @@ pub const fn splitmix64_h256_sign_bit(k: u64) -> u32 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
     (z & 1) as u32
-}
-
-/// Builds a 4-pass-verified `BlockKernel` for `KernelBody::H256QuantB256f`:
-/// Randomized SplitMix64 sign flip + 256-point orthonormal FWHT (`1/16 * H_256`) + symmetric
-/// block-256 INT8 quantization (`x_scales[gb] = amax / 127`, `x_i8 = rint(v * 127 / amax)`).
-///
-/// Packs 16 SplitMix64 sign bits per `u32` entry in a static `SharedAlloc::with_init_values` LUT
-/// (values in `0..=65535`, lossless in IEEE-754 `f32`/`f64`) so every backend — including 32-bit
-/// Vulkan GLSL and WebGPU WGSL — computes bit-identical signs without 64-bit integer arithmetic.
-///
-/// Launch: `grid = [ceil((rows * (K / 256)) / warps), 1, 1]`, `block = [threads, 1, 1]`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes SplitMix64 sign LUT, 8-stage FWHT-256 (3 local + 5 warp XOR), and block-256 INT8 quant."
-)]
-pub(crate) fn build_h256_quant_b256f(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-    cols: usize,
-    act_enc: QuantEncoding,
-) -> BlockKernel {
-    let warps = (launch.block_dim[0] / 32).max(1);
-    let table_k = cols.max(8192).next_multiple_of(256);
-    let table_words = table_k / 16;
-    let mut sign_words = Vec::with_capacity(table_words);
-    for w in 0..table_words {
-        let mut mask = 0u32;
-        for b in 0..16u32 {
-            let bit = splitmix64_h256_sign_bit((w as u64) * 16 + u64::from(b));
-            mask |= bit << b;
-        }
-        sign_words.push(f64::from(mask));
-    }
-    let shared = vec![SharedAlloc::with_init_values(
-        "s_sign16",
-        ScalarType::U32,
-        sign_words,
-        0,
-    )];
-
-    let mut load_and_local_fwht: Vec<LaneStmt> = vec![
-        l_let_u32("row", var("gb") / var("num_hblks")),
-        l_let_u32("hb", var("gb") - var("row") * var("num_hblks")),
-        l_let_u32(
-            "k_base",
-            (var("hb") << u32_lit(8)) + (var("lane") << u32_lit(3)),
-        ),
-        l_let_u64(
-            "elem_base",
-            var("row").to_u64() * var("K").to_u64() + var("k_base").to_u64(),
-        ),
-        l_let_u32(
-            "sign_word",
-            load_shared_u32(
-                "s_sign16",
-                (var("k_base") >> u32_lit(4)) % u32_lit(table_words as u32),
-                AccessScope::CrossWarp,
-            ),
-        ),
-        l_let_u32("bit_base", (var("lane") & u32_lit(1)) << u32_lit(3)),
-    ];
-
-    for i in 0..8u32 {
-        let idx = if i == 0 {
-            var("elem_base")
-        } else {
-            var("elem_base") + u64_lit(u64::from(i))
-        };
-        let raw = match act_enc {
-            QuantEncoding::F16 => load_f16("x_in", idx),
-            QuantEncoding::F32 => load_f32("x_in", idx),
-            _ => load_bf16("x_in", idx),
-        };
-        let neg_bit =
-            ((var("sign_word") >> (var("bit_base") + u32_lit(i))) & u32_lit(1)).ne_val(u32_lit(0));
-        load_and_local_fwht.push(l_let_f32(format!("raw_{i}"), raw));
-        load_and_local_fwht.push(l_assign(
-            format!("v{i}"),
-            select(neg_bit, -var(format!("raw_{i}")), var(format!("raw_{i}"))),
-        ));
-    }
-
-    // 3 local radix-2 Walsh-Hadamard stages (stride 1, 2, 4 within each lane's 8 elements).
-    for (stage, pairs) in [
-        (1usize, [(0, 1), (2, 3), (4, 5), (6, 7)]),
-        (2usize, [(0, 2), (1, 3), (4, 6), (5, 7)]),
-        (3usize, [(0, 4), (1, 5), (2, 6), (3, 7)]),
-    ] {
-        for (a, b) in pairs {
-            let ta = format!("s{stage}_a_{a}");
-            let tb = format!("s{stage}_b_{b}");
-            load_and_local_fwht.push(l_let_f32(&ta, var(format!("v{a}"))));
-            load_and_local_fwht.push(l_let_f32(&tb, var(format!("v{b}"))));
-            load_and_local_fwht.push(l_assign(format!("v{a}"), var(&ta) + var(&tb)));
-            load_and_local_fwht.push(l_assign(format!("v{b}"), var(&ta) - var(&tb)));
-        }
-    }
-
-    let mut body = vec![
-        let_u32("num_hblks", var("K") >> u32_lit(8)),
-        let_u32("total_blks", var("rows") * var("num_hblks")),
-        let_u32("lane", lane_id()),
-        let_u32("gb", bid_x() * u32_lit(warps) + warp_id()),
-        let_bool("in_bounds", var("gb").lt(var("total_blks"))),
-    ];
-    for i in 0..8u32 {
-        body.push(let_f32(format!("v{i}"), f32_lit(0.0)));
-    }
-    body.push(lane_pred(var("in_bounds"), load_and_local_fwht));
-
-    // 5 cross-lane warp XOR butterfly stages (stride 8, 16, 32, 64, 128) at top-level lockstep.
-    for bit in [1u32, 2, 4, 8, 16] {
-        let lo_name = format!("lo_{bit}");
-        body.push(let_bool(
-            &lo_name,
-            (var("lane") & u32_lit(bit)).eq_val(u32_lit(0)),
-        ));
-        for i in 0..8u32 {
-            let vi = format!("v{i}");
-            let peer = format!("o_{bit}_{i}");
-            body.push(let_f32(&peer, warp_shfl_xor(var(&vi), u32_lit(bit))));
-            body.push(assign(
-                &vi,
-                select(var(&lo_name), var(&vi) + var(&peer), var(&peer) - var(&vi)),
-            ));
-        }
-    }
-
-    // Scale by 1 / sqrt(256) = 0.0625 and find warp-wide absmax.
-    body.push(let_f32("amax", f32_lit(0.0)));
-    for i in 0..8u32 {
-        let vi = format!("v{i}");
-        body.push(assign(&vi, var(&vi) * f32_lit(0.0625)));
-        body.push(assign("amax", var("amax").max(var(&vi).abs())));
-    }
-    body.push(assign("amax", warp_reduce_max(var("amax"))));
-
-    let mut store_body: Vec<LaneStmt> = vec![
-        l_let_u32("row", var("gb") / var("num_hblks")),
-        l_let_u32("hb", var("gb") - var("row") * var("num_hblks")),
-        l_let_u32(
-            "k_base",
-            (var("hb") << u32_lit(8)) + (var("lane") << u32_lit(3)),
-        ),
-        l_let_u64(
-            "elem_base",
-            var("row").to_u64() * var("K").to_u64() + var("k_base").to_u64(),
-        ),
-        l_let_f32(
-            "inv",
-            select(
-                var("amax").gt(f32_lit(1e-8)),
-                f32_lit(127.0) / var("amax"),
-                f32_lit(0.0),
-            ),
-        ),
-        l_when(
-            var("lane").eq_val(u32_lit(0)),
-            vec![l_store_f32(
-                "x_scales",
-                var("gb").to_u64(),
-                var("amax") / f32_lit(127.0),
-            )],
-        ),
-    ];
-    for i in 0..8u32 {
-        let idx = if i == 0 {
-            var("elem_base")
-        } else {
-            var("elem_base") + u64_lit(u64::from(i))
-        };
-        let qf = (var(format!("v{i}")) * var("inv"))
-            .round_even()
-            .clamp(f32_lit(-127.0), f32_lit(127.0));
-        store_body.push(l_store_global(
-            "x_i8",
-            ScalarType::I8,
-            idx,
-            qf.to_i32().cast(ScalarType::I8),
-        ));
-    }
-    body.push(lane_pred(var("in_bounds"), store_body));
-
-    mk_kernel(name, abi, launch, shared, body)
 }
 
 // ============================================================================

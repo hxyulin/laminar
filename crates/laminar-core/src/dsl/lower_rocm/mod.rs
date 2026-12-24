@@ -19,12 +19,10 @@ use crate::dsl::{
 };
 
 mod attention;
-mod dflash;
 mod gemm;
 mod moe;
 
 use attention::emit_attention_desc_rocm;
-use dflash::emit_dflash_desc_rocm;
 use gemm::emit_tiled_gemm_desc_rocm;
 use moe::emit_moe_desc_rocm;
 
@@ -431,7 +429,12 @@ fn emit_rocm_body(
             Ok(emit_attention_desc_rocm(src, entry_symbol, spec, program))
         }
         KernelBody::MoeDesc(spec) => Ok(emit_moe_desc_rocm(src, entry_symbol, spec, program)),
-        KernelBody::DflashDesc(spec) => Ok(emit_dflash_desc_rocm(src, entry_symbol, spec, program)),
+        KernelBody::DflashDesc(spec) => {
+            unreachable!(
+                "DflashOp::{:?} is lowered via universal BlockIr (try_lower_to_block_ir)",
+                spec.op
+            )
+        }
         KernelBody::UtilityDesc(spec) => emit_utility_desc_rocm(src, entry_symbol, spec, program),
         KernelBody::Custom(custom) => {
             let mut param_strs = Vec::with_capacity(custom.args.len() + custom.scalar_params.len());

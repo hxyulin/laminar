@@ -278,9 +278,9 @@ fn test_live_cpu_simd_fused_elementwise_and_layernorm() {
     let prog = KernelProgram {
         name: "test_fused_silu_scale".to_owned(),
         entry_symbol: None,
-        body: KernelBody::FusedElementwise {
-            num_inputs: 2,
-            steps: vec![
+        body: KernelBody::ScalarKernel(laminar_core::dsl::ScalarKernelSpec::from_pointwise(
+            2,
+            &[
                 PointwiseStep {
                     op: PointwiseOp::Add,
                     args: vec![0, 1],
@@ -294,9 +294,9 @@ fn test_live_cpu_simd_fused_elementwise_and_layernorm() {
                     args: vec![3],
                 },
             ],
-            output_steps: vec![2],
-            act_enc: QuantEncoding::F32,
-        },
+            &[2],
+            QuantEncoding::F32,
+        )),
         schedule: test_schedule(),
         epilogue: Vec::new(),
         tune_space: None,
@@ -2062,9 +2062,9 @@ fn test_live_metal_fused_elementwise_and_softmax() {
     let prog = KernelProgram {
         name: "metal_fused_add_silu".to_owned(),
         entry_symbol: None,
-        body: KernelBody::FusedElementwise {
-            num_inputs: 2,
-            steps: vec![
+        body: KernelBody::ScalarKernel(laminar_core::dsl::ScalarKernelSpec::from_pointwise(
+            2,
+            &[
                 PointwiseStep {
                     op: PointwiseOp::Add,
                     args: vec![0, 1],
@@ -2074,9 +2074,9 @@ fn test_live_metal_fused_elementwise_and_softmax() {
                     args: vec![2],
                 },
             ],
-            output_steps: vec![1],
-            act_enc: QuantEncoding::F32,
-        },
+            &[1],
+            QuantEncoding::F32,
+        )),
         schedule: test_schedule(),
         epilogue: Vec::new(),
         tune_space: None,
@@ -2129,11 +2129,10 @@ fn test_live_metal_fused_elementwise_and_softmax() {
     let sm_prog = KernelProgram {
         name: "metal_softmax_f32".to_owned(),
         entry_symbol: None,
-        body: KernelBody::Softmax {
-            cols: 32,
-            act_enc: QuantEncoding::F32,
-            backward: false,
-        },
+        body: KernelBody::ScalarKernel(laminar_core::dsl::ScalarKernelSpec::softmax(
+            false,
+            QuantEncoding::F32,
+        )),
         schedule: test_schedule(),
         epilogue: Vec::new(),
         tune_space: None,

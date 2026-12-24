@@ -347,7 +347,7 @@ const fn classify_conflict(first: &SharedAccess, second: &SharedAccess) -> Optio
 pub fn verify_program_memory_model(
     program: &crate::dsl::KernelProgram,
 ) -> Result<(), Vec<MemoryRace>> {
-    use crate::dsl::{KernelBody, ReduceScope, StagingMode};
+    use crate::dsl::{KernelBody, StagingMode};
 
     let sched = &program.schedule;
     match &program.body {
@@ -410,30 +410,6 @@ pub fn verify_program_memory_model(
                     kind: AccessKind::Read,
                     scope: AccessScope::CrossWarp,
                 }),
-            ];
-            m.verify(&ops)
-        }
-        KernelBody::RmsNorm { .. } | KernelBody::LayerNorm { .. } => {
-            if sched.reduce_scope == ReduceScope::Warp {
-                return Ok(());
-            }
-            let mut m = CtaMemoryModel::new();
-            let warp_sums = m.add_region("warp_sums", 0, 128);
-            let ops = vec![
-                SyncOp::Access(SharedAccess {
-                    label: "write_warp_sum".to_owned(),
-                    region: warp_sums,
-                    kind: AccessKind::Write,
-                    scope: AccessScope::DisjointPerLane,
-                }),
-                SyncOp::CtaBarrier,
-                SyncOp::Access(SharedAccess {
-                    label: "reduce_warp_sums".to_owned(),
-                    region: warp_sums,
-                    kind: AccessKind::Read,
-                    scope: AccessScope::CrossWarp,
-                }),
-                SyncOp::CtaBarrier,
             ];
             m.verify(&ops)
         }

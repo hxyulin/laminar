@@ -59,10 +59,6 @@ pub mod lower_cpu;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_cuda;
 #[cfg(feature = "backend-cuda")]
-pub mod lower_dflash_cuda;
-#[cfg(feature = "backend-metal")]
-pub mod lower_dflash_metal;
-#[cfg(feature = "backend-cuda")]
 pub mod lower_dosa_cuda;
 #[cfg(feature = "backend-metal")]
 pub mod lower_dosa_metal;
@@ -100,6 +96,8 @@ pub mod lower_tiled_gemm_metal;
 #[cfg(feature = "backend-metal")]
 mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_to_block_ir;
+mod lower_to_block_ir_contract;
+mod lower_to_block_ir_epilogue;
 mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_frontier_ext;
 pub mod lower_to_block_ir_horizon2;
@@ -108,6 +106,7 @@ mod lower_to_block_ir_phase2b;
 mod lower_to_block_ir_phase3;
 mod lower_to_block_ir_phase4;
 mod lower_to_block_ir_phase4_sample;
+mod lower_to_block_ir_scan;
 #[cfg(feature = "backend-cuda")]
 pub mod lower_turboquant_cuda;
 #[cfg(feature = "backend-metal")]
@@ -333,9 +332,7 @@ pub use schedule::{
     StageCopyKind, StagingMode, TargetArch, TileSchedule, VULKAN_MAX_SMEM_BYTES,
     VectorizeProofHint, WarpSpecialize,
 };
-pub use spec::{
-    ArgRole, HcInjectMode, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding,
-};
+pub use spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding};
 pub use stdlib::{
     KernelStdlib, MISTRAL5_KERNEL_NAMES, STDLIB_CORE_SUBMODULE_SOURCES, STDLIB_CUSTOM_NAMES,
     STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV, STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin,
@@ -923,13 +920,21 @@ mod tests {
                 preset.name
             );
 
-            // Verify branch-guarded `pdl_wait()` is emitted.
-            assert!(
-                emitted.source.contains("if (pdl_active)")
-                    && emitted.source.contains("siphon_dsl::pdl_wait();"),
-                "PDL kernel {} must emit branch-guarded pdl_wait()",
-                preset.name
-            );
+            // Verify `pdl_wait()` is emitted (branch-guarded on legacy kernels with `pdl_active`,
+            // direct BlockIr `siphon_dsl::pdl_wait()` on declarative BlockKernel/ScalarKernel).
+            let has_wait = emitted.source.contains("siphon_dsl::pdl_wait();");
+            if matches!(
+                preset.body,
+                KernelBody::BlockKernel(_) | KernelBody::ScalarKernel(_)
+            ) {
+                assert!(has_wait, "PDL kernel {} must emit pdl_wait()", preset.name);
+            } else {
+                assert!(
+                    emitted.source.contains("if (pdl_active)") && has_wait,
+                    "PDL kernel {} must emit branch-guarded pdl_wait()",
+                    preset.name
+                );
+            }
 
             // For presets with weight preload before wait, verify preload appears BEFORE pdl_wait()
             // and activation SMEM staging appears AFTER pdl_wait().
@@ -1547,21 +1552,6 @@ mod tests {
                 description: "SWA + sinks + softcap + paged KV decode".to_owned(),
             },
             KernelProgram {
-                name: "test_split_reduce".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::AttentionSplitReduce {
-                    head_dim: 256,
-                    num_q_heads: 24,
-                    split_kv: 4,
-                    out_enc: QuantEncoding::Bf16,
-                    output_gate: false,
-                },
-                schedule: base_sched.clone(),
-                epilogue: Vec::new(),
-                tune_space: None,
-                description: "FlashDecoding stage-2 LSE reduce".to_owned(),
-            },
-            KernelProgram {
                 name: "test_prefill_gqa".to_owned(),
                 entry_symbol: None,
                 body: KernelBody::AttentionPrefill {
@@ -1579,22 +1569,6 @@ mod tests {
                 epilogue: Vec::new(),
                 tune_space: None,
                 description: "Causal GQA prefill".to_owned(),
-            },
-            KernelProgram {
-                name: "test_mla_deepseek".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::MlaDecode {
-                    kv_lora_rank: 512,
-                    qk_rope_head_dim: 64,
-                    v_head_dim: 128,
-                    num_q_heads: 128,
-                    kv_enc: QuantEncoding::Fp8E4m3,
-                    split_kv: 4,
-                },
-                schedule: base_sched.clone(),
-                epilogue: Vec::new(),
-                tune_space: None,
-                description: "DeepSeek MLA absorbed decode".to_owned(),
             },
             KernelProgram {
                 name: "test_gdn_qwen27b".to_owned(),
@@ -1625,20 +1599,6 @@ mod tests {
                 epilogue: Vec::new(),
                 tune_space: None,
                 description: "Depthwise causal conv1d + SiLU".to_owned(),
-            },
-            KernelProgram {
-                name: "test_mamba2_ssm".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::RecurrentSsmStep {
-                    num_heads: 64,
-                    head_dim: 64,
-                    d_state: 128,
-                    state_enc: QuantEncoding::F32,
-                },
-                schedule: base_sched.clone(),
-                epilogue: Vec::new(),
-                tune_space: None,
-                description: "Mamba-2 SSD recurrent step".to_owned(),
             },
             KernelProgram {
                 name: "test_rope_qknorm_kv_write".to_owned(),
@@ -1780,10 +1740,20 @@ kernel fp8_dw {
 
         let rms_fp8 = KernelProgram::from_lam(
             r"
-kernel rms_fp8_out {
-    op rms_norm(hidden = 4096, eps = 1e-5, one_plus_weight = false);
+kernel rms_fp8_out(
+    act x: bf16,
+    weight weight: bf16,
+    out out: fp8_e4m3,
+    param rows: i32,
+    param hidden: i32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let xv = x[r, c];
+        let inv = rsqrt(mean(xv * xv) + eps);
+        out[r, c] = xv * inv * weight[c];
+    }
     schedule { threads: 256, tile: (1, 1, 4096), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 4, load: cached_ca, stages: 1, preload: 0, reduce: block, mma: none, }
-    epilogue { quantize_out(fp8_e4m3); }
 }
 ",
         )
@@ -1791,14 +1761,10 @@ kernel rms_fp8_out {
         let rms_cu = rms_fp8
             .emit(TargetArch::CudaSm89)
             .expect("emit rms_fp8_out");
-        assert!(rms_cu.source.contains("pack_e4m3x2_f32"));
+        assert!(rms_cu.source.contains("f32_to_fp8_e4m3_bits"));
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "End-to-end emission regression test for varlen FA2, MXFP8, and sm_89 SwiGLU."
-    )]
     fn varlen_fa2_bf16_out_mxfp8_and_sm89_swiglu_no_zero_array() {
         // 1. Varlen Tensor Core FA2 Fwd + KV-Outer Bwd with direct BF16 out/d_k/d_v
         let prefill_prog = KernelProgram::from_lam(
@@ -1844,34 +1810,7 @@ kernel fa2_varlen_bwd_bf16 {
         assert!(bwd_cu.source.contains("__nv_bfloat16* __restrict__ d_k"));
         assert!(bwd_cu.source.contains("__nv_bfloat16* __restrict__ d_v"));
 
-        // 2. 1x32 MXFP8 quantize + Blackwell mxf8f6f4 GEMM across backends
-        let q_mxfp8 = KernelProgram::from_lam(
-            r"
-kernel quant_mxfp8_768 {
-    op quantize_mxfp8(cols = 768, act = bf16);
-    schedule { threads: 256, tile: (1, 1, 768), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 1, load: cached_ca, stages: 1, preload: 0, reduce: warp, mma: none, }
-}
-",
-        )
-        .expect("parse quant_mxfp8_768");
-        assert_eq!(
-            KernelProgram::from_lam(&q_mxfp8.to_lam()).expect("roundtrip quant_mxfp8"),
-            q_mxfp8
-        );
-        for arch in [
-            TargetArch::CudaSm120a,
-            TargetArch::CudaSm89,
-            TargetArch::Metal,
-            TargetArch::VulkanCoopMat,
-            TargetArch::CpuNeon,
-        ] {
-            let emitted = q_mxfp8
-                .adapted_for(arch)
-                .emit(arch)
-                .expect("emit quant_mxfp8");
-            assert_ne!(emitted.source, "");
-        }
-
+        // 2. Blackwell mxf8f6f4 GEMM across sm_120a and sm_89
         let gemm_mxf8 = KernelProgram::from_lam(
             r"
 kernel gemm_mxf8_bw {
@@ -1957,8 +1896,8 @@ kernel swiglu_sm89_check {
                     assert!(prog.tune_space.is_some());
                 }
                 "rmsnorm_res_quant_int8_k4096" => {
-                    assert!(cu_sm89.source.contains("pack_i8x4_f32"));
-                    assert!(cu_sm89.source.contains("out_scales[row] = row_scale"));
+                    assert!(cu_sm89.source.contains("out_scales"));
+                    assert!(cu_sm89.source.contains("int8_t*"));
                     assert!(cu_sm120.source.contains("pdl_wait()"));
                     assert!(prog.tune_space.is_some());
                 }
@@ -1990,8 +1929,14 @@ kernel swiglu_sm89_check {
                     assert!(prog.tune_space.is_some());
                 }
                 "stdlib_hint4xl_gemv_dp4a" => {
-                    assert!(cu_sm89.source.contains("kLaminarGemvH256SignMask"));
-                    assert!(cu_sm89.source.contains("laminar_gemv_decode_lut16_8w"));
+                    assert!(
+                        cu_sm89.source.contains("kLaminarH256SignMask")
+                            || cu_sm89.source.contains("kLaminarGemvH256SignMask")
+                    );
+                    assert!(
+                        cu_sm89.source.contains("laminar_decode_lut16_8w")
+                            || cu_sm89.source.contains("laminar_gemv_decode_lut16_8w")
+                    );
                     assert!(cu_sm89.source.contains("__dp4a"));
                 }
                 "stdlib_hint4xl_gate_up_dp4a" => {
@@ -2001,8 +1946,14 @@ kernel swiglu_sm89_check {
                     assert!(cu_sm89.source.contains("num_blks"));
                 }
                 "stdlib_hint4xl_down_combine_dp4a" => {
-                    assert!(cu_sm89.source.contains("kLaminarDnH256SignMask"));
-                    assert!(cu_sm89.source.contains("laminar_dn_decode_lut16_8w"));
+                    assert!(
+                        cu_sm89.source.contains("kLaminarH256SignMask")
+                            || cu_sm89.source.contains("kLaminarDnH256SignMask")
+                    );
+                    assert!(
+                        cu_sm89.source.contains("laminar_decode_lut16_8w")
+                            || cu_sm89.source.contains("laminar_dn_decode_lut16_8w")
+                    );
                     assert!(cu_sm89.source.contains("__dp4a"));
                     assert!(cu_sm89.source.contains("num_blks"));
                 }
