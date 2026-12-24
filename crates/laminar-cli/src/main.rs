@@ -1358,7 +1358,7 @@ mod tests {
         let messy_path = dir.path().join("messy.lam");
         fs::write(
             &messy_path,
-            "kernel messy { op moe_combine(hidden=64, top_k=4, weight=nvfp4); schedule { threads: 128, tile: (16, 1, 64) } }\n",
+            "kernel messy { op quant_gemv(m=64, k=64, weight=nvfp4, act=bf16, out=bf16); schedule { threads: 128, tile: (16, 1, 64) } }\n",
         )
         .expect("write messy.lam");
         assert!(run_fmt(std::slice::from_ref(&messy_path), false, true).is_err());
@@ -1424,9 +1424,9 @@ mod tests {
             .try_get_matches_from([
                 "laminar",
                 "inspect",
-                "stdlib/tunable_demo.lam",
+                "stdlib/core/norm.lam",
                 "--kernel",
-                "demo_k",
+                "laminar_rmsnorm_bf16",
                 "--target",
                 "rtx4090",
                 "--tune-json",
@@ -1550,11 +1550,11 @@ kernel demo_tunable {
             .try_get_matches_from([
                 "laminar",
                 "auto-schedule",
-                "stdlib/generic_attention.lam",
+                "stdlib/core/attention.lam",
                 "--target",
                 "rtx5090",
                 "--kernel",
-                "generic_gqa_decode_shared_kv",
+                "laminar_gqa_attn_bf16",
                 "--top",
                 "3",
                 "--json",
@@ -1818,7 +1818,7 @@ kernel demo_tunable {
         // Metal arch must emit (and live-compile on macOS) a drop-in `.metal` override.
         run_jit(
             &stdlib,
-            "siphon_rmsnorm_f32",
+            "laminar_rmsnorm_bf16",
             TargetArch::Metal,
             dir.path(),
             None,
@@ -1835,8 +1835,8 @@ kernel demo_tunable {
             false,
             false,
         )
-        .expect("Metal jit should succeed for metal_decode stdlib kernel");
-        assert!(dir.path().join("siphon_rmsnorm_f32.metal").is_file());
+        .expect("Metal jit should succeed for canonical stdlib/core kernel");
+        assert!(dir.path().join("laminar_rmsnorm_bf16.metal").is_file());
     }
 
     #[test]

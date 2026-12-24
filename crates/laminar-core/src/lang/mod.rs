@@ -368,25 +368,6 @@ mod tests {
                 tune_space: None,
             },
             KernelProgram {
-                name: "op_moe_combine".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::MoeCombine {
-                    hidden: 2048,
-                    top_k: 8,
-                    weight_enc: QuantEncoding::Nvfp4,
-                    shared_gate: false,
-                },
-                schedule: sched(
-                    LoadPolicy::CpAsync,
-                    ReduceScope::Warp,
-                    MmaInst::VulkanCoopMat16x16,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: vec![EpilogueOp::WeightedScatterAdd],
-                description: "MoE combine test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
                 name: "op_attention_decode".to_owned(),
                 entry_symbol: None,
                 body: KernelBody::AttentionDecode {
@@ -474,72 +455,6 @@ mod tests {
                 ),
                 epilogue: Vec::new(),
                 description: "Attention prefill test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_recurrent_gdn".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::RecurrentGdnStep {
-                    head_dim: 128,
-                    num_heads: 48,
-                    state_enc: QuantEncoding::F32,
-                    num_k_heads: 16,
-                    l2_norm_qk: true,
-                    gated_rmsnorm: true,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::CudaMxf4Nvf4Sm120,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: vec![EpilogueOp::Clamp {
-                    min: -32.0,
-                    max: 32.0,
-                }],
-                description: "GDN test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_causal_conv1d".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::CausalConv1dStep {
-                    channels: 10240,
-                    kernel_size: 4,
-                    silu: true,
-                    act_enc: QuantEncoding::Bf16,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "Causal conv1d test".to_owned(),
-                tune_space: None,
-            },
-            KernelProgram {
-                name: "op_rope_qknorm_kv_write".to_owned(),
-                entry_symbol: None,
-                body: KernelBody::RopeQkNormKvWrite {
-                    head_dim: 256,
-                    num_q_heads: 24,
-                    num_kv_heads: 4,
-                    rot_dim: 64,
-                    rope_theta: 10_000_000.0,
-                    one_plus_weight: true,
-                    qk_norm: true,
-                    kv_enc: QuantEncoding::Fp8E4m3,
-                },
-                schedule: sched(
-                    LoadPolicy::CachedCa,
-                    ReduceScope::Warp,
-                    MmaInst::None,
-                    PdlPolicy::disabled(),
-                ),
-                epilogue: Vec::new(),
-                description: "RoPE QK-norm KV write test".to_owned(),
                 tune_space: None,
             },
         ];
@@ -730,8 +645,7 @@ kernel sample_gemv {
         assert_eq!(err.span.line, 3);
         assert!(err.message.contains("unterminated raw string"));
 
-        let missing_sched =
-            "kernel no_sched {\n    op moe_combine(hidden = 16, top_k = 2, weight = nvfp4);\n}\n";
+        let missing_sched = "kernel no_sched {\n    op quant_gemv(m = 16, k = 16, weight = nvfp4, act = bf16, out = bf16);\n}\n";
         let err = parse_lam(missing_sched).expect_err("missing schedule");
         assert_eq!(err.span.line, 1);
         assert!(err.message.contains("missing a `schedule"));

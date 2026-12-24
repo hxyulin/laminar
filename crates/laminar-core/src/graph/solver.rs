@@ -1073,7 +1073,10 @@ fn gpu_bw_efficiency(
     // empirical sustained STREAM bandwidth in `TargetSpec`, whereas `rtx3090` (936.2 GB/s) stores
     // datasheet peak (~93.5% sustained GDDR6X), accounted for via the arch factor below.
     let arch_sustained = match target.arch {
-        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => 0.94,
+        TargetArch::CudaSm120a
+        | TargetArch::CudaSm121a
+        | TargetArch::CudaSm100a
+        | TargetArch::CudaSm90a => 0.94,
         TargetArch::CudaSm89 | TargetArch::CudaSm80 => 0.92,
         TargetArch::CudaSm86 => 0.88,
         TargetArch::CudaSm75 => 0.84,
@@ -1083,6 +1086,10 @@ fn gpu_bw_efficiency(
 }
 
 /// Effective sustained prefill TFLOP/s for a [`SolverFormatDescriptor`] on `target`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Explicit per-architecture prefill throughput lookup across all CUDA, Metal, ROCm, Vulkan, and CPU targets."
+)]
 fn format_prefill_eff_tflops(
     target: &TargetSpec,
     desc: &SolverFormatDescriptor,
@@ -1113,6 +1120,23 @@ fn format_prefill_eff_tflops(
                 )
             } else {
                 (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.36)
+            }
+        }
+        TargetArch::CudaSm100a => {
+            if is_fp4 && target.native_fp4_mma {
+                (
+                    peak_tflops_for(target, MmaInst::CudaMxf4Nvf4Sm120),
+                    if is_routed { 0.24 } else { 0.28 },
+                )
+            } else if is_hint4xl || is_int8 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.28)
+            } else if is_fp8 {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k32Fp8F16Accum),
+                    0.32,
+                )
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.38)
             }
         }
         TargetArch::CudaSm90a => {

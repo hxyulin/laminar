@@ -1551,7 +1551,7 @@ mod tests {
         let m = jit_command()
             .try_get_matches_from([
                 "jit",
-                "siphon_rmsnorm_f32",
+                "laminar_rmsnorm_bf16",
                 "--arch",
                 "rocm-gfx1201",
                 "--out-dir",
@@ -1566,7 +1566,7 @@ mod tests {
         let stdlib = KernelStdlib::with_builtins();
         let res = run_jit(
             &stdlib,
-            "siphon_rmsnorm_f32",
+            "laminar_rmsnorm_bf16",
             TargetArch::RocmGfx1201,
             dir.path(),
             None,
@@ -1584,14 +1584,14 @@ mod tests {
             true,
         );
         // `.hip` source must always be emitted into `--out-dir` regardless of whether hiprtc/hipcc is installed.
-        let hip_path = dir.path().join("siphon_rmsnorm_f32.hip");
+        let hip_path = dir.path().join("laminar_rmsnorm_bf16.hip");
         assert!(
             hip_path.is_file(),
             "expected {} to exist",
             hip_path.display()
         );
         let hip_src = fs::read_to_string(&hip_path).expect("read emitted .hip");
-        assert!(hip_src.contains("siphon_rmsnorm_f32"));
+        assert!(hip_src.contains("laminar_rmsnorm_bf16"));
 
         if let Err(err) = res {
             let msg = format!("{err:#}");
@@ -1600,7 +1600,7 @@ mod tests {
                 "expected clear ROCm toolchain error, got: {msg}"
             );
         } else {
-            assert!(dir.path().join("siphon_rmsnorm_f32.hsaco").is_file());
+            assert!(dir.path().join("laminar_rmsnorm_bf16.hsaco").is_file());
         }
     }
 }

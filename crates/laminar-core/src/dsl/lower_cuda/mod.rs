@@ -45,23 +45,14 @@ mod gemm;
 mod gemv;
 mod moe;
 mod norm_elem;
-mod recurrent;
 mod train;
 
-use attention::{
-    emit_attention_decode, emit_attention_prefill, emit_attention_prefill_varlen,
-    emit_rope_qknorm_kv_write,
-};
+use attention::{emit_attention_decode, emit_attention_prefill, emit_attention_prefill_varlen};
 use gemm::{emit_hint4xl_gemm_cuda, emit_tiled_gemm};
 use gemv::{emit_quant_gemv, emit_swiglu_fused};
-use moe::{emit_hint4xl_moe_cuda, emit_moe_combine};
+use moe::emit_hint4xl_moe_cuda;
 use norm_elem::emit_custom_cuda;
-use recurrent::{emit_causal_conv1d, emit_recurrent_gdn};
-use train::{
-    emit_adamw_step, emit_attention_bwd, emit_attention_bwd_varlen, emit_cross_entropy_loss,
-    emit_embed_bwd, emit_grad_clip_norm, emit_layer_norm_bwd, emit_rms_norm_bwd, emit_rope_bwd,
-    emit_silu_mul_bwd,
-};
+use train::{emit_attention_bwd, emit_attention_bwd_varlen};
 
 fn program_uses_marker(program: &KernelProgram, marker: &str) -> bool {
     let KernelBody::Custom(custom) = &program.body else {
@@ -537,24 +528,6 @@ fn emit_cuda_body(
             pdl_enabled,
             req,
         ),
-        KernelBody::MoeCombine {
-            hidden,
-            top_k,
-            weight_enc,
-            shared_gate,
-        } => emit_moe_combine(
-            src,
-            entry_symbol,
-            *hidden,
-            *top_k,
-            *weight_enc,
-            *shared_gate,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -633,119 +606,6 @@ fn emit_cuda_body(
                 )
             }
         }
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            state_enc,
-            num_k_heads,
-            l2_norm_qk,
-            gated_rmsnorm,
-        } => emit_recurrent_gdn(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_heads,
-            *state_enc,
-            *num_k_heads,
-            *l2_norm_qk,
-            *gated_rmsnorm,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::CausalConv1dStep {
-            channels,
-            kernel_size,
-            silu,
-            act_enc,
-        } => emit_causal_conv1d(
-            src,
-            entry_symbol,
-            *channels,
-            *kernel_size,
-            *silu,
-            *act_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::RopeQkNormKvWrite {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            one_plus_weight,
-            qk_norm,
-            kv_enc,
-        } => emit_rope_qknorm_kv_write(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            *one_plus_weight,
-            *qk_norm,
-            *kv_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::CrossEntropyLoss {
-            vocab_size,
-            act_enc,
-            backward,
-        } => emit_cross_entropy_loss(
-            src,
-            entry_symbol,
-            *vocab_size,
-            *act_enc,
-            *backward,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::RmsNormBwd {
-            hidden,
-            eps,
-            one_plus_weight,
-            act_enc,
-        } => emit_rms_norm_bwd(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::SiluMulBwd { hidden, act_enc } => {
-            emit_silu_mul_bwd(src, entry_symbol, *hidden, *act_enc, program, pdl_enabled)
-        }
-        KernelBody::RopeBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            act_enc,
-        } => emit_rope_bwd(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
         KernelBody::AttentionBwd {
             head_dim,
             num_q_heads,
@@ -791,70 +651,6 @@ fn emit_cuda_body(
                 )
             }
         }
-        KernelBody::AdamWStep {
-            num_elems,
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            param_enc,
-            state_enc,
-        } => emit_adamw_step(
-            src,
-            entry_symbol,
-            *num_elems,
-            *lr,
-            *beta1,
-            *beta2,
-            *eps,
-            *weight_decay,
-            *param_enc,
-            *state_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::EmbedBwd {
-            vocab_size,
-            hidden,
-            act_enc,
-        } => emit_embed_bwd(
-            src,
-            entry_symbol,
-            *vocab_size,
-            *hidden,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::GradClipNorm {
-            num_elems,
-            max_norm,
-            act_enc,
-        } => emit_grad_clip_norm(
-            src,
-            entry_symbol,
-            *num_elems,
-            *max_norm,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::LayerNormBwd {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => emit_layer_norm_bwd(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *has_bias,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
         KernelBody::Hint4XlGemm {
             m,
             n,
@@ -1114,13 +910,15 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #define SIPHON_HAS_FP8_MMA (__CUDA_ARCH__ >= 890)\n\
          #define SIPHON_HAS_HOPPER (__CUDA_ARCH__ >= 900)\n\
          #define SIPHON_HAS_WGMMA (__CUDA_ARCH__ == 900)\n\
-         #define SIPHON_HAS_BLACKWELL_FP4 (__CUDA_ARCH__ >= 1200)\n\
+         #define SIPHON_HAS_TCGEN05 (__CUDA_ARCH__ == 1000)\n\
+         #define SIPHON_HAS_BLACKWELL_FP4 (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)\n\
          #else\n\
          #define SIPHON_HAS_AMPERE (SIPHON_CUDA_SM >= 80)\n\
          #define SIPHON_HAS_FP8_MMA (SIPHON_CUDA_SM >= 89)\n\
          #define SIPHON_HAS_HOPPER (SIPHON_CUDA_SM >= 90)\n\
          #define SIPHON_HAS_WGMMA (SIPHON_CUDA_SM == 90)\n\
-         #define SIPHON_HAS_BLACKWELL_FP4 (SIPHON_CUDA_SM >= 120)\n\
+         #define SIPHON_HAS_TCGEN05 (SIPHON_CUDA_SM == 100)\n\
+         #define SIPHON_HAS_BLACKWELL_FP4 (SIPHON_CUDA_SM == 120 || SIPHON_CUDA_SM == 121)\n\
          #endif\n\
          \n\
          #if SIPHON_SM89\n\
@@ -2593,6 +2391,73 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                  }}\n\
              }}\n\
          #endif\n\
+         }}\n\
+         \n\
+         // Blackwell sm_120a/sm_121a block-scaled NVFP4 MMA (M=16, N=8, K=64, 4x UE4M3 scales) alias.\n\
+         __device__ __forceinline__ void mma_m16n8k64_nvfp4_scale4x(\n\
+             float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,\n\
+             uint32_t scale_a, uint32_t scale_b) {{\n\
+         #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)\n\
+             asm volatile(\n\
+                 \"mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.\"\n\
+                 \"e2m1.f32.ue4m3 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}}, {{%10}}, {{%11,%12}}, \"\n\
+                 \"{{%13}}, {{%14,%15}};\"\n\
+                 : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
+                 : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1),\n\
+                   \"r\"(scale_a), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)),\n\
+                   \"r\"(scale_b), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)));\n\
+         #else\n\
+             mma_mxf4nvf4_m16n8k64(c, a, b0, b1, scale_a, scale_b);\n\
+         #endif\n\
+         }}\n\
+         \n\
+         // Datacenter Blackwell sm_100a TMEM / tcgen05 helpers (strictly guarded by __CUDA_ARCH__ == 1000).\n\
+         __device__ __forceinline__ void tmem_alloc_cta1(uint32_t* tmem_addr_smem, uint32_t num_cols) {{\n\
+         #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000\n\
+             const uint32_t smem_ptr = smem_addr(tmem_addr_smem);\n\
+             asm volatile(\"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\"\n\
+                          :: \"r\"(smem_ptr), \"r\"(num_cols) : \"memory\");\n\
+         #else\n\
+             (void)tmem_addr_smem;\n\
+             (void)num_cols;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void tmem_dealloc_cta1(uint32_t tmem_addr, uint32_t num_cols) {{\n\
+         #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000\n\
+             asm volatile(\"tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\"\n\
+                          :: \"r\"(tmem_addr), \"r\"(num_cols) : \"memory\");\n\
+         #else\n\
+             (void)tmem_addr;\n\
+             (void)num_cols;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void tcgen05_fence_after_thread_sync() {{\n\
+         #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000\n\
+             asm volatile(\"tcgen05.fence::after_thread_sync;\" ::: \"memory\");\n\
+         #endif\n\
+         }}\n\
+         \n\
+         // Hopper sm_90a WGMMA fence alias (wgmma_commit_group / wgmma_wait_group defined above under SIPHON_HAS_WGMMA).\n\
+         __device__ __forceinline__ void wgmma_fence_sync() {{\n\
+         #if SIPHON_HAS_WGMMA\n\
+             asm volatile(\"wgmma.fence.sync.aligned;\" ::: \"memory\");\n\
+         #endif\n\
+         }}\n\
+         \n\
+         // FlashAttention-4 FMA-polynomial exp2f(x) (offloads SFU MUFU.EX2; <5e-6 relative error).\n\
+         __device__ __forceinline__ float fast_exp2_f32(float x) {{\n\
+             if (x <= -126.0f) return 0.0f;\n\
+             const float xc = fminf(x, 127.0f);\n\
+             const float xf = floorf(xc);\n\
+             const int n = static_cast<int>(xf);\n\
+             const float f = xc - xf;\n\
+             float p = fmaf(0.0135557472f, f, 0.0520323690f);\n\
+             p = fmaf(p, f, 0.2413797629f);\n\
+             p = fmaf(p, f, 0.6930321208f);\n\
+             p = fmaf(p, f, 1.0000000000f);\n\
+             return p * __uint_as_float(static_cast<uint32_t>(n + 127) << 23u);\n\
          }}\n\
          \n\
          __device__ __forceinline__ float warp_reduce_sum(float v) {{\n\

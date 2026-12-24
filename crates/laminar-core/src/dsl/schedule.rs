@@ -27,6 +27,9 @@ pub const CUDA_MAX_SMEM_BYTES: usize = 99 * 1024;
 /// Maximum dynamic shared memory per CTA on NVIDIA Hopper (`sm_90a`, H100/H200, 227 KiB).
 pub const CUDA_SM90_MAX_SMEM_BYTES: usize = 227 * 1024;
 
+/// Maximum dynamic shared memory per CTA on NVIDIA Datacenter Blackwell (`sm_100a`, B200/GB200/B300, 228 KiB).
+pub const CUDA_SM100_MAX_SMEM_BYTES: usize = 228 * 1024;
+
 /// Maximum threadgroup memory on Apple Silicon Metal GPUs (32 KiB).
 pub const METAL_MAX_SMEM_BYTES: usize = 32 * 1024;
 
@@ -50,6 +53,8 @@ pub enum TargetArch {
     CudaSm89,
     /// NVIDIA Hopper (`sm_90a`, H100 / H200): WGMMA, TMA, clusters, PDL, FP8 TC, 227 KiB SMEM, no FP4 MMA.
     CudaSm90a,
+    /// NVIDIA Datacenter Blackwell (`sm_100a`, B200 / GB200 / B300): TMEM/`tcgen05`, TMA, 2-CTA clusters, PDL, 228 KiB SMEM.
+    CudaSm100a,
     /// NVIDIA Blackwell (`sm_120a`, RTX 50-series / RTX PRO Blackwell): PDL, TMA, clusters, FP4/FP8 MMA.
     CudaSm120a,
     /// NVIDIA Blackwell GB10 (`sm_121a`, DGX Spark, 48 SMs, unified LPDDR5X): PDL, TMA, portable clusters (<=8), FP4/FP8 MMA, no cluster16.
@@ -76,12 +81,13 @@ pub enum TargetArch {
 
 impl TargetArch {
     /// All supported target architectures in canonical order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::CudaSm75,
         Self::CudaSm80,
         Self::CudaSm86,
         Self::CudaSm89,
         Self::CudaSm90a,
+        Self::CudaSm100a,
         Self::CudaSm120a,
         Self::CudaSm121a,
         Self::RocmGfx1201,
@@ -104,6 +110,7 @@ impl TargetArch {
             Self::CudaSm86 => "cuda-sm86",
             Self::CudaSm89 => "cuda-sm89",
             Self::CudaSm90a => "cuda-sm90a",
+            Self::CudaSm100a => "cuda-sm100a",
             Self::CudaSm120a => "cuda-sm120a",
             Self::CudaSm121a => "cuda-sm121a",
             Self::RocmGfx1201 => "rocm-gfx1201",
@@ -128,6 +135,7 @@ impl TargetArch {
                 | Self::CudaSm86
                 | Self::CudaSm89
                 | Self::CudaSm90a
+                | Self::CudaSm100a
                 | Self::CudaSm120a
                 | Self::CudaSm121a
         )
@@ -148,7 +156,7 @@ impl TargetArch {
         }
     }
 
-    /// Numeric CUDA compute capability (`75`, `80`, `86`, `89`, `90`, `120`, `121`), if CUDA.
+    /// Numeric CUDA compute capability (`75`, `80`, `86`, `89`, `90`, `100`, `120`, `121`), if CUDA.
     #[must_use]
     pub const fn cuda_sm_num(self) -> Option<u32> {
         match self {
@@ -157,6 +165,7 @@ impl TargetArch {
             Self::CudaSm86 => Some(86),
             Self::CudaSm89 => Some(89),
             Self::CudaSm90a => Some(90),
+            Self::CudaSm100a => Some(100),
             Self::CudaSm120a => Some(120),
             Self::CudaSm121a => Some(121),
             _ => None,
@@ -172,6 +181,7 @@ impl TargetArch {
             Self::CudaSm86 => Some("sm_86"),
             Self::CudaSm89 => Some("sm_89"),
             Self::CudaSm90a => Some("sm_90a"),
+            Self::CudaSm100a => Some("sm_100a"),
             Self::CudaSm120a => Some("sm_120a"),
             Self::CudaSm121a => Some("sm_121a"),
             _ => None,
@@ -187,6 +197,7 @@ impl TargetArch {
                 | Self::CudaSm86
                 | Self::CudaSm89
                 | Self::CudaSm90a
+                | Self::CudaSm100a
                 | Self::CudaSm120a
                 | Self::CudaSm121a
         )
@@ -199,6 +210,7 @@ impl TargetArch {
             self,
             Self::CudaSm89
                 | Self::CudaSm90a
+                | Self::CudaSm100a
                 | Self::CudaSm120a
                 | Self::CudaSm121a
                 | Self::RocmGfx1201
@@ -208,24 +220,57 @@ impl TargetArch {
     /// Returns `true` if this CUDA architecture supports PDL, TMA, and thread-block clusters (`sm_90a+`).
     #[must_use]
     pub const fn has_hopper_isa(self) -> bool {
-        matches!(self, Self::CudaSm90a | Self::CudaSm120a | Self::CudaSm121a)
+        matches!(
+            self,
+            Self::CudaSm90a | Self::CudaSm100a | Self::CudaSm120a | Self::CudaSm121a
+        )
     }
 
-    /// Returns `true` if this CUDA architecture supports Hopper WGMMA (`sm_90a`).
+    /// Returns `true` if this CUDA architecture supports Hopper WGMMA (`sm_90a` ONLY — rejected by `ptxas` on `sm_100a+`).
     #[must_use]
     pub const fn has_wgmma(self) -> bool {
         matches!(self, Self::CudaSm90a)
     }
 
-    /// Returns `true` if this CUDA architecture supports Blackwell block-scaled FP4/MXFP8 MMA (`sm_120a`/`sm_121a`).
+    /// Returns `true` if this CUDA architecture supports Hopper WGMMA (`sm_90a` ONLY).
+    #[must_use]
+    pub const fn supports_wgmma(self) -> bool {
+        self.has_wgmma()
+    }
+
+    /// Returns `true` if this CUDA architecture supports Datacenter Blackwell TMEM / `tcgen05` (`sm_100a` ONLY).
+    #[must_use]
+    pub const fn supports_tmem_tcgen05(self) -> bool {
+        matches!(self, Self::CudaSm100a)
+    }
+
+    /// Returns `true` if this CUDA architecture supports Blackwell block-scaled `mma.sync` FP4/MXFP8 (`sm_120a`/`sm_121a` ONLY; rejected on `sm_100a`).
     #[must_use]
     pub const fn has_blackwell_fp4(self) -> bool {
         matches!(self, Self::CudaSm120a | Self::CudaSm121a)
     }
 
+    /// Returns `true` if this CUDA architecture supports `mma.sync.aligned.kind::mxf4nvf4.block_scale` (`sm_120a`/`sm_121a` ONLY).
+    #[must_use]
+    pub const fn supports_block_scaled_mma_sync(self) -> bool {
+        self.has_blackwell_fp4()
+    }
+
+    /// Returns `true` if this architecture supports native FP8 MMA instructions (`sm_89+` or `gfx1201`).
+    #[must_use]
+    pub const fn supports_fp8_mma(self) -> bool {
+        self.has_fp8_mma()
+    }
+
+    /// Returns `true` if this CUDA architecture supports Programmatic Dependent Launch (`griddepcontrol`, `sm_90a+`).
+    #[must_use]
+    pub const fn supports_pdl(self) -> bool {
+        self.has_hopper_isa()
+    }
+
     /// Returns `true` if this CUDA architecture supports non-portable 16-CTA clusters (`SIPHON_CLUSTER16`).
     ///
-    /// True for GB202 (`sm_120a`, 16 SMs/GPC) and false for GB10 (`sm_121a`, 48 SMs) and all other architectures.
+    /// True for GB202 (`sm_120a`, 16 SMs/GPC) and false for GB10 (`sm_121a`, 48 SMs), `sm_100a`, and all other architectures.
     #[must_use]
     pub const fn supports_cluster16(self) -> bool {
         matches!(self, Self::CudaSm120a)
@@ -247,6 +292,7 @@ impl TargetArch {
                 Some(CUDA_MAX_SMEM_BYTES)
             }
             Self::CudaSm90a => Some(CUDA_SM90_MAX_SMEM_BYTES),
+            Self::CudaSm100a => Some(CUDA_SM100_MAX_SMEM_BYTES),
             Self::Metal => Some(METAL_MAX_SMEM_BYTES),
             Self::RocmGfx1201 | Self::VulkanCoopMat | Self::LevelZero => {
                 Some(VULKAN_MAX_SMEM_BYTES)
@@ -294,6 +340,8 @@ impl FromStr for TargetArch {
             "cuda-sm90a" | "cuda-sm90" | "sm_90a" | "sm_90" | "sm90a" | "sm90" | "hopper" => {
                 Ok(Self::CudaSm90a)
             }
+            "cuda-sm100a" | "cuda-sm100" | "sm_100a" | "sm_100" | "sm100a" | "sm100" | "b200"
+            | "b200-sxm" | "gb200" | "b300" => Ok(Self::CudaSm100a),
             "cuda-sm120a" | "cuda-sm120" | "sm_120a" | "sm120a" | "blackwell" => {
                 Ok(Self::CudaSm120a)
             }
@@ -309,7 +357,7 @@ impl FromStr for TargetArch {
             "cpu-avx2" | "avx2" => Ok(Self::CpuAvx2),
             "cpu-neon" | "neon" => Ok(Self::CpuNeon),
             other => bail!(
-                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, cuda-sm121a, metal, vulkan, level-zero, webgpu, webgl2, cpu-avx512, cpu-avx2, cpu-neon"
+                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm100a, cuda-sm120a, cuda-sm121a, rocm-gfx1201, metal, vulkan, level-zero, webgpu, webgl2, cpu-avx512, cpu-avx2, cpu-neon"
             ),
         }
     }
@@ -730,10 +778,6 @@ pub struct TileSchedule {
 
 impl TileSchedule {
     /// Estimates the shared/threadgroup memory footprint in bytes required by `body` under this schedule.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Exhaustive per-KernelBody shared-memory footprint estimator."
-    )]
     #[must_use]
     pub fn estimate_smem_bytes(&self, body: &KernelBody) -> usize {
         let warps = (self.block_threads as usize).div_ceil(32);
@@ -790,7 +834,6 @@ impl TileSchedule {
                     act_enc.payload_row_bytes(*hidden) + warps * 8
                 }
             }
-            KernelBody::MoeCombine { .. } => warps * (self.rows_per_warp as usize) * 4 + 256,
             KernelBody::AttentionDecode {
                 head_dim,
                 num_q_heads,
@@ -807,25 +850,8 @@ impl TileSchedule {
                     2 * (*head_dim) * 4 + warps * 8
                 }
             }
-            KernelBody::CrossEntropyLoss { .. }
-            | KernelBody::RmsNormBwd { .. }
-            | KernelBody::GradClipNorm { .. }
-            | KernelBody::LayerNormBwd { .. } => warps * 8 + 64,
             KernelBody::AttentionPrefill { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8,
-            KernelBody::RecurrentGdnStep {
-                head_dim,
-                gated_rmsnorm,
-                ..
-            } => {
-                let bufs = if *gated_rmsnorm { 3 } else { 2 };
-                (*head_dim) * 4 * bufs + warps * 8 + 64
-            }
-            KernelBody::CausalConv1dStep { .. }
-            | KernelBody::SiluMulBwd { .. }
-            | KernelBody::RopeBwd { .. }
-            | KernelBody::AdamWStep { .. }
-            | KernelBody::EmbedBwd { .. }
-            | KernelBody::Contract(_) => 0,
+            KernelBody::Contract(_) => 0,
             KernelBody::Scan(s) => s.estimated_smem_bytes(),
             KernelBody::TiledGemmDesc(g) => g.estimated_smem_bytes(),
             KernelBody::AttentionDesc(a) => a.estimated_smem_bytes(),
@@ -840,7 +866,6 @@ impl TileSchedule {
                     4096
                 }
             }
-            KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
             KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
             KernelBody::ScalarKernel(s) => {
                 if s.has_reduction() {
@@ -1091,6 +1116,32 @@ impl TileSchedule {
                     ensure!(
                         (2..=16).contains(&size) && size.is_power_of_two(),
                         "cluster size ({size}) on cuda-sm90a must be a power of two in 2..=16"
+                    );
+                }
+            }
+            TargetArch::CudaSm100a => {
+                // Datacenter Blackwell sm_100a uses tcgen05/TMEM (not Hopper wgmma and not sm_120a block-scaled mma.sync).
+                ensure!(
+                    !matches!(
+                        self.mma,
+                        MmaInst::CudaWgmmaSm90
+                            | MmaInst::CudaMxf4Nvf4Sm120
+                            | MmaInst::CudaMxf8Sm120
+                            | MmaInst::MetalSimdgroup8x8
+                            | MmaInst::VulkanCoopMat16x16
+                            | MmaInst::CpuAvx2Fma16x4
+                            | MmaInst::CpuAvx2Vnni16x6
+                            | MmaInst::CpuAvx2Vnni8x12
+                            | MmaInst::CpuAvx512Fma32x6
+                            | MmaInst::CpuNeonFma8x4
+                    ),
+                    "MmaInst::{:?} is unsupported on Datacenter Blackwell (cuda-sm100a); wgmma is sm_90a-only and block-scaled mma.sync is sm_120a/sm_121a-only",
+                    self.mma
+                );
+                if let ReduceScope::Cluster { size } = self.reduce_scope {
+                    ensure!(
+                        (2..=16).contains(&size) && size.is_power_of_two(),
+                        "cluster size ({size}) on cuda-sm100a must be a power of two in 2..=16"
                     );
                 }
             }
@@ -1471,6 +1522,58 @@ impl TileSchedule {
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 s.clamp_smem_for_limit(body, arch, CUDA_SM90_MAX_SMEM_BYTES);
             }
+            TargetArch::CudaSm100a => {
+                if let ReduceScope::Cluster { size } = s.reduce_scope {
+                    let clamped = size.clamp(2, 8).next_power_of_two().min(8);
+                    s.reduce_scope = ReduceScope::Cluster { size: clamped };
+                }
+                s.mma = match s.mma {
+                    MmaInst::None => match body {
+                        KernelBody::TiledGemm {
+                            act_enc: QuantEncoding::Int8,
+                            weight_enc: QuantEncoding::Int8,
+                            ..
+                        } => MmaInst::CudaM16n8k32Int8,
+                        KernelBody::TiledGemm {
+                            act_enc: QuantEncoding::Fp8E4m3,
+                            weight_enc: QuantEncoding::Fp8E4m3,
+                            ..
+                        } => MmaInst::CudaM16n8k32Fp8F16Accum,
+                        KernelBody::TiledGemm {
+                            act_enc: QuantEncoding::F16,
+                            weight_enc: QuantEncoding::F16,
+                            ..
+                        } => MmaInst::CudaM16n8k16F16,
+                        KernelBody::TiledGemm {
+                            act_enc: QuantEncoding::Bf16 | QuantEncoding::F16,
+                            weight_enc: QuantEncoding::Bf16 | QuantEncoding::F16,
+                            ..
+                        } => MmaInst::CudaM16n8k16Bf16,
+                        _ => MmaInst::None,
+                    },
+                    MmaInst::CudaWgmmaSm90
+                    | MmaInst::CudaMxf4Nvf4Sm120
+                    | MmaInst::CudaMxf8Sm120
+                    | MmaInst::MetalSimdgroup8x8
+                    | MmaInst::VulkanCoopMat16x16
+                    | MmaInst::CpuAvx2Fma16x4
+                    | MmaInst::CpuAvx2Vnni16x6
+                    | MmaInst::CpuAvx2Vnni8x12
+                    | MmaInst::CpuAvx512Fma32x6
+                    | MmaInst::CpuNeonFma8x4 => {
+                        if matches!(body.primary_encoding(), QuantEncoding::Fp8E4m3) {
+                            MmaInst::CudaM16n8k32Fp8F16Accum
+                        } else if matches!(body.primary_encoding(), QuantEncoding::F16) {
+                            MmaInst::CudaM16n8k16F16
+                        } else {
+                            MmaInst::CudaM16n8k16Bf16
+                        }
+                    }
+                    other => other,
+                };
+                s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
+                s.clamp_smem_for_limit(body, arch, CUDA_SM100_MAX_SMEM_BYTES);
+            }
             TargetArch::CudaSm120a | TargetArch::CudaSm121a => {
                 if let ReduceScope::Cluster { size } = s.reduce_scope {
                     let max_cluster = if arch.supports_cluster16() { 16 } else { 8 };
@@ -1772,12 +1875,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 ensure!(e > 0, "SwiGluFused grouped_experts must be > 0");
             }
         }
-        KernelBody::MoeCombine { hidden, top_k, .. } => {
-            ensure!(
-                *hidden > 0 && *top_k > 0,
-                "MoeCombine hidden ({hidden}) and top_k ({top_k}) must be > 0"
-            );
-        }
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -1833,91 +1930,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 );
             }
         }
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            num_k_heads,
-            ..
-        } => {
-            ensure!(
-                *head_dim > 0 && *num_heads > 0,
-                "RecurrentGdnStep head_dim ({head_dim}) and num_heads ({num_heads}) must be > 0"
-            );
-            if *num_k_heads > 0 {
-                ensure!(
-                    num_heads % num_k_heads == 0,
-                    "RecurrentGdnStep num_heads ({num_heads}) must be a multiple of num_k_heads ({num_k_heads})"
-                );
-            }
-        }
-        KernelBody::CausalConv1dStep {
-            channels,
-            kernel_size,
-            ..
-        } => {
-            ensure!(
-                *channels > 0 && *kernel_size > 0,
-                "CausalConv1dStep channels ({channels}) and kernel_size ({kernel_size}) must be > 0"
-            );
-        }
-        KernelBody::RopeQkNormKvWrite {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            ..
-        } => {
-            ensure!(
-                *head_dim > 0 && *num_q_heads > 0 && *num_kv_heads > 0,
-                "RopeQkNormKvWrite head_dim ({head_dim}), num_q_heads ({num_q_heads}), and num_kv_heads ({num_kv_heads}) must be > 0"
-            );
-            ensure!(
-                *rot_dim <= *head_dim && rot_dim % 2 == 0,
-                "RopeQkNormKvWrite rot_dim ({rot_dim}) must be even and <= head_dim ({head_dim})"
-            );
-            ensure!(
-                rope_theta.is_finite() && *rope_theta > 0.0,
-                "RopeQkNormKvWrite rope_theta ({rope_theta}) must be finite and > 0"
-            );
-        }
-        KernelBody::CrossEntropyLoss { vocab_size, .. } => {
-            ensure!(
-                *vocab_size > 0,
-                "CrossEntropyLoss vocab_size ({vocab_size}) must be > 0"
-            );
-        }
-        KernelBody::RmsNormBwd { hidden, eps, .. } => {
-            ensure!(*hidden > 0, "RmsNormBwd hidden ({hidden}) must be > 0");
-            ensure!(
-                eps.is_finite() && *eps > 0.0,
-                "RmsNormBwd eps ({eps}) must be finite and > 0"
-            );
-        }
-        KernelBody::SiluMulBwd { hidden, .. } => {
-            ensure!(*hidden > 0, "SiluMulBwd hidden ({hidden}) must be > 0");
-        }
-        KernelBody::RopeBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            ..
-        } => {
-            ensure!(
-                *head_dim > 0 && *num_q_heads > 0 && *num_kv_heads > 0,
-                "RopeBwd head_dim ({head_dim}), num_q_heads ({num_q_heads}), and num_kv_heads ({num_kv_heads}) must be > 0"
-            );
-            ensure!(
-                *rot_dim <= *head_dim && rot_dim % 2 == 0,
-                "RopeBwd rot_dim ({rot_dim}) must be even and <= head_dim ({head_dim})"
-            );
-            ensure!(
-                rope_theta.is_finite() && *rope_theta > 0.0,
-                "RopeBwd rope_theta ({rope_theta}) must be finite and > 0"
-            );
-        }
         KernelBody::AttentionBwd {
             head_dim,
             num_q_heads,
@@ -1931,51 +1943,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
             ensure!(
                 num_q_heads.is_multiple_of(*num_kv_heads),
                 "AttentionBwd num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})"
-            );
-        }
-        KernelBody::AdamWStep {
-            num_elems,
-            lr,
-            beta1,
-            beta2,
-            eps,
-            ..
-        } => {
-            ensure!(
-                *num_elems > 0,
-                "AdamWStep num_elems ({num_elems}) must be > 0"
-            );
-            ensure!(
-                lr.is_finite() && *lr >= 0.0 && eps.is_finite() && *eps > 0.0,
-                "AdamWStep lr ({lr}) and eps ({eps}) must be valid"
-            );
-            ensure!(
-                (0.0..1.0).contains(beta1) && (0.0..1.0).contains(beta2),
-                "AdamWStep beta1 ({beta1}) and beta2 ({beta2}) must be in [0, 1)"
-            );
-        }
-        KernelBody::EmbedBwd {
-            vocab_size, hidden, ..
-        } => {
-            ensure!(
-                *vocab_size > 0 && *hidden > 0,
-                "Embed vocab_size ({vocab_size}) and hidden ({hidden}) must be > 0"
-            );
-        }
-        KernelBody::GradClipNorm {
-            num_elems,
-            max_norm,
-            ..
-        } => {
-            ensure!(
-                *num_elems > 0 && max_norm.is_finite() && *max_norm > 0.0,
-                "GradClipNorm num_elems ({num_elems}) and max_norm ({max_norm}) must be > 0"
-            );
-        }
-        KernelBody::LayerNormBwd { hidden, eps, .. } => {
-            ensure!(
-                *hidden > 0 && eps.is_finite() && *eps > 0.0,
-                "LayerNorm hidden ({hidden}) and eps ({eps}) must be > 0"
             );
         }
         KernelBody::Hint4XlGemm { m, n, k, .. } => {

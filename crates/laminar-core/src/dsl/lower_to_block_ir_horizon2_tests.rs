@@ -108,10 +108,6 @@ fn read_f32s(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn read_i8s(bytes: &[u8]) -> Vec<i8> {
-    bytes.iter().map(|&b| b.cast_signed()).collect()
-}
-
 fn mk_buf(name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool) -> KernelAbiParam {
     KernelAbiParam::Buffer(KernelArgSpec {
         name: name.to_owned(),
@@ -318,8 +314,7 @@ fn rocm_prelude_exposes_bf16_and_f16_wmma() {
 
 #[test]
 fn horizon2_promoted_stdlib_kernels_pass_block_ir_and_lowered_verifier() {
-    let mut all = BLOCK_IR_HORIZON2_KERNEL_NAMES.to_vec();
-    all.push("qwen4_metal_h256_quant_b256f_bf16");
+    let all = BLOCK_IR_HORIZON2_KERNEL_NAMES.to_vec();
     for sym in all {
         let prog = load_stdlib(sym);
         let (kernel, report) = try_lower_to_block_ir(&prog)
@@ -843,92 +838,6 @@ fn eval_gemv_int8_rowwise_f32_parity_and_rocm_emit() {
                 "gemv_int8 idx={idx}: got {} exp {val}",
                 got[idx]
             );
-        }
-    }
-}
-
-// ============================================================================
-// Part 2.3a: Promoted Universal `H256QuantB256f` (`qwen4_metal_h256_quant_b256f_bf16`)
-// ============================================================================
-
-fn ref_fwht_256(vals: &mut [f64; 256]) {
-    let mut len = 1usize;
-    while len < 256 {
-        let mut i = 0;
-        while i < 256 {
-            for j in 0..len {
-                let a = vals[i + j];
-                let b = vals[i + j + len];
-                vals[i + j] = a + b;
-                vals[i + j + len] = a - b;
-            }
-            i += len * 2;
-        }
-        len *= 2;
-    }
-    for v in vals.iter_mut() {
-        *v *= 0.0625;
-    }
-}
-
-#[test]
-fn eval_h256_quant_b256f_exact_fp64_parity() {
-    let prog = load_stdlib("qwen4_metal_h256_quant_b256f_bf16");
-    let (kernel, _) = try_lower_to_block_ir(&prog).unwrap().unwrap();
-    let (rows, k) = (2usize, 512usize);
-    let n_hblks = k / 256;
-    let x: Vec<f32> = (0..rows * k)
-        .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.125)
-        .collect();
-    let x_b = bf16_bytes(&x);
-    let x_q = read_bf16s(&x_b);
-
-    let mut bufs = vec![x_b, vec![0u8; rows * k], vec![0u8; rows * n_hblks * 4]];
-    let scalars = vec![EvalScalar::U32(rows as u32), EvalScalar::U32(k as u32)];
-    let total_blks = (rows * n_hblks) as u32;
-    run_eval(
-        &kernel,
-        [total_blks.div_ceil(4), 1, 1],
-        [128, 1, 1],
-        &mut bufs,
-        &scalars,
-        EvalPrecision::F64,
-    );
-
-    let got_i8 = read_i8s(&bufs[1]);
-    let got_sc = read_f32s(&bufs[2]);
-
-    for r in 0..rows {
-        for hb in 0..n_hblks {
-            let mut blk = [0.0f64; 256];
-            for (j, slot) in blk.iter_mut().enumerate() {
-                let col = hb * 256 + j;
-                let sgn = if splitmix64_h256_sign_bit(col as u64) != 0 {
-                    -1.0
-                } else {
-                    1.0
-                };
-                *slot = x_q[r * k + col] * sgn;
-            }
-            ref_fwht_256(&mut blk);
-            let amax = blk.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
-            let exp_sc = amax / 127.0;
-            let gb = r * n_hblks + hb;
-            assert!(
-                (f64::from(got_sc[gb]) - exp_sc).abs() < 1e-5,
-                "gb={gb}: got scale {} exp {exp_sc}",
-                got_sc[gb]
-            );
-            let inv = if amax > 1e-8 { 127.0 / amax } else { 0.0 };
-            for (j, &val) in blk.iter().enumerate() {
-                let exp_q = (val * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
-                let idx = r * k + hb * 256 + j;
-                assert!(
-                    (i16::from(got_i8[idx]) - i16::from(exp_q)).abs() <= 1,
-                    "idx={idx}: got {} exp {exp_q}",
-                    got_i8[idx]
-                );
-            }
         }
     }
 }

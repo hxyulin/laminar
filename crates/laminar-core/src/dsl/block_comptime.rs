@@ -122,6 +122,7 @@ pub const fn canonical_arch_slug(arch: TargetArch) -> &'static str {
         TargetArch::CudaSm86 => "cuda_sm86",
         TargetArch::CudaSm89 => "cuda_sm89",
         TargetArch::CudaSm90a => "cuda_sm90a",
+        TargetArch::CudaSm100a => "cuda_sm100a",
         TargetArch::CudaSm120a => "cuda_sm120a",
         TargetArch::CudaSm121a => "cuda_sm121a",
         TargetArch::RocmGfx1201 => "rocm_gfx1201",
@@ -146,6 +147,9 @@ pub fn parse_target_arch_name(s: &str) -> Option<TargetArch> {
         "cuda_sm86" | "cuda-sm86" | "sm_86" | "sm86" => Some(TargetArch::CudaSm86),
         "cuda_sm89" | "cuda-sm89" | "sm_89" | "sm89" => Some(TargetArch::CudaSm89),
         "cuda_sm90a" | "cuda-sm90a" | "sm_90a" | "sm90a" => Some(TargetArch::CudaSm90a),
+        "cuda_sm100a" | "cuda-sm100a" | "sm_100a" | "sm100a" | "b200" | "gb200" | "b300" => {
+            Some(TargetArch::CudaSm100a)
+        }
         "cuda_sm120a" | "cuda-sm120a" | "sm_120a" | "sm120a" => Some(TargetArch::CudaSm120a),
         "cuda_sm121a" | "cuda-sm121a" | "sm_121a" | "sm121a" => Some(TargetArch::CudaSm121a),
         "rocm_gfx1201" | "rocm-gfx1201" | "gfx1201" => Some(TargetArch::RocmGfx1201),
@@ -183,6 +187,8 @@ pub enum ComptimePredicate {
     HasHopperIsa,
     /// Target supports Hopper WGMMA (`sm_90a`).
     HasWgmma,
+    /// Target supports Datacenter Blackwell TMEM/`tcgen05` (`sm_100a`).
+    HasTcgen05,
     /// Target supports 16-CTA clusters (`sm_120a`).
     SupportsCluster16,
 }
@@ -204,6 +210,7 @@ impl ComptimePredicate {
             Self::HasFp8Mma => arch.has_fp8_mma(),
             Self::HasAmpereIsa => arch.has_ampere_isa(),
             Self::HasWgmma => arch.has_wgmma(),
+            Self::HasTcgen05 => arch.supports_tmem_tcgen05(),
             Self::SupportsCluster16 => arch.supports_cluster16(),
         }
     }
@@ -227,6 +234,7 @@ impl ComptimePredicate {
             Self::HasAmpereIsa => BlockExpr::Var("has_ampere_isa".to_owned()),
             Self::HasHopperIsa => BlockExpr::Var("has_hopper_isa".to_owned()),
             Self::HasWgmma => BlockExpr::Var("has_wgmma".to_owned()),
+            Self::HasTcgen05 => BlockExpr::Var("has_tcgen05".to_owned()),
             Self::SupportsCluster16 => BlockExpr::Var("supports_cluster16".to_owned()),
         }
     }
@@ -247,6 +255,7 @@ impl ComptimePredicate {
             "has_ampere_isa" => Some(Self::HasAmpereIsa),
             "has_hopper_isa" => Some(Self::HasHopperIsa),
             "has_wgmma" => Some(Self::HasWgmma),
+            "has_tcgen05" => Some(Self::HasTcgen05),
             "supports_cluster16" => Some(Self::SupportsCluster16),
             "is_cuda" => Some(Self::Backend(TargetBackend::Cuda)),
             "is_rocm" => Some(Self::Backend(TargetBackend::Rocm)),
@@ -273,6 +282,7 @@ pub fn is_target_comptime_ident(ident: &str) -> bool {
             | "has_ampere_isa"
             | "has_hopper_isa"
             | "has_wgmma"
+            | "has_tcgen05"
             | "supports_cluster16"
             | "is_cuda"
             | "is_rocm"
@@ -330,6 +340,10 @@ pub fn target_comptime_env(arch: TargetArch) -> BTreeMap<String, BlockComptimeVa
     env.insert(
         "has_wgmma".to_owned(),
         BlockComptimeValue::Bool(ComptimePredicate::HasWgmma.eval(arch)),
+    );
+    env.insert(
+        "has_tcgen05".to_owned(),
+        BlockComptimeValue::Bool(ComptimePredicate::HasTcgen05.eval(arch)),
     );
     env.insert(
         "supports_cluster16".to_owned(),

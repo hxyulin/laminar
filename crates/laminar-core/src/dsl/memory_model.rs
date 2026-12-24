@@ -388,9 +388,7 @@ pub fn verify_program_memory_model(
             }];
             m.verify(&ops)
         }
-        KernelBody::QuantGemv { .. }
-        | KernelBody::SwiGluFused { .. }
-        | KernelBody::MoeCombine { .. } => {
+        KernelBody::QuantGemv { .. } | KernelBody::SwiGluFused { .. } => {
             if sched.staging == StagingMode::RegisterDirect {
                 return Ok(());
             }
@@ -435,26 +433,6 @@ pub fn verify_program_memory_model(
                     SyncOp::CtaBarrier,
                 ],
             }];
-            m.verify(&ops)
-        }
-        KernelBody::RecurrentGdnStep { .. } => {
-            let mut m = CtaMemoryModel::new();
-            let kv_smem = m.add_region("gdn_kv_smem", 0, 2048);
-            let ops = vec![
-                SyncOp::Access(SharedAccess {
-                    label: "write_kv".to_owned(),
-                    region: kv_smem,
-                    kind: AccessKind::Write,
-                    scope: AccessScope::CrossWarp,
-                }),
-                SyncOp::CtaBarrier,
-                SyncOp::Access(SharedAccess {
-                    label: "read_kv".to_owned(),
-                    region: kv_smem,
-                    kind: AccessKind::Read,
-                    scope: AccessScope::CrossWarp,
-                }),
-            ];
             m.verify(&ops)
         }
         KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => {
@@ -746,6 +724,7 @@ impl BackendMemoryModel {
             | TargetArch::CudaSm86
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
+            | TargetArch::CudaSm100a
             | TargetArch::CudaSm120a
             | TargetArch::CudaSm121a
             | TargetArch::RocmGfx1201 => Self::Cuda,
@@ -1206,7 +1185,7 @@ pub struct BackendMemoryViolation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AsyncWritePhase {
     Uncommitted,
-    Committed,
+    Committed(usize),
     WaitedNeedsBarrier,
 }
 
@@ -1214,6 +1193,8 @@ enum AsyncWritePhase {
 struct BackendEpochState {
     generic: EpochState,
     cuda_async_writes: Vec<(usize, String, AsyncWritePhase)>,
+    cuda_commit_seq: usize,
+    cuda_async_synced_regions: std::collections::BTreeSet<usize>,
     cuda_pdl_waited: bool,
     vulkan_pending_mem: VulkanMemoryBarrier,
     vulkan_dirty_shared: bool,
@@ -1226,6 +1207,14 @@ impl BackendEpochState {
             if !self.cuda_async_writes.contains(item) {
                 self.cuda_async_writes.push(item.clone());
             }
+        }
+        self.cuda_commit_seq = self.cuda_commit_seq.max(other.cuda_commit_seq);
+        if mark_backedge {
+            self.cuda_async_synced_regions
+                .extend(other.cuda_async_synced_regions.iter().copied());
+        } else {
+            self.cuda_async_synced_regions
+                .retain(|r| other.cuda_async_synced_regions.contains(r));
         }
         self.cuda_pdl_waited &= other.cuda_pdl_waited;
         if other.vulkan_dirty_shared {
@@ -1274,11 +1263,19 @@ fn verify_backend_seq(
                         if let Some(r_async) = model.regions.get(*async_region)
                             && r_async.overlaps(r_cur)
                         {
+                            // In a multi-stage cp.async ring buffer, an earlier committed stage
+                            // already completed via `wait_group(pending > 0)` + `__syncthreads()`
+                            // while newer stages remain in-flight.
+                            if matches!(phase, AsyncWritePhase::Committed(_))
+                                && state.cuda_async_synced_regions.contains(async_region)
+                            {
+                                continue;
+                            }
                             let missing = match phase {
                                 AsyncWritePhase::Uncommitted => {
                                     "commit_group + wait_group + __syncthreads()"
                                 }
-                                AsyncWritePhase::Committed => "wait_group + __syncthreads()",
+                                AsyncWritePhase::Committed(_) => "wait_group + __syncthreads()",
                                 AsyncWritePhase::WaitedNeedsBarrier => "__syncthreads()",
                             };
                             push_v(
@@ -1333,25 +1330,45 @@ fn verify_backend_seq(
                 ));
             }
             BackendSyncOp::CudaAsyncCommitGroup => {
-                for (_, _, phase) in &mut state.cuda_async_writes {
+                let mut any_uncommitted = false;
+                for (_, _, phase) in &state.cuda_async_writes {
                     if *phase == AsyncWritePhase::Uncommitted {
-                        *phase = AsyncWritePhase::Committed;
+                        any_uncommitted = true;
+                        break;
                     }
                 }
-            }
-            BackendSyncOp::CudaAsyncWaitGroup { pending } => {
-                if *pending == 0 {
+                if any_uncommitted {
+                    state.cuda_commit_seq += 1;
+                    let seq = state.cuda_commit_seq;
                     for (_, _, phase) in &mut state.cuda_async_writes {
-                        if *phase == AsyncWritePhase::Committed {
-                            *phase = AsyncWritePhase::WaitedNeedsBarrier;
+                        if *phase == AsyncWritePhase::Uncommitted {
+                            *phase = AsyncWritePhase::Committed(seq);
                         }
                     }
                 }
             }
+            BackendSyncOp::CudaAsyncWaitGroup { pending } => {
+                let cur_seq = state.cuda_commit_seq;
+                for (_, _, phase) in &mut state.cuda_async_writes {
+                    if let AsyncWritePhase::Committed(seq) = *phase
+                        && (*pending == 0 || seq.saturating_add(*pending) <= cur_seq)
+                    {
+                        *phase = AsyncWritePhase::WaitedNeedsBarrier;
+                    }
+                }
+            }
             BackendSyncOp::CudaCtaBarrier | BackendSyncOp::CudaClusterBarrier => {
+                for (region, _, phase) in &state.cuda_async_writes {
+                    if *phase == AsyncWritePhase::WaitedNeedsBarrier {
+                        state.cuda_async_synced_regions.insert(*region);
+                    }
+                }
                 state
                     .cuda_async_writes
                     .retain(|(_, _, phase)| *phase != AsyncWritePhase::WaitedNeedsBarrier);
+                if state.cuda_async_writes.is_empty() {
+                    state.cuda_async_synced_regions.clear();
+                }
                 state.generic.clear();
             }
             BackendSyncOp::CudaPdlWait => {

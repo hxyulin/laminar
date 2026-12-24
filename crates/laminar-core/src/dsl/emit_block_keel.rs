@@ -86,7 +86,7 @@ impl KTy {
 
     const fn from_scalar(ty: ScalarType) -> Self {
         match ty {
-            ScalarType::Bool | ScalarType::I8 | ScalarType::U8 => Self::I8,
+            ScalarType::Bool | ScalarType::I8 | ScalarType::U8 | ScalarType::Fp8E4m3 => Self::I8,
             ScalarType::I16 | ScalarType::U16 | ScalarType::F16 | ScalarType::Bf16 => Self::I16,
             ScalarType::I32 | ScalarType::U32 => Self::I32,
             ScalarType::I64 | ScalarType::U64 => Self::I64,
@@ -102,6 +102,7 @@ impl KTy {
             ScalarType::Bool => Self::I8,
             ScalarType::I8
             | ScalarType::U8
+            | ScalarType::Fp8E4m3
             | ScalarType::I16
             | ScalarType::U16
             | ScalarType::I32
@@ -403,6 +404,10 @@ impl<'a> KeelFuncEmitter<'a> {
                 for (i, v) in vals.into_iter().enumerate() {
                     let lit = match alloc.elem_ty {
                         ScalarType::Bool => BlockExpr::BoolLit(v != 0.0),
+                        ScalarType::Fp8E4m3 => BlockExpr::UIntLit(
+                            u64::from(crate::dsl::scalar_codec::f64_to_fp8_e4m3(v)),
+                            ScalarType::U8,
+                        ),
                         ScalarType::F16 => BlockExpr::UIntLit(
                             u64::from(crate::dsl::scalar_codec::f64_to_f16(v)),
                             ScalarType::U16,
@@ -2196,6 +2201,14 @@ impl<'a> KeelFuncEmitter<'a> {
                         self.push_inst(format!("v{r} = call @expf(v{f})"));
                         (r, KTy::F32)
                     }
+                    BlockUnaryOp::FastExp2 => {
+                        let f = self.coerce_val(v, vt, KTy::F32, false);
+                        let ln2 = self.emit_fconst_f32(std::f32::consts::LN_2);
+                        let scaled = self.emit_bin("fmul", f, ln2);
+                        let r = self.fresh_val();
+                        self.push_inst(format!("v{r} = call @expf(v{scaled})"));
+                        (r, KTy::F32)
+                    }
                     BlockUnaryOp::Log => {
                         let f = self.coerce_val(v, vt, KTy::F32, false);
                         let r = self.fresh_val();
@@ -3014,7 +3027,10 @@ fn scan_expr_helpers(expr: &BlockExpr, needs: &mut HelperNeeds) {
         }
         BlockExpr::Unary { op, expr } => {
             match op {
-                BlockUnaryOp::Exp | BlockUnaryOp::Sigmoid | BlockUnaryOp::Silu => {
+                BlockUnaryOp::Exp
+                | BlockUnaryOp::FastExp2
+                | BlockUnaryOp::Sigmoid
+                | BlockUnaryOp::Silu => {
                     needs.expf = true;
                 }
                 BlockUnaryOp::Log => needs.logf = true,

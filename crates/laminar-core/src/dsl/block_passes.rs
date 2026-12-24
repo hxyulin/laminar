@@ -360,6 +360,7 @@ pub fn run_block_passes(kernel: &mut BlockKernel) -> Result<BlockPassReport, Blo
             )?;
         *kernel = specialized;
     }
+    let _ = crate::dsl::block_opt::optimize_block_kernel(kernel);
     let uniformity_vars = verify_uniformity(kernel)?;
     let (barriers_synthesized, trailing_barriers_inserted) = synthesize_memory_barriers(kernel)?;
     let (checked_vec_accesses, checked_quant_accesses, checked_mma_ops) =
@@ -840,6 +841,7 @@ struct MemFlowState {
     dirty_global: bool,
     async_uncommitted: bool,
     async_in_flight: bool,
+    async_committed_groups: usize,
     async_waited_needs_sync: bool,
     pdl_waited: bool,
     reduce_scratch_seen: BTreeSet<String>,
@@ -851,6 +853,9 @@ impl MemFlowState {
         self.dirty_global |= other.dirty_global;
         self.async_uncommitted |= other.async_uncommitted;
         self.async_in_flight |= other.async_in_flight;
+        self.async_committed_groups = self
+            .async_committed_groups
+            .max(other.async_committed_groups);
         self.async_waited_needs_sync |= other.async_waited_needs_sync;
         self.pdl_waited &= other.pdl_waited;
         for s in &other.reduce_scratch_seen {
@@ -1055,10 +1060,16 @@ fn synth_block_stmts(
                     if state.async_uncommitted {
                         state.async_uncommitted = false;
                         state.async_in_flight = true;
+                        state.async_committed_groups += 1;
                     }
                 }
                 AsyncCopyOp::WaitGroup { pending } => {
                     if *pending == 0 {
+                        state.async_committed_groups = 0;
+                        state.async_in_flight = false;
+                        state.async_waited_needs_sync = true;
+                    } else if state.async_committed_groups > (*pending as usize) {
+                        state.async_committed_groups = *pending as usize;
                         state.async_in_flight = false;
                         state.async_waited_needs_sync = true;
                     }
@@ -3169,7 +3180,7 @@ fn collect_backend_ops_block(
                             label: label.clone(),
                             region,
                             kind: AccessKind::Write,
-                            scope: AccessScope::CrossWarp,
+                            scope: AccessScope::DisjointPerLane,
                         }));
                     }
                 }

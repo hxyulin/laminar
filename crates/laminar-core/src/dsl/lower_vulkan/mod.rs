@@ -19,16 +19,11 @@ mod attention;
 mod contract;
 mod gemm_moe;
 mod norm_train;
-mod recurrent;
 
 use attention::{emit_attention_decode, emit_attention_prefill};
 use contract::{emit_scan_vulkan, emit_tiled_gemm_desc_vulkan};
-use gemm_moe::{emit_moe_combine, emit_quant_gemv, emit_swiglu_fused, emit_tiled_gemm};
-use norm_train::{
-    emit_adamw_step, emit_attention_bwd, emit_cross_entropy_loss, emit_embed_bwd,
-    emit_grad_clip_norm, emit_layer_norm_bwd, emit_rms_norm_bwd, emit_rope_bwd, emit_silu_mul_bwd,
-};
-use recurrent::{emit_causal_conv1d, emit_recurrent_gdn, emit_rope_qknorm_kv_write};
+use gemm_moe::{emit_quant_gemv, emit_swiglu_fused, emit_tiled_gemm};
+use norm_train::emit_attention_bwd;
 
 /// Lowers `program` into a Vulkan GLSL 4.60 compute shader.
 #[expect(
@@ -118,20 +113,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             program,
             req,
         ),
-        KernelBody::MoeCombine {
-            hidden,
-            top_k,
-            weight_enc,
-            shared_gate,
-        } => emit_moe_combine(
-            &mut src,
-            *hidden,
-            *top_k,
-            *weight_enc,
-            *shared_gate,
-            program,
-            req,
-        ),
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -179,87 +160,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             program,
             req,
         ),
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            num_k_heads,
-            l2_norm_qk,
-            gated_rmsnorm,
-            ..
-        } => emit_recurrent_gdn(
-            &mut src,
-            *head_dim,
-            *num_heads,
-            *num_k_heads,
-            *l2_norm_qk,
-            *gated_rmsnorm,
-            program,
-            req,
-        ),
-        KernelBody::CausalConv1dStep {
-            channels,
-            kernel_size,
-            silu,
-            act_enc,
-        } => emit_causal_conv1d(
-            &mut src,
-            *channels,
-            *kernel_size,
-            *silu,
-            *act_enc,
-            program,
-            req,
-        ),
-        KernelBody::RopeQkNormKvWrite {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            one_plus_weight,
-            qk_norm,
-            kv_enc,
-        } => emit_rope_qknorm_kv_write(
-            &mut src,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            *one_plus_weight,
-            *qk_norm,
-            *kv_enc,
-            program,
-            req,
-        ),
-        KernelBody::CrossEntropyLoss {
-            vocab_size,
-            backward,
-            ..
-        } => emit_cross_entropy_loss(&mut src, *vocab_size, *backward, program),
-        KernelBody::RmsNormBwd {
-            hidden,
-            eps,
-            one_plus_weight,
-            ..
-        } => emit_rms_norm_bwd(&mut src, *hidden, *eps, *one_plus_weight, program),
-        KernelBody::SiluMulBwd { hidden, .. } => emit_silu_mul_bwd(&mut src, *hidden, program),
-        KernelBody::RopeBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            ..
-        } => emit_rope_bwd(
-            &mut src,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            program,
-        ),
         KernelBody::AttentionBwd {
             head_dim,
             num_q_heads,
@@ -276,38 +176,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             *sliding_window,
             program,
         ),
-        KernelBody::AdamWStep {
-            num_elems,
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            ..
-        } => emit_adamw_step(
-            &mut src,
-            *num_elems,
-            *lr,
-            *beta1,
-            *beta2,
-            *eps,
-            *weight_decay,
-            program,
-        ),
-        KernelBody::EmbedBwd {
-            vocab_size, hidden, ..
-        } => emit_embed_bwd(&mut src, *vocab_size, *hidden, program),
-        KernelBody::GradClipNorm {
-            num_elems,
-            max_norm,
-            ..
-        } => emit_grad_clip_norm(&mut src, *num_elems, *max_norm, program),
-        KernelBody::LayerNormBwd {
-            hidden,
-            eps,
-            has_bias,
-            ..
-        } => emit_layer_norm_bwd(&mut src, *hidden, *eps, *has_bias, program),
         KernelBody::Hint4XlGemm { .. } | KernelBody::Hint4XlMoe { .. } => {
             let _ = writeln!(
                 src,
@@ -528,27 +396,6 @@ pub(super) fn emit_quant_helpers(out: &mut String) {
              return vec2(uintBitsToFloat((w & 0xffffu) << 16u), uintBitsToFloat(w & 0xffff0000u));\n\
          }}\n"
     );
-}
-
-pub(super) fn glsl_out_elem(enc: QuantEncoding) -> &'static str {
-    if matches!(
-        enc,
-        QuantEncoding::Fp8E4m3
-            | QuantEncoding::Int8
-            | QuantEncoding::Mxfp8
-            | QuantEncoding::Nvfp4
-            | QuantEncoding::Int4G32
-            | QuantEncoding::Int4G64
-            | QuantEncoding::U8
-            | QuantEncoding::U16
-            | QuantEncoding::U32
-            | QuantEncoding::I64
-            | QuantEncoding::U64
-    ) {
-        "uint"
-    } else {
-        "float"
-    }
 }
 
 pub(super) fn glsl_scalar_type(ty: &str) -> &str {

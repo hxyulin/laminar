@@ -222,6 +222,136 @@ const fn default_nominal_rows() -> usize {
 }
 
 impl ScanSpec {
+    /// Constructs a sequential depthwise causal 1D convolution [`ScanSpec`] with optional SiLU.
+    #[must_use]
+    pub fn causal_conv1d(
+        channels: usize,
+        kernel_size: usize,
+        silu: bool,
+        act_enc: QuantEncoding,
+    ) -> Self {
+        use crate::dsl::spec::{ArgRole, MemLayout};
+        let buf = |name: &str, role: ArgRole, read_only: bool| TileParam::Buffer {
+            name: name.to_owned(),
+            role,
+            encoding: act_enc,
+            read_only,
+            layout: MemLayout::RowMajor,
+            shape: None,
+        };
+        let scalar = |name: &str| TileParam::Scalar {
+            name: name.to_owned(),
+            encoding: QuantEncoding::I32,
+        };
+        Self {
+            params: vec![
+                buf("x", ArgRole::ActivationIn, true),
+                buf("weight", ArgRole::ReadOnlyWeight, true),
+                buf("conv_state", ArgRole::State, false),
+                buf("out", ArgRole::Output, false),
+                scalar("rows"),
+                scalar("channels"),
+            ],
+            kind: ScanKind::CausalConv1d,
+            mode: ScanExecMode::Sequential,
+            kernel_size: kernel_size.max(1),
+            dilation: 1,
+            state_enc: act_enc,
+            householder_rank: 1,
+            nominal_channels: channels.max(1),
+            nominal_rows: 1,
+            input_buf: "x".to_owned(),
+            weight_buf: Some("weight".to_owned()),
+            decay_buf: None,
+            state_buf: Some("conv_state".to_owned()),
+            output_buf: Some("out".to_owned()),
+            hist_buf: None,
+            ptrs_buf: None,
+            slot_ids_buf: None,
+            branch_parent_buf: None,
+            channels_param: "channels".to_owned(),
+            rows_param: Some("rows".to_owned()),
+            batch_param: None,
+            window_param: None,
+            input_stride_param: None,
+            save_snapshots_param: None,
+            epilogue: if silu {
+                Some(TileExpr::Unary {
+                    op: crate::dsl::epilogue_expr::TileUnaryOp::Silu,
+                    operand: Box::new(TileExpr::Var("acc".to_owned())),
+                })
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Constructs a sequential Gated DeltaNet delta-rule recurrence [`ScanSpec`].
+    #[must_use]
+    pub fn delta_rule(num_heads: usize, state_enc: QuantEncoding) -> Self {
+        use crate::dsl::spec::{ArgRole, MemLayout};
+        let eff_st = match state_enc {
+            QuantEncoding::F32
+            | QuantEncoding::F16
+            | QuantEncoding::Bf16
+            | QuantEncoding::Fp8E4m3 => state_enc,
+            _ => QuantEncoding::F32,
+        };
+        let buf = |name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool| {
+            TileParam::Buffer {
+                name: name.to_owned(),
+                role,
+                encoding,
+                read_only,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            }
+        };
+        let scalar = |name: &str| TileParam::Scalar {
+            name: name.to_owned(),
+            encoding: QuantEncoding::I32,
+        };
+        Self {
+            params: vec![
+                buf("qkv", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf(
+                    "decay_beta",
+                    ArgRole::ActivationIn,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                buf("state", ArgRole::State, eff_st, false),
+                buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                scalar("rows"),
+                scalar("num_heads"),
+            ],
+            kind: ScanKind::DeltaRule,
+            mode: ScanExecMode::Sequential,
+            kernel_size: 1,
+            dilation: 1,
+            state_enc: eff_st,
+            householder_rank: 1,
+            nominal_channels: num_heads.max(1),
+            nominal_rows: 1,
+            input_buf: "qkv".to_owned(),
+            weight_buf: None,
+            decay_buf: Some("decay_beta".to_owned()),
+            state_buf: Some("state".to_owned()),
+            output_buf: Some("out".to_owned()),
+            hist_buf: None,
+            ptrs_buf: None,
+            slot_ids_buf: None,
+            branch_parent_buf: None,
+            channels_param: "num_heads".to_owned(),
+            rows_param: Some("rows".to_owned()),
+            batch_param: None,
+            window_param: None,
+            input_stride_param: None,
+            save_snapshots_param: None,
+            epilogue: None,
+        }
+    }
+
     /// Number of historical rows stored in the sliding state buffer (`(K - 1) * dilation` for
     /// `CausalConv1d`, `1` for `LinearRecurrence`).
     #[must_use]

@@ -446,51 +446,6 @@ fn build_synthetic_metal_launch(
                 check_bytes: out_bytes.min(64 * 1024),
             }))
         }
-        KernelBody::MoeCombine {
-            hidden,
-            top_k,
-            weight_enc,
-            ..
-        } => {
-            let inter = 512usize;
-            let experts = (*top_k).max(8);
-            let w_bytes = (experts * (*hidden) * inter * weight_enc.payload_bits())
-                .div_ceil(8)
-                .max(64);
-            let s_bytes = (experts * (*hidden) * inter.div_ceil(16)).max(64);
-            let o_bytes = (experts * (*hidden) * 4).max(64);
-            let x_bytes = ((*top_k) * inter * 2).max(64);
-            let ids_bytes = ((*top_k) * 4).max(64);
-            let wts_bytes = ((*top_k) * 4).max(64);
-            let out_bytes = ((*hidden) * 4).max(64);
-
-            let mut bw = rt.alloc_buffer(w_bytes)?;
-            let mut bs = rt.alloc_buffer(s_bytes)?;
-            let mut bo = rt.alloc_buffer(o_bytes)?;
-            let mut bx = rt.alloc_buffer(x_bytes)?;
-            let mut bids = rt.alloc_buffer(ids_bytes)?;
-            let mut bwts = rt.alloc_buffer(wts_bytes)?;
-            let bout = rt.alloc_buffer(out_bytes)?;
-
-            fill_deterministic_bytes(bw.as_bytes_mut(), 0x201, 0);
-            fill_deterministic_bytes(bs.as_bytes_mut(), 0x202, 1);
-            fill_f32_buf(bo.as_bytes_mut(), |i| 0.02 + (i % 7) as f32 * 0.002);
-            fill_bf16_buf(bx.as_bytes_mut(), |i| {
-                (((i * 23) % 21) as f32 - 10.0) * 0.05
-            });
-            fill_u32_buf(bids.as_bytes_mut(), |i| (i % experts) as u32);
-            fill_f32_buf(bwts.as_bytes_mut(), |i| 0.1 + (i % 4) as f32 * 0.05);
-
-            let params = [(*hidden as u32).to_le_bytes(), (inter as u32).to_le_bytes()].concat();
-            Ok(Some(MetalSyntheticLaunch {
-                buffers: vec![bw, bs, bo, bx, bids, bwts, bout],
-                params,
-                grid,
-                block,
-                out_buf_idx: 6,
-                check_bytes: out_bytes.min(64 * 1024),
-            }))
-        }
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -552,73 +507,6 @@ fn build_synthetic_metal_launch(
                 block,
                 out_buf_idx: 4,
                 check_bytes: po_bytes.min(64 * 1024),
-            }))
-        }
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            state_enc,
-            num_k_heads,
-            gated_rmsnorm,
-            ..
-        } => {
-            let eff_k = if *num_k_heads == 0 {
-                *num_heads
-            } else {
-                *num_k_heads
-            };
-            let st_elem_bytes = state_enc.payload_bits().div_ceil(8).max(1);
-            let qk_bytes = (eff_k * (*head_dim) * 2).max(64);
-            let v_bytes = ((*num_heads) * (*head_dim) * 2).max(64);
-            let g_bytes = ((*num_heads) * 4).max(64);
-            let st_bytes = ((*num_heads) * (*head_dim) * (*head_dim) * st_elem_bytes).max(64);
-            let out_bytes = ((*num_heads) * (*head_dim) * 4).max(64);
-
-            let mut bq = rt.alloc_buffer(qk_bytes)?;
-            let mut bk = rt.alloc_buffer(qk_bytes)?;
-            let mut bv = rt.alloc_buffer(v_bytes)?;
-            let mut ba = rt.alloc_buffer(g_bytes)?;
-            let mut bb = rt.alloc_buffer(g_bytes)?;
-            let mut bst = rt.alloc_buffer(st_bytes)?;
-            let bout = rt.alloc_buffer(out_bytes)?;
-
-            fill_bf16_buf(bq.as_bytes_mut(), |i| {
-                (((i * 19) % 23) as f32 - 11.0) * 0.05
-            });
-            fill_bf16_buf(bk.as_bytes_mut(), |i| {
-                (((i * 17) % 23) as f32 - 11.0) * 0.05
-            });
-            fill_bf16_buf(bv.as_bytes_mut(), |i| {
-                (((i * 13) % 21) as f32 - 10.0) * 0.05
-            });
-            fill_f32_buf(ba.as_bytes_mut(), |i| 0.92 + (i % 5) as f32 * 0.01);
-            fill_f32_buf(bb.as_bytes_mut(), |i| 0.35 + (i % 4) as f32 * 0.05);
-            if st_elem_bytes == 2 {
-                fill_f16_buf(bst.as_bytes_mut(), |i| {
-                    (((i * 23) % 29) as f32 - 14.0) * 0.01
-                });
-            } else {
-                fill_f32_buf(bst.as_bytes_mut(), |i| {
-                    (((i * 23) % 29) as f32 - 14.0) * 0.01
-                });
-            }
-
-            let mut bufs = vec![bq, bk, bv, ba, bb, bst, bout];
-            if *gated_rmsnorm {
-                let mut bz = rt.alloc_buffer(v_bytes)?;
-                let mut bnw = rt.alloc_buffer((*head_dim) * 2)?;
-                fill_bf16_buf(bz.as_bytes_mut(), |i| (((i * 7) % 19) as f32 - 9.0) * 0.08);
-                fill_bf16_buf(bnw.as_bytes_mut(), |i| 0.9 + (i % 5) as f32 * 0.02);
-                bufs.push(bz);
-                bufs.push(bnw);
-            }
-            Ok(Some(MetalSyntheticLaunch {
-                buffers: bufs,
-                params: Vec::new(),
-                grid,
-                block,
-                out_buf_idx: 6,
-                check_bytes: out_bytes.min(64 * 1024),
             }))
         }
         KernelBody::TiledGemm {
@@ -1474,7 +1362,6 @@ fn metal_autotune_candidates(
     match &baseline.body {
         KernelBody::QuantGemv { .. }
         | KernelBody::SwiGluFused { .. }
-        | KernelBody::MoeCombine { .. }
         | KernelBody::Hint4XlMoe { .. } => {
             for &threads in &[64u32, 128, 256] {
                 for &rps in &[1u32, 2, 4] {
@@ -1505,20 +1392,6 @@ fn metal_autotune_candidates(
                 thread_opts.push(ideal_t);
             }
             for threads in thread_opts {
-                if out.len() >= cfg.top_k {
-                    break;
-                }
-                let mut p = baseline.clone();
-                p.schedule.block_threads = threads;
-                if p.schedule != baseline.schedule && p.validate(TargetArch::Metal).is_ok() {
-                    let mut kv = BTreeMap::new();
-                    kv.insert("threads".to_owned(), TuneValue::Int(i64::from(threads)));
-                    out.push((p, kv, false));
-                }
-            }
-        }
-        KernelBody::RecurrentGdnStep { .. } => {
-            for &threads in &[64u32, 128, 256] {
                 if out.len() >= cfg.top_k {
                     break;
                 }
@@ -1928,13 +1801,7 @@ fn autotune_metal_inner(
 
 fn metal_output_is_f32(prog: &KernelProgram) -> bool {
     match &prog.body {
-        KernelBody::AttentionDecode { .. } | KernelBody::RecurrentGdnStep { .. } => true,
-        KernelBody::MoeCombine { .. } => !prog.epilogue.iter().any(|e| {
-            matches!(
-                e,
-                laminar_core::dsl::EpilogueOp::QuantizeOut(QuantEncoding::Bf16)
-            )
-        }),
+        KernelBody::AttentionDecode { .. } => true,
         KernelBody::Contract(c) => c.out_enc == QuantEncoding::F32,
         KernelBody::TiledGemmDesc(tg) => tg.out_enc == QuantEncoding::F32,
         KernelBody::Scan(sc) => sc.output_encoding() == QuantEncoding::F32,

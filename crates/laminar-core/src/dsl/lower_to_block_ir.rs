@@ -652,20 +652,55 @@ pub fn apply_schedule_transforms(
                             .iter()
                             .position(|s| matches!(s, BlockStmt::Pdl(PdlOp::Wait)))
                             .map_or(0, |p| p + 1);
-                        let stmts = [
-                            BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
-                                label: format!("stage_{buf}_copy"),
-                                dst_shared: stage_name,
-                                dst_index: idx_expr.clone(),
-                                src_global: buf.clone(),
-                                src_index: idx_expr,
-                                bytes: 16,
-                                align: AlignProof::StaticMultiple(16),
-                            }),
-                            BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup),
-                            BlockStmt::AsyncCopy(AsyncCopyOp::WaitGroup { pending: 0 }),
-                            BlockStmt::Sync(SyncOp::cta_shared()),
-                        ];
+                        let mut stmts = Vec::new();
+                        if *stages >= 3 {
+                            let pre_stages = (*stages - 1).min(4);
+                            let pending = (*stages - 2).min(3);
+                            for s in 0..pre_stages {
+                                let stage_off = BlockExpr::u32_lit(
+                                    u32::try_from(s as usize * tile_elems).unwrap_or(0),
+                                );
+                                let dst_idx = if s == 0 {
+                                    idx_expr.clone()
+                                } else {
+                                    BlockExpr::Binary {
+                                        op: BlockBinaryOp::Add,
+                                        lhs: Box::new(stage_off),
+                                        rhs: Box::new(idx_expr.clone()),
+                                    }
+                                };
+                                stmts.push(BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                                    label: format!("stage_{buf}_copy_s{s}"),
+                                    dst_shared: stage_name.clone(),
+                                    dst_index: dst_idx,
+                                    src_global: buf.clone(),
+                                    src_index: idx_expr.clone(),
+                                    bytes: 16,
+                                    align: AlignProof::StaticMultiple(16),
+                                }));
+                                stmts.push(BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup));
+                            }
+                            stmts.push(BlockStmt::AsyncCopy(AsyncCopyOp::WaitGroup { pending }));
+                            stmts.push(BlockStmt::Sync(SyncOp::cta_shared()));
+                            // Drain remaining in-flight stages at kernel exit if no downstream drain exists.
+                            stmts.push(BlockStmt::AsyncCopy(AsyncCopyOp::WaitGroup { pending: 0 }));
+                            stmts.push(BlockStmt::Sync(SyncOp::cta_shared()));
+                        } else {
+                            stmts.extend([
+                                BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                                    label: format!("stage_{buf}_copy"),
+                                    dst_shared: stage_name,
+                                    dst_index: idx_expr.clone(),
+                                    src_global: buf.clone(),
+                                    src_index: idx_expr,
+                                    bytes: 16,
+                                    align: AlignProof::StaticMultiple(16),
+                                }),
+                                BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup),
+                                BlockStmt::AsyncCopy(AsyncCopyOp::WaitGroup { pending: 0 }),
+                                BlockStmt::Sync(SyncOp::cta_shared()),
+                            ]);
+                        }
                         for (offset, st) in stmts.into_iter().enumerate() {
                             kernel.body.insert(insert_pos + offset, st);
                         }

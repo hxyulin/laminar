@@ -266,14 +266,14 @@ class TestLaminarPythonSdk(unittest.TestCase):
 
         em_q = rt.emit_kernel(
             {
-                "name": "py_mxfp8_q",
-                "body": {"kind": "quantize_mxfp8", "cols": 768, "act_enc": "bf16"},
+                "name": "py_fp8_q",
+                "body": {"kind": "utility_desc", "op": "quant_act_fp8_e4m3"},
                 "schedule": laminar.torch_backend._default_schedule(256),
                 "epilogue": [],
             },
             "sm_120a",
         )
-        self.assertIn("amax_to_ue8m0", em_q["source"])
+        self.assertIn("py_fp8_q", em_q["source"])
 
         # Verify new autograd-safe public helpers & backends are exported
         for attr in (

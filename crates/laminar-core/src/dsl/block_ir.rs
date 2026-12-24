@@ -46,6 +46,8 @@ pub enum ScalarType {
     I8,
     /// Unsigned 8-bit integer (`uint8_t` / `uchar` / `i8`).
     U8,
+    /// FP8 E4M3 floating-point (`uint8_t` / `uchar` storage, IEEE-like 1.4.3 format).
+    Fp8E4m3,
     /// Signed 16-bit integer (`int16_t` / `short` / `i16`).
     I16,
     /// Unsigned 16-bit integer (`uint16_t` / `ushort` / `i16`).
@@ -73,7 +75,7 @@ impl ScalarType {
     #[must_use]
     pub const fn byte_size(self) -> usize {
         match self {
-            Self::Bool | Self::I8 | Self::U8 => 1,
+            Self::Bool | Self::I8 | Self::U8 | Self::Fp8E4m3 => 1,
             Self::I16 | Self::U16 | Self::F16 | Self::Bf16 => 2,
             Self::I32 | Self::U32 | Self::F32 => 4,
             Self::I64 | Self::U64 | Self::F64 => 8,
@@ -101,7 +103,10 @@ impl ScalarType {
     /// Returns `true` if this type is a floating-point scalar.
     #[must_use]
     pub const fn is_float(self) -> bool {
-        matches!(self, Self::F16 | Self::Bf16 | Self::F32 | Self::F64)
+        matches!(
+            self,
+            Self::Fp8E4m3 | Self::F16 | Self::Bf16 | Self::F32 | Self::F64
+        )
     }
 
     /// Maps a [`QuantEncoding`] storage element into its corresponding [`ScalarType`].
@@ -906,6 +911,8 @@ pub enum BlockUnaryOp {
     Rsqrt,
     /// Natural exponential (`expf` / `exp`).
     Exp,
+    /// Fast FMA-polynomial base-2 exponential (`2^x`, FlashAttention-4 SFU offload).
+    FastExp2,
     /// Natural logarithm (`logf` / `log`).
     Log,
     /// Hyperbolic tangent (`tanhf` / `tanh`).

@@ -581,6 +581,7 @@ pub const fn block_quant_for_target(dtype: DType, arch: TargetArch) -> BlockQuan
             | TargetArch::CudaSm86
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
+            | TargetArch::CudaSm100a
             | TargetArch::CudaSm120a
             | TargetArch::CudaSm121a => BlockQuantSpec::q4_g32(),
         },
@@ -675,6 +676,7 @@ pub fn compile_model_graph(
         | TargetArch::CudaSm86
         | TargetArch::CudaSm89
         | TargetArch::CudaSm90a
+        | TargetArch::CudaSm100a
         | TargetArch::CudaSm120a
         | TargetArch::CudaSm121a => "cuda",
         TargetArch::Metal => "metal",
@@ -902,7 +904,7 @@ fn build_weight_layout_plan(
         | TargetArch::CpuAvx512
         | TargetArch::CpuAvx2
         | TargetArch::CpuNeon => DType::Int4,
-        TargetArch::CudaSm120a | TargetArch::CudaSm121a => DType::Nvfp4,
+        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm100a => DType::Nvfp4,
         TargetArch::CudaSm90a
         | TargetArch::CudaSm89
         | TargetArch::RocmGfx1201
@@ -1129,9 +1131,10 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
         KernelBody::QuantGemv { .. } | KernelBody::SwiGluFused { .. } => {
             let (threads, rows_per_warp, load_policy, stages, preload_stages) = match target.arch {
                 TargetArch::Metal => (256, 2, LoadPolicy::CachedCa, 2, 1),
-                TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => {
-                    (128, 2, LoadPolicy::EvictFirstL2, 2, 2)
-                }
+                TargetArch::CudaSm120a
+                | TargetArch::CudaSm121a
+                | TargetArch::CudaSm100a
+                | TargetArch::CudaSm90a => (128, 2, LoadPolicy::EvictFirstL2, 2, 2),
                 TargetArch::CudaSm89 | TargetArch::CudaSm86 | TargetArch::CudaSm80 => {
                     (128, 2, LoadPolicy::EvictFirstL2, 1, 1)
                 }
@@ -1193,7 +1196,8 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     LoadPolicy::CpAsync,
                     3,
                 ),
-                TargetArch::CudaSm120a
+                TargetArch::CudaSm100a
+                | TargetArch::CudaSm120a
                 | TargetArch::CudaSm121a
                 | TargetArch::CudaSm89
                 | TargetArch::CudaSm86
@@ -1727,12 +1731,12 @@ fn lower_node_to_kernel(
             ..
         } => {
             let name = format!("conv1d_c{channels}_k{kernel_size}");
-            let body = KernelBody::CausalConv1dStep {
-                channels: *channels,
-                kernel_size: *kernel_size,
-                silu: true,
+            let body = KernelBody::Scan(crate::dsl::ScanSpec::causal_conv1d(
+                *channels,
+                *kernel_size,
+                true,
                 act_enc,
-            };
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -1755,14 +1759,7 @@ fn lower_node_to_kernel(
                 "gdn_step_{num_key_heads}k_{num_value_heads}v_d{head_dim}_{}",
                 st_enc.short_name()
             );
-            let body = KernelBody::RecurrentGdnStep {
-                head_dim: *head_dim,
-                num_heads: *num_value_heads,
-                state_enc: st_enc,
-                num_k_heads: *num_key_heads,
-                l2_norm_qk: true,
-                gated_rmsnorm: true,
-            };
+            let body = KernelBody::Scan(crate::dsl::ScanSpec::delta_rule(*num_value_heads, st_enc));
             Some((
                 name.clone(),
                 make_prog(
@@ -1787,22 +1784,15 @@ fn lower_node_to_kernel(
                 "fused_conv_gdn_{num_key_heads}k_{num_value_heads}v_d{head_dim}_{}",
                 st_enc.short_name()
             );
-            let body = KernelBody::RecurrentGdnStep {
-                head_dim: *head_dim,
-                num_heads: *num_value_heads,
-                state_enc: st_enc,
-                num_k_heads: *num_key_heads,
-                l2_norm_qk: true,
-                gated_rmsnorm: true,
-            };
+            let body = KernelBody::Scan(crate::dsl::ScanSpec::delta_rule(*num_value_heads, st_enc));
             let conv_companion = make_prog(
                 format!("conv1d_prologue_c{channels}_k{kernel_size}"),
-                KernelBody::CausalConv1dStep {
-                    channels: *channels,
-                    kernel_size: *kernel_size,
-                    silu: true,
+                KernelBody::Scan(crate::dsl::ScanSpec::causal_conv1d(
+                    *channels,
+                    *kernel_size,
+                    true,
                     act_enc,
-                },
+                )),
                 Vec::new(),
                 format!("Companion Conv1d+SiLU C={channels}, K={kernel_size}"),
             );
@@ -1835,16 +1825,15 @@ fn lower_node_to_kernel(
             let num_kv_heads = (k_elems / (*head_dim).max(1)).max(1).min(num_q_heads);
             let rot_dim = partial_rotary_dim.unwrap_or(*head_dim).min(*head_dim);
             let name = format!("rope_kv_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}_r{rot_dim}");
-            let body = KernelBody::RopeQkNormKvWrite {
-                head_dim: *head_dim,
-                num_q_heads,
-                num_kv_heads,
-                rot_dim,
-                rope_theta: *rope_theta as f32,
-                one_plus_weight: false,
-                qk_norm: false,
-                kv_enc: QuantEncoding::Fp8E4m3,
-            };
+            let body =
+                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rope_qknorm_kv_write(
+                    *head_dim,
+                    rot_dim,
+                    *rope_theta as f32,
+                    false,
+                    false,
+                    QuantEncoding::Fp8E4m3,
+                ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2049,12 +2038,19 @@ fn lower_node_to_kernel(
                 intermediate_size,
                 top_k
             );
-            let body = KernelBody::MoeCombine {
-                hidden: *hidden_size,
-                top_k: *top_k,
+            let body = KernelBody::Contract(crate::dsl::ContractSpec {
+                geometry: crate::dsl::ContractGeometry::GroupedMoeDownCombine {
+                    hidden: *hidden_size,
+                    intermediate: *intermediate_size,
+                    top_k: *top_k,
+                },
                 weight_enc: w_enc,
-                shared_gate: false,
-            };
+                act_enc,
+                out_enc,
+                round_expert: None,
+                extra_params: Vec::new(),
+                epilogue: None,
+            });
             let gate_up_comp = make_prog(
                 format!(
                     "moe_gate_up_{}_h{}_i{}_k{}",
@@ -2123,11 +2119,10 @@ fn lower_node_to_kernel(
         }
         OpKind::CrossEntropyLoss { vocab_size, .. } => {
             let name = format!("cross_entropy_fwd_v{vocab_size}");
-            let body = KernelBody::CrossEntropyLoss {
-                vocab_size: *vocab_size,
-                act_enc: QuantEncoding::F32,
-                backward: false,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::cross_entropy_loss(
+                QuantEncoding::F32,
+                false,
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2141,11 +2136,10 @@ fn lower_node_to_kernel(
         }
         OpKind::CrossEntropyBwd { vocab_size, .. } => {
             let name = format!("cross_entropy_bwd_v{vocab_size}");
-            let body = KernelBody::CrossEntropyLoss {
-                vocab_size: *vocab_size,
-                act_enc: QuantEncoding::F32,
-                backward: true,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::cross_entropy_loss(
+                QuantEncoding::F32,
+                true,
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2222,7 +2216,7 @@ fn lower_node_to_kernel(
             ))
         }
         OpKind::RmsNormBwd {
-            eps,
+            eps: _,
             one_plus_weight,
         } => {
             let hidden = node
@@ -2231,12 +2225,10 @@ fn lower_node_to_kernel(
                 .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
             let opw = if *one_plus_weight { "1pw" } else { "std" };
             let name = format!("rmsnorm_bwd_{opw}_h{hidden}");
-            let body = KernelBody::RmsNormBwd {
-                hidden,
-                eps: *eps,
-                one_plus_weight: *one_plus_weight,
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rms_norm_bwd(
+                *one_plus_weight,
                 act_enc,
-            };
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2254,7 +2246,8 @@ fn lower_node_to_kernel(
                 .first()
                 .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
             let name = format!("silu_mul_bwd_h{hidden}");
-            let body = KernelBody::SiluMulBwd { hidden, act_enc };
+            let body =
+                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::silu_mul_bwd(act_enc));
             Some((
                 name.clone(),
                 make_prog(
@@ -2284,14 +2277,14 @@ fn lower_node_to_kernel(
             let num_kv_heads = (k_elems / (*head_dim).max(1)).max(1).min(num_q_heads);
             let rot_dim = partial_rotary_dim.unwrap_or(*head_dim).min(*head_dim);
             let name = format!("rope_bwd_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}_r{rot_dim}");
-            let body = KernelBody::RopeBwd {
-                head_dim: *head_dim,
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::rope_bwd(
+                *head_dim,
                 num_q_heads,
                 num_kv_heads,
                 rot_dim,
-                rope_theta: *rope_theta as f32,
+                *rope_theta as f32,
                 act_enc,
-            };
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2334,18 +2327,7 @@ fn lower_node_to_kernel(
                 Vec::new(),
             ))
         }
-        OpKind::AdamWStep {
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            ..
-        } => {
-            let num_elems = node
-                .inputs
-                .first()
-                .map_or(1, |&id| graph.tensor(id).shape.numel(1, 1).max(1));
+        OpKind::AdamWStep { .. } => {
             let param_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
                 block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
             });
@@ -2357,16 +2339,9 @@ fn lower_node_to_kernel(
                 param_enc.short_name(),
                 state_enc.short_name()
             );
-            let body = KernelBody::AdamWStep {
-                num_elems,
-                lr: *lr,
-                beta1: *beta1,
-                beta2: *beta2,
-                eps: *eps,
-                weight_decay: *weight_decay,
-                param_enc,
-                state_enc,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::adamw_step(
+                param_enc, state_enc,
+            ));
             Some((
                 name.clone(),
                 make_prog(
@@ -2421,11 +2396,7 @@ fn lower_node_to_kernel(
                 "embed_bwd_v{vocab_size}_h{hidden_size}_{}",
                 act_enc.short_name()
             );
-            let body = KernelBody::EmbedBwd {
-                vocab_size: *vocab_size,
-                hidden: *hidden_size,
-                act_enc,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::embed_bwd(act_enc));
             Some((
                 name.clone(),
                 make_prog(
@@ -2438,19 +2409,12 @@ fn lower_node_to_kernel(
             ))
         }
         OpKind::GradClipNorm { max_norm } => {
-            let num_elems = node
-                .inputs
-                .first()
-                .map_or(1, |&id| graph.tensor(id).shape.numel(1, 1).max(1));
             let act_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
                 block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
             });
             let name = format!("grad_clip_norm_{}", act_enc.short_name());
-            let body = KernelBody::GradClipNorm {
-                num_elems,
-                max_norm: *max_norm,
-                act_enc,
-            };
+            let body =
+                KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::grad_clip_norm(act_enc));
             Some((
                 name.clone(),
                 make_prog(
@@ -2481,7 +2445,7 @@ fn lower_node_to_kernel(
                 Vec::new(),
             ))
         }
-        OpKind::LayerNormBwd { eps, has_bias } => {
+        OpKind::LayerNormBwd { eps: _, has_bias } => {
             let hidden = node
                 .inputs
                 .get(2)
@@ -2494,12 +2458,9 @@ fn lower_node_to_kernel(
                 "layer_norm_bwd_h{hidden}_{bias_tag}_{}",
                 act_enc.short_name()
             );
-            let body = KernelBody::LayerNormBwd {
-                hidden,
-                eps: *eps,
-                has_bias: *has_bias,
-                act_enc,
-            };
+            let body = KernelBody::ScalarKernel(crate::dsl::ScalarKernelSpec::layer_norm_bwd(
+                *has_bias, act_enc,
+            ));
             Some((
                 name.clone(),
                 make_prog(

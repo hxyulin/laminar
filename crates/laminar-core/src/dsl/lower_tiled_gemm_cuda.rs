@@ -101,6 +101,7 @@ pub fn emit_tiled_gemm_desc_cuda(
             arch,
             TargetArch::CudaSm89
                 | TargetArch::CudaSm90a
+                | TargetArch::CudaSm100a
                 | TargetArch::CudaSm120a
                 | TargetArch::CudaSm121a
         );

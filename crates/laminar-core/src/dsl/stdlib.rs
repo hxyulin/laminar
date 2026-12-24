@@ -101,14 +101,6 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../stdlib/qwen4_qsa.lam"),
     ),
     (
-        "metal_decode.lam",
-        include_str!("../../../../stdlib/metal_decode.lam"),
-    ),
-    (
-        "qwen4_metal.lam",
-        include_str!("../../../../stdlib/qwen4_metal.lam"),
-    ),
-    (
         "tile_descriptors.lam",
         include_str!("../../../../stdlib/tile_descriptors.lam"),
     ),
@@ -743,20 +735,9 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         KernelBody::QuantGemv { .. } => "gemv",
         KernelBody::TiledGemm { .. } | KernelBody::Hint4XlGemm { .. } => "gemm",
         KernelBody::SwiGluFused { .. } => "swiglu",
-        KernelBody::MoeCombine { .. } | KernelBody::Hint4XlMoe { .. } => "moe",
-        KernelBody::AttentionDecode { .. }
-        | KernelBody::AttentionPrefill { .. }
-        | KernelBody::RopeQkNormKvWrite { .. } => "attention",
-        KernelBody::RecurrentGdnStep { .. } | KernelBody::CausalConv1dStep { .. } => "recurrent",
-        KernelBody::CrossEntropyLoss { .. }
-        | KernelBody::RmsNormBwd { .. }
-        | KernelBody::SiluMulBwd { .. }
-        | KernelBody::RopeBwd { .. }
-        | KernelBody::AttentionBwd { .. }
-        | KernelBody::AdamWStep { .. }
-        | KernelBody::EmbedBwd { .. }
-        | KernelBody::GradClipNorm { .. }
-        | KernelBody::LayerNormBwd { .. } => "training",
+        KernelBody::Hint4XlMoe { .. } => "moe",
+        KernelBody::AttentionDecode { .. } | KernelBody::AttentionPrefill { .. } => "attention",
+        KernelBody::AttentionBwd { .. } => "training",
         KernelBody::ScalarKernel(_) => {
             tags.push("scalar_kernel".to_owned());
             if program.name.contains("norm") {

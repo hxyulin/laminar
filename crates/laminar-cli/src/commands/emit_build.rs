@@ -348,6 +348,7 @@ pub(crate) fn run_check_with_options(
             Some(TargetArch::CudaSm80 | TargetArch::CudaSm86) => graph::BackendProfile::CudaSm80,
             Some(TargetArch::CudaSm89) => graph::BackendProfile::CudaSm89,
             Some(TargetArch::CudaSm90a) => graph::BackendProfile::CudaSm90,
+            Some(TargetArch::CudaSm100a) => graph::BackendProfile::CudaSm100,
             Some(TargetArch::Metal) => graph::BackendProfile::Metal,
             Some(
                 TargetArch::RocmGfx1201

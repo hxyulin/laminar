@@ -24,7 +24,6 @@ mod metal4_gemm;
 mod metal4_macro_fused;
 mod metal4_t16_prefill;
 mod metal4_verify;
-mod mla_recurrent;
 mod moe;
 mod parametric_gemm;
 mod train;
@@ -38,13 +37,8 @@ pub use parametric_gemm::{
 use attention::{emit_attention_decode, emit_attention_prefill};
 use gemm::{emit_quant_gemv, emit_tiled_gemm};
 use hint4xl::{emit_hint4xl_gemm, emit_hint4xl_moe};
-use mla_recurrent::{emit_causal_conv1d, emit_recurrent_gdn, emit_rope_qknorm_kv_write};
-use moe::{emit_moe_combine, emit_swiglu_fused};
-use train::{
-    emit_adamw_step, emit_attention_bwd, emit_cross_entropy_loss, emit_embed_bwd,
-    emit_grad_clip_norm, emit_layer_norm_bwd, emit_metal_atomic_add_f32_helper, emit_rms_norm_bwd,
-    emit_rope_bwd, emit_silu_mul_bwd,
-};
+use moe::emit_swiglu_fused;
+use train::{emit_attention_bwd, emit_metal_atomic_add_f32_helper};
 
 fn metal_entry_symbol(program: &KernelProgram) -> String {
     if let Some(entry) = &program.entry_symbol
@@ -313,20 +307,6 @@ fn emit_metal_body(
             program,
             req,
         ),
-        KernelBody::MoeCombine {
-            hidden,
-            top_k,
-            weight_enc,
-            ..
-        } => emit_moe_combine(
-            src,
-            entry_symbol,
-            *hidden,
-            *top_k,
-            *weight_enc,
-            program,
-            req,
-        ),
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -376,103 +356,6 @@ fn emit_metal_body(
             program,
             req,
         ),
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            state_enc,
-            num_k_heads,
-            l2_norm_qk,
-            gated_rmsnorm,
-        } => emit_recurrent_gdn(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_heads,
-            *state_enc,
-            *num_k_heads,
-            *l2_norm_qk,
-            *gated_rmsnorm,
-            program,
-            req,
-        ),
-        KernelBody::CausalConv1dStep {
-            channels,
-            kernel_size,
-            silu,
-            act_enc,
-        } => emit_causal_conv1d(
-            src,
-            entry_symbol,
-            *channels,
-            *kernel_size,
-            *silu,
-            *act_enc,
-            program,
-            req,
-        ),
-        KernelBody::RopeQkNormKvWrite {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            one_plus_weight,
-            qk_norm,
-            kv_enc,
-        } => emit_rope_qknorm_kv_write(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            *one_plus_weight,
-            *qk_norm,
-            *kv_enc,
-            program,
-            req,
-        ),
-        KernelBody::CrossEntropyLoss {
-            vocab_size,
-            act_enc,
-            backward,
-        } => emit_cross_entropy_loss(src, entry_symbol, *vocab_size, *act_enc, *backward, program),
-        KernelBody::RmsNormBwd {
-            hidden,
-            eps,
-            one_plus_weight,
-            act_enc,
-        } => emit_rms_norm_bwd(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *act_enc,
-            program,
-        ),
-        KernelBody::SiluMulBwd { hidden, act_enc } => {
-            emit_silu_mul_bwd(src, entry_symbol, *hidden, *act_enc, program)
-        }
-        KernelBody::RopeBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            act_enc,
-        } => emit_rope_bwd(
-            src,
-            entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            *act_enc,
-            program,
-        ),
         KernelBody::AttentionBwd {
             head_dim,
             num_q_heads,
@@ -489,52 +372,6 @@ fn emit_metal_body(
             *num_kv_heads,
             *causal,
             *sliding_window,
-            *act_enc,
-            program,
-        ),
-        KernelBody::AdamWStep {
-            num_elems,
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            param_enc,
-            state_enc,
-        } => emit_adamw_step(
-            src,
-            entry_symbol,
-            *num_elems,
-            *lr,
-            *beta1,
-            *beta2,
-            *eps,
-            *weight_decay,
-            *param_enc,
-            *state_enc,
-            program,
-        ),
-        KernelBody::EmbedBwd {
-            vocab_size,
-            hidden,
-            act_enc,
-        } => emit_embed_bwd(src, entry_symbol, *vocab_size, *hidden, *act_enc, program),
-        KernelBody::GradClipNorm {
-            num_elems,
-            max_norm,
-            act_enc,
-        } => emit_grad_clip_norm(src, entry_symbol, *num_elems, *max_norm, *act_enc, program),
-        KernelBody::LayerNormBwd {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => emit_layer_norm_bwd(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *has_bias,
             *act_enc,
             program,
         ),
@@ -1005,6 +842,33 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
              }}\n\
          }}\n\
          \n\
+         // FlashAttention-4 FMA-polynomial exp2(x) (offloads SFU exp2; <5e-6 relative error).\n\
+         inline float fast_exp2_f32(float x) {{\n\
+             if (x <= -126.0f) return 0.0f;\n\
+             const float xc = min(x, 127.0f);\n\
+             const float xf = floor(xc);\n\
+             const int n = int(xf);\n\
+             const float f = xc - xf;\n\
+             float p = fma(0.0135557472f, f, 0.0520323690f);\n\
+             p = fma(p, f, 0.2413797629f);\n\
+             p = fma(p, f, 0.6930321208f);\n\
+             p = fma(p, f, 1.0000000000f);\n\
+             return p * as_type<float>(uint(n + 127) << 23u);\n\
+         }}\n\
+         \n\
+         // Multi-plane quantized scale helper for Metal 4 mpp::tensor_ops::matmul2d cooperative tiles.\n\
+         #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)\n\
+         template <typename CoopTensor>\n\
+         inline void apply_quant_plane_scale_m4(thread CoopTensor& acc, float plane_scale, thread const CoopTensor& partial) {{\n\
+             #pragma clang loop unroll(full)\n\
+             for (int ci = 0; ci < acc.get_capacity(); ++ci) {{\n\
+                 if (acc.is_valid_element(ci)) {{\n\
+                     acc[ci] = fma(partial[ci], plane_scale, acc[ci]);\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         #endif\n\
+         \n\
          }} // namespace laminar_metal\n",
         program.name,
         program.body.kind_name(),
@@ -1026,16 +890,6 @@ pub(super) fn msl_store_fn(enc: QuantEncoding) -> &'static str {
         QuantEncoding::Bf16 => "bfloat",
         QuantEncoding::F16 => "half",
         _ => "float",
-    }
-}
-
-pub(super) fn msl_store_expr(enc: QuantEncoding, val: &str) -> String {
-    match enc {
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => format!("f32_to_fp8_e4m3_bits({val})"),
-        QuantEncoding::Int8 => format!("char(clamp(rint({val}), -127.0f, 127.0f))"),
-        QuantEncoding::Bf16 => format!("bfloat({val})"),
-        QuantEncoding::F16 => format!("half({val})"),
-        _ => val.to_owned(),
     }
 }
 

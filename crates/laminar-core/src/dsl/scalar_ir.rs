@@ -26,8 +26,8 @@ use crate::dsl::{
         tid_x, u32_lit, u64_lit, uniform_if, var, warp_id, warp_reduce,
     },
     block_ir::{
-        BlockBinaryOp, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType, LaneStmt,
-        LaunchGeometry, PdlOp, ScalarType, SharedAlloc,
+        AtomicOp, BlockBinaryOp, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
+        LaneStmt, LaunchGeometry, MemSpace, PdlOp, ScalarType, SharedAlloc,
     },
     epilogue_expr::TileParam,
     eval_block_ir::EvalScalar,
@@ -524,6 +524,15 @@ pub enum ScalarStmt {
         /// Value expression to store.
         value: ScalarExpr,
     },
+    /// Global atomic fetch-add on an `f32`/`u32`/`i32` buffer: `atomic_add(buf[idx], val);`.
+    AtomicAdd {
+        /// Target writable buffer parameter name.
+        buf: String,
+        /// 1D or 2D element index.
+        index: ScalarIndex,
+        /// Value expression to add atomically.
+        value: ScalarExpr,
+    },
     /// Conditional block: `if cond { ... } [else { ... }]`.
     If {
         /// Boolean condition.
@@ -833,6 +842,10 @@ impl ScalarKernelSpec {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validates all ScalarStmt variants including Store, AtomicAdd, If, Once, and For."
+)]
 fn validate_stmts(
     stmts: &[ScalarStmt],
     buffers: &HashMap<&str, (QuantEncoding, bool)>,
@@ -867,6 +880,24 @@ fn validate_stmts(
                 ensure!(
                     !read_only,
                     "cannot store into read-only buffer parameter `{buf}` (declare as `out` or `state`)"
+                );
+                validate_index(index, buffers, env, is_reduce_rows, inside_control)?;
+                validate_expr(value, buffers, env, is_reduce_rows, inside_control)?;
+            }
+            ScalarStmt::AtomicAdd { buf, index, value } => {
+                let Some(&(enc, read_only)) = buffers.get(buf.as_str()) else {
+                    bail!("atomic_add target `{buf}` is not a declared buffer parameter");
+                };
+                ensure!(
+                    !read_only,
+                    "cannot atomic_add into read-only buffer parameter `{buf}` (declare as `out` or `state`)"
+                );
+                ensure!(
+                    matches!(
+                        enc,
+                        QuantEncoding::F32 | QuantEncoding::U32 | QuantEncoding::I32
+                    ),
+                    "atomic_add buffer `{buf}` must have f32/u32/i32 encoding, got {enc:?}"
                 );
                 validate_index(index, buffers, env, is_reduce_rows, inside_control)?;
                 validate_expr(value, buffers, env, is_reduce_rows, inside_control)?;
@@ -1563,6 +1594,33 @@ fn lower_reduce_rows(
                 written.insert(buf.clone());
                 mark_stale_col_defs_for_writes(&col_defs, &written, &mut stale_col_defs);
             }
+            ScalarStmt::AtomicAdd {
+                ref buf,
+                ref index,
+                ref value,
+            } if !index_depends_on_col(index, col_var, &col_def_names)
+                && !expr_depends_on_col(value, col_var, &col_def_names) =>
+            {
+                flush_pending_col(
+                    &mut pending_col_stmts,
+                    &mut pending_written_bufs,
+                    &mut stale_col_defs,
+                    &mut cta_body,
+                    &col_defs,
+                    ctx,
+                )?;
+                let mut lane_body = Vec::new();
+                ctx.lower_atomic_add_lane(buf, index, value, &mut lane_body)?;
+                let leader_cond = if warp_mode {
+                    var("l_r_valid").and(lane_id().eq_val(u32_lit(0)))
+                } else {
+                    tid_x().eq_val(u32_lit(0))
+                };
+                cta_body.push(lane_pred(leader_cond, lane_body));
+                let mut written = HashSet::new();
+                written.insert(buf.clone());
+                mark_stale_col_defs_for_writes(&col_defs, &written, &mut stale_col_defs);
+            }
             ScalarStmt::If {
                 cond,
                 then_stmts,
@@ -1763,7 +1821,9 @@ fn zero_lit_for_scalar_type(ty: ScalarType) -> BlockExpr {
         ScalarType::I64 => BlockExpr::IntLit(0, ScalarType::I64),
         ScalarType::U64 => u64_lit(0),
         ScalarType::I8 | ScalarType::I16 | ScalarType::I32 => i32_lit(0).cast(ty),
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 => u32_lit(0).cast(ty),
+        ScalarType::U8 | ScalarType::Fp8E4m3 | ScalarType::U16 | ScalarType::U32 => {
+            u32_lit(0).cast(ty)
+        }
     }
 }
 
@@ -2000,6 +2060,9 @@ impl LowerCtx {
             ScalarStmt::Store { buf, index, value } => {
                 self.lower_store_lane(buf, index, value, out)?;
             }
+            ScalarStmt::AtomicAdd { buf, index, value } => {
+                self.lower_atomic_add_lane(buf, index, value, out)?;
+            }
             ScalarStmt::If {
                 cond,
                 then_stmts,
@@ -2086,6 +2149,33 @@ impl LowerCtx {
             }
         };
         out.push(stmt);
+        Ok(())
+    }
+
+    fn lower_atomic_add_lane(
+        &mut self,
+        buf: &str,
+        index: &ScalarIndex,
+        value: &ScalarExpr,
+        out: &mut Vec<LaneStmt>,
+    ) -> anyhow::Result<()> {
+        let idx_u64 = self.lower_index_lane(index, out)?;
+        let (rhs_e, rhs_t) = self.lower_expr_lane(value, out)?;
+        let enc = *self
+            .buffers
+            .get(buf)
+            .with_context(|| format!("unknown atomic_add buffer `{buf}`"))?;
+        let elem_ty = ScalarType::from_quant_encoding(enc);
+        let coerced = coerce_expr(rhs_e, rhs_t, elem_ty)?;
+        out.push(LaneStmt::AtomicRmw {
+            space: MemSpace::Global,
+            buf: buf.to_owned(),
+            elem_ty,
+            index: idx_u64,
+            op: AtomicOp::Add,
+            value: coerced,
+            dst: None,
+        });
         Ok(())
     }
 
@@ -2839,7 +2929,7 @@ fn count_reductions_stmt(stmt: &ScalarStmt) -> usize {
         ScalarStmt::Let { expr, .. }
         | ScalarStmt::LetMut { expr, .. }
         | ScalarStmt::Assign { expr, .. } => count_reductions_expr(expr),
-        ScalarStmt::Store { index, value, .. } => {
+        ScalarStmt::Store { index, value, .. } | ScalarStmt::AtomicAdd { index, value, .. } => {
             count_reductions_index(index) + count_reductions_expr(value)
         }
         ScalarStmt::If {
@@ -2901,7 +2991,7 @@ fn hoist_reductions_in_stmt(
         | ScalarStmt::Assign { expr, .. } => {
             hoist_reductions_in_expr(expr, cols_bound, next_id, out);
         }
-        ScalarStmt::Store { index, value, .. } => {
+        ScalarStmt::Store { index, value, .. } | ScalarStmt::AtomicAdd { index, value, .. } => {
             hoist_reductions_in_index(index, cols_bound, next_id, out);
             hoist_reductions_in_expr(value, cols_bound, next_id, out);
         }
@@ -3104,7 +3194,7 @@ fn collect_free_vars_stmts(stmts: &[ScalarStmt], out: &mut HashSet<String>) {
                 out.insert(name.clone());
                 collect_free_vars_expr(expr, out);
             }
-            ScalarStmt::Store { index, value, .. } => {
+            ScalarStmt::Store { index, value, .. } | ScalarStmt::AtomicAdd { index, value, .. } => {
                 collect_free_vars_index(index, out);
                 collect_free_vars_expr(value, out);
             }
@@ -3164,7 +3254,10 @@ fn collect_mutated_vars_stmt(stmt: &ScalarStmt, out: &mut Vec<String>) {
                 collect_mutated_vars_stmt(s, out);
             }
         }
-        ScalarStmt::Let { .. } | ScalarStmt::LetMut { .. } | ScalarStmt::Store { .. } => {}
+        ScalarStmt::Let { .. }
+        | ScalarStmt::LetMut { .. }
+        | ScalarStmt::Store { .. }
+        | ScalarStmt::AtomicAdd { .. } => {}
     }
 }
 
@@ -3184,7 +3277,7 @@ fn collect_loaded_bufs_stmt(stmt: &ScalarStmt, out: &mut HashSet<String>) {
         ScalarStmt::Let { expr, .. }
         | ScalarStmt::LetMut { expr, .. }
         | ScalarStmt::Assign { expr, .. } => collect_loaded_bufs_expr(expr, out),
-        ScalarStmt::Store { index, value, .. } => {
+        ScalarStmt::Store { index, value, .. } | ScalarStmt::AtomicAdd { index, value, .. } => {
             match index {
                 ScalarIndex::Idx1(e) => collect_loaded_bufs_expr(e, out),
                 ScalarIndex::Idx2(r, c) => {
@@ -3288,7 +3381,7 @@ fn collect_loaded_bufs_expr(expr: &ScalarExpr, out: &mut HashSet<String>) {
 
 fn collect_written_bufs_stmt(stmt: &ScalarStmt, out: &mut HashSet<String>) {
     match stmt {
-        ScalarStmt::Store { buf, .. } => {
+        ScalarStmt::Store { buf, .. } | ScalarStmt::AtomicAdd { buf, .. } => {
             out.insert(buf.clone());
         }
         ScalarStmt::If {

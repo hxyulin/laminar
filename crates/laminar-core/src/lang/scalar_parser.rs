@@ -171,6 +171,18 @@ impl ScalarCursor<'_> {
             return Ok(ScalarStmt::For { var, bound, body });
         }
 
+        if self.at_ident("atomic_add") {
+            self.bump();
+            self.expect(&TokenKind::LParen)?;
+            let (buf, _) = self.expect_ident("atomic_add buffer name")?;
+            let index = self.parse_index(is_reduce_rows)?;
+            self.expect(&TokenKind::Comma)?;
+            let value = self.parse_expr(is_reduce_rows)?;
+            self.expect(&TokenKind::RParen)?;
+            self.expect(&TokenKind::Semi)?;
+            return Ok(ScalarStmt::AtomicAdd { buf, index, value });
+        }
+
         // Mutable variable assignment `name = expr;` or buffer store `buf[...] = expr;`
         let (ident, span) = self.expect_ident(
             "statement (`let`, `for`, `if`, variable assignment `x = ...`, or buffer store `buf[...] = ...`)",

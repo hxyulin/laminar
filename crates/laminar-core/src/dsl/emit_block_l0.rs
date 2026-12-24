@@ -393,6 +393,7 @@ impl L0Printer {
                     BlockUnaryOp::Sqrt => format!("sqrt((float)({x}))"),
                     BlockUnaryOp::Rsqrt => format!("rsqrt((float)({x}))"),
                     BlockUnaryOp::Exp => format!("exp((float)({x}))"),
+                    BlockUnaryOp::FastExp2 => format!("exp2((float)({x}))"),
                     BlockUnaryOp::Log => format!("log((float)({x}))"),
                     BlockUnaryOp::Tanh => format!("tanh((float)({x}))"),
                     BlockUnaryOp::Sigmoid => format!("l0_sigmoid((float)({x}))"),
@@ -1243,7 +1244,11 @@ fn format_l0_init_lit(v: f64, ty: ScalarType) -> String {
             let iv = v as i64;
             format!("{iv}")
         }
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+        ScalarType::U8
+        | ScalarType::Fp8E4m3
+        | ScalarType::U16
+        | ScalarType::U32
+        | ScalarType::U64 => {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -1273,7 +1278,7 @@ const fn ocl_storage_ty(enc: QuantEncoding) -> &'static str {
 const fn ocl_block_scalar_ty(ty: ScalarType) -> &'static str {
     match ty {
         ScalarType::I8 => "char",
-        ScalarType::U8 => "uchar",
+        ScalarType::U8 | ScalarType::Fp8E4m3 => "uchar",
         ScalarType::I16 => "short",
         ScalarType::U16 | ScalarType::Bf16 => "ushort",
         ScalarType::Bool | ScalarType::I32 => "int",

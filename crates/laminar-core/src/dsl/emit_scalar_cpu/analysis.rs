@@ -255,7 +255,7 @@ pub(super) fn collect_bufs_stmt(
         ScalarStmt::Let { expr, .. }
         | ScalarStmt::LetMut { expr, .. }
         | ScalarStmt::Assign { expr, .. } => collect_bufs_expr(expr, reads),
-        ScalarStmt::Store { buf, index, value } => {
+        ScalarStmt::Store { buf, index, value } | ScalarStmt::AtomicAdd { buf, index, value } => {
             writes.insert(buf.clone());
             collect_bufs_index(index, reads);
             collect_bufs_expr(value, reads);
@@ -391,7 +391,7 @@ pub(super) fn count_var_uses_stmt(stmt: &ScalarStmt, var: &str) -> usize {
         ScalarStmt::Let { expr, .. }
         | ScalarStmt::LetMut { expr, .. }
         | ScalarStmt::Assign { expr, .. } => count_var_uses_expr(expr, var),
-        ScalarStmt::Store { index, value, .. } => {
+        ScalarStmt::Store { index, value, .. } | ScalarStmt::AtomicAdd { index, value, .. } => {
             count_var_uses_index(index, var) + count_var_uses_expr(value, var)
         }
         ScalarStmt::If {
@@ -450,7 +450,9 @@ pub(super) fn stmt_has_reduction(stmt: &ScalarStmt) -> bool {
         ScalarStmt::Let { expr, .. }
         | ScalarStmt::LetMut { expr, .. }
         | ScalarStmt::Assign { expr, .. } => expr_has_reduction(expr),
-        ScalarStmt::Store { value, .. } => expr_has_reduction(value),
+        ScalarStmt::Store { value, .. } | ScalarStmt::AtomicAdd { value, .. } => {
+            expr_has_reduction(value)
+        }
         ScalarStmt::If {
             cond,
             then_stmts,
@@ -588,7 +590,7 @@ pub(super) const fn cpu_scalar_type(ty: ScalarType) -> &'static str {
     match ty {
         ScalarType::Bool => "bool",
         ScalarType::I8 => "int8_t",
-        ScalarType::U8 => "uint8_t",
+        ScalarType::U8 | ScalarType::Fp8E4m3 => "uint8_t",
         ScalarType::I16 => "int16_t",
         ScalarType::U16 | ScalarType::Bf16 | ScalarType::F16 => "uint16_t",
         ScalarType::I32 => "int32_t",

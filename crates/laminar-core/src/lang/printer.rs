@@ -856,21 +856,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             }
             out.push_str("    );\n");
         }
-        KernelBody::MoeCombine {
-            hidden,
-            top_k,
-            weight_enc,
-            shared_gate,
-        } => {
-            out.push_str("    op moe_combine(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        top_k = {top_k},");
-            let _ = writeln!(out, "        weight = {weight_enc},");
-            if *shared_gate {
-                out.push_str("        shared_gate = true,\n");
-            }
-            out.push_str("    );\n");
-        }
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -943,110 +928,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             }
             out.push_str("    );\n");
         }
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            state_enc,
-            num_k_heads,
-            l2_norm_qk,
-            gated_rmsnorm,
-        } => {
-            out.push_str("    op recurrent_gdn_step(\n");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        heads = {num_heads},");
-            let _ = writeln!(out, "        state = {state_enc},");
-            if *num_k_heads > 0 {
-                let _ = writeln!(out, "        k_heads = {num_k_heads},");
-            }
-            if *l2_norm_qk {
-                out.push_str("        l2_norm_qk = true,\n");
-            }
-            if *gated_rmsnorm {
-                out.push_str("        gated_rmsnorm = true,\n");
-            }
-            out.push_str("    );\n");
-        }
-        KernelBody::CausalConv1dStep {
-            channels,
-            kernel_size,
-            silu,
-            act_enc,
-        } => {
-            out.push_str("    op causal_conv1d_step(\n");
-            let _ = writeln!(out, "        channels = {channels},");
-            let _ = writeln!(out, "        kernel_size = {kernel_size},");
-            let _ = writeln!(out, "        silu = {silu},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::RopeQkNormKvWrite {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            one_plus_weight,
-            qk_norm,
-            kv_enc,
-        } => {
-            out.push_str("    op rope_qknorm_kv_write(\n");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        q_heads = {num_q_heads},");
-            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
-            let _ = writeln!(out, "        rot_dim = {rot_dim},");
-            let _ = writeln!(out, "        rope_theta = {},", format_f32(*rope_theta));
-            let _ = writeln!(out, "        one_plus_weight = {one_plus_weight},");
-            let _ = writeln!(out, "        qk_norm = {qk_norm},");
-            let _ = writeln!(out, "        kv = {kv_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::CrossEntropyLoss {
-            vocab_size,
-            act_enc,
-            backward,
-        } => {
-            out.push_str("    op cross_entropy_loss(\n");
-            let _ = writeln!(out, "        vocab_size = {vocab_size},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            let _ = writeln!(out, "        backward = {backward},");
-            out.push_str("    );\n");
-        }
-        KernelBody::RmsNormBwd {
-            hidden,
-            eps,
-            one_plus_weight,
-            act_enc,
-        } => {
-            out.push_str("    op rms_norm_bwd(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
-            let _ = writeln!(out, "        one_plus_weight = {one_plus_weight},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::SiluMulBwd { hidden, act_enc } => {
-            out.push_str("    op silu_mul_bwd(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::RopeBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            act_enc,
-        } => {
-            out.push_str("    op rope_bwd(\n");
-            let _ = writeln!(out, "        head_dim = {head_dim},");
-            let _ = writeln!(out, "        q_heads = {num_q_heads},");
-            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
-            let _ = writeln!(out, "        rot_dim = {rot_dim},");
-            let _ = writeln!(out, "        rope_theta = {},", format_f32(*rope_theta));
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
         KernelBody::AttentionBwd {
             head_dim,
             num_q_heads,
@@ -1076,62 +957,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             if let Some(enc) = out_enc {
                 let _ = writeln!(out, "        out = {enc},");
             }
-            out.push_str("    );\n");
-        }
-        KernelBody::AdamWStep {
-            num_elems,
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            param_enc,
-            state_enc,
-        } => {
-            out.push_str("    op adamw_step(\n");
-            let _ = writeln!(out, "        num_elems = {num_elems},");
-            let _ = writeln!(out, "        lr = {},", format_f32(*lr));
-            let _ = writeln!(out, "        beta1 = {},", format_f32(*beta1));
-            let _ = writeln!(out, "        beta2 = {},", format_f32(*beta2));
-            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
-            let _ = writeln!(out, "        weight_decay = {},", format_f32(*weight_decay));
-            let _ = writeln!(out, "        param = {param_enc},");
-            let _ = writeln!(out, "        state = {state_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::EmbedBwd {
-            vocab_size,
-            hidden,
-            act_enc,
-        } => {
-            out.push_str("    op embed_bwd(\n");
-            let _ = writeln!(out, "        vocab_size = {vocab_size},");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::GradClipNorm {
-            num_elems,
-            max_norm,
-            act_enc,
-        } => {
-            out.push_str("    op grad_clip_norm(\n");
-            let _ = writeln!(out, "        num_elems = {num_elems},");
-            let _ = writeln!(out, "        max_norm = {},", format_f32(*max_norm));
-            let _ = writeln!(out, "        act = {act_enc},");
-            out.push_str("    );\n");
-        }
-        KernelBody::LayerNormBwd {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => {
-            out.push_str("    op layer_norm_bwd(\n");
-            let _ = writeln!(out, "        hidden = {hidden},");
-            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
-            let _ = writeln!(out, "        has_bias = {has_bias},");
-            let _ = writeln!(out, "        act = {act_enc},");
             out.push_str("    );\n");
         }
         KernelBody::Hint4XlGemm {
@@ -1785,6 +1610,14 @@ fn write_scalar_stmts(out: &mut String, stmts: &[crate::dsl::ScalarStmt], indent
                 let _ = writeln!(
                     out,
                     "{indent}{buf}[{}] = {};",
+                    format_scalar_index(index),
+                    format_scalar_expr(value, 0)
+                );
+            }
+            ScalarStmt::AtomicAdd { buf, index, value } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}atomic_add({buf}[{}], {});",
                     format_scalar_index(index),
                     format_scalar_expr(value, 0)
                 );

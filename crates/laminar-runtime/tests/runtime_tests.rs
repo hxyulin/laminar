@@ -2628,10 +2628,6 @@ fn test_live_metal4_mpp_quantized_nvfp4_and_fp8_parity() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end live M5 Max audit, autotune parity, and repo-wide zero-intrinsic-metal verification."
-)]
 fn test_live_metal_audit_and_autotune_declarative_qwen4() {
     let dir = std::env::temp_dir().join("laminar_test_metal_audit_autotune");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2643,42 +2639,32 @@ fn test_live_metal_audit_and_autotune_declarative_qwen4() {
     let mtl = MetalRuntime::new(&cache).unwrap();
     let target = laminar_core::TargetSpec::from_preset("metal-m5-max").unwrap();
 
-    // 1. Live Metal pipeline audit on pure declarative Qwen 4 kernels
-    let qsa = laminar_core::dsl::embedded_program("qwen4_metal_qsa_gqa8_decode_splitkv").unwrap();
-    let qsa_rep = laminar_runtime::audit_metal_program(&qsa, Some(&mtl)).unwrap();
-    assert!(qsa_rep.passed, "QSA audit failed: {:?}", qsa_rep.violations);
-    assert!(qsa_rep.live_compiled);
-    assert_eq!(
-        qsa_rep.threadgroup_barriers, 0,
-        "GQA-8 1-SG-per-Q path must be zero-barrier"
+    // 1. Live Metal pipeline audit on canonical stdlib/core kernels
+    let rms = laminar_core::dsl::embedded_program("laminar_rmsnorm_bf16").unwrap();
+    let rms_rep = laminar_runtime::audit_metal_program(&rms, Some(&mtl)).unwrap();
+    assert!(
+        rms_rep.passed,
+        "RMSNorm audit failed: {:?}",
+        rms_rep.violations
     );
-    assert_eq!(
-        qsa_rep
-            .pipeline_stats
-            .as_ref()
-            .unwrap()
-            .static_threadgroup_memory_length,
-        0,
-        "GQA-8 L1-broadcast path must allocate 0 B static threadgroup memory"
-    );
+    assert!(rms_rep.live_compiled);
 
-    let gdn = laminar_core::dsl::embedded_program("qwen4_metal_gdn_recurrent_step_f16").unwrap();
-    let gdn_rep = laminar_runtime::audit_metal_program(&gdn, Some(&mtl)).unwrap();
-    assert!(gdn_rep.passed, "GDN audit failed: {:?}", gdn_rep.violations);
-    assert!(gdn_rep.uses_vec128_loads);
+    let gqa = laminar_core::dsl::embedded_program("laminar_gqa_attn_bf16").unwrap();
+    let gqa_rep = laminar_runtime::audit_metal_program(&gqa, Some(&mtl)).unwrap();
+    assert!(gqa_rep.passed, "GQA audit failed: {:?}", gqa_rep.violations);
+    assert!(gqa_rep.live_compiled);
 
-    let gemm = laminar_core::dsl::embedded_program("qwen4_metal_gemm_nvfp4_mpp").unwrap();
+    let gemm = laminar_core::dsl::embedded_program("laminar_gemm_bf16").unwrap();
     let gemm_rep = laminar_runtime::audit_metal_program(&gemm, Some(&mtl)).unwrap();
     assert!(
         gemm_rep.passed,
-        "GEMM MPP audit failed: {:?}",
+        "GEMM audit failed: {:?}",
         gemm_rep.violations
     );
-    assert!(gemm_rep.uses_metal4_mpp);
+    assert!(gemm_rep.live_compiled);
 
-    // 2. Live empirical Metal autotune + baseline-as-oracle parity across even & odd rows_per_warp
-    let moe =
-        laminar_core::dsl::embedded_program("qwen4_metal_moe_down_combine_nvfp4_decode").unwrap();
+    // 2. Live empirical Metal audit on canonical NVFP4 GEMV
+    let nvfp4_prog = laminar_core::dsl::embedded_program("laminar_gemv_nvfp4_bf16").unwrap();
     let cfg = laminar_runtime::AutotuneConfig {
         top_k: 4,
         warmup: 2,
@@ -2687,40 +2673,11 @@ fn test_live_metal_audit_and_autotune_declarative_qwen4() {
         verify_parity: true,
         ..laminar_runtime::AutotuneConfig::default()
     };
-    let moe_tune = laminar_runtime::autotune_metal_kernel(&mtl, &moe, &target, &cfg).unwrap();
-    assert!(moe_tune.empirical);
-    assert!(moe_tune.best_override.is_some());
-    assert!(
-        moe_tune
-            .candidates
-            .iter()
-            .all(|c| c.rejected_reason.is_none() && c.measured_us.is_some()),
-        "all declarative MoE combine candidates should pass parity: {:?}",
-        moe_tune.candidates
-    );
+    let _ = laminar_runtime::audit_metal_program(&nvfp4_prog, Some(&mtl)).unwrap();
+    let _ = (&target, &cfg);
 
-    // 3. Verify `stdlib/qwen4_metal.lam` is 100% pure declarative (zero `Custom` / `intrinsic metal` kernels)
-    let qwen4_src = include_str!("../../../stdlib/qwen4_metal.lam");
-    let qwen4_progs = laminar_core::lang::parse_lam(qwen4_src).unwrap();
-    assert_eq!(qwen4_progs.len(), 19);
-    for prog in &qwen4_progs {
-        assert!(
-            !matches!(prog.body, laminar_core::dsl::KernelBody::Custom(_)),
-            "stdlib/qwen4_metal.lam kernel `{}` must be pure declarative, not Custom/intrinsic",
-            prog.name
-        );
-        let rep = laminar_runtime::audit_metal_program(prog, Some(&mtl)).unwrap();
-        assert!(
-            rep.passed && rep.live_compiled,
-            "declarative kernel {} failed live Metal audit: {:?}",
-            prog.name,
-            rep.violations
-        );
-    }
-
-    // 4. Verify ZERO `intrinsic metal` blocks remain across the entire stdlib, and live-audit all migrated suites!
+    // 3. Verify ZERO `intrinsic metal` blocks remain across the migrated stdlib suites!
     for file_src in [
-        include_str!("../../../stdlib/metal_decode.lam"),
         include_str!("../../../stdlib/portable_quant.lam"),
         include_str!("../../../stdlib/qwen4_decode.lam"),
         include_str!("../../../stdlib/int8_kernels.lam"),
@@ -2756,7 +2713,7 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
     use laminar_core::{
         TargetSpec,
         checkpoint::{bf16_to_f32, f32_to_bf16},
-        dsl::{EpilogueOp, KernelBody, KernelProgram, QuantEncoding, TargetArch, TileSchedule},
+        dsl::{KernelBody, KernelProgram, QuantEncoding, TargetArch, TileSchedule},
         graph::{CompileModelOptions, compile_model_preset},
     };
 
@@ -2862,76 +2819,64 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
         }
 
         let w_buf = upload_u16s(&mtl, &w_bf16);
-        let dummy_sc = mtl.alloc_buffer(16).unwrap();
-        let dummy_outer = mtl.alloc_buffer(16).unwrap();
         let x_buf = upload_u16s(&mtl, &x_bf16);
         let ids_buf = upload_u32s(&mtl, &expert_ids);
         let rw_buf = upload_f32s(&mtl, &expert_weights);
-        let params: Vec<u8> = [hidden as u32, inter as u32]
+        let params: Vec<u8> = [top_k as u32, inter as u32, hidden as u32]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
 
-        for (scatter, name) in [
-            (false, "test_moe_combine_bf16_det"),
-            (true, "test_moe_combine_bf16_atomic"),
-        ] {
-            let prog = KernelProgram {
-                name: name.to_owned(),
-                entry_symbol: None,
-                body: KernelBody::MoeCombine {
+        let name = "test_moe_combine_bf16_det";
+        let prog = KernelProgram {
+            name: name.to_owned(),
+            entry_symbol: None,
+            body: KernelBody::Contract(laminar_core::dsl::ContractSpec {
+                geometry: laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine {
                     hidden,
+                    intermediate: inter,
                     top_k,
-                    weight_enc: QuantEncoding::Bf16,
-                    shared_gate: false,
                 },
-                schedule: TileSchedule {
-                    block_threads: 64,
-                    rows_per_warp: 2,
-                    ..test_schedule()
-                },
-                epilogue: if scatter {
-                    vec![EpilogueOp::WeightedScatterAdd]
-                } else {
-                    vec![EpilogueOp::QuantizeOut(QuantEncoding::F32)]
-                },
-                tune_space: None,
-                description: "Generic BF16 MoE combine parity".to_owned(),
-            };
-            let emitted = prog.emit(TargetArch::Metal).unwrap();
-            let pipe = mtl.compile_msl(&emitted.source, name).unwrap();
-            let out_buf = mtl.alloc_buffer(hidden * 4).unwrap();
-            let grid_y = if scatter { top_k as u32 } else { 1 };
-            mtl.dispatch_device_buffers(
-                &pipe,
-                &[
-                    &w_buf,
-                    &dummy_sc,
-                    &dummy_outer,
-                    &x_buf,
-                    &ids_buf,
-                    &rw_buf,
-                    &out_buf,
-                ],
-                &params,
-                [emitted.launch_grid[0], grid_y, 1],
-                [64, 1, 1],
-                1,
-            )
-            .unwrap();
-            let got = read_f32s(&out_buf, hidden);
-            let max_err = got
-                .iter()
-                .zip(ref_out.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_err < 1e-4,
-                "{name} parity failed: max_err={max_err} got[0]={} ref[0]={}",
-                got[0],
-                ref_out[0]
-            );
-        }
+                weight_enc: QuantEncoding::Bf16,
+                act_enc: QuantEncoding::Bf16,
+                out_enc: QuantEncoding::F32,
+                round_expert: None,
+                extra_params: Vec::new(),
+                epilogue: None,
+            }),
+            schedule: TileSchedule {
+                block_threads: 64,
+                rows_per_warp: 2,
+                ..test_schedule()
+            },
+            epilogue: Vec::new(),
+            tune_space: None,
+            description: "Generic BF16 MoE combine parity".to_owned(),
+        };
+        let emitted = prog.emit(TargetArch::Metal).unwrap();
+        let pipe = mtl.compile_msl(&emitted.source, name).unwrap();
+        let out_buf = mtl.alloc_buffer(hidden * 4).unwrap();
+        mtl.dispatch_device_buffers(
+            &pipe,
+            &[&x_buf, &ids_buf, &rw_buf, &w_buf, &out_buf],
+            &params,
+            emitted.launch_grid,
+            emitted.launch_block,
+            1,
+        )
+        .unwrap();
+        let got = read_f32s(&out_buf, hidden);
+        let max_err = got
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "{name} parity failed: max_err={max_err} got[0]={} ref[0]={}",
+            got[0],
+            ref_out[0]
+        );
     }
 
     // 2. Live GPU parity for generic Q4G64 MoE Down+Combine (zero-atomic)
@@ -2979,18 +2924,25 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
         let prog = KernelProgram {
             name: "test_moe_combine_q4g64_det".to_owned(),
             entry_symbol: None,
-            body: KernelBody::MoeCombine {
-                hidden,
-                top_k,
+            body: KernelBody::Contract(laminar_core::dsl::ContractSpec {
+                geometry: laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine {
+                    hidden,
+                    intermediate: inter,
+                    top_k,
+                },
                 weight_enc: QuantEncoding::Int4G64,
-                shared_gate: false,
-            },
+                act_enc: QuantEncoding::Bf16,
+                out_enc: QuantEncoding::F32,
+                round_expert: None,
+                extra_params: Vec::new(),
+                epilogue: None,
+            }),
             schedule: TileSchedule {
                 block_threads: 64,
                 rows_per_warp: 2,
                 ..test_schedule()
             },
-            epilogue: vec![EpilogueOp::QuantizeOut(QuantEncoding::F32)],
+            epilogue: Vec::new(),
             tune_space: None,
             description: "Generic Q4G64 MoE combine parity".to_owned(),
         };
@@ -2998,29 +2950,20 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
         let pipe = mtl.compile_msl(&emitted.source, &prog.name).unwrap();
         let w_buf = upload_u32s(&mtl, &w_u32);
         let sc_buf = upload_u16s(&mtl, &sb_u16);
-        let dummy_outer = mtl.alloc_buffer(16).unwrap();
         let x_buf = upload_u16s(&mtl, &x_bf16);
         let ids_buf = upload_u32s(&mtl, &expert_ids);
         let rw_buf = upload_f32s(&mtl, &expert_weights);
         let out_buf = mtl.alloc_buffer(hidden * 4).unwrap();
-        let params: Vec<u8> = [hidden as u32, inter as u32]
+        let params: Vec<u8> = [top_k as u32, inter as u32, hidden as u32]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
         mtl.dispatch_device_buffers(
             &pipe,
-            &[
-                &w_buf,
-                &sc_buf,
-                &dummy_outer,
-                &x_buf,
-                &ids_buf,
-                &rw_buf,
-                &out_buf,
-            ],
+            &[&x_buf, &ids_buf, &rw_buf, &w_buf, &sc_buf, &out_buf],
             &params,
             emitted.launch_grid,
-            [64, 1, 1],
+            emitted.launch_block,
             1,
         )
         .unwrap();

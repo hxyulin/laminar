@@ -700,10 +700,57 @@ pub(crate) fn build_sparse_kv_attn_sink_bf16(
                         block_reduce_sum("dot", var("pdot"), "s_red", threads, true),
                         let_f32("score", var("dot") * var("softmax_scale")),
                         let_f32("new_max", var("max_score").max(var("score"))),
-                        let_f32("alpha", (var("max_score") - var("new_max")).exp()),
-                        let_f32("prob", (var("score") - var("new_max")).exp()),
-                        assign("sum_exp", fma(var("sum_exp"), var("alpha"), var("prob"))),
+                        let_bool(
+                            "need_rescale",
+                            var("new_max")
+                                .gt(var("max_score"))
+                                .and(var("sum_exp").gt(f32_lit(0.0))),
+                        ),
+                        let_f32(
+                            "alpha",
+                            select(
+                                var("need_rescale"),
+                                ((var("max_score") - var("new_max"))
+                                    * f32_lit(std::f32::consts::LOG2_E))
+                                .fast_exp2(),
+                                f32_lit(1.0),
+                            ),
+                        ),
+                        let_f32(
+                            "prob",
+                            select(
+                                var("new_max").gt(var("max_score")),
+                                f32_lit(1.0),
+                                ((var("score") - var("new_max"))
+                                    * f32_lit(std::f32::consts::LOG2_E))
+                                .fast_exp2(),
+                            ),
+                        ),
+                        assign(
+                            "sum_exp",
+                            select(
+                                var("need_rescale"),
+                                fma(var("sum_exp"), var("alpha"), var("prob")),
+                                var("sum_exp") + var("prob"),
+                            ),
+                        ),
                         assign("max_score", var("new_max")),
+                        BlockStmt::UniformIf {
+                            cond: var("need_rescale"),
+                            then_body: vec![grid_stride_for(
+                                "d",
+                                tid_x(),
+                                var("head_dim"),
+                                u32_lit(threads),
+                                vec![l_store_shared_f32(
+                                    "s_acc",
+                                    var("d"),
+                                    load_shared_f32("s_acc", var("d"), disjoint) * var("alpha"),
+                                    disjoint,
+                                )],
+                            )],
+                            else_body: Vec::new(),
+                        },
                         grid_stride_for(
                             "d",
                             tid_x(),
@@ -720,7 +767,7 @@ pub(crate) fn build_sparse_kv_attn_sink_bf16(
                                     fma(
                                         var("prob"),
                                         var("vv"),
-                                        load_shared_f32("s_acc", var("d"), disjoint) * var("alpha"),
+                                        load_shared_f32("s_acc", var("d"), disjoint),
                                     ),
                                     disjoint,
                                 ),
@@ -1389,10 +1436,57 @@ pub(crate) fn build_sparse_kv_attn_sink_nvfp4(
                         block_reduce_sum("dot", var("pdot"), "s_red", threads, true),
                         let_f32("score", var("dot") * var("softmax_scale")),
                         let_f32("new_max", var("max_score").max(var("score"))),
-                        let_f32("alpha", (var("max_score") - var("new_max")).exp()),
-                        let_f32("prob", (var("score") - var("new_max")).exp()),
-                        assign("sum_exp", fma(var("sum_exp"), var("alpha"), var("prob"))),
+                        let_bool(
+                            "need_rescale",
+                            var("new_max")
+                                .gt(var("max_score"))
+                                .and(var("sum_exp").gt(f32_lit(0.0))),
+                        ),
+                        let_f32(
+                            "alpha",
+                            select(
+                                var("need_rescale"),
+                                ((var("max_score") - var("new_max"))
+                                    * f32_lit(std::f32::consts::LOG2_E))
+                                .fast_exp2(),
+                                f32_lit(1.0),
+                            ),
+                        ),
+                        let_f32(
+                            "prob",
+                            select(
+                                var("new_max").gt(var("max_score")),
+                                f32_lit(1.0),
+                                ((var("score") - var("new_max"))
+                                    * f32_lit(std::f32::consts::LOG2_E))
+                                .fast_exp2(),
+                            ),
+                        ),
+                        assign(
+                            "sum_exp",
+                            select(
+                                var("need_rescale"),
+                                fma(var("sum_exp"), var("alpha"), var("prob")),
+                                var("sum_exp") + var("prob"),
+                            ),
+                        ),
                         assign("max_score", var("new_max")),
+                        BlockStmt::UniformIf {
+                            cond: var("need_rescale"),
+                            then_body: vec![grid_stride_for(
+                                "d",
+                                tid_x(),
+                                var("head_dim"),
+                                u32_lit(threads),
+                                vec![l_store_shared_f32(
+                                    "s_acc",
+                                    var("d"),
+                                    load_shared_f32("s_acc", var("d"), disjoint) * var("alpha"),
+                                    disjoint,
+                                )],
+                            )],
+                            else_body: Vec::new(),
+                        },
                         grid_stride_for(
                             "d",
                             tid_x(),
@@ -1404,7 +1498,7 @@ pub(crate) fn build_sparse_kv_attn_sink_nvfp4(
                                 fma(
                                     var("prob"),
                                     load_shared_f32("s_kv", var("d"), disjoint),
-                                    load_shared_f32("s_acc", var("d"), disjoint) * var("alpha"),
+                                    load_shared_f32("s_acc", var("d"), disjoint),
                                 ),
                                 disjoint,
                             )],

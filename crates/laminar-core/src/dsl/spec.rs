@@ -382,18 +382,6 @@ pub enum KernelBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grouped_experts: Option<usize>,
     },
-    /// MoE expert down-projection + top-K weighted scatter-add combine into hidden state.
-    MoeCombine {
-        /// Model hidden dimension.
-        hidden: usize,
-        /// Number of active experts combined per token (`top_k`).
-        top_k: usize,
-        /// Expert down-projection weight encoding.
-        weight_enc: QuantEncoding,
-        /// Fuses single-CTA zero-atomic top-K combine with `+ sigmoid(shared_gate[0]) * shared_out[d]`.
-        #[serde(default)]
-        shared_gate: bool,
-    },
     /// Split-KV grouped-query attention (GQA) decode kernel with online softmax.
     AttentionDecode {
         /// Per-head dimension (`D`).
@@ -453,101 +441,6 @@ pub enum KernelBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         out_enc: Option<QuantEncoding>,
     },
-    /// Recurrent Gated DeltaNet (GDN) linear-attention state update step.
-    RecurrentGdnStep {
-        /// Per-head state dimension (`D`, state is `[D, D]` per value head).
-        head_dim: usize,
-        /// Number of recurrent value heads (`V`).
-        num_heads: usize,
-        /// Recurrent state encoding (`F32`, `Bf16`, `F16`).
-        state_enc: QuantEncoding,
-        /// Number of key/query heads (`0` means equal to `num_heads`; non-zero maps `k_head = v_head / (num_heads / num_k_heads)`).
-        #[serde(default)]
-        num_k_heads: usize,
-        /// When `true`, fuses per-head L2 normalization on `q` and `k` before the delta rule.
-        #[serde(default)]
-        l2_norm_qk: bool,
-        /// When `true`, fuses gated RMSNorm (`rmsnorm(o) * norm_w * silu(z)`) on the output.
-        #[serde(default)]
-        gated_rmsnorm: bool,
-    },
-    /// Depthwise causal 1D convolution decode step with in-place state shift (shared by GDN & Mamba-2).
-    CausalConv1dStep {
-        /// Number of depthwise channels.
-        channels: usize,
-        /// Convolution kernel width (`K`, state stores previous `K - 1` tokens).
-        kernel_size: usize,
-        /// Whether to apply fused SiLU activation to the convolution output.
-        #[serde(default)]
-        silu: bool,
-        /// Activation input/output encoding (`Bf16`, `F16`, `F32`).
-        act_enc: QuantEncoding,
-    },
-    /// Fused partial RoPE (`rot_dim <= head_dim`), optional `(1 + w)` QK-RMSNorm, and quantized KV cache write.
-    RopeQkNormKvWrite {
-        /// Per-head dimension (`D`).
-        head_dim: usize,
-        /// Number of query heads.
-        num_q_heads: usize,
-        /// Number of KV heads.
-        num_kv_heads: usize,
-        /// Number of leading rotary dimensions (`rot_dim <= head_dim`, even).
-        rot_dim: usize,
-        /// RoPE base frequency (`theta`, e.g. `10_000_000.0`).
-        rope_theta: f32,
-        /// Uses `(1.0 + weight[i])` when `true`, or `weight[i]` when `false` for QK-RMSNorm.
-        #[serde(default)]
-        one_plus_weight: bool,
-        /// Enables per-head QK-RMSNorm before RoPE.
-        #[serde(default)]
-        qk_norm: bool,
-        /// Target KV cache storage encoding (`Fp8E4m3`, `Bf16`, `F16`, `F32`).
-        kv_enc: QuantEncoding,
-    },
-    /// Fused online log-sum-exp cross-entropy loss (and optional fused `d_logits` backward)
-    /// without materializing `[B*S, vocab]` softmax probabilities.
-    CrossEntropyLoss {
-        /// Vocabulary size (`V`).
-        vocab_size: usize,
-        /// Logits / gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-        /// When `true`, also writes scaled `d_logits = (softmax(logits) - one_hot(target)) / N`.
-        #[serde(default)]
-        backward: bool,
-    },
-    /// Backward pass of RMSNorm computing `d_x` and reducing `d_w` across rows.
-    RmsNormBwd {
-        /// Hidden dimension (`K`).
-        hidden: usize,
-        /// RMSNorm epsilon.
-        eps: f32,
-        /// Uses `(1 + weight)` when `true`.
-        one_plus_weight: bool,
-        /// Activation / gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
-    /// Elementwise fused SwiGLU backward (`d_gate = d_y * up * silu'(gate)`, `d_up = d_y * silu(gate)`).
-    SiluMulBwd {
-        /// Hidden / intermediate width per row.
-        hidden: usize,
-        /// Activation / gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
-    /// Inverse Rotary Position Embedding backward (`[[cos, sin], [-sin, cos]]`) on `d_q` and `d_k`.
-    RopeBwd {
-        /// Per-head dimension (`D`).
-        head_dim: usize,
-        /// Number of query heads.
-        num_q_heads: usize,
-        /// Number of KV heads.
-        num_kv_heads: usize,
-        /// Leading rotary dimension (`rot_dim <= head_dim`, even).
-        rot_dim: usize,
-        /// RoPE base frequency (`theta`).
-        rope_theta: f32,
-        /// Gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
     /// FlashAttention-style recompute backward pass computing `dQ`, `dK`, `dV`.
     AttentionBwd {
         /// Per-head dimension (`D`).
@@ -576,54 +469,6 @@ pub enum KernelBody {
         /// directly as vectorized `__nv_bfloat162` with zero atomics and zero extra FP32 buffers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         out_enc: Option<QuantEncoding>,
-    },
-    /// Single-pass fused decoupled AdamW parameter + moment update kernel.
-    AdamWStep {
-        /// Static parameter element count (runtime `n` overrides when dynamic).
-        num_elems: usize,
-        /// Learning rate.
-        lr: f32,
-        /// First-moment decay (`beta1`).
-        beta1: f32,
-        /// Second-moment decay (`beta2`).
-        beta2: f32,
-        /// Numerical stability epsilon.
-        eps: f32,
-        /// Decoupled weight decay coefficient.
-        weight_decay: f32,
-        /// Parameter & gradient encoding (`F32`, `Bf16`, `F16`).
-        param_enc: QuantEncoding,
-        /// Optimizer state (`m`, `v`) encoding (`F32`, `Bf16`, `F16`).
-        state_enc: QuantEncoding,
-    },
-    /// Embedding table backward scatter-add `d_weight[token_ids[t], d] += d_out[t, d]`.
-    EmbedBwd {
-        /// Vocabulary table row count.
-        vocab_size: usize,
-        /// Embedding width (`hidden_size`).
-        hidden: usize,
-        /// Upstream gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
-    /// Global / per-tensor L2 gradient norm clipping (`{sym}_norm_sq` + `{sym}` scale kernel).
-    GradClipNorm {
-        /// Static element count (runtime `n` overrides when dynamic).
-        num_elems: usize,
-        /// Maximum allowed L2 norm.
-        max_norm: f32,
-        /// Gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
-    },
-    /// Standard LayerNorm backward computing `d_x`, `d_w`, and optional `d_b`.
-    LayerNormBwd {
-        /// Hidden row width.
-        hidden: usize,
-        /// Variance epsilon.
-        eps: f32,
-        /// Whether bias gradients are accumulated.
-        has_bias: bool,
-        /// Activation/gradient encoding (`F32`, `Bf16`, `F16`).
-        act_enc: QuantEncoding,
     },
     /// HINT4XL (`L4G16M8-H256-B256F`) 4-bit LUT-quantized INT8 prefill GEMM.
     Hint4XlGemm {
@@ -694,21 +539,9 @@ impl KernelBody {
             Self::QuantGemv { .. } => "quant_gemv",
             Self::TiledGemm { .. } => "tiled_gemm",
             Self::SwiGluFused { .. } => "swiglu_fused",
-            Self::MoeCombine { .. } => "moe_combine",
             Self::AttentionDecode { .. } => "attention_decode",
             Self::AttentionPrefill { .. } => "attention_prefill",
-            Self::RecurrentGdnStep { .. } => "recurrent_gdn_step",
-            Self::CausalConv1dStep { .. } => "causal_conv1d_step",
-            Self::RopeQkNormKvWrite { .. } => "rope_qknorm_kv_write",
-            Self::CrossEntropyLoss { .. } => "cross_entropy_loss",
-            Self::RmsNormBwd { .. } => "rms_norm_bwd",
-            Self::SiluMulBwd { .. } => "silu_mul_bwd",
-            Self::RopeBwd { .. } => "rope_bwd",
             Self::AttentionBwd { .. } => "attention_bwd",
-            Self::AdamWStep { .. } => "adamw_step",
-            Self::EmbedBwd { .. } => "embed_bwd",
-            Self::GradClipNorm { .. } => "grad_clip_norm",
-            Self::LayerNormBwd { .. } => "layer_norm_bwd",
             Self::Hint4XlGemm { .. } => "hint4xl_gemm",
             Self::Hint4XlMoe { .. } => "hint4xl_moe",
             Self::ScalarKernel(_) => "scalar_kernel",
@@ -730,24 +563,11 @@ impl KernelBody {
         match self {
             Self::QuantGemv { weight_enc, .. }
             | Self::TiledGemm { weight_enc, .. }
-            | Self::SwiGluFused { weight_enc, .. }
-            | Self::MoeCombine { weight_enc, .. } => *weight_enc,
+            | Self::SwiGluFused { weight_enc, .. } => *weight_enc,
             Self::AttentionPrefill { .. } => QuantEncoding::Bf16,
-            Self::AttentionDecode { kv_enc, .. } | Self::RopeQkNormKvWrite { kv_enc, .. } => {
-                *kv_enc
-            }
-            Self::RecurrentGdnStep { state_enc, .. } => *state_enc,
-            Self::CausalConv1dStep { act_enc, .. }
-            | Self::CrossEntropyLoss { act_enc, .. }
-            | Self::RmsNormBwd { act_enc, .. }
-            | Self::SiluMulBwd { act_enc, .. }
-            | Self::RopeBwd { act_enc, .. }
-            | Self::AttentionBwd { act_enc, .. }
-            | Self::EmbedBwd { act_enc, .. }
-            | Self::GradClipNorm { act_enc, .. }
-            | Self::LayerNormBwd { act_enc, .. } => *act_enc,
+            Self::AttentionDecode { kv_enc, .. } => *kv_enc,
+            Self::AttentionBwd { act_enc, .. } => *act_enc,
             Self::Hint4XlGemm { .. } | Self::Hint4XlMoe { .. } => QuantEncoding::Int8,
-            Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::ScalarKernel(s) => s.primary_encoding(),
             Self::BlockKernel(bk) => bk
                 .abi
@@ -866,10 +686,6 @@ impl KernelProgram {
     /// Returns all pointer parameter names guaranteed read-only (`ArgRole::ReadOnlyWeight`)
     /// for PDL pre-`ACQBULK` and `.CONSTANT` safety auditing.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Dispatches read-only PDL parameter roles across every KernelBody variant."
-    )]
     pub fn read_only_param_names(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match &self.body {
@@ -952,40 +768,6 @@ impl KernelProgram {
                     out.insert(name.to_owned());
                 }
             }
-            KernelBody::MoeCombine { shared_gate, .. } => {
-                for name in [
-                    "w_down", "w_scales", "w_outer", "s_down", "s2_down", "down_w", "down_s",
-                    "down_s2",
-                ] {
-                    out.insert(name.to_owned());
-                }
-                if *shared_gate {
-                    out.insert("topk_ids".to_owned());
-                    out.insert("topk_weights".to_owned());
-                }
-            }
-            KernelBody::CausalConv1dStep { .. }
-            | KernelBody::RecurrentGdnStep { .. }
-            | KernelBody::RopeQkNormKvWrite { .. } => {
-                for name in [
-                    "weight",
-                    "w",
-                    "norm_weight",
-                    "bias",
-                    "norm_w",
-                    "conv_w",
-                    "a_log",
-                    "a_param",
-                    "d_skip",
-                    "dt_bias",
-                    "q_norm_w",
-                    "k_norm_w",
-                    "embed",
-                    "table",
-                ] {
-                    out.insert(name.to_owned());
-                }
-            }
             _ => {
                 for name in ["weight", "scales", "bias"] {
                     out.insert(name.to_owned());
@@ -1004,6 +786,7 @@ impl KernelProgram {
             | TargetArch::CudaSm86
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
+            | TargetArch::CudaSm100a
             | TargetArch::CudaSm120a
             | TargetArch::CudaSm121a => super::emit_cuda(self, arch),
             TargetArch::RocmGfx1201 => super::emit_rocm(self, arch),

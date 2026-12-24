@@ -218,6 +218,7 @@ impl CustomKernelOp {
             | TargetArch::CudaSm86
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
+            | TargetArch::CudaSm100a
             | TargetArch::CudaSm120a
             | TargetArch::CudaSm121a => "cuda",
             TargetArch::RocmGfx1201 => "rocm",

@@ -29,6 +29,8 @@ use super::ir::{
 pub enum BackendProfile {
     /// NVIDIA Blackwell (`sm_120a`: RTX 5090 / RTX PRO 6000) with PDL and native MXFP8/NVFP4.
     CudaSm120,
+    /// NVIDIA Datacenter Blackwell (`sm_100a`: B200 / GB200 / B300) with TMEM/`tcgen05`, TMA, PDL, and FP8/NVFP4.
+    CudaSm100,
     /// NVIDIA Hopper (`sm_90a`: H100 / H200) with WGMMA, TMA, PDL, and FP8 TC.
     CudaSm90,
     /// NVIDIA Ada Lovelace (`sm_89`: RTX 4090).
@@ -51,6 +53,7 @@ impl BackendProfile {
     pub const fn label(self) -> &'static str {
         match self {
             Self::CudaSm120 => "cuda-sm120",
+            Self::CudaSm100 => "cuda-sm100",
             Self::CudaSm90 => "cuda-sm90",
             Self::CudaSm89 => "cuda-sm89",
             Self::CudaSm80 => "cuda-sm80",
@@ -66,6 +69,7 @@ impl BackendProfile {
     pub const fn caps(self) -> BackendCaps {
         match self {
             Self::CudaSm120 => BackendCaps::cuda_sm120(),
+            Self::CudaSm100 => BackendCaps::cuda_sm100(),
             Self::CudaSm90 => BackendCaps::cuda_sm90(),
             Self::CudaSm89 => BackendCaps::cuda_sm89(),
             Self::CudaSm80 => BackendCaps::cuda_sm80(),
@@ -84,6 +88,8 @@ impl FromStr for BackendProfile {
         match s {
             "cuda-sm120" | "sm120" | "sm_120a" | "cuda-sm121" | "cuda-sm121a" | "sm121"
             | "sm121a" | "sm_121a" | "gb10" | "dgx-spark" | "cuda" => Ok(Self::CudaSm120),
+            "cuda-sm100" | "cuda-sm100a" | "sm100" | "sm100a" | "sm_100a" | "b200" | "b200-sxm"
+            | "gb200" | "b300" => Ok(Self::CudaSm100),
             "cuda-sm90" | "cuda-sm90a" | "sm90" | "sm90a" | "sm_90a" => Ok(Self::CudaSm90),
             "cuda-sm89" | "sm89" | "sm_89" => Ok(Self::CudaSm89),
             "cuda-sm80" | "cuda-sm86" | "sm80" | "sm86" | "sm_80" | "sm_86" => Ok(Self::CudaSm80),
@@ -92,7 +98,7 @@ impl FromStr for BackendProfile {
             "cpu" | "cpu-simd" => Ok(Self::CpuSimd),
             "vulkan" => Ok(Self::Vulkan),
             _ => bail!(
-                "unknown backend profile {s:?}; expected cuda-sm120, cuda-sm90, cuda-sm89, cuda-sm80, cuda-sm75, metal, cpu, or vulkan"
+                "unknown backend profile {s:?}; expected cuda-sm120, cuda-sm100, cuda-sm90, cuda-sm89, cuda-sm80, cuda-sm75, metal, cpu, or vulkan"
             ),
         }
     }
@@ -138,6 +144,22 @@ impl BackendCaps {
     pub const fn cuda_sm120() -> Self {
         Self {
             profile: BackendProfile::CudaSm120,
+            fused_add_rmsnorm: true,
+            fused_rmsnorm_quant: true,
+            fused_gate_up_silu: true,
+            fused_linear_add: true,
+            fused_pointwise: true,
+            cpu_offload_moe: false,
+            pdl_overlap: true,
+            offload_experts: 0,
+        }
+    }
+
+    /// Capabilities for NVIDIA Datacenter Blackwell (`sm_100a`: B200 / GB200 / B300).
+    #[must_use]
+    pub const fn cuda_sm100() -> Self {
+        Self {
+            profile: BackendProfile::CudaSm100,
             fused_add_rmsnorm: true,
             fused_rmsnorm_quant: true,
             fused_gate_up_silu: true,

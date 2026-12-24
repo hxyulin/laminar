@@ -151,7 +151,8 @@ pub fn emit_block_kernel_rocm(out: &mut String, kernel: &BlockKernel) -> [u32; 3
 
 struct RocmPrinter {
     var_types: BTreeMap<String, ScalarType>,
-    frag_info: BTreeMap<String, (u8, u8, ScalarType, bool)>,
+    /// `(rows, cols, elem_ty, use_wmma_layout, use_2x2_wave_tiling)`
+    frag_info: BTreeMap<String, (u8, u8, ScalarType, bool, bool)>,
     reduce_id: usize,
     block_threads: u32,
 }
@@ -846,6 +847,10 @@ impl RocmPrinter {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits 128-bit vectorized uint4 CopyTile fast path with exact XOR swizzle & scalar fallback."
+    )]
     fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, indent: usize) {
         let pad = "    ".repeat(indent);
         let pad1 = "    ".repeat(indent + 1);
@@ -888,6 +893,12 @@ impl RocmPrinter {
                 "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
             )
         };
+
+        let elem_bytes = ct.elem_ty.byte_size();
+        let can_vec16 = matches!(elem_bytes, 1 | 2 | 4)
+            && (ct.cols as usize * elem_bytes).is_multiple_of(16)
+            && crate::dsl::block_opt::swizzle_compatible_with_16b(ct.swizzle, elem_bytes);
+
         let _ = writeln!(
             out,
             "{pad}// CopyTile `{}` ({}x{}, {:?} -> {:?}, swizzle={:?})\n\
@@ -899,24 +910,59 @@ impl RocmPrinter {
              {pad1}const size_t _dst_off = static_cast<size_t>({dst_off});\n\
              {pad1}const uint32_t _dst_st = static_cast<uint32_t>({dst_stride});\n\
              {pad1}const uint32_t _rlim = min(static_cast<uint32_t>({rlim}), {}u);\n\
-             {pad1}const uint32_t _clim = min(static_cast<uint32_t>({clim}), {}u);\n\
-             {pad1}for (uint32_t _i = _tid; _i < {total}u; _i += _nt) {{\n\
-             {pad1}    const uint32_t _r = _i / {}u;\n\
-             {pad1}    const uint32_t _c = _i % {}u;\n\
-             {pad1}    {assign_stmt}\n\
-             {pad1}}}\n\
-             {pad}}}",
-            ct.label,
-            ct.rows,
-            ct.cols,
-            ct.src_space,
-            ct.dst_space,
-            ct.swizzle,
-            ct.rows,
-            ct.cols,
-            ct.cols,
-            ct.cols
+             {pad1}const uint32_t _clim = min(static_cast<uint32_t>({clim}), {}u);",
+            ct.label, ct.rows, ct.cols, ct.src_space, ct.dst_space, ct.swizzle, ct.rows, ct.cols
         );
+
+        if can_vec16 {
+            let elems_per_16b = (16 / elem_bytes) as u32;
+            let mask = elems_per_16b - 1;
+            let vec_cols = ct.cols / elems_per_16b;
+            let total_vec = ct.rows * vec_cols;
+            let vec_assign = if ct.dst_space == MemSpace::Shared {
+                format!(
+                    "*reinterpret_cast<uint4*>(&{dst_buf}[_dst_off + {dst_rel}]) = (_r < _rlim) ? *reinterpret_cast<const uint4*>(&{src_buf}[_src_off + {src_rel}]) : make_uint4(0u, 0u, 0u, 0u);"
+                )
+            } else {
+                format!(
+                    "if (_r < _rlim) {{ *reinterpret_cast<uint4*>(&{dst_buf}[_dst_off + {dst_rel}]) = *reinterpret_cast<const uint4*>(&{src_buf}[_src_off + {src_rel}]); }}"
+                )
+            };
+            let _ = writeln!(
+                out,
+                "{pad1}const bool _can_vec16 = (_clim == {}u)\n\
+                 {pad1}    && ((_src_off & {mask}u) == 0u) && ((_dst_off & {mask}u) == 0u)\n\
+                 {pad1}    && ((_src_st & {mask}u) == 0u) && ((_dst_st & {mask}u) == 0u)\n\
+                 {pad1}    && ((reinterpret_cast<uintptr_t>({src_buf}) & 15u) == 0u)\n\
+                 {pad1}    && ((reinterpret_cast<uintptr_t>({dst_buf}) & 15u) == 0u);\n\
+                 {pad1}if (_can_vec16) {{\n\
+                 {pad1}    for (uint32_t _vi = _tid; _vi < {total_vec}u; _vi += _nt) {{\n\
+                 {pad1}        const uint32_t _r = _vi / {vec_cols}u;\n\
+                 {pad1}        const uint32_t _c = (_vi % {vec_cols}u) * {elems_per_16b}u;\n\
+                 {pad1}        {vec_assign}\n\
+                 {pad1}    }}\n\
+                 {pad1}}} else {{\n\
+                 {pad1}    for (uint32_t _i = _tid; _i < {total}u; _i += _nt) {{\n\
+                 {pad1}        const uint32_t _r = _i / {}u;\n\
+                 {pad1}        const uint32_t _c = _i % {}u;\n\
+                 {pad1}        {assign_stmt}\n\
+                 {pad1}    }}\n\
+                 {pad1}}}\n\
+                 {pad}}}",
+                ct.cols, ct.cols, ct.cols
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint32_t _i = _tid; _i < {total}u; _i += _nt) {{\n\
+                 {pad1}    const uint32_t _r = _i / {}u;\n\
+                 {pad1}    const uint32_t _c = _i % {}u;\n\
+                 {pad1}    {assign_stmt}\n\
+                 {pad1}}}\n\
+                 {pad}}}",
+                ct.cols, ct.cols
+            );
+        }
     }
 
     fn emit_frag_zero(
@@ -934,18 +980,33 @@ impl RocmPrinter {
             && cols.is_multiple_of(16)
             && self.block_threads >= 32
             && self.block_threads.is_multiple_of(32);
-        self.frag_info
-            .insert(name.to_owned(), (rows, cols, elem_ty, use_wmma_layout));
+        let tiles_m = u32::from(rows) / 16;
+        let tiles_n = u32::from(cols) / 16;
+        let num_warps = (self.block_threads / 32).max(1);
+        let use_2x2 = use_wmma_layout
+            && tiles_m >= 2
+            && tiles_n >= 2
+            && tiles_m.is_multiple_of(2)
+            && tiles_n.is_multiple_of(2)
+            && (tiles_m / 2) * (tiles_n / 2) >= num_warps;
+        self.frag_info.insert(
+            name.to_owned(),
+            (rows, cols, elem_ty, use_wmma_layout, use_2x2),
+        );
         if use_wmma_layout {
-            let total_tiles = (u32::from(rows) / 16) * (u32::from(cols) / 16);
-            let num_warps = (self.block_threads / 32).max(1);
-            let tiles_per_warp = total_tiles.div_ceil(num_warps).max(1);
+            let slots = if use_2x2 {
+                let super_tiles = (tiles_m / 2) * (tiles_n / 2);
+                super_tiles.div_ceil(num_warps).max(1) * 4
+            } else {
+                let total_tiles = tiles_m * tiles_n;
+                total_tiles.div_ceil(num_warps).max(1)
+            };
             let _ = writeln!(
                 out,
-                "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, RDNA4 VGPR float8_t)\n\
-                 {pad}laminar_rocm::float8_t {sname}[{tiles_per_warp}];\n\
+                "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, RDNA4 VGPR float8_t, 2x2={use_2x2})\n\
+                 {pad}laminar_rocm::float8_t {sname}[{slots}];\n\
                  {pad}#pragma unroll\n\
-                 {pad}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                 {pad}for (uint32_t _ti = 0u; _ti < {slots}u; ++_ti) {{\n\
                  {pad}    {sname}[_ti] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
                  {pad}}}"
             );
@@ -962,7 +1023,7 @@ impl RocmPrinter {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Emits RDNA 4 gfx12 persistent-VGPR WMMA accumulate plus scalar FMA fallback."
+        reason = "Emits RDNA 4 gfx12 BF16/F16/FP8 WMMA with 2x2 wave outer-product register tiling and paired-K unrolling."
     )]
     fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, indent: usize) {
         let pad = "    ".repeat(indent);
@@ -977,7 +1038,10 @@ impl RocmPrinter {
         let m = u32::from(ma.m);
         let n = u32::from(ma.n);
         let k = u32::from(ma.k);
-        let use_wmma_layout = self.frag_info.get(&ma.acc).is_some_and(|info| info.3);
+        let (use_wmma_layout, use_2x2) = self
+            .frag_info
+            .get(&ma.acc)
+            .map_or((false, false), |info| (info.3, info.4));
 
         let a_f32 = |r: &str, kk: &str| {
             let rel = rocm_swizzle_offset(ma.a_swizzle, r, kk, "_a_st");
@@ -985,6 +1049,7 @@ impl RocmPrinter {
             match ma.a_ty {
                 ScalarType::F16 => format!("laminar_rocm::f16_to_f32({elem})"),
                 ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({elem})"),
+                ScalarType::Fp8E4m3 => format!("laminar_rocm::e4m3_to_f32({elem})"),
                 _ => format!("static_cast<float>({elem})"),
             }
         };
@@ -998,13 +1063,14 @@ impl RocmPrinter {
             match ma.b_ty {
                 ScalarType::F16 => format!("laminar_rocm::f16_to_f32({elem})"),
                 ScalarType::Bf16 => format!("laminar_rocm::bf16_to_f32({elem})"),
+                ScalarType::Fp8E4m3 => format!("laminar_rocm::e4m3_to_f32({elem})"),
                 _ => format!("static_cast<float>({elem})"),
             }
         };
 
         let _ = writeln!(
             out,
-            "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
+            "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={}, 2x2={use_2x2})\n\
              {pad}{{\n\
              {pad1}const uint32_t _tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n\
              {pad1}const uint32_t _nt = blockDim.x * blockDim.y * blockDim.z;\n\
@@ -1021,9 +1087,15 @@ impl RocmPrinter {
             let total_tiles = tiles_m * tiles_n;
             let num_warps = (self.block_threads / 32).max(1);
             let tiles_per_warp = total_tiles.div_ceil(num_warps).max(1);
-            let can_wmma = ((ma.a_ty == ScalarType::Bf16 && ma.b_ty == ScalarType::Bf16)
+            let stiles_n = tiles_n / 2;
+            let super_tiles = (tiles_m / 2) * stiles_n;
+            let super_per_warp = super_tiles.div_ceil(num_warps).max(1);
+            let is_fp8 = ma.a_ty == ScalarType::Fp8E4m3 && ma.b_ty == ScalarType::Fp8E4m3;
+            let can_wmma = (((ma.a_ty == ScalarType::Bf16 && ma.b_ty == ScalarType::Bf16)
                 || (ma.a_ty == ScalarType::F16 && ma.b_ty == ScalarType::F16))
+                || is_fp8)
                 && k.is_multiple_of(16);
+            let paired_k = k.is_multiple_of(32);
 
             let _ = writeln!(
                 out,
@@ -1034,17 +1106,16 @@ impl RocmPrinter {
                  {pad1}const uint32_t _l_half = _lane >> 4u;"
             );
             if can_wmma {
-                let is_f16 = ma.a_ty == ScalarType::F16;
-                let (wmma_vec_ty, wmma_conv_fn, wmma_call) = if is_f16 {
+                let (wmma_vec_ty, wmma_call) = if is_fp8 {
+                    ("laminar_rocm::int32x2_t", "laminar_rocm::wmma_fp8_16x16x16")
+                } else if ma.a_ty == ScalarType::F16 {
                     (
                         "laminar_rocm::float16x8_t",
-                        "laminar_rocm::u16_to_f16_bits",
                         "laminar_rocm::wmma_f16_16x16x16",
                     )
                 } else {
                     (
                         "laminar_rocm::int16x8_t",
-                        "static_cast<short>",
                         "laminar_rocm::wmma_bf16_16x16x16",
                     )
                 };
@@ -1054,52 +1125,192 @@ impl RocmPrinter {
                 } else {
                     rocm_swizzle_offset(ma.b_swizzle, "_kk", "_bc", "_b_st")
                 };
+
                 let _ = writeln!(
                     out,
-                    "#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx12__)\n\
-                     {pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                    "#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx12__)"
+                );
+                if is_fp8 {
+                    let _ = writeln!(
+                        out,
+                        "{pad1}auto _load_a_wmma = [&](uint32_t _tm_row, uint32_t _ks) -> {wmma_vec_ty} {{\n\
+                         {pad1}    {wmma_vec_ty} _r;\n\
+                         {pad1}    const uint32_t _ar = _tm_row + _l_idx;\n\
+                         {pad1}    #pragma unroll\n\
+                         {pad1}    for (uint32_t _w = 0u; _w < 2u; ++_w) {{\n\
+                         {pad1}        uint32_t _pk = 0u;\n\
+                         {pad1}        #pragma unroll\n\
+                         {pad1}        for (uint32_t _b = 0u; _b < 4u; ++_b) {{\n\
+                         {pad1}            const uint32_t _kk = _ks + _l_half * 8u + _w * 4u + _b;\n\
+                         {pad1}            _pk |= static_cast<uint32_t>({a_buf}[_a_off + {a_rel}]) << (_b * 8u);\n\
+                         {pad1}        }}\n\
+                         {pad1}        _r[_w] = static_cast<int32_t>(_pk);\n\
+                         {pad1}    }}\n\
+                         {pad1}    return _r;\n\
+                         {pad1}}};\n\
+                         {pad1}auto _load_b_wmma = [&](uint32_t _tn_col, uint32_t _ks) -> {wmma_vec_ty} {{\n\
+                         {pad1}    {wmma_vec_ty} _r;\n\
+                         {pad1}    const uint32_t _bc = _tn_col + _l_idx;\n\
+                         {pad1}    #pragma unroll\n\
+                         {pad1}    for (uint32_t _w = 0u; _w < 2u; ++_w) {{\n\
+                         {pad1}        uint32_t _pk = 0u;\n\
+                         {pad1}        #pragma unroll\n\
+                         {pad1}        for (uint32_t _b = 0u; _b < 4u; ++_b) {{\n\
+                         {pad1}            const uint32_t _kk = _ks + _l_half * 8u + _w * 4u + _b;\n\
+                         {pad1}            _pk |= static_cast<uint32_t>({b_buf}[_b_off + {b_rel}]) << (_b * 8u);\n\
+                         {pad1}        }}\n\
+                         {pad1}        _r[_w] = static_cast<int32_t>(_pk);\n\
+                         {pad1}    }}\n\
+                         {pad1}    return _r;\n\
+                         {pad1}}};"
+                    );
+                } else {
+                    let conv_fn = if ma.a_ty == ScalarType::F16 {
+                        "laminar_rocm::u16_to_f16_bits"
+                    } else {
+                        "static_cast<short>"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{pad1}auto _load_a_wmma = [&](uint32_t _tm_row, uint32_t _ks) -> {wmma_vec_ty} {{\n\
+                         {pad1}    {wmma_vec_ty} _r;\n\
+                         {pad1}    const uint32_t _ar = _tm_row + _l_idx;\n\
+                         {pad1}    #pragma unroll\n\
+                         {pad1}    for (uint32_t _j = 0u; _j < 8u; ++_j) {{\n\
+                         {pad1}        const uint32_t _kk = _ks + _l_half * 8u + _j;\n\
+                         {pad1}        _r[_j] = {conv_fn}({a_buf}[_a_off + {a_rel}]);\n\
+                         {pad1}    }}\n\
+                         {pad1}    return _r;\n\
+                         {pad1}}};\n\
+                         {pad1}auto _load_b_wmma = [&](uint32_t _tn_col, uint32_t _ks) -> {wmma_vec_ty} {{\n\
+                         {pad1}    {wmma_vec_ty} _r;\n\
+                         {pad1}    const uint32_t _bc = _tn_col + _l_idx;\n\
+                         {pad1}    #pragma unroll\n\
+                         {pad1}    for (uint32_t _j = 0u; _j < 8u; ++_j) {{\n\
+                         {pad1}        const uint32_t _kk = _ks + _l_half * 8u + _j;\n\
+                         {pad1}        _r[_j] = {conv_fn}({b_buf}[_b_off + {b_rel}]);\n\
+                         {pad1}    }}\n\
+                         {pad1}    return _r;\n\
+                         {pad1}}};"
+                    );
+                }
+
+                if use_2x2 {
+                    let k_step = if paired_k { 32u32 } else { 16u32 };
+                    let _ = writeln!(
+                        out,
+                        "{pad1}for (uint32_t _si = 0u; _si < {super_per_warp}u; ++_si) {{\n\
+                         {pad1}    const uint32_t _stile = _warp + _si * _nw;\n\
+                         {pad1}    if (_stile >= {super_tiles}u) break;\n\
+                         {pad1}    const uint32_t _tm0 = (_stile / {stiles_n}u) * 32u;\n\
+                         {pad1}    const uint32_t _tn0 = (_stile % {stiles_n}u) * 32u;\n\
+                         {pad1}    const uint32_t _sb = _si * 4u;\n\
+                         {pad1}    #pragma unroll\n\
+                         {pad1}    for (uint32_t _ks = 0u; _ks < {k}u; _ks += {k_step}u) {{"
+                    );
+                    let stages: &[u32] = if paired_k { &[0, 16] } else { &[0] };
+                    for &dk in stages {
+                        let k_expr = if dk == 0 {
+                            "_ks".to_owned()
+                        } else {
+                            format!("_ks + {dk}u")
+                        };
+                        let _ = writeln!(
+                            out,
+                            "{pad1}        {{\n\
+                             {pad1}            const {wmma_vec_ty} _ra0 = _load_a_wmma(_tm0, {k_expr});\n\
+                             {pad1}            const {wmma_vec_ty} _ra1 = _load_a_wmma(_tm0 + 16u, {k_expr});\n\
+                             {pad1}            const {wmma_vec_ty} _rb0 = _load_b_wmma(_tn0, {k_expr});\n\
+                             {pad1}            const {wmma_vec_ty} _rb1 = _load_b_wmma(_tn0 + 16u, {k_expr});\n\
+                             {pad1}            {acc}[_sb + 0u] = {wmma_call}(_ra0, _rb0, {acc}[_sb + 0u]);\n\
+                             {pad1}            {acc}[_sb + 1u] = {wmma_call}(_ra0, _rb1, {acc}[_sb + 1u]);\n\
+                             {pad1}            {acc}[_sb + 2u] = {wmma_call}(_ra1, _rb0, {acc}[_sb + 2u]);\n\
+                             {pad1}            {acc}[_sb + 3u] = {wmma_call}(_ra1, _rb1, {acc}[_sb + 3u]);\n\
+                             {pad1}        }}"
+                        );
+                    }
+                    let _ = writeln!(out, "{pad1}    }}\n{pad1}}}\n#else");
+                } else {
+                    let k_step = if paired_k { 32u32 } else { 16u32 };
+                    let _ = writeln!(
+                        out,
+                        "{pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
+                         {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
+                         {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                         {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
+                         {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
+                         {pad1}    #pragma unroll\n\
+                         {pad1}    for (uint32_t _ks = 0u; _ks < {k}u; _ks += {k_step}u) {{"
+                    );
+                    let stages: &[u32] = if paired_k { &[0, 16] } else { &[0] };
+                    for &dk in stages {
+                        let k_expr = if dk == 0 {
+                            "_ks".to_owned()
+                        } else {
+                            format!("_ks + {dk}u")
+                        };
+                        let _ = writeln!(
+                            out,
+                            "{pad1}        {{\n\
+                             {pad1}            const {wmma_vec_ty} _ra = _load_a_wmma(_tm, {k_expr});\n\
+                             {pad1}            const {wmma_vec_ty} _rb = _load_b_wmma(_tn, {k_expr});\n\
+                             {pad1}            {acc}[_ti] = {wmma_call}(_ra, _rb, {acc}[_ti]);\n\
+                             {pad1}        }}"
+                        );
+                    }
+                    let _ = writeln!(out, "{pad1}    }}\n{pad1}}}\n#else");
+                }
+            }
+            if use_2x2 {
+                let _ = writeln!(
+                    out,
+                    "{pad1}for (uint32_t _si = 0u; _si < {super_per_warp}u; ++_si) {{\n\
+                     {pad1}    const uint32_t _stile = _warp + _si * _nw;\n\
+                     {pad1}    if (_stile >= {super_tiles}u) break;\n\
+                     {pad1}    const uint32_t _tm0 = (_stile / {stiles_n}u) * 32u;\n\
+                     {pad1}    const uint32_t _tn0 = (_stile % {stiles_n}u) * 32u;\n\
+                     {pad1}    for (uint32_t _sub = 0u; _sub < 4u; ++_sub) {{\n\
+                     {pad1}        const uint32_t _tm = _tm0 + ((_sub >> 1u) * 16u);\n\
+                     {pad1}        const uint32_t _tn = _tn0 + ((_sub & 1u) * 16u);\n\
+                     {pad1}        const uint32_t _c = _tn + _l_idx;\n\
+                     {pad1}        const uint32_t _slot = _si * 4u + _sub;\n\
+                     {pad1}        #pragma unroll\n\
+                     {pad1}        for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                     {pad1}            const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                     {pad1}            float _sum = {acc}[_slot][_i];\n\
+                     {pad1}            for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                     {pad1}                _sum = fmaf({ae}, {be}, _sum);\n\
+                     {pad1}            }}\n\
+                     {pad1}            {acc}[_slot][_i] = _sum;\n\
+                     {pad1}        }}\n\
+                     {pad1}    }}\n\
+                     {pad1}}}",
+                    ae = a_f32("_r", "_kk"),
+                    be = b_f32("_c", "_kk"),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
                      {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
                      {pad1}    if (_tile >= {total_tiles}u) break;\n\
                      {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
                      {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
-                     {pad1}    const uint32_t _ar = _tm + _l_idx;\n\
-                     {pad1}    const uint32_t _bc = _tn + _l_idx;\n\
+                     {pad1}    const uint32_t _c = _tn + _l_idx;\n\
                      {pad1}    #pragma unroll\n\
-                     {pad1}    for (uint32_t _ks = 0u; _ks < {k}u; _ks += 16u) {{\n\
-                     {pad1}        {wmma_vec_ty} _ra, _rb;\n\
-                     {pad1}        #pragma unroll\n\
-                     {pad1}        for (uint32_t _j = 0u; _j < 8u; ++_j) {{\n\
-                     {pad1}            const uint32_t _kk = _ks + _l_half * 8u + _j;\n\
-                     {pad1}            _ra[_j] = {wmma_conv_fn}({a_buf}[_a_off + {a_rel}]);\n\
-                     {pad1}            _rb[_j] = {wmma_conv_fn}({b_buf}[_b_off + {b_rel}]);\n\
+                     {pad1}    for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                     {pad1}        const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                     {pad1}        float _sum = {acc}[_ti][_i];\n\
+                     {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                     {pad1}            _sum = fmaf({ae}, {be}, _sum);\n\
                      {pad1}        }}\n\
-                     {pad1}        {acc}[_ti] = {wmma_call}(_ra, _rb, {acc}[_ti]);\n\
+                     {pad1}        {acc}[_ti][_i] = _sum;\n\
                      {pad1}    }}\n\
-                     {pad1}}}\n\
-                     #else"
+                     {pad1}}}",
+                    ae = a_f32("_r", "_kk"),
+                    be = b_f32("_c", "_kk"),
                 );
             }
-            let _ = writeln!(
-                out,
-                "{pad1}for (uint32_t _ti = 0u; _ti < {tiles_per_warp}u; ++_ti) {{\n\
-                 {pad1}    const uint32_t _tile = _warp + _ti * _nw;\n\
-                 {pad1}    if (_tile >= {total_tiles}u) break;\n\
-                 {pad1}    const uint32_t _tm = (_tile / {tiles_n}u) * 16u;\n\
-                 {pad1}    const uint32_t _tn = (_tile % {tiles_n}u) * 16u;\n\
-                 {pad1}    const uint32_t _c = _tn + _l_idx;\n\
-                 {pad1}    #pragma unroll\n\
-                 {pad1}    for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
-                 {pad1}        const uint32_t _r = _tm + _l_half * 8u + _i;\n\
-                 {pad1}        float _sum = {acc}[_ti][_i];\n\
-                 {pad1}        for (uint32_t _kk = 0u; _kk < {k}u; ++_kk) {{\n\
-                 {pad1}            _sum = fmaf({ae}, {be}, _sum);\n\
-                 {pad1}        }}\n\
-                 {pad1}        {acc}[_ti][_i] = _sum;\n\
-                 {pad1}    }}\n\
-                 {pad1}}}",
-                ae = a_f32("_r", "_kk"),
-                be = b_f32("_c", "_kk"),
-            );
             if can_wmma {
                 let _ = writeln!(out, "#endif");
             }
@@ -1142,6 +1353,10 @@ impl RocmPrinter {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits 2x2 wave super-tile, 1x1 WMMA tile, and scalar FragStore epilogues."
+    )]
     fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, indent: usize) {
         let pad = "    ".repeat(indent);
         let pad1 = "    ".repeat(indent + 1);
@@ -1159,7 +1374,10 @@ impl RocmPrinter {
             .col_limit
             .as_ref()
             .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e));
-        let use_wmma_layout = self.frag_info.get(&fs.src).is_some_and(|info| info.3);
+        let (use_wmma_layout, use_2x2) = self
+            .frag_info
+            .get(&fs.src)
+            .map_or((false, false), |info| (info.3, info.4));
         let store_val = |v: &str| match fs.dst_ty {
             ScalarType::F16 => format!("laminar_rocm::f32_to_f16({v})"),
             ScalarType::Bf16 => format!("laminar_rocm::f32_to_bf16({v})"),
@@ -1179,7 +1397,40 @@ impl RocmPrinter {
              {pad1}const uint32_t _clim = min(static_cast<uint32_t>({clim}), {n}u);",
             fs.label, fs.src, fs.dst_buf
         );
-        if use_wmma_layout {
+        if use_2x2 {
+            let tiles_m = m / 16;
+            let tiles_n = n / 16;
+            let stiles_n = tiles_n / 2;
+            let super_tiles = (tiles_m / 2) * stiles_n;
+            let num_warps = (self.block_threads / 32).max(1);
+            let super_per_warp = super_tiles.div_ceil(num_warps).max(1);
+            let sv = store_val(&format!("{src}[_slot][_i]"));
+            let _ = writeln!(
+                out,
+                "{pad1}const uint32_t _warp = _tid >> 5u;\n\
+                 {pad1}const uint32_t _lane = _tid & 31u;\n\
+                 {pad1}const uint32_t _nw = _nt >> 5u;\n\
+                 {pad1}const uint32_t _l_idx = _lane & 15u;\n\
+                 {pad1}const uint32_t _l_half = _lane >> 4u;\n\
+                 {pad1}for (uint32_t _si = 0u; _si < {super_per_warp}u; ++_si) {{\n\
+                 {pad1}    const uint32_t _stile = _warp + _si * _nw;\n\
+                 {pad1}    if (_stile >= {super_tiles}u) break;\n\
+                 {pad1}    const uint32_t _tm0 = (_stile / {stiles_n}u) * 32u;\n\
+                 {pad1}    const uint32_t _tn0 = (_stile % {stiles_n}u) * 32u;\n\
+                 {pad1}    for (uint32_t _sub = 0u; _sub < 4u; ++_sub) {{\n\
+                 {pad1}        const uint32_t _tm = _tm0 + ((_sub >> 1u) * 16u);\n\
+                 {pad1}        const uint32_t _tn = _tn0 + ((_sub & 1u) * 16u);\n\
+                 {pad1}        const uint32_t _c = _tn + _l_idx;\n\
+                 {pad1}        const uint32_t _slot = _si * 4u + _sub;\n\
+                 {pad1}        #pragma unroll\n\
+                 {pad1}        for (uint32_t _i = 0u; _i < 8u; ++_i) {{\n\
+                 {pad1}            const uint32_t _r = _tm + _l_half * 8u + _i;\n\
+                 {pad1}            if (_r < _rlim && _c < _clim) {dst}[_dst_off + static_cast<size_t>(_r) * static_cast<size_t>(_dst_st) + static_cast<size_t>(_c)] = {sv};\n\
+                 {pad1}        }}\n\
+                 {pad1}    }}\n\
+                 {pad1}}}"
+            );
+        } else if use_wmma_layout {
             let tiles_m = m / 16;
             let tiles_n = n / 16;
             let total_tiles = tiles_m * tiles_n;
@@ -1340,6 +1591,7 @@ impl RocmPrinter {
                     BlockUnaryOp::Sqrt => format!("sqrtf({x})"),
                     BlockUnaryOp::Rsqrt => format!("rsqrtf({x})"),
                     BlockUnaryOp::Exp => format!("expf({x})"),
+                    BlockUnaryOp::FastExp2 => format!("laminar_rocm::fast_exp2_f32({x})"),
                     BlockUnaryOp::Log => format!("logf({x})"),
                     BlockUnaryOp::Tanh => format!("tanhf({x})"),
                     BlockUnaryOp::Sigmoid => format!("laminar_rocm::fast_sigmoid_f32({x})"),
@@ -1574,7 +1826,7 @@ const fn rocm_scalar_type(ty: ScalarType) -> &'static str {
     match ty {
         ScalarType::Bool => "bool",
         ScalarType::I8 => "int8_t",
-        ScalarType::U8 => "uint8_t",
+        ScalarType::U8 | ScalarType::Fp8E4m3 => "uint8_t",
         ScalarType::I16 => "int16_t",
         ScalarType::U16 | ScalarType::F16 | ScalarType::Bf16 => "uint16_t",
         ScalarType::I32 => "int",
@@ -1627,7 +1879,7 @@ const fn rocm_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
         (ScalarType::Bf16 | ScalarType::F16, 2) => "uint32_t",
         (ScalarType::I32, 2) => "int2",
         (ScalarType::I32, 4) => "int4",
-        (ScalarType::U8, 4) => "uchar4",
+        (ScalarType::U8 | ScalarType::Fp8E4m3, 4) => "uchar4",
         (ScalarType::I8, 4) => "char4",
         _ => "uint4",
     }

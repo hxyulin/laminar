@@ -970,15 +970,46 @@ pub(crate) fn build_gqa_attn_f16_fp8(
                         ),
                         let_f32("sc", warp_reduce_sum(var("dot_v"))),
                         let_f32("m_new", var("m_run").max(var("sc"))),
+                        let_bool(
+                            "need_rescale",
+                            var("r_ok")
+                                .and(var("m_new").gt(var("m_run")))
+                                .and(var("l_run").gt(f32_lit(0.0))),
+                        ),
                         let_f32(
                             "alpha",
                             select(
-                                var("l_run").gt(f32_lit(0.0)),
-                                (var("m_run") - var("m_new")).exp(),
-                                f32_lit(0.0),
+                                var("need_rescale"),
+                                ((var("m_run") - var("m_new")) * f32_lit(std::f32::consts::LOG2_E))
+                                    .fast_exp2(),
+                                f32_lit(1.0),
                             ),
                         ),
-                        let_f32("pw", (var("sc") - var("m_new")).exp()),
+                        let_f32(
+                            "pw",
+                            select(
+                                var("m_new").gt(var("m_run")),
+                                f32_lit(1.0),
+                                ((var("sc") - var("m_new")) * f32_lit(std::f32::consts::LOG2_E))
+                                    .fast_exp2(),
+                            ),
+                        ),
+                        lane_pred(
+                            var("need_rescale"),
+                            vec![l_for_u32_unroll(
+                                "j",
+                                u32_lit(0),
+                                u32_lit(4),
+                                u32_lit(1),
+                                4,
+                                vec![l_store_local(
+                                    "o_acc",
+                                    ScalarType::F32,
+                                    var("j"),
+                                    load_local_f32("o_acc", var("j")) * var("alpha"),
+                                )],
+                            )],
+                        ),
                         lane_pred(
                             var("r_ok"),
                             vec![l_for_u32_unroll(
@@ -1005,14 +1036,21 @@ pub(crate) fn build_gqa_attn_f16_fp8(
                                                         var("kv_base") + var("d").to_u64(),
                                                     ),
                                                 ),
-                                                load_local_f32("o_acc", var("j")) * var("alpha"),
+                                                load_local_f32("o_acc", var("j")),
                                             ),
                                         )],
                                     ),
                                 ],
                             )],
                         ),
-                        assign("l_run", fma(var("l_run"), var("alpha"), var("pw"))),
+                        assign(
+                            "l_run",
+                            select(
+                                var("need_rescale"),
+                                fma(var("l_run"), var("alpha"), var("pw")),
+                                var("l_run") + var("pw"),
+                            ),
+                        ),
                         assign("m_run", var("m_new")),
                     ],
                 ),
@@ -1184,15 +1222,46 @@ pub(crate) fn build_gqa_splitk_f16_fp8(
                         ),
                         let_f32("sc", warp_reduce_sum(var("dot_loc"))),
                         let_f32("m_new", var("m_run").max(var("sc"))),
+                        let_bool(
+                            "need_rescale",
+                            var("r_ok")
+                                .and(var("m_new").gt(var("m_run")))
+                                .and(var("l_run").gt(f32_lit(0.0))),
+                        ),
                         let_f32(
                             "alpha",
                             select(
-                                var("l_run").gt(f32_lit(0.0)),
-                                (var("m_run") - var("m_new")).exp(),
-                                f32_lit(0.0),
+                                var("need_rescale"),
+                                ((var("m_run") - var("m_new")) * f32_lit(std::f32::consts::LOG2_E))
+                                    .fast_exp2(),
+                                f32_lit(1.0),
                             ),
                         ),
-                        let_f32("pw", (var("sc") - var("m_new")).exp()),
+                        let_f32(
+                            "pw",
+                            select(
+                                var("m_new").gt(var("m_run")),
+                                f32_lit(1.0),
+                                ((var("sc") - var("m_new")) * f32_lit(std::f32::consts::LOG2_E))
+                                    .fast_exp2(),
+                            ),
+                        ),
+                        lane_pred(
+                            var("need_rescale"),
+                            vec![l_for_u32_unroll(
+                                "j",
+                                u32_lit(0),
+                                u32_lit(4),
+                                u32_lit(1),
+                                4,
+                                vec![l_store_local(
+                                    "o_run",
+                                    ScalarType::F32,
+                                    var("j"),
+                                    load_local_f32("o_run", var("j")) * var("alpha"),
+                                )],
+                            )],
+                        ),
                         lane_pred(
                             var("r_ok"),
                             vec![l_for_u32_unroll(
@@ -1219,14 +1288,21 @@ pub(crate) fn build_gqa_splitk_f16_fp8(
                                                     ),
                                                 ),
                                                 var("pw"),
-                                                load_local_f32("o_run", var("j")) * var("alpha"),
+                                                load_local_f32("o_run", var("j")),
                                             ),
                                         )],
                                     ),
                                 ],
                             )],
                         ),
-                        assign("l_run", fma(var("l_run"), var("alpha"), var("pw"))),
+                        assign(
+                            "l_run",
+                            select(
+                                var("need_rescale"),
+                                fma(var("l_run"), var("alpha"), var("pw")),
+                                var("l_run") + var("pw"),
+                            ),
+                        ),
                         assign("m_run", var("m_new")),
                     ],
                 ),

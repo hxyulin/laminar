@@ -375,6 +375,27 @@ impl ScalarCpuEmitter {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 }
+                ScalarStmt::AtomicAdd { buf, index, value } => {
+                    if !index_depends_on_any(index, &col_vars)
+                        && !expr_depends_on_any(value, &col_vars)
+                    {
+                        self.emit_scalar_atomic_add(out, indent, buf, index, value, None);
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{pad}for (uint32_t {scol} = 0u; {scol} < _cols; ++{scol}) {{"
+                        );
+                        self.emit_scalar_atomic_add(
+                            out,
+                            indent + 1,
+                            buf,
+                            index,
+                            value,
+                            Some(&col_var),
+                        );
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                }
                 ScalarStmt::Once { body } => {
                     self.emit_lane_stmts(out, body, indent);
                 }
@@ -641,6 +662,9 @@ impl ScalarCpuEmitter {
             ScalarStmt::Store { buf, index, value } => {
                 self.emit_scalar_store(out, indent, buf, index, value, active_col);
             }
+            ScalarStmt::AtomicAdd { buf, index, value } => {
+                self.emit_scalar_atomic_add(out, indent, buf, index, value, active_col);
+            }
             ScalarStmt::Once { body } => {
                 for s in body {
                     self.emit_lane_stmt(out, s, indent, active_col);
@@ -719,6 +743,34 @@ impl ScalarCpuEmitter {
         let _ = writeln!(
             out,
             "{pad}{}[static_cast<size_t>({idx_cpp})] = {encoded};",
+            cpp_safe_ident(buf)
+        );
+    }
+
+    fn emit_scalar_atomic_add(
+        &self,
+        out: &mut String,
+        indent: usize,
+        buf: &str,
+        index: &ScalarIndex,
+        value: &ScalarExpr,
+        active_col: Option<&str>,
+    ) {
+        let pad = "    ".repeat(indent);
+        let enc = self
+            .buf_encs
+            .get(buf)
+            .copied()
+            .unwrap_or(QuantEncoding::F32);
+        let idx_cpp = self.emit_index(index, active_col);
+        let val_cpp = self.emit_expr(value, active_col);
+        let cast_val = match enc {
+            QuantEncoding::F32 => format!("static_cast<float>({val_cpp})"),
+            other => format!("static_cast<{}>({val_cpp})", cpu_buf_storage_type(other)),
+        };
+        let _ = writeln!(
+            out,
+            "{pad}{}[static_cast<size_t>({idx_cpp})] += {cast_val};",
             cpp_safe_ident(buf)
         );
     }
@@ -1032,7 +1084,9 @@ impl ScalarCpuEmitter {
             ScalarStmt::Let { expr, .. }
             | ScalarStmt::LetMut { expr, .. }
             | ScalarStmt::Assign { expr, .. } => self.hoist_reductions_in_expr(expr, out),
-            ScalarStmt::Store { value, .. } => self.hoist_reductions_in_expr(value, out),
+            ScalarStmt::Store { value, .. } | ScalarStmt::AtomicAdd { value, .. } => {
+                self.hoist_reductions_in_expr(value, out);
+            }
             ScalarStmt::If {
                 cond,
                 then_stmts,

@@ -164,6 +164,7 @@ pub(super) const fn scalar_type_name(ty: ScalarType) -> &'static str {
         ScalarType::Bool => "bool",
         ScalarType::I8 => "i8",
         ScalarType::U8 => "u8",
+        ScalarType::Fp8E4m3 => "fp8_e4m3",
         ScalarType::I16 => "i16",
         ScalarType::U16 => "u16",
         ScalarType::I32 => "i32",
@@ -183,6 +184,7 @@ pub(super) fn parse_scalar_type_opt(s: &str) -> Option<ScalarType> {
         "bool" => Some(ScalarType::Bool),
         "i8" => Some(ScalarType::I8),
         "u8" => Some(ScalarType::U8),
+        "fp8_e4m3" | "e4m3" => Some(ScalarType::Fp8E4m3),
         "i16" => Some(ScalarType::I16),
         "u16" => Some(ScalarType::U16),
         "i32" => Some(ScalarType::I32),
@@ -3400,6 +3402,7 @@ impl<'a> BlockParser<'a> {
         // 1-arg math intrinsics
         let unary = match fn_name {
             "exp" => Some(BlockUnaryOp::Exp),
+            "fast_exp2" => Some(BlockUnaryOp::FastExp2),
             "log" => Some(BlockUnaryOp::Log),
             "sqrt" => Some(BlockUnaryOp::Sqrt),
             "rsqrt" => Some(BlockUnaryOp::Rsqrt),

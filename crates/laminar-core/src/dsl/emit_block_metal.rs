@@ -152,15 +152,23 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
         );
     }
 
+    let launch_threads =
+        kernel.launch.block_dim[0] * kernel.launch.block_dim[1] * kernel.launch.block_dim[2];
+    let frag_plans = analyze_metal_frag_plans(&kernel.body, launch_threads);
+    let any_sg_frag = frag_plans.values().any(|p| p.can_sg);
+    if any_sg_frag {
+        let num_sgs = (launch_threads / 32).max(1);
+        let _ = writeln!(out, "    threadgroup float _lam_sg_tmp[{}];", num_sgs * 64);
+    }
+
     let mut ctx = MetalPrinter {
         scalar_names,
         var_types,
         atomic_u32_bufs: atomic_int_bufs,
         atomic_f32_bufs: atomic_float_bufs,
+        frag_plans,
         reduce_id: 0,
-        launch_threads: kernel.launch.block_dim[0]
-            * kernel.launch.block_dim[1]
-            * kernel.launch.block_dim[2],
+        launch_threads,
     };
     ctx.emit_block_stmts(out, &kernel.body, 1);
 
@@ -260,11 +268,119 @@ fn scan_metal_atomic_lane_stmts(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MetalFragPlan {
+    a_ty: ScalarType,
+    b_ty: ScalarType,
+    m: u32,
+    n: u32,
+    k: u32,
+    b_transposed: bool,
+    can_m4: bool,
+    can_sg: bool,
+}
+
+fn analyze_metal_frag_plans(
+    stmts: &[BlockStmt],
+    launch_threads: u32,
+) -> BTreeMap<String, MetalFragPlan> {
+    fn visit(
+        stmts: &[BlockStmt],
+        launch_threads: u32,
+        plans: &mut BTreeMap<String, Option<MetalFragPlan>>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                BlockStmt::MmaAccum(ma) => {
+                    let tile_m = u32::from(ma.m);
+                    let tile_n = u32::from(ma.n);
+                    let tile_k = u32::from(ma.k);
+                    let sg_ok = launch_threads >= 32
+                        && launch_threads.is_multiple_of(32)
+                        && ma.a_swizzle == SwizzleMode::None
+                        && ma.b_swizzle == SwizzleMode::None
+                        && ma.a_ty == ma.b_ty;
+                    let can_m4 = sg_ok
+                        && tile_m >= 16
+                        && tile_n >= 16
+                        && tile_k >= 16
+                        && tile_m.is_multiple_of(16)
+                        && tile_n.is_multiple_of(16)
+                        && tile_k.is_multiple_of(16)
+                        && matches!(
+                            ma.a_ty,
+                            ScalarType::F16 | ScalarType::Bf16 | ScalarType::F32
+                        );
+                    let can_sg = sg_ok
+                        && tile_m.is_multiple_of(8)
+                        && tile_n.is_multiple_of(8)
+                        && tile_k.is_multiple_of(8)
+                        && matches!(ma.a_ty, ScalarType::F16 | ScalarType::F32);
+                    let cand = (can_m4 || can_sg).then_some(MetalFragPlan {
+                        a_ty: ma.a_ty,
+                        b_ty: ma.b_ty,
+                        m: tile_m,
+                        n: tile_n,
+                        k: tile_k,
+                        b_transposed: ma.b_transposed,
+                        can_m4,
+                        can_sg,
+                    });
+                    match plans.get_mut(&ma.acc) {
+                        None => {
+                            plans.insert(ma.acc.clone(), cand);
+                        }
+                        Some(existing) => {
+                            let compatible = matches!(
+                                (*existing, cand),
+                                (Some(prev), Some(next))
+                                    if prev.a_ty == next.a_ty
+                                        && prev.b_ty == next.b_ty
+                                        && prev.m == next.m
+                                        && prev.n == next.n
+                                        && prev.k == next.k
+                                        && prev.b_transposed == next.b_transposed
+                            );
+                            if !compatible {
+                                *existing = None;
+                            }
+                        }
+                    }
+                }
+                BlockStmt::UniformIf {
+                    then_body,
+                    else_body,
+                    ..
+                }
+                | BlockStmt::ComptimeIf {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    visit(then_body, launch_threads, plans);
+                    visit(else_body, launch_threads, plans);
+                }
+                BlockStmt::UniformFor { body, .. } | BlockStmt::ComptimeFor { body, .. } => {
+                    visit(body, launch_threads, plans);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut plans: BTreeMap<String, Option<MetalFragPlan>> = BTreeMap::new();
+    visit(stmts, launch_threads, &mut plans);
+    plans
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|p| (k, p)))
+        .collect()
+}
+
 struct MetalPrinter {
     scalar_names: BTreeSet<String>,
     var_types: BTreeMap<String, ScalarType>,
     atomic_u32_bufs: BTreeSet<String>,
     atomic_f32_bufs: BTreeSet<String>,
+    frag_plans: BTreeMap<String, MetalFragPlan>,
     reduce_id: usize,
     launch_threads: u32,
 }
@@ -909,6 +1025,10 @@ impl MetalPrinter {
         let _ = writeln!(out, "{pad}}}");
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits vectorized half4/float4/uint4 CopyTile fast path with exact XOR swizzle & scalar fallback."
+    )]
     fn emit_copy_tile(&self, out: &mut String, ct: &CopyTileOp, indent: usize) {
         let pad = "    ".repeat(indent);
         let pad1 = "    ".repeat(indent + 1);
@@ -949,6 +1069,33 @@ impl MetalPrinter {
                 "if (_r < _rlim && _c < _clim) {{ {dst_buf}[_dst_off + {dst_rel}] = {src_buf}[_src_off + {src_rel}]; }}"
             )
         };
+
+        // Pick widest vectorized type (`float4` / `uint4` / `half4` / `bfloat4`) compatible with tile width and swizzle.
+        let elem_bytes = ct.elem_ty.byte_size();
+        let vec_cfg: Option<(u32, &'static str, &'static str)> = if matches!(elem_bytes, 1 | 2 | 4)
+            && (ct.cols as usize * elem_bytes).is_multiple_of(16)
+            && crate::dsl::block_opt::swizzle_compatible_with_16b(ct.swizzle, elem_bytes)
+        {
+            match ct.elem_ty {
+                ScalarType::F32 => Some((4, "float4", "float4(0.0f)")),
+                _ => Some(((16 / elem_bytes) as u32, "uint4", "uint4(0u)")),
+            }
+        } else if ct.cols.is_multiple_of(4)
+            && match ct.swizzle {
+                SwizzleMode::None => true,
+                SwizzleMode::Xor { shift, .. } => (1u32 << u32::from(shift)) >= 4,
+            }
+        {
+            match ct.elem_ty {
+                ScalarType::F16 => Some((4, "half4", "half4(0.0h)")),
+                ScalarType::Bf16 => Some((4, "bfloat4", "bfloat4(0.0bf)")),
+                ScalarType::F32 => Some((4, "float4", "float4(0.0f)")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let _ = writeln!(
             out,
             "{pad}// CopyTile `{}` ({}x{}, {:?} -> {:?}, swizzle={:?})\n\
@@ -959,24 +1106,66 @@ impl MetalPrinter {
              {pad1}const ulong _dst_off = ulong({dst_off});\n\
              {pad1}const uint _dst_st = uint({dst_stride});\n\
              {pad1}const uint _rlim = min(uint({rlim}), {}u);\n\
-             {pad1}const uint _clim = min(uint({clim}), {}u);\n\
-             {pad1}for (uint _i = tid; _i < {total}u; _i += _nt) {{\n\
-             {pad1}    const uint _r = _i / {}u;\n\
-             {pad1}    const uint _c = _i % {}u;\n\
-             {pad1}    {assign_stmt}\n\
-             {pad1}}}\n\
-             {pad}}}",
-            ct.label,
-            ct.rows,
-            ct.cols,
-            ct.src_space,
-            ct.dst_space,
-            ct.swizzle,
-            ct.rows,
-            ct.cols,
-            ct.cols,
-            ct.cols
+             {pad1}const uint _clim = min(uint({clim}), {}u);",
+            ct.label, ct.rows, ct.cols, ct.src_space, ct.dst_space, ct.swizzle, ct.rows, ct.cols
         );
+
+        if let Some((lanes, vty, vzero)) = vec_cfg {
+            let mask = lanes - 1;
+            let vec_cols = ct.cols / lanes;
+            let total_vec = ct.rows * vec_cols;
+            let src_as = if ct.src_space == MemSpace::Shared {
+                "threadgroup"
+            } else {
+                "device"
+            };
+            let dst_as = if ct.dst_space == MemSpace::Shared {
+                "threadgroup"
+            } else {
+                "device"
+            };
+            let vec_assign = if ct.dst_space == MemSpace::Shared {
+                format!(
+                    "*({dst_as} {vty}*)(&{dst_buf}[_dst_off + {dst_rel}]) = (_r < _rlim) ? *({src_as} const {vty}*)(&{src_buf}[_src_off + {src_rel}]) : {vzero};"
+                )
+            } else {
+                format!(
+                    "if (_r < _rlim) {{ *({dst_as} {vty}*)(&{dst_buf}[_dst_off + {dst_rel}]) = *({src_as} const {vty}*)(&{src_buf}[_src_off + {src_rel}]); }}"
+                )
+            };
+            let _ = writeln!(
+                out,
+                "{pad1}const bool _can_vec = (_clim == {}u)\n\
+                 {pad1}    && ((_src_off & {mask}ul) == 0ul) && ((_dst_off & {mask}ul) == 0ul)\n\
+                 {pad1}    && ((_src_st & {mask}u) == 0u) && ((_dst_st & {mask}u) == 0u);\n\
+                 {pad1}if (_can_vec) {{\n\
+                 {pad1}    for (uint _vi = tid; _vi < {total_vec}u; _vi += _nt) {{\n\
+                 {pad1}        const uint _r = _vi / {vec_cols}u;\n\
+                 {pad1}        const uint _c = (_vi % {vec_cols}u) * {lanes}u;\n\
+                 {pad1}        {vec_assign}\n\
+                 {pad1}    }}\n\
+                 {pad1}}} else {{\n\
+                 {pad1}    for (uint _i = tid; _i < {total}u; _i += _nt) {{\n\
+                 {pad1}        const uint _r = _i / {}u;\n\
+                 {pad1}        const uint _c = _i % {}u;\n\
+                 {pad1}        {assign_stmt}\n\
+                 {pad1}    }}\n\
+                 {pad1}}}\n\
+                 {pad}}}",
+                ct.cols, ct.cols, ct.cols
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint _i = tid; _i < {total}u; _i += _nt) {{\n\
+                 {pad1}    const uint _r = _i / {}u;\n\
+                 {pad1}    const uint _c = _i % {}u;\n\
+                 {pad1}    {assign_stmt}\n\
+                 {pad1}}}\n\
+                 {pad}}}",
+                ct.cols, ct.cols
+            );
+        }
     }
 
     fn emit_frag_zero(
@@ -992,13 +1181,94 @@ impl MetalPrinter {
         let sname = metal_safe_ident(name);
         let total_elems = u32::from(rows) * u32::from(cols);
         let elems_per_thread = total_elems.div_ceil(self.launch_threads.max(1)).max(1);
+        let plan = self.frag_plans.get(name).copied();
         let _ = writeln!(
             out,
-            "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, register-resident tile accumulator)\n\
-             {pad}float {sname}[{elems_per_thread}] = {{0.0f}};"
+            "{pad}// FragZero `{name}` ({rows}x{cols} {elem_ty:?}, register-resident tile accumulator)"
         );
+
+        let emit_m4_zero = |out: &mut String, p: MetalFragPlan| {
+            let sgs = (self.launch_threads / 32).max(1);
+            let a_mty = metal_scalar_type(p.a_ty);
+            let b_mty = metal_scalar_type(p.b_ty);
+            let tb = if p.b_transposed { "true" } else { "false" };
+            let _ = writeln!(
+                out,
+                "{pad}constexpr auto _m4_desc_{sname} = mpp::tensor_ops::matmul2d_descriptor(\n\
+                 {pad}    {}, {}, {}, false, {tb}, false,\n\
+                 {pad}    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n\
+                 {pad}mpp::tensor_ops::matmul2d<_m4_desc_{sname}, execution_simdgroups<{sgs}>> _m4_op_{sname};\n\
+                 {pad}auto {sname} = _m4_op_{sname}.template get_destination_cooperative_tensor<\n\
+                 {pad}    tensor<threadgroup {a_mty}, dextents<int, 2>, tensor_inline>,\n\
+                 {pad}    tensor<threadgroup {b_mty}, dextents<int, 2>, tensor_inline>,\n\
+                 {pad}    float>();\n\
+                 {pad}#pragma clang loop unroll(full)\n\
+                 {pad}for (int _ci = 0; _ci < {sname}.get_capacity(); ++_ci) {{\n\
+                 {pad}    if ({sname}.is_valid_element(_ci)) {sname}[_ci] = 0.0f;\n\
+                 {pad}}}",
+                p.m, p.n, p.k
+            );
+        };
+        let emit_sg_zero = |out: &mut String, p: MetalFragPlan| {
+            let tiles = (p.m / 8) * (p.n / 8);
+            let num_sgs = (self.launch_threads / 32).max(1);
+            let tiles_per_sg = tiles.div_ceil(num_sgs).max(1);
+            let _ = writeln!(
+                out,
+                "{pad}simdgroup_float8x8 {sname}[{tiles_per_sg}];\n\
+                 {pad}#pragma unroll\n\
+                 {pad}for (uint _ti = 0u; _ti < {tiles_per_sg}u; ++_ti) {{\n\
+                 {pad}    {sname}[_ti] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                 {pad}}}"
+            );
+        };
+
+        match plan {
+            Some(p) if p.can_m4 && p.can_sg => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)"
+                );
+                emit_m4_zero(out, p);
+                let _ = writeln!(
+                    out,
+                    "#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310"
+                );
+                emit_sg_zero(out, p);
+                let _ = writeln!(out, "#else");
+                let _ = writeln!(out, "{pad}float {sname}[{elems_per_thread}] = {{0.0f}};");
+                let _ = writeln!(out, "#endif");
+            }
+            Some(p) if p.can_m4 => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)"
+                );
+                emit_m4_zero(out, p);
+                let _ = writeln!(out, "#else");
+                let _ = writeln!(out, "{pad}float {sname}[{elems_per_thread}] = {{0.0f}};");
+                let _ = writeln!(out, "#endif");
+            }
+            Some(p) if p.can_sg => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310"
+                );
+                emit_sg_zero(out, p);
+                let _ = writeln!(out, "#else");
+                let _ = writeln!(out, "{pad}float {sname}[{elems_per_thread}] = {{0.0f}};");
+                let _ = writeln!(out, "#endif");
+            }
+            _ => {
+                let _ = writeln!(out, "{pad}float {sname}[{elems_per_thread}] = {{0.0f}};");
+            }
+        }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits Metal 4 mpp::tensor_ops::matmul2d, MSL 3.1 simdgroup_multiply_accumulate, and scalar FMA fallback."
+    )]
     fn emit_mma_accum(&self, out: &mut String, ma: &MmaAccumOp, indent: usize) {
         let pad = "    ".repeat(indent);
         let pad1 = "    ".repeat(indent + 1);
@@ -1020,6 +1290,18 @@ impl MetalPrinter {
         } else {
             metal_swizzle_offset(ma.b_swizzle, "_kk", "_c", "_b_st")
         };
+        let a_elem = if ma.a_ty == ScalarType::Fp8E4m3 {
+            format!("::e4m3_to_f32(uchar({a_buf}[_a_off + {a_rel}]))")
+        } else {
+            format!("float({a_buf}[_a_off + {a_rel}])")
+        };
+        let b_elem = if ma.b_ty == ScalarType::Fp8E4m3 {
+            format!("::e4m3_to_f32(uchar({b_buf}[_b_off + {b_rel}]))")
+        } else {
+            format!("float({b_buf}[_b_off + {b_rel}])")
+        };
+        let plan = self.frag_plans.get(&ma.acc).copied();
+
         let _ = writeln!(
             out,
             "{pad}// MmaAccum `{}` ({m}x{n}x{k}, acc={}, A={}, B={})\n\
@@ -1028,21 +1310,118 @@ impl MetalPrinter {
              {pad1}const ulong _a_off = ulong({a_off});\n\
              {pad1}const uint _a_st = uint({a_st});\n\
              {pad1}const ulong _b_off = ulong({b_off});\n\
-             {pad1}const uint _b_st = uint({b_st});\n\
-             {pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
-             {pad1}    const uint _mn = tid + _ei * _nt;\n\
-             {pad1}    if (_mn >= {mn_total}u) break;\n\
-             {pad1}    const uint _r = _mn / {n}u;\n\
-             {pad1}    const uint _c = _mn % {n}u;\n\
-             {pad1}    float _sum = {acc}[_ei];\n\
-             {pad1}    for (uint _kk = 0u; _kk < {k}u; ++_kk) {{\n\
-             {pad1}        _sum = fma(float({a_buf}[_a_off + {a_rel}]), float({b_buf}[_b_off + {b_rel}]), _sum);\n\
-             {pad1}    }}\n\
-             {pad1}    {acc}[_ei] = _sum;\n\
-             {pad1}}}\n\
-             {pad}}}",
+             {pad1}const uint _b_st = uint({b_st});",
             ma.label, ma.acc, ma.a_buf, ma.b_buf
         );
+
+        let emit_m4_mma = |out: &mut String, p: MetalFragPlan| {
+            let a_mty = metal_scalar_type(p.a_ty);
+            let b_mty = metal_scalar_type(p.b_ty);
+            let b_rows = if p.b_transposed { p.n } else { p.k };
+            let _ = writeln!(
+                out,
+                "{pad1}auto _tA = tensor<threadgroup {a_mty}, dextents<int, 2>, tensor_inline>(\n\
+                 {pad1}    {a_buf} + _a_off, dextents<int, 2>(int(_a_st), {}));\n\
+                 {pad1}auto _tB = tensor<threadgroup {b_mty}, dextents<int, 2>, tensor_inline>(\n\
+                 {pad1}    {b_buf} + _b_off, dextents<int, 2>(int(_b_st), {b_rows}));\n\
+                 {pad1}_m4_op_{acc}.run(_tA, _tB, {acc});",
+                p.m
+            );
+        };
+        let emit_sg_mma = |out: &mut String, p: MetalFragPlan| {
+            let tiles_m = p.m / 8;
+            let tiles_n = p.n / 8;
+            let total_tiles = tiles_m * tiles_n;
+            let num_sgs = (self.launch_threads / 32).max(1);
+            let tiles_per_sg = total_tiles.div_ceil(num_sgs).max(1);
+            let mat_ty = if p.a_ty == ScalarType::F16 {
+                "simdgroup_half8x8"
+            } else {
+                "simdgroup_float8x8"
+            };
+            let b_load = if p.b_transposed {
+                format!(
+                    "simdgroup_load(_mb, {b_buf} + _b_off + ulong(_tn) * ulong(_b_st) + ulong(_ks), ulong(_b_st), ulong2(0), true);"
+                )
+            } else {
+                format!(
+                    "simdgroup_load(_mb, {b_buf} + _b_off + ulong(_ks) * ulong(_b_st) + ulong(_tn), ulong(_b_st), ulong2(0), false);"
+                )
+            };
+            let _ = writeln!(
+                out,
+                "{pad1}const uint _nsg = (_nt + 31u) >> 5u;\n\
+                 {pad1}for (uint _ti = 0u; _ti < {tiles_per_sg}u; ++_ti) {{\n\
+                 {pad1}    const uint _tile = sg + _ti * _nsg;\n\
+                 {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                 {pad1}    const uint _tm = (_tile / {tiles_n}u) * 8u;\n\
+                 {pad1}    const uint _tn = (_tile % {tiles_n}u) * 8u;\n\
+                 {pad1}    #pragma unroll\n\
+                 {pad1}    for (uint _ks = 0u; _ks < {k}u; _ks += 8u) {{\n\
+                 {pad1}        {mat_ty} _ma, _mb;\n\
+                 {pad1}        simdgroup_load(_ma, {a_buf} + _a_off + ulong(_tm) * ulong(_a_st) + ulong(_ks), ulong(_a_st), ulong2(0), false);\n\
+                 {pad1}        {b_load}\n\
+                 {pad1}        simdgroup_multiply_accumulate({acc}[_ti], _ma, _mb, {acc}[_ti]);\n\
+                 {pad1}    }}\n\
+                 {pad1}}}"
+            );
+        };
+        let emit_scalar_mma = |out: &mut String| {
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+                 {pad1}    const uint _mn = tid + _ei * _nt;\n\
+                 {pad1}    if (_mn >= {mn_total}u) break;\n\
+                 {pad1}    const uint _r = _mn / {n}u;\n\
+                 {pad1}    const uint _c = _mn % {n}u;\n\
+                 {pad1}    float _sum = {acc}[_ei];\n\
+                 {pad1}    for (uint _kk = 0u; _kk < {k}u; ++_kk) {{\n\
+                 {pad1}        _sum = fma({a_elem}, {b_elem}, _sum);\n\
+                 {pad1}    }}\n\
+                 {pad1}    {acc}[_ei] = _sum;\n\
+                 {pad1}}}"
+            );
+        };
+
+        match plan {
+            Some(p) if p.can_m4 && p.can_sg => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)"
+                );
+                emit_m4_mma(out, p);
+                let _ = writeln!(
+                    out,
+                    "#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310"
+                );
+                emit_sg_mma(out, p);
+                let _ = writeln!(out, "#else");
+                emit_scalar_mma(out);
+                let _ = writeln!(out, "#endif");
+            }
+            Some(p) if p.can_m4 => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)"
+                );
+                emit_m4_mma(out, p);
+                let _ = writeln!(out, "#else");
+                emit_scalar_mma(out);
+                let _ = writeln!(out, "#endif");
+            }
+            Some(p) if p.can_sg => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310"
+                );
+                emit_sg_mma(out, p);
+                let _ = writeln!(out, "#else");
+                emit_scalar_mma(out);
+                let _ = writeln!(out, "#endif");
+            }
+            _ => emit_scalar_mma(out),
+        }
+        let _ = writeln!(out, "{pad}}}");
     }
 
     fn emit_frag_store(&mut self, out: &mut String, fs: &FragStoreOp, indent: usize) {
@@ -1063,6 +1442,10 @@ impl MetalPrinter {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Emits Metal 4 cooperative tensor, MSL 3.1 simdgroup_float8x8, and scalar FragStore paths."
+    )]
     fn emit_frag_store_body(&self, out: &mut String, fs: &FragStoreOp, indent: usize) {
         let pad = "    ".repeat(indent);
         let pad1 = "    ".repeat(indent + 1);
@@ -1083,11 +1466,15 @@ impl MetalPrinter {
             .as_ref()
             .map_or_else(|| format!("{n}u"), |e| self.emit_expr(e));
         let dst_mty = metal_scalar_type(fs.dst_ty);
-        let store_val = if fs.dst_ty == ScalarType::F32 {
-            format!("{src}[_ei]")
-        } else {
-            format!("{dst_mty}({src}[_ei])")
+        let cast_val = |v: &str| {
+            if fs.dst_ty == ScalarType::F32 {
+                v.to_owned()
+            } else {
+                format!("{dst_mty}({v})")
+            }
         };
+        let plan = self.frag_plans.get(&fs.src).copied();
+
         let _ = writeln!(
             out,
             "{pad}// FragStore `{}` ({m}x{n}, src={} -> dst={})\n\
@@ -1096,17 +1483,125 @@ impl MetalPrinter {
              {pad1}const ulong _dst_off = ulong({dst_off});\n\
              {pad1}const uint _dst_st = uint({dst_st});\n\
              {pad1}const uint _rlim = min(uint({rlim}), {m}u);\n\
-             {pad1}const uint _clim = min(uint({clim}), {n}u);\n\
-             {pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
-             {pad1}    const uint _mn = tid + _ei * _nt;\n\
-             {pad1}    if (_mn >= {mn_total}u) break;\n\
-             {pad1}    const uint _r = _mn / {n}u;\n\
-             {pad1}    const uint _c = _mn % {n}u;\n\
-             {pad1}    if (_r < _rlim && _c < _clim) {dst}[_dst_off + ulong(_r) * ulong(_dst_st) + ulong(_c)] = {store_val};\n\
-             {pad1}}}\n\
-             {pad}}}",
+             {pad1}const uint _clim = min(uint({clim}), {n}u);",
             fs.label, fs.src, fs.dst_buf
         );
+
+        let emit_m4_store = |out: &mut String| {
+            let sv = cast_val(&format!("{src}[_ci]"));
+            let _ = writeln!(
+                out,
+                "{pad1}#pragma clang loop unroll(full)\n\
+                 {pad1}for (int _ci = 0; _ci < {src}.get_capacity(); ++_ci) {{\n\
+                 {pad1}    if ({src}.is_valid_element(_ci)) {{\n\
+                 {pad1}        auto _idx = {src}.get_multidimensional_index(_ci);\n\
+                 {pad1}        const uint _r = uint(_idx[1]);\n\
+                 {pad1}        const uint _c = uint(_idx[0]);\n\
+                 {pad1}        if (_r < _rlim && _c < _clim) {dst}[_dst_off + ulong(_r) * ulong(_dst_st) + ulong(_c)] = {sv};\n\
+                 {pad1}    }}\n\
+                 {pad1}}}"
+            );
+        };
+        let emit_sg_store = |out: &mut String, p: MetalFragPlan| {
+            let tiles_m = p.m / 8;
+            let tiles_n = p.n / 8;
+            let total_tiles = tiles_m * tiles_n;
+            let num_sgs = (self.launch_threads / 32).max(1);
+            let tiles_per_sg = total_tiles.div_ceil(num_sgs).max(1);
+            let sv = cast_val("_lam_sg_tmp[sg * 64u + _k]");
+            let _ = writeln!(
+                out,
+                "{pad1}const uint _nsg = (_nt + 31u) >> 5u;\n\
+                 {pad1}for (uint _ti = 0u; _ti < {tiles_per_sg}u; ++_ti) {{\n\
+                 {pad1}    const uint _tile = sg + _ti * _nsg;\n\
+                 {pad1}    if (_tile >= {total_tiles}u) break;\n\
+                 {pad1}    const uint _tm = (_tile / {tiles_n}u) * 8u;\n\
+                 {pad1}    const uint _tn = (_tile % {tiles_n}u) * 8u;"
+            );
+            if fs.dst_ty == ScalarType::F32 {
+                let _ = writeln!(
+                    out,
+                    "{pad1}    if (_tm + 8u <= _rlim && _tn + 8u <= _clim) {{\n\
+                     {pad1}        simdgroup_store({src}[_ti], {dst} + _dst_off + ulong(_tm) * ulong(_dst_st) + ulong(_tn), ulong(_dst_st));\n\
+                     {pad1}    }} else {{\n\
+                     {pad1}        simdgroup_store({src}[_ti], _lam_sg_tmp + sg * 64u, 8ul);\n\
+                     {pad1}        simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     {pad1}        for (uint _k = lane; _k < 64u; _k += 32u) {{\n\
+                     {pad1}            const uint _r = _tm + (_k >> 3u);\n\
+                     {pad1}            const uint _c = _tn + (_k & 7u);\n\
+                     {pad1}            if (_r < _rlim && _c < _clim) {dst}[_dst_off + ulong(_r) * ulong(_dst_st) + ulong(_c)] = {sv};\n\
+                     {pad1}        }}\n\
+                     {pad1}        simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     {pad1}    }}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad1}    simdgroup_store({src}[_ti], _lam_sg_tmp + sg * 64u, 8ul);\n\
+                     {pad1}    simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     {pad1}    for (uint _k = lane; _k < 64u; _k += 32u) {{\n\
+                     {pad1}        const uint _r = _tm + (_k >> 3u);\n\
+                     {pad1}        const uint _c = _tn + (_k & 7u);\n\
+                     {pad1}        if (_r < _rlim && _c < _clim) {dst}[_dst_off + ulong(_r) * ulong(_dst_st) + ulong(_c)] = {sv};\n\
+                     {pad1}    }}\n\
+                     {pad1}    simdgroup_barrier(mem_flags::mem_threadgroup);"
+                );
+            }
+            let _ = writeln!(out, "{pad1}}}");
+        };
+        let emit_scalar_store = |out: &mut String| {
+            let sv = cast_val(&format!("{src}[_ei]"));
+            let _ = writeln!(
+                out,
+                "{pad1}for (uint _ei = 0u; _ei < {elems_per_thread}u; ++_ei) {{\n\
+                 {pad1}    const uint _mn = tid + _ei * _nt;\n\
+                 {pad1}    if (_mn >= {mn_total}u) break;\n\
+                 {pad1}    const uint _r = _mn / {n}u;\n\
+                 {pad1}    const uint _c = _mn % {n}u;\n\
+                 {pad1}    if (_r < _rlim && _c < _clim) {dst}[_dst_off + ulong(_r) * ulong(_dst_st) + ulong(_c)] = {sv};\n\
+                 {pad1}}}"
+            );
+        };
+
+        match plan {
+            Some(p) if p.can_m4 && p.can_sg => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)"
+                );
+                emit_m4_store(out);
+                let _ = writeln!(
+                    out,
+                    "#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310"
+                );
+                emit_sg_store(out, p);
+                let _ = writeln!(out, "#else");
+                emit_scalar_store(out);
+                let _ = writeln!(out, "#endif");
+            }
+            Some(p) if p.can_m4 => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)"
+                );
+                emit_m4_store(out);
+                let _ = writeln!(out, "#else");
+                emit_scalar_store(out);
+                let _ = writeln!(out, "#endif");
+            }
+            Some(p) if p.can_sg => {
+                let _ = writeln!(
+                    out,
+                    "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310"
+                );
+                emit_sg_store(out, p);
+                let _ = writeln!(out, "#else");
+                emit_scalar_store(out);
+                let _ = writeln!(out, "#endif");
+            }
+            _ => emit_scalar_store(out),
+        }
+        let _ = writeln!(out, "{pad}}}");
     }
 
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
@@ -1188,6 +1683,7 @@ impl MetalPrinter {
                     BlockUnaryOp::Sqrt => format!("sqrt({x})"),
                     BlockUnaryOp::Rsqrt => format!("rsqrt({x})"),
                     BlockUnaryOp::Exp => format!("exp({x})"),
+                    BlockUnaryOp::FastExp2 => format!("laminar_metal::fast_exp2_f32({x})"),
                     BlockUnaryOp::Log => format!("log({x})"),
                     BlockUnaryOp::Tanh => format!("tanh({x})"),
                     BlockUnaryOp::Sigmoid => format!("::sigmoid_f32({x})"),
@@ -1415,7 +1911,7 @@ const fn metal_scalar_type(ty: ScalarType) -> &'static str {
     match ty {
         ScalarType::Bool => "bool",
         ScalarType::I8 => "char",
-        ScalarType::U8 => "uchar",
+        ScalarType::U8 | ScalarType::Fp8E4m3 => "uchar",
         ScalarType::I16 => "short",
         ScalarType::U16 => "ushort",
         ScalarType::I32 => "int",
@@ -1457,7 +1953,7 @@ const fn metal_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
         (ScalarType::Bf16, 4) => "bfloat4",
         (ScalarType::F16, 4) => "half4",
         (ScalarType::U32, 2) => "uint2",
-        (ScalarType::U8, 4) => "uchar4",
+        (ScalarType::U8 | ScalarType::Fp8E4m3, 4) => "uchar4",
         (ScalarType::I8, 4) => "char4",
         _ => "uint4",
     }
@@ -1501,7 +1997,11 @@ fn format_metal_init_lit(v: f64, ty: ScalarType) -> String {
             let iv = v as i64;
             format!("{iv}")
         }
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+        ScalarType::U8
+        | ScalarType::Fp8E4m3
+        | ScalarType::U16
+        | ScalarType::U32
+        | ScalarType::U64 => {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,

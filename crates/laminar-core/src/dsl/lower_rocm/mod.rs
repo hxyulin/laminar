@@ -223,6 +223,20 @@ __device__ __forceinline__ float fast_silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+// FlashAttention-4 FMA-polynomial exp2f(x) (offloads SFU; <5e-6 relative error).
+__device__ __forceinline__ float fast_exp2_f32(float x) {
+    if (x <= -126.0f) return 0.0f;
+    const float xc = fminf(x, 127.0f);
+    const float xf = floorf(xc);
+    const int n = static_cast<int>(xf);
+    const float f = xc - xf;
+    float p = fmaf(0.0135557472f, f, 0.0520323690f);
+    p = fmaf(p, f, 0.2413797629f);
+    p = fmaf(p, f, 0.6930321208f);
+    p = fmaf(p, f, 1.0000000000f);
+    return p * __uint_as_float(static_cast<uint32_t>(n + 127) << 23u);
+}
+
 __device__ __forceinline__ float warp_sum_f32(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {

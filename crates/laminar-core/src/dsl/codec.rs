@@ -35,7 +35,9 @@ impl CudaCodecTier {
     pub const fn from_arch(arch: TargetArch) -> Self {
         match arch {
             TargetArch::CudaSm120a | TargetArch::CudaSm121a => Self::BlackwellSm120,
-            TargetArch::CudaSm89 | TargetArch::CudaSm90a => Self::AdaHopperSm89,
+            TargetArch::CudaSm89 | TargetArch::CudaSm90a | TargetArch::CudaSm100a => {
+                Self::AdaHopperSm89
+            }
             _ => Self::AmpereFallback,
         }
     }

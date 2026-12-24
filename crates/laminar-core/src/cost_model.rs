@@ -298,7 +298,10 @@ pub fn launch_overhead_us(
     metal_concurrent_encoder: bool,
 ) -> (f64, f64) {
     match target.arch {
-        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => {
+        TargetArch::CudaSm120a
+        | TargetArch::CudaSm121a
+        | TargetArch::CudaSm100a
+        | TargetArch::CudaSm90a => {
             if pdl_enabled && target.pdl_overlap {
                 (0.25, 0.15)
             } else {
@@ -335,6 +338,16 @@ pub fn peak_tflops_for(target: &TargetSpec, mma: MmaInst) -> f64 {
             MmaInst::CudaM16n8k16F16Accum => sm * 4.90,
             MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => sm * 2.45,
             _ => sm * 0.62,
+        },
+        TargetArch::CudaSm100a => match mma {
+            MmaInst::CudaMxf4Nvf4Sm120 if target.native_fp4_mma => sm * 60.8,
+            MmaInst::CudaM16n8k32Fp8F16Accum
+            | MmaInst::CudaM16n8k32Int8
+            | MmaInst::CudaMxf8Sm120 => sm * 30.4,
+            MmaInst::CudaM16n8k16Bf16
+            | MmaInst::CudaM16n8k16F16
+            | MmaInst::CudaM16n8k16F16Accum => sm * 15.2,
+            _ => sm * 0.72,
         },
         TargetArch::CudaSm90a => match mma {
             MmaInst::CudaWgmmaSm90
@@ -454,7 +467,7 @@ pub fn estimate_blocks_per_sm(
     }
     let threads = block_threads.max(target.subgroup_size.max(1));
     let max_threads_per_sm: u32 = match target.arch {
-        TargetArch::CudaSm90a | TargetArch::CudaSm80 => 2048,
+        TargetArch::CudaSm100a | TargetArch::CudaSm90a | TargetArch::CudaSm80 => 2048,
         TargetArch::CudaSm120a
         | TargetArch::CudaSm121a
         | TargetArch::CudaSm89
@@ -469,7 +482,7 @@ pub fn estimate_blocks_per_sm(
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 1,
     };
     let max_hw_blocks_per_sm: u32 = match target.arch {
-        TargetArch::CudaSm90a | TargetArch::CudaSm80 => 32,
+        TargetArch::CudaSm100a | TargetArch::CudaSm90a | TargetArch::CudaSm80 => 32,
         TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm89 => 24,
         TargetArch::CudaSm86
         | TargetArch::CudaSm75
@@ -490,7 +503,7 @@ pub fn estimate_blocks_per_sm(
     } else {
         // SM shared-memory pool is typically ~1x-1.28x max_smem_per_block on consumer GPUs.
         let pool = match target.arch {
-            TargetArch::CudaSm90a => 228 * 1024,
+            TargetArch::CudaSm100a | TargetArch::CudaSm90a => 228 * 1024,
             TargetArch::CudaSm80 => 164 * 1024,
             TargetArch::CudaSm120a
             | TargetArch::CudaSm121a
@@ -629,6 +642,7 @@ pub fn effective_bandwidth_gbs(
     let arch_bw_ceiling = match target.arch {
         TargetArch::CudaSm120a
         | TargetArch::CudaSm121a
+        | TargetArch::CudaSm100a
         | TargetArch::CudaSm90a
         | TargetArch::CudaSm89
         | TargetArch::CudaSm86
@@ -822,39 +836,6 @@ fn workload_for_body(
                 extra_reduce_us,
             }
         }
-        KernelBody::MoeCombine {
-            hidden,
-            top_k,
-            weight_enc,
-            ..
-        } => {
-            let inter = (schedule.tile_k as usize * 8).max(512);
-            let gx = u32::try_from(hidden.div_ceil(rows_per_cta).max(1)).unwrap_or(u32::MAX);
-            let gy = u32::try_from(batch).unwrap_or(u32::MAX);
-            let gz = u32::try_from(split_k).unwrap_or(u32::MAX);
-            let w_bytes = quant_encoding_bytes(*weight_enc, hidden.saturating_mul(inter))
-                .saturating_mul(*top_k as u64);
-            let act_bytes = (*top_k as u64)
-                .saturating_mul(inter as u64)
-                .saturating_mul(2)
-                .saturating_mul(batch as u64);
-            let out_bytes = (*hidden as u64)
-                .saturating_mul(2)
-                .saturating_mul(batch as u64);
-            let flops = 2u64
-                .saturating_mul(*top_k as u64)
-                .saturating_mul(*hidden as u64)
-                .saturating_mul(inter as u64)
-                .saturating_mul(batch as u64);
-            BodyWorkload {
-                grid_dims: [gx, gy, gz],
-                bytes_read: w_bytes.saturating_add(act_bytes),
-                bytes_written: out_bytes,
-                flops,
-                est_regs: 56,
-                extra_reduce_us: if split_k > 1 { 0.3 } else { 0.0 },
-            }
-        }
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -969,189 +950,6 @@ fn workload_for_body(
                 extra_reduce_us: 0.0,
             }
         }
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            state_enc,
-            ..
-        } => {
-            let gx = u32::try_from((*num_heads).max(1)).unwrap_or(u32::MAX);
-            let gy = u32::try_from(split_k).unwrap_or(u32::MAX);
-            let gz = u32::try_from(batch).unwrap_or(u32::MAX);
-            let state_bytes = (*num_heads as u64)
-                .saturating_mul(quant_encoding_bytes(
-                    *state_enc,
-                    head_dim.saturating_mul(*head_dim),
-                ))
-                .saturating_mul(batch as u64);
-            let vec_io = (*num_heads as u64)
-                .saturating_mul(*head_dim as u64)
-                .saturating_mul(8)
-                .saturating_mul(batch as u64);
-            let flops = 4u64
-                .saturating_mul(*num_heads as u64)
-                .saturating_mul(*head_dim as u64)
-                .saturating_mul(*head_dim as u64)
-                .saturating_mul(batch as u64);
-            BodyWorkload {
-                grid_dims: [gx, gy, gz],
-                bytes_read: state_bytes.saturating_add(vec_io),
-                bytes_written: state_bytes.saturating_add(vec_io / 4),
-                flops,
-                est_regs: 52,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::CausalConv1dStep {
-            channels,
-            kernel_size,
-            act_enc,
-            ..
-        } => {
-            let gx = u32::try_from(
-                channels
-                    .div_ceil((schedule.block_threads as usize).max(1))
-                    .max(1),
-            )
-            .unwrap_or(u32::MAX);
-            let gy = u32::try_from(batch).unwrap_or(u32::MAX);
-            let state_bytes = quant_encoding_bytes(*act_enc, channels.saturating_mul(*kernel_size))
-                .saturating_mul(batch as u64);
-            let w_bytes = (*channels as u64)
-                .saturating_mul(*kernel_size as u64)
-                .saturating_mul(2);
-            let flops = 2u64
-                .saturating_mul(*channels as u64)
-                .saturating_mul(*kernel_size as u64)
-                .saturating_mul(batch as u64);
-            BodyWorkload {
-                grid_dims: [gx, gy, 1],
-                bytes_read: state_bytes.saturating_add(w_bytes),
-                bytes_written: state_bytes,
-                flops,
-                est_regs: 28,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::RopeQkNormKvWrite {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            kv_enc,
-            ..
-        } => {
-            let total_heads = num_q_heads.saturating_add(*num_kv_heads).max(1);
-            let gx = u32::try_from(total_heads).unwrap_or(u32::MAX);
-            let gy = u32::try_from(batch).unwrap_or(u32::MAX);
-            let bytes_read = ((*num_q_heads + 2 * *num_kv_heads) as u64)
-                .saturating_mul(*head_dim as u64)
-                .saturating_mul(2)
-                .saturating_mul(batch as u64);
-            let bytes_written = (*num_q_heads as u64)
-                .saturating_mul(*head_dim as u64)
-                .saturating_mul(2)
-                .saturating_add(
-                    2u64.saturating_mul(*num_kv_heads as u64)
-                        .saturating_mul(quant_encoding_bytes(*kv_enc, *head_dim)),
-                )
-                .saturating_mul(batch as u64);
-            let flops = (total_heads as u64)
-                .saturating_mul(*head_dim as u64)
-                .saturating_mul(8)
-                .saturating_mul(batch as u64);
-            BodyWorkload {
-                grid_dims: [gx, gy, 1],
-                bytes_read,
-                bytes_written,
-                flops,
-                est_regs: 36,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::CrossEntropyLoss {
-            vocab_size,
-            act_enc,
-            backward,
-        } => {
-            let rows = batch.max(1);
-            let gx = u32::try_from(rows).unwrap_or(u32::MAX);
-            let row_bytes = quant_encoding_bytes(*act_enc, *vocab_size);
-            let bytes_read = row_bytes.saturating_mul(rows as u64);
-            let bytes_written = if *backward {
-                row_bytes.saturating_mul(rows as u64)
-            } else {
-                (rows as u64).saturating_mul(4)
-            };
-            let flops = (*vocab_size as u64)
-                .saturating_mul(rows as u64)
-                .saturating_mul(if *backward { 8 } else { 5 });
-            BodyWorkload {
-                grid_dims: [gx, 1, 1],
-                bytes_read,
-                bytes_written,
-                flops,
-                est_regs: 32,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::RmsNormBwd {
-            hidden, act_enc, ..
-        } => {
-            let rows = batch.max(1);
-            let gx = u32::try_from(rows).unwrap_or(u32::MAX);
-            let row_bytes = quant_encoding_bytes(*act_enc, *hidden);
-            let bytes_read = row_bytes.saturating_mul(rows as u64).saturating_mul(2) + row_bytes;
-            let bytes_written = row_bytes.saturating_mul(rows as u64) + (*hidden as u64) * 4;
-            let flops = (*hidden as u64)
-                .saturating_mul(rows as u64)
-                .saturating_mul(8);
-            BodyWorkload {
-                grid_dims: [gx, 1, 1],
-                bytes_read,
-                bytes_written,
-                flops,
-                est_regs: 32,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::SiluMulBwd { hidden, act_enc } => {
-            let elems = hidden.saturating_mul(batch.max(1));
-            let blocks = elems.div_ceil((schedule.block_threads.max(1)) as usize);
-            let gx = u32::try_from(blocks.max(1)).unwrap_or(u32::MAX);
-            let buf_bytes = quant_encoding_bytes(*act_enc, elems);
-            BodyWorkload {
-                grid_dims: [gx, 1, 1],
-                bytes_read: buf_bytes.saturating_mul(3),
-                bytes_written: buf_bytes.saturating_mul(2),
-                flops: (elems as u64).saturating_mul(10),
-                est_regs: 24,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::RopeBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            act_enc,
-            ..
-        } => {
-            let total_heads = num_q_heads.saturating_add(*num_kv_heads).max(1);
-            let gx = u32::try_from(total_heads).unwrap_or(u32::MAX);
-            let gy = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
-            let total_bytes = quant_encoding_bytes(*act_enc, total_heads * *head_dim)
-                .saturating_mul(batch.max(1) as u64);
-            BodyWorkload {
-                grid_dims: [gx, gy, 1],
-                bytes_read: total_bytes,
-                bytes_written: total_bytes,
-                flops: (total_heads as u64)
-                    .saturating_mul(*head_dim as u64)
-                    .saturating_mul(6)
-                    .saturating_mul(batch.max(1) as u64),
-                est_regs: 28,
-                extra_reduce_us: 0.0,
-            }
-        }
         KernelBody::AttentionBwd {
             head_dim,
             num_q_heads,
@@ -1174,69 +972,6 @@ fn workload_for_body(
                     .saturating_mul(seq as u64)
                     .saturating_mul(*head_dim as u64),
                 est_regs: 64,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::AdamWStep {
-            num_elems,
-            param_enc,
-            state_enc,
-            ..
-        } => {
-            let blocks = num_elems.div_ceil((schedule.block_threads.max(1)) as usize);
-            let gx = u32::try_from(blocks.max(1)).unwrap_or(u32::MAX);
-            let p_bytes = quant_encoding_bytes(*param_enc, *num_elems);
-            let s_bytes = quant_encoding_bytes(*state_enc, *num_elems);
-            BodyWorkload {
-                grid_dims: [gx, 1, 1],
-                bytes_read: p_bytes.saturating_mul(2) + s_bytes.saturating_mul(2),
-                bytes_written: p_bytes + s_bytes.saturating_mul(2),
-                flops: (*num_elems as u64).saturating_mul(16),
-                est_regs: 28,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::EmbedBwd {
-            hidden, act_enc, ..
-        } => {
-            let rows = ctx.batch.max(1).saturating_mul(ctx.prefill_seq_len.max(1));
-            let elems = rows.saturating_mul(*hidden);
-            BodyWorkload {
-                grid_dims: [u32::try_from(rows.max(1)).unwrap_or(u32::MAX), 1, 1],
-                bytes_read: quant_encoding_bytes(*act_enc, elems) + (rows as u64 * 4),
-                bytes_written: (elems as u64) * 4,
-                flops: elems as u64,
-                est_regs: 20,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::GradClipNorm {
-            num_elems, act_enc, ..
-        } => {
-            let blocks = num_elems.div_ceil((schedule.block_threads.max(1)) as usize);
-            let gx = u32::try_from(blocks.max(1)).unwrap_or(u32::MAX);
-            let b = quant_encoding_bytes(*act_enc, *num_elems);
-            BodyWorkload {
-                grid_dims: [gx, 1, 1],
-                bytes_read: b.saturating_mul(2),
-                bytes_written: b,
-                flops: (*num_elems as u64).saturating_mul(3),
-                est_regs: 20,
-                extra_reduce_us: 0.0,
-            }
-        }
-        KernelBody::LayerNormBwd {
-            hidden, act_enc, ..
-        } => {
-            let rows = ctx.batch.max(1).saturating_mul(ctx.prefill_seq_len.max(1));
-            let elems = rows.saturating_mul(*hidden);
-            let b = quant_encoding_bytes(*act_enc, elems);
-            BodyWorkload {
-                grid_dims: [u32::try_from(rows.max(1)).unwrap_or(u32::MAX), 1, 1],
-                bytes_read: b.saturating_mul(2),
-                bytes_written: b,
-                flops: (elems as u64).saturating_mul(8),
-                est_regs: 32,
                 extra_reduce_us: 0.0,
             }
         }
@@ -1792,10 +1527,6 @@ fn wave_advice_for_body(body: &KernelBody, target: &TargetSpec) -> String {
         KernelBody::QuantGemv { .. } | KernelBody::SwiGluFused { .. } => {
             "increase split_k or reduce rows_per_warp / rows_per_tg".to_owned()
         }
-        KernelBody::RecurrentGdnStep { num_heads, .. } => {
-            let split = sm.div_ceil((*num_heads).max(1)).clamp(2, 8);
-            format!("split head_dim across {split} tiles (split_k={split}) per head")
-        }
         KernelBody::TiledGemm { .. } => {
             "reduce tile_m/tile_n or enable split_k to increase active CTAs".to_owned()
         }
@@ -2069,22 +1800,6 @@ fn generate_default_points(
                             pt.insert("stages".to_owned(), TuneValue::Int(stages));
                             pt.insert("min_blocks".to_owned(), TuneValue::Int(mb));
                             pt.insert("load".to_owned(), TuneValue::Ident(load.to_owned()));
-                            pt.insert("use_pdl".to_owned(), TuneValue::Bool(pdl));
-                            points.push(pt);
-                        }
-                    }
-                }
-            }
-        }
-        KernelBody::RecurrentGdnStep { .. } => {
-            for &threads in &thread_opts {
-                for &split_k in &[1_i64, 2, 4] {
-                    for &mb in &[1_i64, 2, 4] {
-                        for &pdl in pdl_opts {
-                            let mut pt = BTreeMap::new();
-                            pt.insert("threads".to_owned(), TuneValue::Int(threads));
-                            pt.insert("split_k".to_owned(), TuneValue::Int(split_k));
-                            pt.insert("min_blocks".to_owned(), TuneValue::Int(mb));
                             pt.insert("use_pdl".to_owned(), TuneValue::Bool(pdl));
                             points.push(pt);
                         }
@@ -2473,8 +2188,35 @@ mod tests {
 
     #[test]
     fn attention_decode_flags_16_ctas_on_rtx5090_as_wave_starved() {
-        let lam = include_str!("../../../stdlib/generic_attention.lam");
-        let progs = parse_lam(lam).expect("parse generic_attention.lam");
+        let lam = r"
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 16384)]
+kernel generic_gqa_decode_shared_kv {
+    op attention_decode(
+        head_dim = 256,
+        q_heads = 24,
+        kv_heads = 4,
+        kv = fp8_e4m3,
+        split_kv = 32,
+        gqa_group_shared = true,
+        output_gate = true,
+    );
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (6, 256, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+}
+";
+        let progs = parse_lam(lam).expect("parse attention_decode fixture");
         let gqa = progs
             .iter()
             .find(|p| p.name == "generic_gqa_decode_shared_kv")
@@ -2505,8 +2247,43 @@ mod tests {
 
     #[test]
     fn auto_schedule_ranks_differently_across_rtx5090_rtx4090_and_metal() {
-        let lam = include_str!("../../../stdlib/tunable_demo.lam");
-        let progs = parse_lam(lam).expect("parse tunable_demo.lam");
+        let lam = r"
+#[pdl(wait_after_preload = true, trigger = early_stage(1))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 8192)]
+kernel tunable_nvfp4_gemv_k2048 {
+    op quant_gemv(
+        m = 2048,
+        k = 2048,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+    epilogue {
+        scale_outer();
+        add_residual();
+    }
+    tune {
+        min_blocks in [0, 2, 4, 6, 8] default 4;
+        split_k in [1, 2, 4] default 1;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && split_k * 16384 <= target.max_smem;
+    }
+}
+";
+        let progs = parse_lam(lam).expect("parse tunable fixture");
         let gemv = progs
             .iter()
             .find(|p| p.name == "tunable_nvfp4_gemv_k2048")

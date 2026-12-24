@@ -159,30 +159,49 @@ kernel rmsnorm_res_quant_int8_k4096(
 #[doc("Fused QK-Norm + RoPE + Dynamic Per-Head INT8 KV Cache Write (amax/127.0f, 7-bit mantissa across Ampere/Ada/Blackwell/Metal/Vulkan/CPU).")]
 #[pdl(wait_after_preload = false, trigger = after_store)]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel rope_qknorm_kv_write_int8_d128 {
-    op rope_qknorm_kv_write(
-        head_dim = 128,
-        q_heads = 32,
-        kv_heads = 4,
-        rot_dim = 128,
-        rope_theta = 1000000.0,
-        one_plus_weight = false,
-        qk_norm = true,
-        kv = int8,
-    );
+kernel rope_qknorm_kv_write_int8_d128(
+    act k: bf16,
+    act v: bf16,
+    weight k_norm_w: bf16,
+    out k_cache: int8,
+    out v_cache: int8,
+    out k_scales: f32,
+    out v_scales: f32,
+    param rows: i32,
+    param pos: i32,
+    param eps: f32,
+) {
+    reduce_rows r in 0..rows, c in 0..128 {
+        let kv = k[r, c];
+        let inv_k = rsqrt(mean(kv * kv) + eps);
+        let kn = kv * inv_k * k_norm_w[c];
+        let partner = select(c < 64, c + 64, c - 64);
+        let k_other = k[r, partner] * inv_k * k_norm_w[partner];
+        let pair = c % 64;
+        let angle = f32(pos) / pow(1e6, f32(pair * 2) / 128.0);
+        let cs = cos(angle);
+        let sn = sin(angle);
+        let k_rot = select(c < 64, kn * cs - k_other * sn, k_other * sn + kn * cs);
+        let k_amax = max(abs(k_rot));
+        let k_sc = max(k_amax / 127.0, 1e-20);
+        if c == 0 {
+            k_scales[r] = k_sc;
+        }
+        k_cache[r, c] = clamp(k_rot / k_sc, -127.0, 127.0);
+        let vv = v[r, c];
+        let v_amax = max(abs(vv));
+        let v_sc = max(v_amax / 127.0, 1e-20);
+        if c == 0 {
+            v_scales[r] = v_sc;
+        }
+        v_cache[r, c] = clamp(vv / v_sc, -127.0, 127.0);
+    }
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 1, 128),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 
     tune {
@@ -351,33 +370,24 @@ kernel int8_moe_gate_up_dp4a {
     }
 }
 
-#[doc("INT8 MoE down-projection + top-K weighted scatter-add combine with vectorized uint4 L2 evict-first loads.")]
+#[doc("INT8 MoE down-projection + top-K weighted combine with vectorized uint4 L2 evict-first loads.")]
 #[pdl(wait_after_preload = true, trigger = after_store)]
 #[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0)]
 kernel int8_moe_combine_k512 {
-    op moe_combine(
+    contract grouped_moe_down_combine(
         hidden = 2048,
+        intermediate = 512,
         top_k = 8,
         weight = int8,
+        act = bf16,
+        out = bf16,
     );
 
     schedule {
         threads: 128,
         rows_per_warp: 4,
         tile: (16, 1, 512),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 4,
         load: evict_first_l2,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    epilogue {
-        scale_outer();
-        weighted_scatter_add();
     }
 
     tune {

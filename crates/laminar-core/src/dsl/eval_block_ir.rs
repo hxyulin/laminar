@@ -114,6 +114,7 @@ impl Val {
             ScalarType::I8 | ScalarType::I16 | ScalarType::I32 => Self::I32(0),
             ScalarType::I64 => Self::I64(0),
             ScalarType::U8
+            | ScalarType::Fp8E4m3
             | ScalarType::U16
             | ScalarType::U32
             | ScalarType::F16
@@ -262,6 +263,10 @@ impl Val {
             ScalarType::Bool => Self::Bool(self.as_bool()),
             ScalarType::I8 => Self::I32(i32::from(self.as_i32() as i8)),
             ScalarType::U8 => Self::U32(u32::from(self.as_u32() as u8)),
+            ScalarType::Fp8E4m3 => match self {
+                Self::U32(b) => Self::U32(b & 0xFF),
+                other => Self::U32(u32::from(f64_to_fp8_e4m3(other.as_f64()))),
+            },
             ScalarType::I16 => Self::I32(i32::from(self.as_i32() as i16)),
             ScalarType::U16 => Self::U32(u32::from(self.as_u32() as u16)),
             ScalarType::I32 => Self::I32(self.as_i32()),
@@ -1920,7 +1925,7 @@ fn read_global_elem(
     let val = match elem_ty {
         ScalarType::Bool => Val::Bool(buf[off] != 0),
         ScalarType::I8 => Val::I32(i32::from(buf[off].cast_signed())),
-        ScalarType::U8 => Val::U32(u32::from(buf[off])),
+        ScalarType::U8 | ScalarType::Fp8E4m3 => Val::U32(u32::from(buf[off])),
         ScalarType::I16 => Val::I32(i32::from(i16::from_le_bytes([buf[off], buf[off + 1]]))),
         ScalarType::U16 | ScalarType::F16 | ScalarType::Bf16 => {
             Val::U32(u32::from(u16::from_le_bytes([buf[off], buf[off + 1]])))
@@ -1981,6 +1986,12 @@ fn write_global_elem(
         ScalarType::Bool => buf[off] = u8::from(val.as_bool()),
         ScalarType::I8 => buf[off] = (val.as_i32() as i8).cast_unsigned(),
         ScalarType::U8 => buf[off] = val.as_u32() as u8,
+        ScalarType::Fp8E4m3 => {
+            buf[off] = match val {
+                Val::U32(b) => b as u8,
+                other => f64_to_fp8_e4m3(other.as_f64()),
+            };
+        }
         ScalarType::I16 => buf[off..end].copy_from_slice(&(val.as_i32() as i16).to_le_bytes()),
         ScalarType::U16 => buf[off..end].copy_from_slice(&(val.as_u32() as u16).to_le_bytes()),
         ScalarType::F16 => {
@@ -2096,6 +2107,10 @@ fn eval_unary(op: BlockUnaryOp, v: Val, prec: EvalPrecision) -> Val {
         BlockUnaryOp::Exp => match prec {
             EvalPrecision::F32 => Val::F32(v.as_f32().exp()),
             EvalPrecision::F64 => Val::F64(v.as_f64().exp()),
+        },
+        BlockUnaryOp::FastExp2 => match prec {
+            EvalPrecision::F32 => Val::F32(v.as_f32().exp2()),
+            EvalPrecision::F64 => Val::F64(v.as_f64().exp2()),
         },
         BlockUnaryOp::Log => match prec {
             EvalPrecision::F32 => Val::F32(v.as_f32().ln()),
@@ -3415,6 +3430,7 @@ fn init_shared_val(v: f64, elem_ty: ScalarType, prec: EvalPrecision) -> Val {
             )]
             Val::U64(v as u64)
         }
+        ScalarType::Fp8E4m3 => Val::U32(u32::from(f64_to_fp8_e4m3(v))),
         ScalarType::F16 => Val::U32(u32::from(f64_to_f16(v))),
         ScalarType::Bf16 => Val::U32(u32::from(f64_to_bf16(v))),
         ScalarType::F32 | ScalarType::F64 => Val::float_val(v, prec),
@@ -3424,6 +3440,7 @@ fn init_shared_val(v: f64, elem_ty: ScalarType, prec: EvalPrecision) -> Val {
 #[inline]
 fn val_to_f64_with_ty(v: Val, ty: ScalarType) -> f64 {
     match ty {
+        ScalarType::Fp8E4m3 => fp8_e4m3_to_f64(u8::try_from(v.as_u32() & 0xFF).unwrap_or(0)),
         ScalarType::F16 => f16_to_f64(u16::try_from(v.as_u32() & 0xFFFF).unwrap_or(0)),
         ScalarType::Bf16 => bf16_to_f64(u16::try_from(v.as_u32() & 0xFFFF).unwrap_or(0)),
         _ => v.as_f64(),
@@ -4140,7 +4157,7 @@ fn scalar_arg_to_val(arg: EvalScalar, ty: ScalarType, prec: EvalPrecision) -> Va
             };
             Val::I32(v).coerce_to(ty, prec)
         }
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 => {
+        ScalarType::U8 | ScalarType::Fp8E4m3 | ScalarType::U16 | ScalarType::U32 => {
             Val::U32(arg.as_u32()).coerce_to(ty, prec)
         }
         ScalarType::U64 => match arg {

@@ -401,6 +401,18 @@ fn default_coopt_build_options(cfg: &ModelConfig, target: &TargetSpec) -> GraphB
                 opts.quantize_activations = fits_fp8;
             }
         }
+        TargetArch::CudaSm100a => {
+            let fits_fp8 = estimate_fp8_weight_gib(cfg) <= target.usable_vram_gib * 0.80;
+            let w_dt = if fits_fp8 {
+                DType::Fp8E4m3
+            } else {
+                DType::Nvfp4
+            };
+            opts.weight_dtype = w_dt;
+            opts.expert_dtype = w_dt;
+            opts.lm_head_dtype = w_dt;
+            opts.quantize_activations = fits_fp8;
+        }
         TargetArch::CudaSm90a => {
             let fits_fp8 = estimate_fp8_weight_gib(cfg) <= target.usable_vram_gib * 0.80;
             let w_dt = if fits_fp8 {
@@ -1699,7 +1711,8 @@ fn estimate_node_cost(
 const fn default_mma_for(target: &TargetSpec) -> MmaInst {
     match target.arch {
         TargetArch::CudaSm90a => MmaInst::CudaWgmmaSm90,
-        TargetArch::CudaSm120a
+        TargetArch::CudaSm100a
+        | TargetArch::CudaSm120a
         | TargetArch::CudaSm121a
         | TargetArch::CudaSm89
         | TargetArch::CudaSm86
@@ -2173,9 +2186,10 @@ fn discover_concurrent_groups(
 ) -> (Vec<ConcurrentGroup>, Vec<CoOptOpportunity>) {
     let mechanism = match target.arch {
         TargetArch::Metal => "MTLDispatchTypeConcurrent",
-        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => {
-            "CUDA PDL + dual-stream"
-        }
+        TargetArch::CudaSm120a
+        | TargetArch::CudaSm121a
+        | TargetArch::CudaSm100a
+        | TargetArch::CudaSm90a => "CUDA PDL + dual-stream",
         TargetArch::CudaSm89
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80
@@ -3367,9 +3381,10 @@ fn assign_concurrent_streams(
     let (_, producers, _) = build_use_def(graph);
     let mechanism = match target.arch {
         TargetArch::Metal => "MTLDispatchTypeConcurrent",
-        TargetArch::CudaSm120a | TargetArch::CudaSm121a | TargetArch::CudaSm90a => {
-            "CUDA PDL + dual-stream"
-        }
+        TargetArch::CudaSm120a
+        | TargetArch::CudaSm121a
+        | TargetArch::CudaSm100a
+        | TargetArch::CudaSm90a => "CUDA PDL + dual-stream",
         TargetArch::CudaSm89
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80

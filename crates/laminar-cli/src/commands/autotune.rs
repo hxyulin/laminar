@@ -226,7 +226,7 @@ mod tests {
         let m = autotune_command()
             .try_get_matches_from([
                 "autotune",
-                "siphon_rmsnorm_f32",
+                "laminar_rmsnorm_bf16",
                 "--target",
                 "rocm-rx9070xt",
                 "--compile-only",

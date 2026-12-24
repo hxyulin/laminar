@@ -1471,7 +1471,11 @@ impl VulkanPrinter {
             BlockExpr::Cast { expr, to } => {
                 let x = self.emit_expr(expr);
                 match to {
-                    ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+                    ScalarType::U8
+                    | ScalarType::Fp8E4m3
+                    | ScalarType::U16
+                    | ScalarType::U32
+                    | ScalarType::U64 => {
                         format!("uint({x})")
                     }
                     ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
@@ -1513,6 +1517,7 @@ impl VulkanPrinter {
                     BlockUnaryOp::Sqrt => format!("sqrt({x})"),
                     BlockUnaryOp::Rsqrt => format!("inversesqrt({x})"),
                     BlockUnaryOp::Exp => format!("exp({x})"),
+                    BlockUnaryOp::FastExp2 => format!("exp2({x})"),
                     BlockUnaryOp::Log => format!("log({x})"),
                     BlockUnaryOp::Tanh => format!("tanh({x})"),
                     BlockUnaryOp::Sigmoid => format!("sigmoid_f32({x})"),
@@ -1581,6 +1586,7 @@ impl VulkanPrinter {
                     let vty = glsl_vec_type(vl.elem_ty, vl.lanes);
                     let elem_cast = |e: String| match vl.elem_ty {
                         ScalarType::U8
+                        | ScalarType::Fp8E4m3
                         | ScalarType::U16
                         | ScalarType::U32
                         | ScalarType::U64
@@ -1742,7 +1748,11 @@ fn format_glsl_init_lit(v: f64, ty: ScalarType) -> String {
             let iv = v as i64;
             format!("{iv}")
         }
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+        ScalarType::U8
+        | ScalarType::Fp8E4m3
+        | ScalarType::U16
+        | ScalarType::U32
+        | ScalarType::U64 => {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -1758,7 +1768,11 @@ const fn glsl_scalar_type(ty: ScalarType) -> &'static str {
     match ty {
         ScalarType::Bool => "bool",
         ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => "int",
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => "uint",
+        ScalarType::U8
+        | ScalarType::Fp8E4m3
+        | ScalarType::U16
+        | ScalarType::U32
+        | ScalarType::U64 => "uint",
         ScalarType::Bf16 | ScalarType::F16 => "uint16_t",
         ScalarType::F32 | ScalarType::F64 => "float",
     }
@@ -1772,6 +1786,7 @@ const fn glsl_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
         (ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64, 4) => "ivec4",
         (
             ScalarType::U8
+            | ScalarType::Fp8E4m3
             | ScalarType::U16
             | ScalarType::U32
             | ScalarType::U64
@@ -1781,6 +1796,7 @@ const fn glsl_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
         ) => "uvec2",
         (
             ScalarType::U8
+            | ScalarType::Fp8E4m3
             | ScalarType::U16
             | ScalarType::U32
             | ScalarType::U64

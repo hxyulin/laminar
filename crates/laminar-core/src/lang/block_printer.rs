@@ -1120,7 +1120,7 @@ impl BlockPrinter {
                 ScalarType::U32 => format!("{v}u"),
                 ScalarType::U64 => format!("{v}u64"),
                 ScalarType::U16 => format!("{v}u16"),
-                ScalarType::U8 => format!("{v}u8"),
+                ScalarType::U8 | ScalarType::Fp8E4m3 => format!("{v}u8"),
                 other => format!("{v}{}", scalar_type_name(*other)),
             },
             BlockExpr::FloatLit(v, ty) => {
@@ -1231,6 +1231,7 @@ impl BlockPrinter {
                         BlockUnaryOp::Sqrt => "sqrt",
                         BlockUnaryOp::Rsqrt => "rsqrt",
                         BlockUnaryOp::Exp => "exp",
+                        BlockUnaryOp::FastExp2 => "fast_exp2",
                         BlockUnaryOp::Log => "log",
                         BlockUnaryOp::Tanh => "tanh",
                         BlockUnaryOp::Sigmoid => "sigmoid",

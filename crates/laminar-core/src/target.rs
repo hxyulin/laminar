@@ -156,6 +156,9 @@ impl TargetSpec {
         "rtx5090",
         "rtxpro6000",
         "dgx-spark",
+        "b200-sxm",
+        "gb200",
+        "b300",
         "h200-sxm",
         "h100-sxm",
         "rtx4090",
@@ -205,6 +208,7 @@ impl TargetSpec {
             TargetArch::CudaSm86 => "rtx3090",
             TargetArch::CudaSm89 => "rtx4090",
             TargetArch::CudaSm90a => "h100-sxm",
+            TargetArch::CudaSm100a => "b200-sxm",
             TargetArch::CudaSm120a => "rtx5090",
             TargetArch::CudaSm121a => "dgx-spark",
             TargetArch::RocmGfx1201 => "rocm-rx9070xt",
@@ -306,6 +310,82 @@ impl TargetSpec {
                 cpu_ddr_bw_gbs: 273.0,
                 cpu_l3_bytes: 16 * MIB,
                 cpu_simd: CpuSimdKind::Neon,
+            }),
+            "b200-sxm" | "b200" | "sm100" | "sm100a" | "sm_100a" | "cuda-sm100a"
+            | "blackwell-dc" => Some(Self {
+                id: "b200-sxm".to_owned(),
+                name: "NVIDIA B200 SXM 180GB (Datacenter Blackwell sm_100a)".to_owned(),
+                arch: TargetArch::CudaSm100a,
+                sm_count: 148,
+                l2_bytes: 96 * MIB,
+                max_smem_per_block: 228 * KIB,
+                reg_file_per_sm: 65_536,
+                subgroup_size: 32,
+                pdl_overlap: true,
+                native_fp4_mma: true,
+                native_fp8_mma: true,
+                cp_async: true,
+                tma: true,
+                unified_memory: false,
+                cooperative_matrix: false,
+                vram_gib: 180.0,
+                usable_vram_gib: 176.0,
+                hbm_bw_gbs: 8000.0,
+                pcie_bw_gbs: 64.0,
+                host_ram_gib: 512.0,
+                cpu_ddr_bw_gbs: 300.0,
+                cpu_l3_bytes: 128 * MIB,
+                cpu_simd: CpuSimdKind::Avx512Bf16,
+            }),
+            "gb200" | "gb200-nvl72" => Some(Self {
+                id: "gb200".to_owned(),
+                name: "NVIDIA GB200 Grace Blackwell Superchip (sm_100a)".to_owned(),
+                arch: TargetArch::CudaSm100a,
+                sm_count: 148,
+                l2_bytes: 96 * MIB,
+                max_smem_per_block: 228 * KIB,
+                reg_file_per_sm: 65_536,
+                subgroup_size: 32,
+                pdl_overlap: true,
+                native_fp4_mma: true,
+                native_fp8_mma: true,
+                cp_async: true,
+                tma: true,
+                unified_memory: false,
+                cooperative_matrix: false,
+                vram_gib: 180.0,
+                usable_vram_gib: 176.0,
+                hbm_bw_gbs: 8000.0,
+                pcie_bw_gbs: 450.0,
+                host_ram_gib: 480.0,
+                cpu_ddr_bw_gbs: 512.0,
+                cpu_l3_bytes: 114 * MIB,
+                cpu_simd: CpuSimdKind::Neon,
+            }),
+            "b300" | "b300-sxm" | "gb300" => Some(Self {
+                id: "b300".to_owned(),
+                name: "NVIDIA B300 Blackwell Ultra 288GB (sm_100a)".to_owned(),
+                arch: TargetArch::CudaSm100a,
+                sm_count: 160,
+                l2_bytes: 96 * MIB,
+                max_smem_per_block: 228 * KIB,
+                reg_file_per_sm: 65_536,
+                subgroup_size: 32,
+                pdl_overlap: true,
+                native_fp4_mma: true,
+                native_fp8_mma: true,
+                cp_async: true,
+                tma: true,
+                unified_memory: false,
+                cooperative_matrix: false,
+                vram_gib: 288.0,
+                usable_vram_gib: 282.0,
+                hbm_bw_gbs: 8000.0,
+                pcie_bw_gbs: 128.0,
+                host_ram_gib: 512.0,
+                cpu_ddr_bw_gbs: 350.0,
+                cpu_l3_bytes: 128 * MIB,
+                cpu_simd: CpuSimdKind::Avx512Bf16,
             }),
             "h200-sxm" | "h200" => Some(Self {
                 id: "h200-sxm".to_owned(),
@@ -1044,6 +1124,7 @@ impl TargetSpec {
     pub const fn backend_profile(&self) -> BackendProfile {
         match self.arch {
             TargetArch::CudaSm120a | TargetArch::CudaSm121a => BackendProfile::CudaSm120,
+            TargetArch::CudaSm100a => BackendProfile::CudaSm100,
             TargetArch::CudaSm90a => BackendProfile::CudaSm90,
             TargetArch::CudaSm89 => BackendProfile::CudaSm89,
             TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
@@ -1386,7 +1467,13 @@ fn detect_local_host() -> DetectedHostReport {
             "titan-rtx"
         } else if lower.contains("2080") || lower.contains("2070") || lower.contains("tesla t4") {
             "rtx2080ti"
-        } else if lower.contains("b200") || lower.contains("b100") || lower.contains("pro 6000") {
+        } else if lower.contains("b300") || lower.contains("gb300") {
+            "b300"
+        } else if lower.contains("gb200") {
+            "gb200"
+        } else if lower.contains("b200") || lower.contains("b100") {
+            "b200-sxm"
+        } else if lower.contains("pro 6000") {
             "rtxpro6000"
         } else {
             "rtx4090"
@@ -1539,7 +1626,7 @@ mod tests {
     fn all_presets_load_validate_and_roundtrip_json() {
         let presets = TargetSpec::presets();
         assert_eq!(presets.len(), TargetSpec::PRESET_IDS.len());
-        assert_eq!(presets.len(), 32);
+        assert_eq!(presets.len(), 35);
 
         for spec in &presets {
             spec.validate().expect("preset must validate");

@@ -524,7 +524,6 @@ impl GpuParityOracle {
                 grouped_experts: Some(e),
                 ..
             } => (*e).max(1) as u64,
-            KernelBody::MoeCombine { top_k, .. } => (*top_k).max(1) as u64,
             KernelBody::Contract(c) => match c.geometry {
                 laminar_core::dsl::ContractGeometry::GroupedMoeGateUp { top_k, .. }
                 | laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine { top_k, .. }
@@ -946,12 +945,6 @@ pub(crate) fn resolve_scalar_usize(
             "num_kv_heads" | "kv_heads" => *num_kv_heads,
             "split_kv" | "splits" => *split_kv,
             _ => ctx.kv_len.max(1),
-        },
-        KernelBody::MoeCombine { hidden, top_k, .. } => match lower.as_str() {
-            "hidden" | "m" => *hidden,
-            "top_k" => *top_k,
-            "inter" | "k" => (program.schedule.tile_k as usize * 8).max(512),
-            _ => 1,
         },
         KernelBody::Custom(custom) => {
             let find_dim = |keys: &[&str]| -> Option<usize> {

@@ -46,7 +46,7 @@ impl RecipeOpKind {
                 Self::AttentionDecode
             }
             KernelBody::AttentionPrefill { .. } => Self::AttentionPrefill,
-            KernelBody::MoeCombine { .. } | KernelBody::MoeDesc(_) => Self::MoeCombine,
+            KernelBody::MoeDesc(_) => Self::MoeCombine,
             KernelBody::ScalarKernel(_) | KernelBody::BlockKernel(_) => Self::TileProgram,
             KernelBody::Contract(_) => Self::Contract,
             KernelBody::Scan(_) => Self::Scan,

@@ -173,6 +173,7 @@ pub(crate) fn try_build_scan_block_kernel(
                 spec,
                 &buf_encs,
                 &scalar_encs,
+                pdl,
             ))
         }
     }
@@ -882,6 +883,7 @@ fn build_delta_rule(
     spec: &ScanSpec,
     buf_encs: &BTreeMap<String, QuantEncoding>,
     scalar_encs: &BTreeMap<String, QuantEncoding>,
+    pdl: crate::dsl::schedule::PdlPolicy,
 ) -> BlockKernel {
     let rank = spec.householder_rank as usize;
     let st_enc = spec.state_encoding();
@@ -945,7 +947,12 @@ fn build_delta_rule(
     };
 
     // Unrolled register-resident 16x4 state tile: s_{r}_{c} keeps 100% in registers (0 B stack).
-    let mut body = vec![
+    let mut body = Vec::new();
+    if pdl.enabled {
+        body.push(BlockStmt::Pdl(PdlOp::Wait));
+        body.push(BlockStmt::Pdl(PdlOp::Trigger));
+    }
+    body.extend([
         let_u32("_head", bid_x()),
         let_u32("_n_heads", var(heads_p).to_u32()),
         early_return_if(var("_head").ge(var("_n_heads"))),
@@ -963,7 +970,7 @@ fn build_delta_rule(
         let_u64("_st_head_off", var("_head").to_u64() * u64_lit(64 * 128)),
         let_f32("_a_val", a_val_expr),
         let_f32("_dt_b", dt_b_expr),
-    ];
+    ]);
 
     for r in 0..16u32 {
         let v_row = var("_sg") + u32_lit(r * 4);

@@ -1136,6 +1136,7 @@ impl CpuPrinter {
                     BlockUnaryOp::Sqrt => format!("std::sqrt(static_cast<float>({x}))"),
                     BlockUnaryOp::Rsqrt => format!("(1.0f / std::sqrt(static_cast<float>({x})))"),
                     BlockUnaryOp::Exp => format!("std::exp(static_cast<float>({x}))"),
+                    BlockUnaryOp::FastExp2 => format!("std::exp2(static_cast<float>({x}))"),
                     BlockUnaryOp::Log => format!("std::log(static_cast<float>({x}))"),
                     BlockUnaryOp::Tanh => format!("std::tanh(static_cast<float>({x}))"),
                     BlockUnaryOp::Sigmoid => {
@@ -1274,7 +1275,11 @@ fn format_cpu_init_lit(v: f64, ty: ScalarType) -> String {
             let iv = v as i64;
             format!("{iv}")
         }
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+        ScalarType::U8
+        | ScalarType::Fp8E4m3
+        | ScalarType::U16
+        | ScalarType::U32
+        | ScalarType::U64 => {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -1290,7 +1295,7 @@ const fn cpu_scalar_type(ty: ScalarType) -> &'static str {
     match ty {
         ScalarType::Bool => "bool",
         ScalarType::I8 => "int8_t",
-        ScalarType::U8 => "uint8_t",
+        ScalarType::U8 | ScalarType::Fp8E4m3 => "uint8_t",
         ScalarType::I16 => "int16_t",
         ScalarType::U16 | ScalarType::Bf16 | ScalarType::F16 => "uint16_t",
         ScalarType::I32 => "int32_t",

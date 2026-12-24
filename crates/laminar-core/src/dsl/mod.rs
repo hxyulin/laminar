@@ -12,6 +12,7 @@ pub mod attention_ir;
 pub mod block_comptime;
 pub mod block_dsl;
 pub mod block_ir;
+pub mod block_opt;
 pub mod block_passes;
 pub mod builder;
 pub mod canonical;
@@ -925,7 +926,7 @@ mod tests {
             let has_wait = emitted.source.contains("siphon_dsl::pdl_wait();");
             if matches!(
                 preset.body,
-                KernelBody::BlockKernel(_) | KernelBody::ScalarKernel(_)
+                KernelBody::BlockKernel(_) | KernelBody::ScalarKernel(_) | KernelBody::Contract(_)
             ) {
                 assert!(has_wait, "PDL kernel {} must emit pdl_wait()", preset.name);
             } else {
@@ -995,6 +996,12 @@ mod tests {
                     }
                     TargetArch::CudaSm90a => {
                         assert!(emitted.source.contains("make_wgmma_desc_sw128"));
+                        assert!(emitted.source.contains("__launch_bounds__"));
+                        assert!(emitted.source.contains("extern \"C\" __global__"));
+                    }
+                    TargetArch::CudaSm100a => {
+                        assert!(emitted.source.contains("SIPHON_HAS_TCGEN05"));
+                        assert!(emitted.source.contains("tmem_alloc_cta1"));
                         assert!(emitted.source.contains("__launch_bounds__"));
                         assert!(emitted.source.contains("extern \"C\" __global__"));
                     }
@@ -1082,14 +1089,7 @@ mod tests {
         let gdn = KernelProgram {
             name: "qwen4_gdn_recurrent_step".to_owned(),
             entry_symbol: None,
-            body: KernelBody::RecurrentGdnStep {
-                head_dim: 128,
-                num_heads: 16,
-                state_enc: QuantEncoding::F32,
-                num_k_heads: 0,
-                l2_norm_qk: false,
-                gated_rmsnorm: false,
-            },
+            body: KernelBody::Scan(ScanSpec::delta_rule(16, QuantEncoding::F32)),
             schedule: TileSchedule {
                 block_threads: 128,
                 rows_per_warp: 1,
@@ -1112,10 +1112,7 @@ mod tests {
                 occupancy: OccupancyContract::default(),
                 transforms: Vec::new(),
             },
-            epilogue: vec![EpilogueOp::Clamp {
-                min: -32.0,
-                max: 32.0,
-            }],
+            epilogue: Vec::new(),
             tune_space: None,
             description: "Gated DeltaNet recurrent state update".to_owned(),
         };
@@ -1573,14 +1570,7 @@ mod tests {
             KernelProgram {
                 name: "test_gdn_qwen27b".to_owned(),
                 entry_symbol: None,
-                body: KernelBody::RecurrentGdnStep {
-                    head_dim: 128,
-                    num_heads: 48,
-                    state_enc: QuantEncoding::F32,
-                    num_k_heads: 16,
-                    l2_norm_qk: true,
-                    gated_rmsnorm: true,
-                },
+                body: KernelBody::Scan(ScanSpec::delta_rule(48, QuantEncoding::F32)),
                 schedule: base_sched.clone(),
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -1589,12 +1579,12 @@ mod tests {
             KernelProgram {
                 name: "test_causal_conv1d".to_owned(),
                 entry_symbol: None,
-                body: KernelBody::CausalConv1dStep {
-                    channels: 10240,
-                    kernel_size: 4,
-                    silu: true,
-                    act_enc: QuantEncoding::Bf16,
-                },
+                body: KernelBody::Scan(ScanSpec::causal_conv1d(
+                    10240,
+                    4,
+                    true,
+                    QuantEncoding::Bf16,
+                )),
                 schedule: base_sched.clone(),
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -1603,16 +1593,14 @@ mod tests {
             KernelProgram {
                 name: "test_rope_qknorm_kv_write".to_owned(),
                 entry_symbol: None,
-                body: KernelBody::RopeQkNormKvWrite {
-                    head_dim: 256,
-                    num_q_heads: 24,
-                    num_kv_heads: 4,
-                    rot_dim: 64,
-                    rope_theta: 10_000_000.0,
-                    one_plus_weight: true,
-                    qk_norm: true,
-                    kv_enc: QuantEncoding::Fp8E4m3,
-                },
+                body: KernelBody::ScalarKernel(ScalarKernelSpec::rope_qknorm_kv_write(
+                    256,
+                    64,
+                    10_000_000.0,
+                    true,
+                    true,
+                    QuantEncoding::Fp8E4m3,
+                )),
                 schedule: base_sched,
                 epilogue: Vec::new(),
                 tune_space: None,
@@ -1902,8 +1890,9 @@ kernel swiglu_sm89_check {
                     assert!(prog.tune_space.is_some());
                 }
                 "rope_qknorm_kv_write_int8_d128" => {
-                    assert!(cu_sm89.source.contains("amax / 127.0f"));
-                    assert!(cu_sm89.source.contains("int8_t* k_cache"));
+                    assert!(cu_sm89.source.contains("k_scales"));
+                    assert!(cu_sm89.source.contains("int8_t*"));
+                    assert!(cu_sm89.source.contains("k_cache"));
                     assert!(prog.tune_space.is_some());
                 }
                 "attention_decode_int8_kv_d128" => {
@@ -1925,7 +1914,8 @@ kernel swiglu_sm89_check {
                     assert!(prog.tune_space.is_some());
                 }
                 "int8_moe_combine_k512" => {
-                    assert!(cu_sm89.source.contains("siphon_dsl::dot4_i8_f4"));
+                    assert!(cu_sm89.source.contains("int8_t*"));
+                    assert!(cu_sm89.source.contains("down_w"));
                     assert!(prog.tune_space.is_some());
                 }
                 "stdlib_hint4xl_gemv_dp4a" => {

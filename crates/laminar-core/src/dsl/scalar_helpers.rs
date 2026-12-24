@@ -72,6 +72,21 @@ fn store2(buf: &str, r: ScalarExpr, c: ScalarExpr, value: ScalarExpr) -> ScalarS
     }
 }
 
+fn atomic_add1(buf: &str, idx: ScalarExpr, value: ScalarExpr) -> ScalarStmt {
+    ScalarStmt::AtomicAdd {
+        buf: buf.to_owned(),
+        index: ScalarIndex::Idx1(Box::new(idx)),
+        value,
+    }
+}
+
+fn f32_cast(expr: ScalarExpr) -> ScalarExpr {
+    ScalarExpr::Unary {
+        op: ScalarUnaryOp::CastF32,
+        expr: Box::new(expr),
+    }
+}
+
 fn bin(op: ScalarBinaryOp, lhs: ScalarExpr, rhs: ScalarExpr) -> ScalarExpr {
     ScalarExpr::Binary {
         op,
@@ -1026,5 +1041,841 @@ impl ScalarKernelSpec {
             output_steps,
             act_enc,
         ))
+    }
+
+    /// Fused online log-sum-exp cross-entropy loss (forward and optional `d_logits` backward).
+    #[must_use]
+    pub fn cross_entropy_loss(act_enc: QuantEncoding, backward: bool) -> Self {
+        let mut params = vec![
+            buf_param("logits", ArgRole::ActivationIn, act_enc, true),
+            buf_param("targets", ArgRole::ActivationIn, QuantEncoding::U32, true),
+            buf_param("loss_out", ArgRole::Output, QuantEncoding::F32, false),
+        ];
+        if backward {
+            params.push(buf_param("d_logits", ArgRole::Output, act_enc, false));
+        }
+        params.extend([
+            scalar_param("num_rows", QuantEncoding::I32),
+            scalar_param("vocab_size", QuantEncoding::I32),
+            scalar_param("ignore_index", QuantEncoding::I32),
+            scalar_param("grad_scale", QuantEncoding::F32),
+        ]);
+        let valid = bin(
+            ScalarBinaryOp::And,
+            bin(
+                ScalarBinaryOp::Ne,
+                var("tgt"),
+                u32_cast(var("ignore_index")),
+            ),
+            bin(ScalarBinaryOp::Lt, var("tgt"), u32_cast(var("vocab_size"))),
+        );
+        let mut stmts = vec![
+            let_stmt("tgt", load1("targets", var("r"))),
+            let_stmt("lv", load2("logits", var("r"), var("c"))),
+            let_stmt("row_max", red(ScalarReduceOp::Max, var("lv"))),
+            let_stmt(
+                "ex",
+                un(
+                    ScalarUnaryOp::Exp,
+                    bin(ScalarBinaryOp::Sub, var("lv"), var("row_max")),
+                ),
+            ),
+            let_stmt("row_sum", red(ScalarReduceOp::Sum, var("ex"))),
+            ScalarStmt::Once {
+                body: vec![ScalarStmt::If {
+                    cond: valid.clone(),
+                    then_stmts: vec![store1(
+                        "loss_out",
+                        var("r"),
+                        bin(
+                            ScalarBinaryOp::Sub,
+                            bin(
+                                ScalarBinaryOp::Add,
+                                un(ScalarUnaryOp::Log, var("row_sum")),
+                                var("row_max"),
+                            ),
+                            load2("logits", var("r"), var("tgt")),
+                        ),
+                    )],
+                    else_stmts: vec![store1("loss_out", var("r"), ScalarExpr::Float(0.0))],
+                }],
+            },
+        ];
+        if backward {
+            let is_tgt = ScalarExpr::Select {
+                cond: Box::new(bin(ScalarBinaryOp::Eq, var("c"), var("tgt"))),
+                then_val: Box::new(ScalarExpr::Float(1.0)),
+                else_val: Box::new(ScalarExpr::Float(0.0)),
+            };
+            stmts.push(ScalarStmt::If {
+                cond: valid,
+                then_stmts: vec![store2(
+                    "d_logits",
+                    var("r"),
+                    var("c"),
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        bin(
+                            ScalarBinaryOp::Sub,
+                            bin(ScalarBinaryOp::Div, var("ex"), var("row_sum")),
+                            is_tgt,
+                        ),
+                        var("grad_scale"),
+                    ),
+                )],
+                else_stmts: vec![store2(
+                    "d_logits",
+                    var("r"),
+                    var("c"),
+                    ScalarExpr::Float(0.0),
+                )],
+            });
+        }
+        Self {
+            params,
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("num_rows".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("vocab_size".to_owned()),
+            },
+            stmts,
+        }
+    }
+
+    /// Backward pass of RMSNorm computing `d_x` and atomically accumulating `d_w`.
+    #[must_use]
+    pub fn rms_norm_bwd(one_plus_weight: bool, act_enc: QuantEncoding) -> Self {
+        let w = load1("weight", var("c"));
+        let scale = if one_plus_weight {
+            bin(ScalarBinaryOp::Add, ScalarExpr::Float(1.0), w)
+        } else {
+            w
+        };
+        Self {
+            params: vec![
+                buf_param("d_y", ArgRole::ActivationIn, act_enc, true),
+                buf_param("x", ArgRole::ActivationIn, act_enc, true),
+                buf_param("weight", ArgRole::ReadOnlyWeight, act_enc, true),
+                buf_param("d_x", ArgRole::Output, act_enc, false),
+                buf_param("d_w", ArgRole::Output, QuantEncoding::F32, false),
+                scalar_param("rows", QuantEncoding::I32),
+                scalar_param("hidden", QuantEncoding::I32),
+                scalar_param("eps", QuantEncoding::F32),
+            ],
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("rows".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("hidden".to_owned()),
+            },
+            stmts: vec![
+                let_stmt("xv", load2("x", var("r"), var("c"))),
+                let_stmt("dy", load2("d_y", var("r"), var("c"))),
+                let_stmt(
+                    "inv_rms",
+                    un(
+                        ScalarUnaryOp::Rsqrt,
+                        bin(
+                            ScalarBinaryOp::Add,
+                            red(
+                                ScalarReduceOp::Mean,
+                                bin(ScalarBinaryOp::Mul, var("xv"), var("xv")),
+                            ),
+                            var("eps"),
+                        ),
+                    ),
+                ),
+                let_stmt("dy_w", bin(ScalarBinaryOp::Mul, var("dy"), scale)),
+                let_stmt(
+                    "dot_mean",
+                    red(
+                        ScalarReduceOp::Mean,
+                        bin(ScalarBinaryOp::Mul, var("dy_w"), var("xv")),
+                    ),
+                ),
+                store2(
+                    "d_x",
+                    var("r"),
+                    var("c"),
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        var("inv_rms"),
+                        bin(
+                            ScalarBinaryOp::Sub,
+                            var("dy_w"),
+                            bin(
+                                ScalarBinaryOp::Mul,
+                                bin(
+                                    ScalarBinaryOp::Mul,
+                                    var("xv"),
+                                    bin(ScalarBinaryOp::Mul, var("inv_rms"), var("inv_rms")),
+                                ),
+                                var("dot_mean"),
+                            ),
+                        ),
+                    ),
+                ),
+                atomic_add1(
+                    "d_w",
+                    var("c"),
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        bin(ScalarBinaryOp::Mul, var("dy"), var("xv")),
+                        var("inv_rms"),
+                    ),
+                ),
+            ],
+        }
+    }
+
+    /// Elementwise fused SwiGLU backward (`d_gate`, `d_up`).
+    #[must_use]
+    pub fn silu_mul_bwd(act_enc: QuantEncoding) -> Self {
+        Self {
+            params: vec![
+                buf_param("d_y", ArgRole::ActivationIn, act_enc, true),
+                buf_param("gate", ArgRole::ActivationIn, act_enc, true),
+                buf_param("up", ArgRole::ActivationIn, act_enc, true),
+                buf_param("d_gate", ArgRole::Output, act_enc, false),
+                buf_param("d_up", ArgRole::Output, act_enc, false),
+                scalar_param("num_elems", QuantEncoding::I32),
+            ],
+            domain: ScalarDomain::Map {
+                var: "idx".to_owned(),
+                bound: ScalarBound::Param("num_elems".to_owned()),
+            },
+            stmts: vec![
+                let_stmt("dy", load1("d_y", var("idx"))),
+                let_stmt("g", load1("gate", var("idx"))),
+                let_stmt("u", load1("up", var("idx"))),
+                let_stmt("s", un(ScalarUnaryOp::Sigmoid, var("g"))),
+                let_stmt(
+                    "dsilu",
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        var("s"),
+                        bin(
+                            ScalarBinaryOp::Add,
+                            ScalarExpr::Float(1.0),
+                            bin(
+                                ScalarBinaryOp::Mul,
+                                var("g"),
+                                bin(ScalarBinaryOp::Sub, ScalarExpr::Float(1.0), var("s")),
+                            ),
+                        ),
+                    ),
+                ),
+                store1(
+                    "d_gate",
+                    var("idx"),
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        bin(ScalarBinaryOp::Mul, var("dy"), var("u")),
+                        var("dsilu"),
+                    ),
+                ),
+                store1(
+                    "d_up",
+                    var("idx"),
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        var("dy"),
+                        bin(ScalarBinaryOp::Mul, var("g"), var("s")),
+                    ),
+                ),
+            ],
+        }
+    }
+
+    /// Inverse Rotary Position Embedding backward on `d_q` and `d_k`.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs paired inverse-RoPE scalar AST for both query and key gradient tensors."
+    )]
+    pub fn rope_bwd(
+        head_dim: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        rot_dim: usize,
+        rope_theta: f32,
+        act_enc: QuantEncoding,
+    ) -> Self {
+        let half_rot = u64::try_from((rot_dim / 2).max(1)).unwrap_or(1);
+        let rot_dim_f = f64::from(u32::try_from(rot_dim.max(2)).unwrap_or(2));
+        let hd = u64::try_from(head_dim.max(1)).unwrap_or(1);
+        let nq = u64::try_from(num_q_heads.max(1)).unwrap_or(1);
+        let nkv = u64::try_from(num_kv_heads.max(1)).unwrap_or(1);
+        let total_cols =
+            u32::try_from((num_q_heads + num_kv_heads) * (rot_dim / 2).max(1)).unwrap_or(u32::MAX);
+
+        let q_base = bin(
+            ScalarBinaryOp::Mul,
+            bin(
+                ScalarBinaryOp::Add,
+                bin(ScalarBinaryOp::Mul, var("r"), ScalarExpr::Int(nq)),
+                var("h"),
+            ),
+            ScalarExpr::Int(hd),
+        );
+        let k_base = bin(
+            ScalarBinaryOp::Mul,
+            bin(
+                ScalarBinaryOp::Add,
+                bin(ScalarBinaryOp::Mul, var("r"), ScalarExpr::Int(nkv)),
+                bin(ScalarBinaryOp::Sub, var("h"), ScalarExpr::Int(nq)),
+            ),
+            ScalarExpr::Int(hd),
+        );
+
+        let q_i0 = bin(ScalarBinaryOp::Add, var("q_base"), var("pair"));
+        let q_i1 = bin(ScalarBinaryOp::Add, q_i0.clone(), ScalarExpr::Int(half_rot));
+        let k_i0 = bin(ScalarBinaryOp::Add, var("k_base"), var("pair"));
+        let k_i1 = bin(ScalarBinaryOp::Add, k_i0.clone(), ScalarExpr::Int(half_rot));
+
+        Self {
+            params: vec![
+                buf_param("d_q", ArgRole::State, act_enc, false),
+                buf_param("d_k", ArgRole::State, act_enc, false),
+                buf_param("positions", ArgRole::ActivationIn, QuantEncoding::U32, true),
+                scalar_param("num_tokens", QuantEncoding::I32),
+            ],
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("num_tokens".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Lit(total_cols),
+            },
+            stmts: vec![
+                let_stmt("pos", f32_cast(load1("positions", var("r")))),
+                let_stmt(
+                    "h",
+                    bin(ScalarBinaryOp::Div, var("c"), ScalarExpr::Int(half_rot)),
+                ),
+                let_stmt(
+                    "pair",
+                    bin(ScalarBinaryOp::Rem, var("c"), ScalarExpr::Int(half_rot)),
+                ),
+                let_stmt(
+                    "angle",
+                    bin(
+                        ScalarBinaryOp::Div,
+                        var("pos"),
+                        bin(
+                            ScalarBinaryOp::Pow,
+                            ScalarExpr::Float(f64::from(rope_theta)),
+                            bin(
+                                ScalarBinaryOp::Div,
+                                bin(
+                                    ScalarBinaryOp::Mul,
+                                    f32_cast(var("pair")),
+                                    ScalarExpr::Float(2.0),
+                                ),
+                                ScalarExpr::Float(rot_dim_f),
+                            ),
+                        ),
+                    ),
+                ),
+                let_stmt("cs", un(ScalarUnaryOp::Cos, var("angle"))),
+                let_stmt("sn", un(ScalarUnaryOp::Sin, var("angle"))),
+                ScalarStmt::If {
+                    cond: bin(ScalarBinaryOp::Lt, var("h"), ScalarExpr::Int(nq)),
+                    then_stmts: vec![
+                        let_stmt("q_base", q_base),
+                        let_stmt("g0", load1("d_q", q_i0.clone())),
+                        let_stmt("g1", load1("d_q", q_i1.clone())),
+                        store1(
+                            "d_q",
+                            q_i0,
+                            bin(
+                                ScalarBinaryOp::Add,
+                                bin(ScalarBinaryOp::Mul, var("g0"), var("cs")),
+                                bin(ScalarBinaryOp::Mul, var("g1"), var("sn")),
+                            ),
+                        ),
+                        store1(
+                            "d_q",
+                            q_i1,
+                            bin(
+                                ScalarBinaryOp::Sub,
+                                bin(ScalarBinaryOp::Mul, var("g1"), var("cs")),
+                                bin(ScalarBinaryOp::Mul, var("g0"), var("sn")),
+                            ),
+                        ),
+                    ],
+                    else_stmts: vec![
+                        let_stmt("k_base", k_base),
+                        let_stmt("g0", load1("d_k", k_i0.clone())),
+                        let_stmt("g1", load1("d_k", k_i1.clone())),
+                        store1(
+                            "d_k",
+                            k_i0,
+                            bin(
+                                ScalarBinaryOp::Add,
+                                bin(ScalarBinaryOp::Mul, var("g0"), var("cs")),
+                                bin(ScalarBinaryOp::Mul, var("g1"), var("sn")),
+                            ),
+                        ),
+                        store1(
+                            "d_k",
+                            k_i1,
+                            bin(
+                                ScalarBinaryOp::Sub,
+                                bin(ScalarBinaryOp::Mul, var("g1"), var("cs")),
+                                bin(ScalarBinaryOp::Mul, var("g0"), var("sn")),
+                            ),
+                        ),
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// Single-pass fused decoupled AdamW parameter and moment update.
+    #[must_use]
+    pub fn adamw_step(param_enc: QuantEncoding, state_enc: QuantEncoding) -> Self {
+        Self {
+            params: vec![
+                buf_param("param", ArgRole::State, param_enc, false),
+                buf_param("grad", ArgRole::ActivationIn, param_enc, true),
+                buf_param("m", ArgRole::State, state_enc, false),
+                buf_param("v", ArgRole::State, state_enc, false),
+                scalar_param("n", QuantEncoding::I32),
+                scalar_param("lr", QuantEncoding::F32),
+                scalar_param("beta1", QuantEncoding::F32),
+                scalar_param("beta2", QuantEncoding::F32),
+                scalar_param("eps", QuantEncoding::F32),
+                scalar_param("weight_decay", QuantEncoding::F32),
+                scalar_param("inv_bc1", QuantEncoding::F32),
+                scalar_param("inv_bc2", QuantEncoding::F32),
+            ],
+            domain: ScalarDomain::Map {
+                var: "idx".to_owned(),
+                bound: ScalarBound::Param("n".to_owned()),
+            },
+            stmts: vec![
+                let_stmt("p", load1("param", var("idx"))),
+                let_stmt("g", load1("grad", var("idx"))),
+                let_stmt(
+                    "m_new",
+                    fma(
+                        var("beta1"),
+                        load1("m", var("idx")),
+                        bin(
+                            ScalarBinaryOp::Mul,
+                            bin(ScalarBinaryOp::Sub, ScalarExpr::Float(1.0), var("beta1")),
+                            var("g"),
+                        ),
+                    ),
+                ),
+                let_stmt(
+                    "v_new",
+                    fma(
+                        var("beta2"),
+                        load1("v", var("idx")),
+                        bin(
+                            ScalarBinaryOp::Mul,
+                            bin(ScalarBinaryOp::Sub, ScalarExpr::Float(1.0), var("beta2")),
+                            bin(ScalarBinaryOp::Mul, var("g"), var("g")),
+                        ),
+                    ),
+                ),
+                store1("m", var("idx"), var("m_new")),
+                store1("v", var("idx"), var("v_new")),
+                let_stmt(
+                    "m_hat",
+                    bin(ScalarBinaryOp::Mul, var("m_new"), var("inv_bc1")),
+                ),
+                let_stmt(
+                    "v_hat",
+                    bin(ScalarBinaryOp::Mul, var("v_new"), var("inv_bc2")),
+                ),
+                let_stmt(
+                    "p_decayed",
+                    bin(
+                        ScalarBinaryOp::Mul,
+                        var("p"),
+                        bin(
+                            ScalarBinaryOp::Sub,
+                            ScalarExpr::Float(1.0),
+                            bin(ScalarBinaryOp::Mul, var("lr"), var("weight_decay")),
+                        ),
+                    ),
+                ),
+                store1(
+                    "param",
+                    var("idx"),
+                    bin(
+                        ScalarBinaryOp::Sub,
+                        var("p_decayed"),
+                        bin(
+                            ScalarBinaryOp::Mul,
+                            var("lr"),
+                            bin(
+                                ScalarBinaryOp::Div,
+                                var("m_hat"),
+                                bin(
+                                    ScalarBinaryOp::Add,
+                                    un(ScalarUnaryOp::Sqrt, var("v_hat")),
+                                    var("eps"),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ],
+        }
+    }
+
+    /// Embedding table backward atomic scatter-add.
+    #[must_use]
+    pub fn embed_bwd(act_enc: QuantEncoding) -> Self {
+        Self {
+            params: vec![
+                buf_param("d_out", ArgRole::ActivationIn, act_enc, true),
+                buf_param("token_ids", ArgRole::ActivationIn, QuantEncoding::U32, true),
+                buf_param("d_weight", ArgRole::State, QuantEncoding::F32, false),
+                scalar_param("num_tokens", QuantEncoding::I32),
+                scalar_param("hidden", QuantEncoding::I32),
+                scalar_param("vocab_size", QuantEncoding::I32),
+            ],
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("num_tokens".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("hidden".to_owned()),
+            },
+            stmts: vec![
+                let_stmt("tok", load1("token_ids", var("r"))),
+                ScalarStmt::If {
+                    cond: bin(ScalarBinaryOp::Lt, var("tok"), u32_cast(var("vocab_size"))),
+                    then_stmts: vec![atomic_add1(
+                        "d_weight",
+                        bin(
+                            ScalarBinaryOp::Add,
+                            bin(ScalarBinaryOp::Mul, var("tok"), u32_cast(var("hidden"))),
+                            var("c"),
+                        ),
+                        load2("d_out", var("r"), var("c")),
+                    )],
+                    else_stmts: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    /// Single-pass L2 gradient norm clipping.
+    #[must_use]
+    pub fn grad_clip_norm(act_enc: QuantEncoding) -> Self {
+        Self {
+            params: vec![
+                buf_param("grad", ArgRole::State, act_enc, false),
+                scalar_param("n", QuantEncoding::I32),
+                scalar_param("max_norm", QuantEncoding::F32),
+            ],
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Lit(1),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("n".to_owned()),
+            },
+            stmts: vec![
+                let_stmt("g", load1("grad", var("c"))),
+                let_stmt(
+                    "norm",
+                    un(
+                        ScalarUnaryOp::Sqrt,
+                        red(
+                            ScalarReduceOp::Sum,
+                            bin(ScalarBinaryOp::Mul, var("g"), var("g")),
+                        ),
+                    ),
+                ),
+                let_stmt(
+                    "scale",
+                    ScalarExpr::Select {
+                        cond: Box::new(bin(ScalarBinaryOp::Gt, var("norm"), var("max_norm"))),
+                        then_val: Box::new(bin(ScalarBinaryOp::Div, var("max_norm"), var("norm"))),
+                        else_val: Box::new(ScalarExpr::Float(1.0)),
+                    },
+                ),
+                store1(
+                    "grad",
+                    var("c"),
+                    bin(ScalarBinaryOp::Mul, var("g"), var("scale")),
+                ),
+            ],
+        }
+    }
+
+    /// Standard LayerNorm backward computing `d_x`, `d_w`, and optional `d_b`.
+    #[must_use]
+    pub fn layer_norm_bwd(has_bias: bool, act_enc: QuantEncoding) -> Self {
+        let mut params = vec![
+            buf_param("d_y", ArgRole::ActivationIn, act_enc, true),
+            buf_param("x", ArgRole::ActivationIn, act_enc, true),
+            buf_param("weight", ArgRole::ReadOnlyWeight, act_enc, true),
+            buf_param("d_x", ArgRole::Output, act_enc, false),
+            buf_param("d_w", ArgRole::Output, QuantEncoding::F32, false),
+        ];
+        if has_bias {
+            params.push(buf_param("d_b", ArgRole::Output, QuantEncoding::F32, false));
+        }
+        params.extend([
+            scalar_param("rows", QuantEncoding::I32),
+            scalar_param("hidden", QuantEncoding::I32),
+            scalar_param("eps", QuantEncoding::F32),
+        ]);
+        let mut stmts = vec![
+            let_stmt("xv", load2("x", var("r"), var("c"))),
+            let_stmt("dy", load2("d_y", var("r"), var("c"))),
+            let_stmt("mu", red(ScalarReduceOp::Mean, var("xv"))),
+            let_stmt("xc", bin(ScalarBinaryOp::Sub, var("xv"), var("mu"))),
+            let_stmt(
+                "inv_std",
+                un(
+                    ScalarUnaryOp::Rsqrt,
+                    bin(
+                        ScalarBinaryOp::Add,
+                        red(
+                            ScalarReduceOp::Mean,
+                            bin(ScalarBinaryOp::Mul, var("xc"), var("xc")),
+                        ),
+                        var("eps"),
+                    ),
+                ),
+            ),
+            let_stmt("xhat", bin(ScalarBinaryOp::Mul, var("xc"), var("inv_std"))),
+            let_stmt(
+                "dy_w",
+                bin(ScalarBinaryOp::Mul, var("dy"), load1("weight", var("c"))),
+            ),
+            let_stmt("mean_dyw", red(ScalarReduceOp::Mean, var("dy_w"))),
+            let_stmt(
+                "mean_dyw_xhat",
+                red(
+                    ScalarReduceOp::Mean,
+                    bin(ScalarBinaryOp::Mul, var("dy_w"), var("xhat")),
+                ),
+            ),
+            store2(
+                "d_x",
+                var("r"),
+                var("c"),
+                bin(
+                    ScalarBinaryOp::Mul,
+                    var("inv_std"),
+                    bin(
+                        ScalarBinaryOp::Sub,
+                        bin(ScalarBinaryOp::Sub, var("dy_w"), var("mean_dyw")),
+                        bin(ScalarBinaryOp::Mul, var("xhat"), var("mean_dyw_xhat")),
+                    ),
+                ),
+            ),
+            atomic_add1(
+                "d_w",
+                var("c"),
+                bin(ScalarBinaryOp::Mul, var("dy"), var("xhat")),
+            ),
+        ];
+        if has_bias {
+            stmts.push(atomic_add1("d_b", var("c"), var("dy")));
+        }
+        Self {
+            params,
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("rows".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Param("hidden".to_owned()),
+            },
+            stmts,
+        }
+    }
+
+    /// Fused partial RoPE, optional QK-RMSNorm, and quantized KV cache write.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs optional QK-RMSNorm, partial RoPE, and KV write scalar AST."
+    )]
+    pub fn rope_qknorm_kv_write(
+        head_dim: usize,
+        rot_dim: usize,
+        rope_theta: f32,
+        one_plus_weight: bool,
+        qk_norm: bool,
+        kv_enc: QuantEncoding,
+    ) -> Self {
+        let store_kv_enc = match kv_enc {
+            QuantEncoding::Bf16
+            | QuantEncoding::F16
+            | QuantEncoding::F32
+            | QuantEncoding::Fp8E4m3
+            | QuantEncoding::Int8 => kv_enc,
+            _ => QuantEncoding::Bf16,
+        };
+        let half_rot = u64::try_from((rot_dim / 2).max(1)).unwrap_or(1);
+        let rot_u64 = u64::try_from(rot_dim.max(2)).unwrap_or(2);
+        let rot_f = f64::from(u32::try_from(rot_dim.max(2)).unwrap_or(2));
+        let hd_u32 = u32::try_from(head_dim.max(2)).unwrap_or(2);
+
+        let mut params = vec![
+            buf_param("k", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+            buf_param("v", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+        ];
+        if qk_norm {
+            params.push(buf_param(
+                "k_norm_w",
+                ArgRole::ReadOnlyWeight,
+                QuantEncoding::Bf16,
+                true,
+            ));
+        }
+        params.extend([
+            buf_param("k_cache", ArgRole::Output, store_kv_enc, false),
+            buf_param("v_cache", ArgRole::Output, store_kv_enc, false),
+            scalar_param("rows", QuantEncoding::I32),
+            scalar_param("pos", QuantEncoding::I32),
+            scalar_param("eps", QuantEncoding::F32),
+        ]);
+
+        let norm_scale = |col_expr: ScalarExpr| {
+            let w = load1("k_norm_w", col_expr);
+            if one_plus_weight {
+                bin(ScalarBinaryOp::Add, ScalarExpr::Float(1.0), w)
+            } else {
+                w
+            }
+        };
+
+        let mut stmts = vec![let_stmt("kv", load2("k", var("r"), var("c")))];
+        let k_normed_c = if qk_norm {
+            stmts.push(let_stmt(
+                "inv_k",
+                un(
+                    ScalarUnaryOp::Rsqrt,
+                    bin(
+                        ScalarBinaryOp::Add,
+                        red(
+                            ScalarReduceOp::Mean,
+                            bin(ScalarBinaryOp::Mul, var("kv"), var("kv")),
+                        ),
+                        var("eps"),
+                    ),
+                ),
+            ));
+            bin(
+                ScalarBinaryOp::Mul,
+                bin(ScalarBinaryOp::Mul, var("kv"), var("inv_k")),
+                norm_scale(var("c")),
+            )
+        } else {
+            var("kv")
+        };
+        stmts.push(let_stmt("kn", k_normed_c));
+
+        let partner_col = ScalarExpr::Select {
+            cond: Box::new(bin(ScalarBinaryOp::Lt, var("c"), ScalarExpr::Int(half_rot))),
+            then_val: Box::new(bin(
+                ScalarBinaryOp::Add,
+                var("c"),
+                ScalarExpr::Int(half_rot),
+            )),
+            else_val: Box::new(bin(
+                ScalarBinaryOp::Sub,
+                var("c"),
+                ScalarExpr::Int(half_rot),
+            )),
+        };
+        let k_other_raw = load2("k", var("r"), partner_col.clone());
+        let k_other = if qk_norm {
+            bin(
+                ScalarBinaryOp::Mul,
+                bin(ScalarBinaryOp::Mul, k_other_raw, var("inv_k")),
+                norm_scale(partner_col),
+            )
+        } else {
+            k_other_raw
+        };
+
+        stmts.push(let_stmt(
+            "pair",
+            bin(ScalarBinaryOp::Rem, var("c"), ScalarExpr::Int(half_rot)),
+        ));
+        stmts.push(let_stmt(
+            "angle",
+            bin(
+                ScalarBinaryOp::Div,
+                f32_cast(var("pos")),
+                bin(
+                    ScalarBinaryOp::Pow,
+                    ScalarExpr::Float(f64::from(rope_theta)),
+                    bin(
+                        ScalarBinaryOp::Div,
+                        bin(
+                            ScalarBinaryOp::Mul,
+                            f32_cast(var("pair")),
+                            ScalarExpr::Float(2.0),
+                        ),
+                        ScalarExpr::Float(rot_f),
+                    ),
+                ),
+            ),
+        ));
+        stmts.push(let_stmt("cs", un(ScalarUnaryOp::Cos, var("angle"))));
+        stmts.push(let_stmt("sn", un(ScalarUnaryOp::Sin, var("angle"))));
+        stmts.push(let_stmt("k_other", k_other));
+        let k_rot_pair = ScalarExpr::Select {
+            cond: Box::new(bin(ScalarBinaryOp::Lt, var("c"), ScalarExpr::Int(half_rot))),
+            then_val: Box::new(bin(
+                ScalarBinaryOp::Sub,
+                bin(ScalarBinaryOp::Mul, var("kn"), var("cs")),
+                bin(ScalarBinaryOp::Mul, var("k_other"), var("sn")),
+            )),
+            else_val: Box::new(bin(
+                ScalarBinaryOp::Add,
+                bin(ScalarBinaryOp::Mul, var("k_other"), var("sn")),
+                bin(ScalarBinaryOp::Mul, var("kn"), var("cs")),
+            )),
+        };
+        let k_out = ScalarExpr::Select {
+            cond: Box::new(bin(ScalarBinaryOp::Lt, var("c"), ScalarExpr::Int(rot_u64))),
+            then_val: Box::new(k_rot_pair),
+            else_val: Box::new(var("kn")),
+        };
+        stmts.push(store2("k_cache", var("r"), var("c"), k_out));
+        stmts.push(store2(
+            "v_cache",
+            var("r"),
+            var("c"),
+            load2("v", var("r"), var("c")),
+        ));
+
+        Self {
+            params,
+            domain: ScalarDomain::ReduceRows {
+                group_var: None,
+                groups_bound: None,
+                row_var: "r".to_owned(),
+                rows_bound: ScalarBound::Param("rows".to_owned()),
+                col_var: "c".to_owned(),
+                cols_bound: ScalarBound::Lit(hd_u32),
+            },
+            stmts,
+        }
     }
 }

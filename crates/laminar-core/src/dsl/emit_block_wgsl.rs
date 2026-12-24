@@ -449,6 +449,7 @@ impl WgslPrinter {
                     BlockUnaryOp::Sqrt => format!("sqrt(f32({x}))"),
                     BlockUnaryOp::Rsqrt => format!("inverseSqrt(f32({x}))"),
                     BlockUnaryOp::Exp => format!("exp(f32({x}))"),
+                    BlockUnaryOp::FastExp2 => format!("exp2(f32({x}))"),
                     BlockUnaryOp::Log => format!("log(f32({x}))"),
                     BlockUnaryOp::Tanh => format!("tanh(f32({x}))"),
                     BlockUnaryOp::Sigmoid => format!("wgsl_sigmoid(f32({x}))"),
@@ -1269,7 +1270,11 @@ fn format_wgsl_init_lit(v: f64, ty: ScalarType) -> String {
             let iv = v as i64;
             format!("{iv}i")
         }
-        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+        ScalarType::U8
+        | ScalarType::Fp8E4m3
+        | ScalarType::U16
+        | ScalarType::U32
+        | ScalarType::U64 => {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -1302,6 +1307,7 @@ const fn wgsl_block_scalar_ty(ty: ScalarType) -> &'static str {
         ScalarType::Bool => "bool",
         ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => "i32",
         ScalarType::U8
+        | ScalarType::Fp8E4m3
         | ScalarType::U16
         | ScalarType::Bf16
         | ScalarType::F16

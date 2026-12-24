@@ -13,7 +13,7 @@ use crate::dsl::{
     epilogue_expr::TileParam,
     ext::CustomKernelOp,
     schedule::TargetArch,
-    spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding},
+    spec::{KernelArgSpec, KernelBody, KernelProgram, QuantEncoding},
 };
 
 /// Strongly-typed scalar kernel parameter pairing identifier and element encoding.
@@ -442,16 +442,6 @@ impl KernelProgram {
     /// canonical parameter signature.
     #[must_use]
     pub fn kernel_abi(&self) -> Option<KernelAbi> {
-        let mk_arg =
-            |name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool| KernelArgSpec {
-                name: name.to_owned(),
-                role,
-                encoding,
-                layout: MemLayout::RowMajor,
-                read_only,
-                shape: None,
-            };
-
         match &self.body {
             KernelBody::ScalarKernel(s) => Some(KernelAbi::from_tile_params(&s.params)),
             KernelBody::BlockKernel(bk) => Some(bk.abi.clone()),
@@ -467,49 +457,6 @@ impl KernelProgram {
             KernelBody::UtilityDesc(u) => Some(KernelAbi::from_tile_params(&u.full_cuda_params())),
             KernelBody::MoeDesc(m) => Some(KernelAbi::from_tile_params(&m.full_cuda_params())),
             KernelBody::Custom(c) => Some(KernelAbi::from_custom(c)),
-            KernelBody::MoeCombine {
-                shared_gate: true,
-                weight_enc: QuantEncoding::Nvfp4,
-                ..
-            } => Some(KernelAbi::from_parts(
-                &[
-                    mk_arg("mid", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
-                    mk_arg("topk_ids", ArgRole::Metadata, QuantEncoding::I32, true),
-                    mk_arg("topk_weights", ArgRole::Metadata, QuantEncoding::F32, true),
-                    mk_arg(
-                        "down_w",
-                        ArgRole::ReadOnlyWeight,
-                        QuantEncoding::Nvfp4,
-                        true,
-                    ),
-                    mk_arg(
-                        "down_s",
-                        ArgRole::ReadOnlyWeight,
-                        QuantEncoding::Fp8E4m3,
-                        true,
-                    ),
-                    mk_arg("down_s2", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
-                    mk_arg(
-                        "shared_out",
-                        ArgRole::ActivationIn,
-                        QuantEncoding::Bf16,
-                        true,
-                    ),
-                    mk_arg(
-                        "shared_gate",
-                        ArgRole::ActivationIn,
-                        QuantEncoding::Bf16,
-                        true,
-                    ),
-                    mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
-                ],
-                &[
-                    ScalarParam::new("top_k", QuantEncoding::I32),
-                    ScalarParam::new("inter", QuantEncoding::I32),
-                    ScalarParam::new("hidden", QuantEncoding::I32),
-                ],
-                &[],
-            )),
             _ => None,
         }
     }

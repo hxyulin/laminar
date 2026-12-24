@@ -26,8 +26,8 @@ use crate::dsl::{
         tid_x, u32_lit, u64_lit, uniform_for_u32, uniform_if, var, warp_shfl_xor,
     },
     block_ir::{
-        AlignProof, BlockExpr, BlockKernel, LaneStmt, LaunchGeometry, MemSpace, ScalarType,
-        SharedAlloc,
+        AlignProof, BlockExpr, BlockKernel, BlockStmt, LaneStmt, LaunchGeometry, MemSpace,
+        ScalarType, SharedAlloc,
     },
     memory_model::AccessScope,
 };
@@ -1029,10 +1029,51 @@ pub(crate) fn build_gqa_attn_sink_bf16(
                     ),
                 ),
                 let_f32("m_new", var("m_run").max(var("logit"))),
-                let_f32("alpha", (var("m_run") - var("m_new")).exp()),
-                let_f32("prob", (var("logit") - var("m_new")).exp()),
-                assign("l_run", fma(var("l_run"), var("alpha"), var("prob"))),
+                let_bool("need_rescale", var("m_new").gt(var("m_run"))),
+                let_f32(
+                    "alpha",
+                    select(
+                        var("need_rescale"),
+                        ((var("m_run") - var("m_new")) * f32_lit(std::f32::consts::LOG2_E))
+                            .fast_exp2(),
+                        f32_lit(1.0),
+                    ),
+                ),
+                let_f32(
+                    "prob",
+                    select(
+                        var("need_rescale"),
+                        f32_lit(1.0),
+                        ((var("logit") - var("m_new")) * f32_lit(std::f32::consts::LOG2_E))
+                            .fast_exp2(),
+                    ),
+                ),
+                assign(
+                    "l_run",
+                    select(
+                        var("need_rescale"),
+                        fma(var("l_run"), var("alpha"), var("prob")),
+                        var("l_run") + var("prob"),
+                    ),
+                ),
                 assign("m_run", var("m_new")),
+                BlockStmt::UniformIf {
+                    cond: var("need_rescale"),
+                    then_body: vec![grid_stride_for(
+                        "d",
+                        tid_x(),
+                        var("head_dim"),
+                        u32_lit(threads),
+                        vec![l_store_shared_f32(
+                            "s_acc",
+                            var("d"),
+                            load_shared_f32("s_acc", var("d"), AccessScope::DisjointPerLane)
+                                * var("alpha"),
+                            AccessScope::DisjointPerLane,
+                        )],
+                    )],
+                    else_body: Vec::new(),
+                },
                 grid_stride_for(
                     "d",
                     tid_x(),
@@ -1049,8 +1090,7 @@ pub(crate) fn build_gqa_attn_sink_bf16(
                             fma(
                                 var("prob"),
                                 var("vv"),
-                                load_shared_f32("s_acc", var("d"), AccessScope::DisjointPerLane)
-                                    * var("alpha"),
+                                load_shared_f32("s_acc", var("d"), AccessScope::DisjointPerLane),
                             ),
                             AccessScope::DisjointPerLane,
                         ),

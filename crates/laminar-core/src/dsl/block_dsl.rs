@@ -146,6 +146,11 @@ impl BlockExpr {
     pub fn exp(self) -> Self {
         self.unary(BlockUnaryOp::Exp)
     }
+    /// Fast FMA-polynomial base-2 exponential (`2^x`).
+    #[must_use]
+    pub fn fast_exp2(self) -> Self {
+        self.unary(BlockUnaryOp::FastExp2)
+    }
 
     /// Natural logarithm (`log`).
     #[must_use]

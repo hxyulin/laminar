@@ -196,42 +196,77 @@ fn attn_merged_o_expr(d_var: &str) -> BlockExpr {
     )
 }
 
-/// Builds the online-softmax update statements inside a 4-warp KV-striped `uniform_for_u32`:
-/// reduces `dot_v` across the warp, computes `(m_new, alpha, pw)`, updates `s_o[warp * 512 + d]`,
-/// and conditionally advances `l_run` and `m_run` when `t_ok` is true.
+/// Builds the FlashAttention-4 online-softmax update statements inside a 4-warp KV-striped
+/// `uniform_for_u32`: reduces `dot_v` across the warp, computes `(m_new, need_rescale, alpha, pw)`
+/// using FMA-polynomial `fast_exp2` (`LOG2_E * diff`), conditionally rescales `s_o[warp * 512 + d]`
+/// ONLY when `m_new > m_run && l_run > 0.0`, accumulates `pw * v`, and advances `l_run` and `m_run`.
 fn push_online_softmax_step(
     loop_body: &mut Vec<BlockStmt>,
     t_ok_var: &str,
     v_update_stmts: Vec<LaneStmt>,
 ) {
+    const LOG2_E: f32 = std::f32::consts::LOG2_E;
     loop_body.push(let_f32("dot_sum", warp_reduce_sum(var("dot_v"))));
     loop_body.push(let_f32("sc", var("dot_sum") * var("scale")));
     loop_body.push(let_f32(
         "m_new",
         select(var(t_ok_var), var("m_run").max(var("sc")), var("m_run")),
     ));
+    loop_body.push(let_bool(
+        "need_rescale",
+        var(t_ok_var)
+            .and(var("m_new").gt(var("m_run")))
+            .and(var("l_run").gt(f32_lit(0.0))),
+    ));
     loop_body.push(let_f32(
         "alpha",
         select(
-            var(t_ok_var).and(var("l_run").gt(f32_lit(0.0))),
-            (var("m_run") - var("m_new")).exp(),
-            f32_lit(0.0),
+            var("need_rescale"),
+            ((var("m_run") - var("m_new")) * f32_lit(LOG2_E)).fast_exp2(),
+            f32_lit(1.0),
         ),
     ));
     loop_body.push(let_f32(
         "pw",
         select(
             var(t_ok_var),
-            (var("sc") - var("m_new")).exp(),
+            select(
+                var("m_new").gt(var("m_run")),
+                f32_lit(1.0),
+                ((var("sc") - var("m_new")) * f32_lit(LOG2_E)).fast_exp2(),
+            ),
             f32_lit(0.0),
         ),
+    ));
+    // FlashAttention-4 conditional output rescaling: skip O *= alpha whenever m_new <= m_run.
+    loop_body.push(lane_pred(
+        var("need_rescale"),
+        vec![l_for_u32(
+            "d",
+            lane_id(),
+            var("head_dim"),
+            u32_lit(32),
+            vec![
+                l_let_u32("oi", var("w_off") + var("d")),
+                l_store_shared_f32(
+                    "s_o",
+                    var("oi"),
+                    load_shared_f32("s_o", var("oi"), AccessScope::DisjointPerLane) * var("alpha"),
+                    AccessScope::DisjointPerLane,
+                ),
+            ],
+        )],
     ));
     loop_body.push(lane_pred(var(t_ok_var), v_update_stmts));
     loop_body.push(assign(
         "l_run",
         select(
             var(t_ok_var),
-            fma(var("l_run"), var("alpha"), var("pw")),
+            select(
+                var("need_rescale"),
+                fma(var("l_run"), var("alpha"), var("pw")),
+                var("l_run") + var("pw"),
+            ),
             var("l_run"),
         ),
     ));
@@ -350,9 +385,9 @@ pub(crate) fn build_gqa_attn_bf16(
                     "s_o",
                     var("oi"),
                     fma(
+                        var("pw"),
+                        load_bf16("kv_v", var("kv_base") + var("d").to_u64()),
                         load_shared_f32("s_o", var("oi"), AccessScope::DisjointPerLane),
-                        var("alpha"),
-                        var("pw") * load_bf16("kv_v", var("kv_base") + var("d").to_u64()),
                     ),
                     AccessScope::DisjointPerLane,
                 ),
@@ -588,9 +623,9 @@ pub(crate) fn build_gqa_splitk_bf16_nvfp4(
                         "s_o",
                         var("oi"),
                         fma(
+                            var("pw"),
+                            var("vnib").e2m1_to_f32() * var("vsc"),
                             load_shared_f32("s_o", var("oi"), AccessScope::DisjointPerLane),
-                            var("alpha"),
-                            var("pw") * (var("vnib").e2m1_to_f32() * var("vsc")),
                         ),
                         AccessScope::DisjointPerLane,
                     ),
@@ -814,9 +849,9 @@ pub(crate) fn build_dflash_block_attn(
                     "s_o",
                     var("oi"),
                     fma(
+                        var("pw"),
+                        var("vv_val"),
                         load_shared_f32("s_o", var("oi"), AccessScope::DisjointPerLane),
-                        var("alpha"),
-                        var("pw") * var("vv_val"),
                     ),
                     AccessScope::DisjointPerLane,
                 ),
