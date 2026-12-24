@@ -330,36 +330,40 @@ fn spatial_lam_live_metal4_matches_fp64_and_legacy_vision_refs() {
         )
         .expect("dispatch Metal conv2d");
         let got = bytes_to_f32(mout.as_bytes());
-
-        #[cfg(feature = "level-zero")]
-        {
-            use laminar_core::dsl::vision_l0_cnn::{
-                L0Activation, L0ResidualMode, reference_conv2d_l0_f64,
-            };
-            let expected = reference_conv2d_l0_f64(
-                &inp,
-                &wt,
-                &bi,
-                None,
-                c_in,
-                c_out,
-                h_in,
-                w_in,
-                k,
-                s,
-                p,
-                L0Activation::SiLU,
-                L0ResidualMode::None,
-            )
-            .unwrap();
-            let err = max_abs_diff_f32(&got, &expected);
-            eprintln!(
-                "[Metal4] laminar_conv2d_nchw_f32 vs reference_conv2d_l0_f64: max_err={err:.3e}"
-            );
-            assert!(err < 1e-5, "Metal conv2d vs legacy ref max_err={err:.3e}");
-        }
-        #[cfg(not(feature = "level-zero"))]
-        assert_eq!(got.len(), total_out);
+        let mut b_in = f32_to_bytes(&inp);
+        let mut b_wt = f32_to_bytes(&wt);
+        let mut b_bi = f32_to_bytes(&bi);
+        let mut b_oracle = vec![0u8; total_out * 4];
+        let eval_args: Vec<EvalScalar> = [
+            total_out as u32,
+            c_in as u32,
+            h_in as u32,
+            w_in as u32,
+            c_out as u32,
+            h_out as u32,
+            w_out as u32,
+            k as u32,
+            k as u32,
+            s as u32,
+            s as u32,
+            p as u32,
+            p as u32,
+            2,
+        ]
+        .into_iter()
+        .map(EvalScalar::U32)
+        .collect();
+        RustCpuRuntime::eval_program_f64(
+            &prog,
+            &mut [&mut b_in, &mut b_wt, &mut b_bi, &mut b_oracle],
+            &eval_args,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = max_abs_diff_f32(&got, &bytes_to_f32(&b_oracle));
+        eprintln!("[Metal4] laminar_conv2d_nchw_f32 vs FP64 oracle: max_err={err:.3e}");
+        assert!(err < 1e-5, "Metal conv2d vs FP64 oracle max_err={err:.3e}");
     }
 
     // 2. laminar_dwconv2d_nchw_f32 (3x3 s=1 p=1 ReLU) — Metal vs legacy reference_dwconv3x3_f64
@@ -410,32 +414,42 @@ fn spatial_lam_live_metal4_matches_fp64_and_legacy_vision_refs() {
         )
         .expect("dispatch Metal dwconv2d");
         let got = bytes_to_f32(mout.as_bytes());
-
-        #[cfg(feature = "level-zero")]
-        {
-            use laminar_core::dsl::vision_l0_cnn::{
-                L0Activation, L0ResidualMode, reference_dwconv3x3_f64,
-            };
-            let expected = reference_dwconv3x3_f64(
-                &inp,
-                &wt,
-                &bi,
-                None,
-                channels,
-                h,
-                w,
-                L0Activation::ReLU,
-                L0ResidualMode::None,
-            )
-            .unwrap();
-            let err = max_abs_diff_f32(&got, &expected);
-            eprintln!(
-                "[Metal4] laminar_dwconv2d_nchw_f32 vs reference_dwconv3x3_f64: max_err={err:.3e}"
-            );
-            assert!(err < 1e-5, "Metal dwconv2d vs legacy ref max_err={err:.3e}");
-        }
-        #[cfg(not(feature = "level-zero"))]
-        assert_eq!(got.len(), total_out);
+        let mut b_in = f32_to_bytes(&inp);
+        let mut b_wt = f32_to_bytes(&wt);
+        let mut b_bi = f32_to_bytes(&bi);
+        let mut b_oracle = vec![0u8; total_out * 4];
+        let eval_args: Vec<EvalScalar> = [
+            total_out as u32,
+            channels as u32,
+            h as u32,
+            w as u32,
+            h as u32,
+            w as u32,
+            3,
+            3,
+            1,
+            1,
+            1,
+            1,
+            1,
+        ]
+        .into_iter()
+        .map(EvalScalar::U32)
+        .collect();
+        RustCpuRuntime::eval_program_f64(
+            &prog,
+            &mut [&mut b_in, &mut b_wt, &mut b_bi, &mut b_oracle],
+            &eval_args,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = max_abs_diff_f32(&got, &bytes_to_f32(&b_oracle));
+        eprintln!("[Metal4] laminar_dwconv2d_nchw_f32 vs FP64 oracle: max_err={err:.3e}");
+        assert!(
+            err < 1e-5,
+            "Metal dwconv2d vs FP64 oracle max_err={err:.3e}"
+        );
     }
 
     // 3. laminar_maxpool2d_nchw_f32 — Metal vs FP64 oracle
@@ -531,24 +545,37 @@ fn spatial_lam_live_metal4_matches_fp64_and_legacy_vision_refs() {
         )
         .expect("dispatch Metal bilinear_resize_add");
         let got = bytes_to_f32(mout.as_bytes());
-
-        #[cfg(feature = "level-zero")]
-        {
-            use laminar_core::dsl::vision::reference_bilinear_upsample_add_f64;
-            let expected =
-                reference_bilinear_upsample_add_f64(&low, &lateral, batch, channels, h_in, w_in)
-                    .unwrap();
-            let err = max_abs_diff_f32(&got, &expected);
-            eprintln!(
-                "[Metal4] laminar_bilinear_resize_add_nchw_f32 vs reference_bilinear_upsample_add_f64: max_err={err:.3e}"
-            );
-            assert!(
-                err < 1e-5,
-                "Metal bilinear_resize_add vs legacy ref max_err={err:.3e}"
-            );
-        }
-        #[cfg(not(feature = "level-zero"))]
-        assert_eq!(got.len(), total_out);
+        let mut b_low = f32_to_bytes(&low);
+        let mut b_lat = f32_to_bytes(&lateral);
+        let mut b_oracle = vec![0u8; total_out * 4];
+        let eval_args: Vec<EvalScalar> = [
+            total_out as u32,
+            h_in as u32,
+            w_in as u32,
+            h_out as u32,
+            w_out as u32,
+            1,
+            0,
+        ]
+        .into_iter()
+        .map(EvalScalar::U32)
+        .collect();
+        RustCpuRuntime::eval_program_f64(
+            &prog,
+            &mut [&mut b_low, &mut b_lat, &mut b_oracle],
+            &eval_args,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = max_abs_diff_f32(&got, &bytes_to_f32(&b_oracle));
+        eprintln!(
+            "[Metal4] laminar_bilinear_resize_add_nchw_f32 vs FP64 oracle: max_err={err:.3e}"
+        );
+        assert!(
+            err < 1e-5,
+            "Metal bilinear_resize_add vs FP64 oracle max_err={err:.3e}"
+        );
     }
 
     // 5. laminar_softmax2d_spatial_f32 — Metal vs FP64 oracle

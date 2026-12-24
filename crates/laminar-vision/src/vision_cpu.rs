@@ -34,7 +34,7 @@
 
 use anyhow::ensure;
 
-use crate::dsl::{
+use laminar_core::dsl::{
     EmittedKernelSource, TargetArch,
     cpu_microkernels::{
         CPU_HYBRID_CORE_PRIMITIVES_CPP, CPU_KERNEL_HYBRID_POOL_CPP, CPU_MMA_MICROKERNELS_CPP,
@@ -171,48 +171,7 @@ pub fn pack_weights_oihw_to_cpu_f32_oc8(
     Ok(out)
 }
 
-/// Packs OIHW `[out_ch, in_ch, kh, kw]` `i8` weights into AVX-VNNI `dpbusd` layout
-/// `[ceil(out_ch/16), kh, kw, ceil(in_ch/4), 2 (oc_half8), 8 (oc_lane), 4 (ic_sub)]` (`i8`).
-pub fn pack_weights_oihw_to_cpu_vnni_oc16_ic4(
-    weights_i8: &[i8],
-    out_ch: usize,
-    in_ch: usize,
-    kernel_size: usize,
-) -> anyhow::Result<Vec<i8>> {
-    let kk = kernel_size * kernel_size;
-    ensure!(
-        weights_i8.len() == out_ch * in_ch * kk,
-        "cpu_vnni_oc16_ic4 weight len mismatch: got {}, expected {}",
-        weights_i8.len(),
-        out_ch * in_ch * kk
-    );
-    let oc16 = out_ch.div_ceil(16);
-    let ic4 = in_ch.div_ceil(4);
-    let mut out = vec![0i8; oc16 * kk * ic4 * 64];
-    for ob in 0..oc16 {
-        for k in 0..kk {
-            for ig in 0..ic4 {
-                let dst = ((ob * kk + k) * ic4 + ig) * 64;
-                for half in 0..2 {
-                    for ol in 0..8 {
-                        let oc = ob * 16 + half * 8 + ol;
-                        if oc >= out_ch {
-                            continue;
-                        }
-                        for sub in 0..4 {
-                            let ic = ig * 4 + sub;
-                            if ic < in_ch {
-                                out[dst + half * 32 + ol * 4 + sub] =
-                                    weights_i8[(oc * in_ch + ic) * kk + k];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
+pub use laminar_core::dsl::pack_weights_oihw_to_cpu_vnni_oc16_ic4;
 
 /// Generates declarative `.lam` C++20 SIMD kernels lowered via [`emit_cpu_program_body`] for
 /// `OP_CONV2D_VNNI_U8` (6 packed `u8 × i8 -> u8` variants) and `OP_DSNT_2D_SOFTMAX`.
@@ -250,7 +209,7 @@ fn emit_inline_lam_vision_kernels(arch: TargetArch) -> String {
                      }}\n\
                  }}"
             );
-            let prog = crate::lang::parse_lam_single(&lam)
+            let prog = laminar_core::lang::parse_lam_single(&lam)
                 .expect("inline Conv2dVnniU8 .lam kernel must parse");
             let _ = emit_cpu_program_body(&mut out, &sym, &prog, arch)
                 .expect("inline Conv2dVnniU8 .lam kernel must lower to CPU");
@@ -292,7 +251,7 @@ fn emit_inline_lam_vision_kernels(arch: TargetArch) -> String {
                          }}\n\
                      }}"
                 );
-                let prog = crate::lang::parse_lam_single(&lam)
+                let prog = laminar_core::lang::parse_lam_single(&lam)
                     .expect("inline Conv2dFp32 .lam kernel must parse");
                 let _ = emit_cpu_program_body(&mut out, &sym, &prog, arch)
                     .expect("inline Conv2dFp32 .lam kernel must lower to CPU");
@@ -633,7 +592,7 @@ kernel laminar_vision_mlp_linear(
         ),
     ];
     for &(sym, lam) in scalar_kernels {
-        let prog = crate::lang::parse_lam_single(lam)
+        let prog = laminar_core::lang::parse_lam_single(lam)
             .unwrap_or_else(|e| panic!("inline {sym} .lam kernel must parse: {e}"));
         let _ = emit_cpu_program_body(&mut out, sym, &prog, arch)
             .unwrap_or_else(|e| panic!("inline {sym} .lam kernel must lower to CPU: {e}"));

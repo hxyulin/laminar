@@ -32,10 +32,12 @@ use std::fmt::Write as _;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    dsl::{EmittedKernelSource, TargetArch, vision::VisionDType},
+use laminar_core::{
+    dsl::{EmittedKernelSource, TargetArch},
     target::TargetSpec,
 };
+
+use crate::vision::VisionDType;
 
 /// Fused elementwise activation applied in [`L0VisionSpec`] kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

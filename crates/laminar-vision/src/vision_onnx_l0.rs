@@ -24,16 +24,13 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, bail, ensure};
-use laminar_core::{
-    dsl::{
-        L0Activation, L0ResidualMode, L0VisionSpec, VisionDType, emit_level_zero_cnn,
-        f32_to_f16_bits, level_zero_cnn_dispatch_dims, pack_weights_dw3x3_to_fsv16,
-        pack_weights_oihw_to_osv16_isv16,
-    },
-    target::TargetSpec,
-};
+use laminar_core::target::TargetSpec;
 
-use crate::{LevelZeroArg, LevelZeroBuffer, LevelZeroGraph, LevelZeroKernel, LevelZeroRuntime};
+use crate::{
+    L0Activation, L0ResidualMode, L0VisionSpec, LevelZeroArg, LevelZeroBuffer, LevelZeroGraph,
+    LevelZeroKernel, LevelZeroRuntime, VisionDType, emit_level_zero_cnn, f32_to_f16_bits,
+    level_zero_cnn_dispatch_dims, pack_weights_dw3x3_to_fsv16, pack_weights_oihw_to_osv16_isv16,
+};
 
 // ============================================================================
 // Minimal Zero-Dependency ONNX Protobuf Parser

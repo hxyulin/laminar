@@ -12,18 +12,14 @@
 use std::{sync::Arc, time::Instant};
 
 use anyhow::Result;
-use laminar_core::{
-    dsl::{
-        VisionDType, VisionKernelSpec, VisionLayout, emit_level_zero_vision,
-        emit_vision_vulkan_with_layout, f16_bits_to_f32, f32_to_f16_bits, level_zero_dispatch_dims,
-        nchw_to_fsv16, pack_weights_oihw_to_fsv16, reference_bilinear_upsample_add_f64,
-        reference_conv2d_fused_f64, reference_dsnt2d_soft_argmax_f64, reference_gap_gmp_mlp_f64,
-    },
-    target::TargetSpec,
-};
-use laminar_runtime::{
-    LevelZeroArg, LevelZeroBuffer, LevelZeroKernel, LevelZeroRuntime, VulkanBuffer, VulkanPipeline,
-    VulkanRuntime, compile_glsl_cached,
+use laminar_core::target::TargetSpec;
+use laminar_runtime::{VulkanBuffer, VulkanPipeline, VulkanRuntime, compile_glsl_cached};
+use laminar_vision::{
+    LevelZeroArg, LevelZeroBuffer, LevelZeroKernel, LevelZeroRuntime, VisionDType,
+    VisionKernelSpec, VisionLayout, emit_level_zero_vision, emit_vision_vulkan_with_layout,
+    f16_bits_to_f32, f32_to_f16_bits, level_zero_dispatch_dims, nchw_to_fsv16,
+    pack_weights_oihw_to_fsv16, reference_bilinear_upsample_add_f64, reference_conv2d_fused_f64,
+    reference_dsnt2d_soft_argmax_f64, reference_gap_gmp_mlp_f64,
 };
 
 fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -831,7 +827,7 @@ fn run_l0_roi(
         gb.add_barrier()?;
     }
 
-    let push_c = |gb: &mut laminar_runtime::LevelZeroGraphBuilder,
+    let push_c = |gb: &mut laminar_vision::LevelZeroGraphBuilder,
                   c: &L0Conv,
                   inp: &LevelZeroBuffer,
                   res: Option<&LevelZeroBuffer>,

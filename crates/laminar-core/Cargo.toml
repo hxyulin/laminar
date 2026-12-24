@@ -8,7 +8,7 @@ readme.workspace = true
 description = "Tile-Schedule Kernel DSL, Graph IR, fusion passes, and static activation arena planner"
 
 [features]
-default = ["all-backends", "graph", "vision", "reference-eval"]
+default = ["all-backends", "graph", "reference-eval"]
 all-backends = [
     "backend-cuda",
     "backend-rocm",
@@ -30,7 +30,6 @@ backend-keel = []
 backend-wgsl = []
 backend-webgl = []
 graph = []
-vision = []
 reference-eval = []
 
 [dependencies]

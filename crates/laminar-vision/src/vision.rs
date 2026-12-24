@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use laminar_core::{
     dsl::{EmittedKernelSource, TargetArch},
     target::TargetSpec,
 };
