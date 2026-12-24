@@ -90,6 +90,16 @@ static inline float4 fp8x4_f4(uint w) {
     );
 }
 
+// Lossless E4M3 (3 mantissa bits) -> bfloat16 (7 mantissa bits): 0-ULP exact!
+static inline bfloat4 fp8x4_bf4(uint w) {
+    return bfloat4(
+        bfloat(kLaminarE4m3H256[w & 0xffu]),
+        bfloat(kLaminarE4m3H256[(w >> 8u) & 0xffu]),
+        bfloat(kLaminarE4m3H256[(w >> 16u) & 0xffu]),
+        bfloat(kLaminarE4m3H256[w >> 24u])
+    );
+}
+
 // Symmetric signed INT4 [-8..+7] stored as unsigned (v+8) in [0..15] via magic-bias FP16 unpack.
 static inline float q4_sym_dot(uint w, float4 xa, float4 xb) {
     ushort4 ua = ushort4((w & 0xfu) | 0x6400u, ((w >> 4u) & 0xfu) | 0x6400u,
@@ -327,7 +337,7 @@ static inline void fp8_b128_m4_impl(
     device const uchar* w,
     device const float* s,
     device bfloat* y,
-    threadgroup bfloat* s_w_all,
+    threadgroup bfloat* s_w,
     GemmDimsParams p,
     uint2 tgid,
     uint tid
@@ -344,9 +354,9 @@ static inline void fp8_b128_m4_impl(
         const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
         dextents<int, 2>(int(p.k), int(p.m - m0))
     );
-    auto tB0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all, dextents<int, 2>(BK, BN));
-    auto tB1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all + BN * BK, dextents<int, 2>(BK, BN));
-    auto cc = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0), float>();
+    auto tB = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w, dextents<int, 2>(BK, BN));
+    auto cc = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB), float>();
+    auto cb = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB), float>();
     #pragma clang loop unroll(full)
     for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = 0.0f;
 
@@ -356,26 +366,34 @@ static inline void fp8_b128_m4_impl(
     uint wc_l = (tid % kTPR) * kCPT;
     uint wg = n0 + wr_l;
     uint kb = (p.k + 127u) >> 7u;
-    uint buf = 0u;
-    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
-        threadgroup bfloat4* sw4 = (threadgroup bfloat4*)(&s_w_all[buf * BN * BK + wr_l * BK + wc_l]);
-        uint kc = k0 + wc_l;
-        if (wg < p.n && kc < p.k) {
-            float sc = s[ulong(wg >> 7u) * ulong(kb) + ulong(kc >> 7u)];
-            device const uint* wp = (device const uint*)(w + ulong(wg) * ulong(p.k) + ulong(kc));
-            #pragma unroll
-            for (uint j = 0u; j < kCPT / 4u; ++j) {
-                sw4[j] = bfloat4(fp8x4_f4(wp[j]) * sc);
+    // BN (32 or 64) divides 128, so every row in this tile shares one 128x128 scale row.
+    device const float* s_row = s + ulong(n0 >> 7u) * ulong(kb);
+    for (uint k_blk = 0u; k_blk < p.k; k_blk += 128u) {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cb.get_capacity(); ++i) if (cb.is_valid_element(i)) cb[i] = 0.0f;
+        for (uint sub = 0u; sub < 2u; ++sub) {
+            uint k0 = k_blk + sub * BK;
+            if (k0 >= p.k) break;
+            threadgroup bfloat4* sw4 = (threadgroup bfloat4*)(&s_w[wr_l * BK + wc_l]);
+            uint kc = k0 + wc_l;
+            if (wg < p.n && kc < p.k) {
+                device const uint* wp = (device const uint*)(w + ulong(wg) * ulong(p.k) + ulong(kc));
+                #pragma unroll
+                for (uint j = 0u; j < kCPT / 4u; ++j) {
+                    sw4[j] = fp8x4_bf4(wp[j]);
+                }
+            } else {
+                #pragma unroll
+                for (uint j = 0u; j < kCPT / 4u; ++j) sw4[j] = bfloat4(0.0bf);
             }
-        } else {
-            #pragma unroll
-            for (uint j = 0u; j < kCPT / 4u; ++j) sw4[j] = bfloat4(0.0bf);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA = tA0.slice(int(k0), 0);
+            op.run(tA, tB, cb);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tA = tA0.slice(int(k0), 0);
-        if (buf == 0u) op.run(tA, tB0, cc);
-        else           op.run(tA, tB1, cc);
-        buf ^= 1u;
+        float sc = s_row[k_blk >> 7u];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = fma(cb[i], sc, cc[i]);
     }
     #pragma clang loop unroll(full)
     for (int i = 0; i < cc.get_capacity(); ++i) {
@@ -873,7 +891,7 @@ kernel void laminar_gemm_bf16_m4_128x64x64(
     laminar_dm::bf16_m4_impl<128u, 64u, 64u>(x, w, y, p, tgid);
 }
 
-// --- Metal 4 Double-Buffered FP8-B128 matmul2d ---
+// --- Metal 4 Lossless FP8-B128 matmul2d ---
 [[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemm_fp8_b128_m4_16x32x64(
     device const bfloat* x [[buffer(0)]],
@@ -884,8 +902,8 @@ kernel void laminar_gemm_fp8_b128_m4_16x32x64(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup bfloat s_w_all[2 * 32 * 64];
-    laminar_dm::fp8_b128_m4_impl<16u, 32u, 64u>(x, w, s, y, s_w_all, p, tgid, tid);
+    threadgroup bfloat s_w[32 * 64];
+    laminar_dm::fp8_b128_m4_impl<16u, 32u, 64u>(x, w, s, y, s_w, p, tgid, tid);
 }
 
 [[max_total_threads_per_threadgroup(128)]]
@@ -898,8 +916,8 @@ kernel void laminar_gemm_fp8_b128_m4_64x32x64(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup bfloat s_w_all[2 * 32 * 64];
-    laminar_dm::fp8_b128_m4_impl<64u, 32u, 64u>(x, w, s, y, s_w_all, p, tgid, tid);
+    threadgroup bfloat s_w[32 * 64];
+    laminar_dm::fp8_b128_m4_impl<64u, 32u, 64u>(x, w, s, y, s_w, p, tgid, tid);
 }
 
 [[max_total_threads_per_threadgroup(128)]]
@@ -912,8 +930,8 @@ kernel void laminar_gemm_fp8_b128_m4_128x64x64(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup bfloat s_w_all[2 * 64 * 64];
-    laminar_dm::fp8_b128_m4_impl<128u, 64u, 64u>(x, w, s, y, s_w_all, p, tgid, tid);
+    threadgroup bfloat s_w[64 * 64];
+    laminar_dm::fp8_b128_m4_impl<128u, 64u, 64u>(x, w, s, y, s_w, p, tgid, tid);
 }
 
 // --- Metal 4 Strided Batched BF16 BMM matmul2d ---
