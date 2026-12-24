@@ -459,6 +459,11 @@ pub struct AuditPolicy {
     /// shared scalar offsets across `BAR.SYNC`-free CFG paths and loop back-edges).
     #[serde(default = "default_true")]
     pub check_shared_races: bool,
+    /// Enable static PTX-MCM & Blackwell CFG concurrency rules (PDL early-exit CFG completeness,
+    /// loop `mbarrier.init` without `mbarrier.inval`, cross-proxy SMEM `fence.proxy.async`,
+    /// `tcgen05.alloc` before `griddepcontrol.wait`, and relaxed last-block atomic handoffs).
+    #[serde(default = "default_true")]
+    pub check_ptx_mcm: bool,
     /// Global read-only parameter names safe for pre-`ACQBULK` and `.CONSTANT` loads.
     pub read_only_params: BTreeSet<String>,
     /// Per-kernel additional read-only parameter names.
@@ -488,6 +493,7 @@ impl Default for AuditPolicy {
             check_pdl: true,
             require_pdl_wait: false,
             check_shared_races: true,
+            check_ptx_mcm: true,
             read_only_params: DEFAULT_READ_ONLY_PARAMS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -515,6 +521,7 @@ impl AuditPolicy {
             check_pdl: req.require_pdl_safe,
             require_pdl_wait: false,
             check_shared_races: true,
+            check_ptx_mcm: true,
             read_only_params,
             per_kernel_read_only: BTreeMap::new(),
             per_kernel_address_tables: BTreeMap::new(),
@@ -578,6 +585,16 @@ pub enum ViolationKind {
     MissingPdlWait,
     /// Constant-offset CTA shared-memory `LDS`/`STS` WAR or RAW hazard within a `BAR.SYNC`-free epoch.
     SharedMemoryRace,
+    /// PTX CFG path reaches `ret`/`exit` without traversing `griddepcontrol.wait` in a PDL kernel (`#5088`).
+    PdlEarlyExitWithoutWait,
+    /// `mbarrier.init` executes inside a CFG loop without a matching `mbarrier.inval` on every back-edge.
+    LoopMbarrierInitWithoutInval,
+    /// Cross-proxy SMEM access mixes TMA/`tcgen05` async SMEM ops with generic `ld.shared`/`st.shared` without `fence.proxy.async`.
+    MissingAsyncProxyFence,
+    /// Blackwell `tcgen05.alloc` executes prior to `griddepcontrol.wait` (PDL+TMEM overlap stall).
+    Tcgen05AllocBeforePdlWait,
+    /// Relaxed `atom.global` / `red.global` guards a grid-wide last-block handoff without `.acq_rel.gpu` / `.release.gpu` (`#5082`).
+    RelaxedAtomicGridHandoff,
 }
 
 const fn default_true() -> bool {
@@ -1032,6 +1049,7 @@ pub fn audit_ptx_source(
             let mut pre_wait_loads: Vec<(usize, String, BTreeSet<String>)> = Vec::new();
             let mut nc_loads: Vec<(usize, String, String, BTreeSet<String>)> = Vec::new();
             let mut seen_pdl_wait = false;
+            let mut body_lines: Vec<(usize, &str)> = Vec::new();
 
             while j < lines.len() && depth > 0 {
                 let raw_line = lines[j];
@@ -1042,6 +1060,9 @@ pub fn audit_ptx_source(
                     } else if ch == '}' {
                         depth -= 1;
                     }
+                }
+                if depth > 0 {
+                    body_lines.push((j + 1, raw_line));
                 }
                 if depth <= 0 || code.is_empty() || code.starts_with('.') {
                     if let Some(bytes) = parse_ptx_local_decl_bytes(code) {
@@ -1205,6 +1226,8 @@ pub fn audit_ptx_source(
                 });
             }
 
+            crate::audit_ptx_mcm::audit_ptx_kernel_mcm(&name, &body_lines, policy, &mut violations);
+
             kernels.push(PtxKernelAudit {
                 name,
                 params,
@@ -1260,7 +1283,14 @@ fn strip_ptx_label_and_pred(line: &str) -> &str {
     let mut s = line.trim();
     if let Some(idx) = s.find(':') {
         let prefix = &s[..idx];
-        if !prefix.contains(char::is_whitespace) && !prefix.contains('[') {
+        let after_colon_is_ws_or_end = s
+            .as_bytes()
+            .get(idx + 1)
+            .is_none_or(u8::is_ascii_whitespace);
+        if after_colon_is_ws_or_end
+            && !prefix.contains(char::is_whitespace)
+            && !prefix.contains('[')
+        {
             s = s[idx + 1..].trim();
         }
     }

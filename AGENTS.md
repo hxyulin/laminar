@@ -85,6 +85,10 @@ Run all applicable gates before committing or reporting completion:
    ./target/release/laminar fmt --check stdlib/*.lam
    ```
 4. **Multi-Backend Kernel Verification & Tier-1 Proof Ledger (`CONTRIBUTING.md`, when touching `dsl/` or `stdlib/*.lam`)**:
+   - **3-Layer Honesty Rule (Concurrency & PDL Verification)**: Never conflate the three distinct proof layers when diagnosing or signing off on memory-model / PDL bugs:
+     1. **Layer 1 — Static IR & PTX-MCM Spec UB (`BlockIr` Pass 2 + `laminar audit`)**: Proves spec-level legality independent of hardware timing (`UniformEarlyReturn` before `Pdl(Wait)` / `#5088`, loop `mbarrier.init` without `mbarrier.inval`, cross-proxy SMEM missing `fence.proxy.async`, `tcgen05.alloc` before `griddepcontrol.wait`, relaxed last-block atomic handoffs / `#5082`). Passing silicon does not excuse Layer 1 UB.
+     2. **Layer 2 — Target-Arch SASS Lowering (`cuobjdump` via `laminar audit`)**: Verifies `ptxas` did not introduce `LDL`/`STL` spills, pre-`ACQBULK` mutable loads, `.CONSTANT` mutable reads, or CTA SMEM barrier-epoch races on the exact target SM (`sm_120a`, `sm_100a`, `sm_89`).
+     3. **Layer 3 — Live Adversarial Silicon Reproduction (`laminar prove --adversarial-pdl`)**: Exercises real Hopper/Blackwell stream overlap with a delayed `griddepcontrol.launch_dependents` producer, `qNaN`-poisoned outputs, and empty-context edge shapes (`M=0` / `n_tokens=0`). Layer 3 amplifies latent races on silicon, but only Layers 1+2+3 together establish full proof.
    - **Tier-1 Proof & Perf-Ledger (`laminar prove`)**: runs guard-canary + FP64 oracle parity (`verify`), static binary spill/register audit (`audit`), and timed GPU microbenchmarks (`perf_ledger.<target>.json`) in ~5–10 s without multi-GB checkpoints:
      ```sh
      ./target/release/laminar prove --backend auto --compare-ledger perf_ledger.<target>.json --max-regression-pct 5.0

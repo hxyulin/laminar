@@ -4,6 +4,7 @@
 
 pub mod allocator;
 pub mod audit;
+pub(crate) mod audit_ptx_mcm;
 pub mod audit_rocm;
 #[cfg(feature = "autotune")]
 pub mod autotune;
@@ -105,11 +106,15 @@ pub use rocm::{
 };
 #[cfg(feature = "verify")]
 pub use verify::{
-    BF16_QNAN_BITS, DEFAULT_GUARD_CANARY_BYTES, F32_QNAN_BITS, GuardCanaryPattern,
-    KernelContractCheck, OutputElemFormat, RocmGuardBuffer, VERIFIED_CANONICAL_KERNELS,
-    VerifyBackend, VerifyCaseResult, VerifyConfig, VerifyContract, VerifyInputSuite, VerifyReport,
-    VerifySuiteFilter, VerifyTarget, evaluate_output_contract, fill_qnan_canary,
-    pack_with_qnan_canary, verify_canonical_contracts, verify_qnan_canary_intact,
+    ADVERSARIAL_PRODUCER_SYMBOL, AdversarialPdlCaseKind, AdversarialPdlCaseResult,
+    AdversarialPdlReport, BF16_QNAN_BITS, DEFAULT_ADVERSARIAL_DELAY_CYCLES,
+    DEFAULT_GUARD_CANARY_BYTES, F32_QNAN_BITS, GuardCanaryPattern, KernelContractCheck,
+    OutputElemFormat, QNaNLeakReport, RocmGuardBuffer, VERIFIED_CANONICAL_KERNELS, VerifyBackend,
+    VerifyCaseResult, VerifyConfig, VerifyContract, VerifyInputSuite, VerifyReport,
+    VerifySuiteFilter, VerifyTarget, arch_supports_adversarial_pdl, detect_qnan_poison_leak,
+    emit_adversarial_pdl_producer_cuda, evaluate_output_contract, fill_qnan_canary,
+    pack_with_qnan_canary, poison_output_buffer_qnan, verify_canonical_contracts,
+    verify_qnan_canary_intact,
 };
 #[cfg(feature = "vulkan")]
 pub use vulkan::{

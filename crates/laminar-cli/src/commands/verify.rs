@@ -232,6 +232,7 @@ pub(crate) fn run_verify(
         cuda_arch,
         rocm_arch: TargetArch::RocmGfx1201,
         lam_files,
+        adversarial_pdl: false,
     };
 
     let report = verify_canonical_contracts(&cfg)?;

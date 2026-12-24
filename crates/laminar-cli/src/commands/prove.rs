@@ -78,6 +78,12 @@ pub(crate) fn prove_command() -> Command {
                 .help("Timed kernel launches per verified kernel"),
         )
         .arg(
+            Arg::new("adversarial_pdl")
+                .long("adversarial-pdl")
+                .action(ArgAction::SetTrue)
+                .help("Enable adversarial delayed-producer PDL + qNaN output-poisoning & empty-context edge stress on CUDA sm_90a+"),
+        )
+        .arg(
             Arg::new("json")
                 .long("json")
                 .action(ArgAction::SetTrue)
@@ -98,6 +104,7 @@ pub(crate) fn run_prove(
     max_regression_pct: f64,
     warmup: usize,
     iters: usize,
+    adversarial_pdl: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let backend = VerifyBackend::parse(backend_str)?;
@@ -115,6 +122,7 @@ pub(crate) fn run_prove(
         } else {
             DEFAULT_MAX_REGRESSION_PCT
         },
+        adversarial_pdl,
         ..ProveConfig::default()
     };
 

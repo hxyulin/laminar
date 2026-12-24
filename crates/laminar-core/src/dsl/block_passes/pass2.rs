@@ -58,8 +58,10 @@ impl MemFlowState {
 }
 
 struct SynthCtx<'a> {
+    kernel_name: &'a str,
     has_shared: bool,
     pdl_enabled: bool,
+    is_read_only: bool,
     pdl_ro: &'a BTreeSet<String>,
     reduce_counts: &'a BTreeMap<String, usize>,
     barriers_synthesized: usize,
@@ -332,6 +334,14 @@ impl SynthCtx<'_> {
                 BlockStmt::Pdl(PdlOp::Trigger) | BlockStmt::FragZero { .. } => {}
                 BlockStmt::UniformEarlyReturn { cond } => {
                     self.check_expr(cond, state)?;
+                    if self.pdl_enabled && !self.is_read_only && !state.pdl_waited {
+                        return Err(BlockPassError::PdlEarlyReturnBeforeWait {
+                            kernel: self.kernel_name.to_owned(),
+                            detail: "UniformEarlyReturn executes before Pdl(Wait) on a non-read-only PDL kernel; \
+                                     Pdl(Wait) must dominate every early-return exit path (#5088)"
+                                .to_owned(),
+                        });
+                    }
                 }
                 BlockStmt::Pdl(PdlOp::Wait) => {
                     state.pdl_waited = true;
@@ -614,9 +624,12 @@ pub fn synthesize_memory_barriers(
         ..MemFlowState::default()
     };
     let pdl_ro = kernel.pdl_readonly_buffers.clone();
+    let is_read_only = is_read_only_kernel(kernel);
     let mut ctx = SynthCtx {
+        kernel_name: &kernel.name,
         has_shared: !kernel.shared_allocs.is_empty(),
         pdl_enabled: kernel.pdl.enabled,
+        is_read_only,
         pdl_ro: &pdl_ro,
         reduce_counts: &reduce_counts,
         barriers_synthesized: 0,
@@ -633,6 +646,73 @@ pub fn synthesize_memory_barriers(
     }
 
     Ok((ctx.barriers_synthesized, ctx.trailing_barriers_inserted))
+}
+
+fn is_read_only_kernel(kernel: &BlockKernel) -> bool {
+    let mut buffers = kernel.abi.buffers().peekable();
+    if buffers.peek().is_some() {
+        buffers.all(|b| b.read_only)
+    } else {
+        !body_has_global_write(&kernel.body)
+    }
+}
+
+fn lane_has_global_write(stmts: &[LaneStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        LaneStmt::Store { space, .. } | LaneStmt::AtomicRmw { space, .. } => {
+            *space == MemSpace::Global
+        }
+        LaneStmt::VecStore(vs) => vs.space == MemSpace::Global,
+        LaneStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => lane_has_global_write(then_body) || lane_has_global_write(else_body),
+        LaneStmt::For { body, .. } => lane_has_global_write(body),
+        _ => false,
+    })
+}
+
+fn body_has_global_write(stmts: &[BlockStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        BlockStmt::Store { space, .. } | BlockStmt::AtomicRmw { space, .. } => {
+            *space == MemSpace::Global
+        }
+        BlockStmt::VecStore(vs) => vs.space == MemSpace::Global,
+        BlockStmt::CopyTile(ct) => ct.dst_space == MemSpace::Global,
+        BlockStmt::FragStore(fs) => {
+            fs.dst_space == MemSpace::Global
+                || matches!(
+                    &fs.guard,
+                    Some(MmaTailGuard::UniformGuarded { tail_fallback, .. })
+                        if body_has_global_write(tail_fallback)
+                )
+        }
+        BlockStmt::MmaTile(mma) => {
+            mma.compute.as_ref().is_some_and(|c| c.direct_dst.is_some())
+                || body_has_global_write(&mma.fast_body)
+                || matches!(
+                    &mma.tail_guard,
+                    MmaTailGuard::UniformGuarded { tail_fallback, .. }
+                        if body_has_global_write(tail_fallback)
+                )
+        }
+        BlockStmt::UniformIf {
+            then_body,
+            else_body,
+            ..
+        } => body_has_global_write(then_body) || body_has_global_write(else_body),
+        BlockStmt::UniformFor { body, .. } => body_has_global_write(body),
+        BlockStmt::LanePredicated { body, .. } | BlockStmt::LaneFor { body, .. } => {
+            lane_has_global_write(body)
+        }
+        BlockStmt::LaneIf {
+            then_body,
+            else_body,
+            ..
+        } => lane_has_global_write(then_body) || lane_has_global_write(else_body),
+        _ => false,
+    })
 }
 
 fn count_block_reduces(stmts: &[BlockStmt], counts: &mut BTreeMap<String, usize>) {

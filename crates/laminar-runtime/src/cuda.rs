@@ -81,6 +81,38 @@ pub fn parse_ptxas_stats(stderr: &str) -> PtxasStats {
     stats
 }
 
+/// CUDA Driver API `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` (CUDA 12/13 ABI).
+const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuLaunchAttribute {
+    id: u32,
+    pad: u32,
+    value: [u8; 64],
+}
+
+#[repr(C)]
+struct CuLaunchConfig {
+    grid_dim_x: u32,
+    grid_dim_y: u32,
+    grid_dim_z: u32,
+    block_dim_x: u32,
+    block_dim_y: u32,
+    block_dim_z: u32,
+    shared_mem_bytes: u32,
+    h_stream: CuStream,
+    attrs: *mut CuLaunchAttribute,
+    num_attrs: u32,
+}
+
+type CuLaunchKernelExFn = unsafe extern "C" fn(
+    *const CuLaunchConfig,
+    CuFunction,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> c_int;
+
 struct CudaDriverApi {
     _lib: DynLib,
     cu_init: unsafe extern "C" fn(c_uint) -> c_int,
@@ -117,6 +149,7 @@ struct CudaDriverApi {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> c_int,
+    cu_launch_kernel_ex: Option<CuLaunchKernelExFn>,
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> c_int,
     cu_stream_destroy: unsafe extern "C" fn(CuStream) -> c_int,
     cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> c_int,
@@ -163,6 +196,8 @@ impl CudaDriverApi {
             cu_module_get_function: load_sym!(lib, "cuModuleGetFunction"),
             cu_func_set_attribute: load_sym!(lib, "cuFuncSetAttribute"),
             cu_launch_kernel: load_sym!(lib, "cuLaunchKernel"),
+            // SAFETY: `cuLaunchKernelEx` is optional on pre-12 drivers; signature matches CUDA 12/13 ABI.
+            cu_launch_kernel_ex: unsafe { lib.get_symbol("cuLaunchKernelEx").ok() },
             cu_stream_create: load_sym!(lib, "cuStreamCreate"),
             cu_stream_destroy: load_sym!(lib, "cuStreamDestroy_v2"),
             cu_stream_synchronize: load_sym!(lib, "cuStreamSynchronize"),
@@ -1318,6 +1353,67 @@ impl CudaRuntime {
                     std::ptr::null_mut(),
                 ),
                 "cuLaunchKernel",
+            )
+        }
+    }
+
+    /// Launches a loaded `CUfunction` with `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`
+    /// enabled (`cuLaunchKernelEx`) so Hopper/Blackwell (`sm_90a+`) hardware overlaps PDL
+    /// producer/consumer execution on `stream`. Falls back to [`Self::launch_raw`] when
+    /// `cuLaunchKernelEx` is unavailable on older drivers.
+    ///
+    /// # Safety
+    /// `kernel_params` must match the exact ABI expected by `func`.
+    pub unsafe fn launch_raw_pdl(
+        &self,
+        func: CuFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        smem_bytes: u32,
+        stream: CuStream,
+        kernel_params: &mut [*mut c_void],
+    ) -> anyhow::Result<()> {
+        let Some(launch_ex) = self.api.cu_launch_kernel_ex else {
+            // SAFETY: Forwarded from caller's ABI guarantee.
+            return unsafe {
+                self.launch_raw(func, grid, block, smem_bytes, stream, kernel_params)
+            };
+        };
+        let s = if stream.is_null() {
+            self.stream
+        } else {
+            stream
+        };
+        let mut attr = CuLaunchAttribute {
+            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            pad: 0,
+            value: [0u8; 64],
+        };
+        // `programmaticStreamSerializationAllowed = 1` (i32 LE at offset 0 of union).
+        attr.value[0] = 1;
+        let cfg = CuLaunchConfig {
+            grid_dim_x: grid[0],
+            grid_dim_y: grid[1],
+            grid_dim_z: grid[2],
+            block_dim_x: block[0],
+            block_dim_y: block[1],
+            block_dim_z: block[2],
+            shared_mem_bytes: smem_bytes,
+            h_stream: s,
+            attrs: &raw mut attr,
+            num_attrs: 1,
+        };
+        // SAFETY: `cfg` and `attr` stay live for the duration of `cuLaunchKernelEx` and caller
+        // guarantees `kernel_params` matches `func`.
+        unsafe {
+            check_cu(
+                launch_ex(
+                    &raw const cfg,
+                    func,
+                    kernel_params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ),
+                "cuLaunchKernelEx(PDL)",
             )
         }
     }

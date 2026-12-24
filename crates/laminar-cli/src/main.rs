@@ -1030,6 +1030,7 @@ fn main() -> ExitCode {
             let max_regression_pct = sub_m.remove_one::<f64>("max_regression_pct").unwrap_or(5.0);
             let warmup = sub_m.remove_one::<usize>("warmup").unwrap_or(3);
             let iters = sub_m.remove_one::<usize>("iters").unwrap_or(10);
+            let adversarial_pdl = sub_m.get_flag("adversarial_pdl");
             let json = sub_m.get_flag("json");
             run_prove(
                 &backend,
@@ -1040,6 +1041,7 @@ fn main() -> ExitCode {
                 max_regression_pct,
                 warmup,
                 iters,
+                adversarial_pdl,
                 json,
             )
         }
@@ -1224,6 +1226,7 @@ mod tests {
                 "4",
                 "--iters",
                 "12",
+                "--adversarial-pdl",
                 "--json",
             ])
             .expect("prove should parse");
@@ -1249,6 +1252,7 @@ mod tests {
         );
         assert_eq!(prove_matches.get_one::<usize>("warmup"), Some(&4));
         assert_eq!(prove_matches.get_one::<usize>("iters"), Some(&12));
+        assert!(prove_matches.get_flag("adversarial_pdl"));
         assert!(prove_matches.get_flag("json"));
     }
 

@@ -92,6 +92,14 @@ pub enum BlockPassError {
         /// Explanation.
         detail: String,
     },
+    /// Pass 2: `UniformEarlyReturn` executes before `Pdl(PdlOp::Wait)` on a non-read-only PDL
+    /// kernel (`#5088` CFG-completeness class).
+    PdlEarlyReturnBeforeWait {
+        /// Offending kernel name.
+        kernel: String,
+        /// Explanation.
+        detail: String,
+    },
     /// Pass 3: Wide vector load/store or 16B `cp.async` lacked any alignment proof.
     UnalignedVectorAccess {
         /// Access label.
@@ -223,6 +231,12 @@ impl fmt::Display for BlockPassError {
                 write!(
                     f,
                     "[BlockIr Pass 2] PDL pre-wait mutable read of `{buf}`: {detail}"
+                )
+            }
+            Self::PdlEarlyReturnBeforeWait { kernel, detail } => {
+                write!(
+                    f,
+                    "[BlockIr Pass 2] PDL early return before Pdl(Wait) in `{kernel}`: {detail}"
                 )
             }
             Self::UnalignedVectorAccess {

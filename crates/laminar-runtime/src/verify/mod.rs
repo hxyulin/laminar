@@ -56,6 +56,7 @@ use crate::{
 #[cfg(not(feature = "autotune"))]
 const APPLE_GPU_MAX_TG_MEM_BYTES: usize = 32 * 1024;
 
+mod adversarial_pdl;
 mod attn;
 mod frontier_core;
 mod frontier_moe;
@@ -70,6 +71,12 @@ mod spatial;
 #[cfg(test)]
 mod tests;
 
+pub use adversarial_pdl::{
+    ADVERSARIAL_PRODUCER_SYMBOL, AdversarialPdlCaseKind, AdversarialPdlCaseResult,
+    AdversarialPdlReport, DEFAULT_ADVERSARIAL_DELAY_CYCLES, QNaNLeakReport,
+    arch_supports_adversarial_pdl, detect_qnan_poison_leak, emit_adversarial_pdl_producer_cuda,
+    poison_output_buffer_qnan,
+};
 pub use rocm::RocmGuardBuffer;
 
 use attn::verify_attn_suite;
@@ -347,6 +354,9 @@ pub struct VerifyConfig {
     pub rocm_arch: TargetArch,
     /// Optional extra `.lam` files to parse, memory-model verify, and check against contracts.
     pub lam_files: Vec<PathBuf>,
+    /// Enable adversarial PDL delayed-producer + `qNaN` output-poisoning & empty-context edge
+    /// stress on CUDA `sm_90a` / `sm_100a` / `sm_120a`.
+    pub adversarial_pdl: bool,
 }
 
 impl VerifyConfig {
@@ -378,6 +388,7 @@ impl Default for VerifyConfig {
             cuda_arch: TargetArch::CudaSm120a,
             rocm_arch: TargetArch::RocmGfx1201,
             lam_files: Vec::new(),
+            adversarial_pdl: false,
         }
     }
 }
@@ -648,6 +659,7 @@ pub(super) struct GuardedBufArg {
     initial_bytes: Vec<u8>,
     canary: GuardCanaryPattern,
     is_output: bool,
+    is_inout: bool,
 }
 
 impl GuardedBufArg {
@@ -656,6 +668,7 @@ impl GuardedBufArg {
             initial_bytes: bf16_slice_to_bytes(vals),
             canary: GuardCanaryPattern::Bf16QNaN,
             is_output: false,
+            is_inout: false,
         }
     }
 
@@ -664,6 +677,7 @@ impl GuardedBufArg {
             initial_bytes: bf16_slice_to_bytes(vals),
             canary: GuardCanaryPattern::Bf16QNaN,
             is_output: true,
+            is_inout: true,
         }
     }
 
@@ -672,6 +686,7 @@ impl GuardedBufArg {
             initial_bytes: vec![0u8; elems * 2],
             canary: GuardCanaryPattern::Bf16QNaN,
             is_output: true,
+            is_inout: false,
         }
     }
 
@@ -680,6 +695,7 @@ impl GuardedBufArg {
             initial_bytes: f32_slice_to_bytes(vals),
             canary: GuardCanaryPattern::F32QNaN,
             is_output: false,
+            is_inout: false,
         }
     }
 
@@ -688,6 +704,7 @@ impl GuardedBufArg {
             initial_bytes: f32_slice_to_bytes(vals),
             canary: GuardCanaryPattern::F32QNaN,
             is_output: true,
+            is_inout: true,
         }
     }
 
@@ -696,6 +713,7 @@ impl GuardedBufArg {
             initial_bytes: vec![0u8; elems * 4],
             canary: GuardCanaryPattern::F32QNaN,
             is_output: true,
+            is_inout: false,
         }
     }
 
@@ -704,6 +722,7 @@ impl GuardedBufArg {
             initial_bytes: u32_slice_to_bytes(vals),
             canary: GuardCanaryPattern::Bf16QNaN,
             is_output: false,
+            is_inout: false,
         }
     }
 
@@ -712,6 +731,7 @@ impl GuardedBufArg {
             initial_bytes: vec![0u8; elems * 4],
             canary: GuardCanaryPattern::Bf16QNaN,
             is_output: true,
+            is_inout: false,
         }
     }
 
@@ -720,6 +740,7 @@ impl GuardedBufArg {
             initial_bytes: bytes,
             canary: GuardCanaryPattern::Bf16QNaN,
             is_output: false,
+            is_inout: false,
         }
     }
 
@@ -728,6 +749,7 @@ impl GuardedBufArg {
             initial_bytes: vec![0u8; len],
             canary: GuardCanaryPattern::Bf16QNaN,
             is_output: true,
+            is_inout: false,
         }
     }
 }
@@ -794,6 +816,7 @@ pub(crate) struct VerifyWithTelemetry {
     pub timings: Vec<KernelTimingSample>,
     pub audit_by_kernel: BTreeMap<String, KernelAuditSummary>,
     pub backend_key: String,
+    pub adversarial_pdl: Option<AdversarialPdlReport>,
 }
 
 pub(super) fn summarize_timing_samples(
@@ -861,6 +884,10 @@ enum ExecutorBackend {
         rt: CudaRuntime,
         cubin_path: PathBuf,
         cuda_src: String,
+        cuda_arch: TargetArch,
+        pdl_kernels: std::collections::BTreeSet<String>,
+        producer_cubin_path: Option<PathBuf>,
+        adversarial_cases: Vec<AdversarialPdlCaseResult>,
         label: String,
         device_name: String,
     },
@@ -1284,9 +1311,25 @@ impl GpuExecutor {
                 let rt = CudaRuntime::new(cfg.device_ordinal, cache.clone())?;
                 let cuda_src = emit_cuda_bundle(&programs, cfg.cuda_arch)?;
                 let cubin_path = compile_cubin_cached(&cache, &cuda_src, cfg.cuda_arch)?;
+                let pdl_kernels: std::collections::BTreeSet<String> = programs
+                    .iter()
+                    .filter(|p| p.adapted_for(cfg.cuda_arch).schedule.pdl.enabled)
+                    .map(|p| p.name.clone())
+                    .collect();
+                let producer_cubin_path =
+                    if cfg.adversarial_pdl && arch_supports_adversarial_pdl(cfg.cuda_arch) {
+                        let prod_src =
+                            emit_adversarial_pdl_producer_cuda(DEFAULT_ADVERSARIAL_DELAY_CYCLES);
+                        Some(compile_cubin_cached(&cache, &prod_src, cfg.cuda_arch)?)
+                    } else {
+                        None
+                    };
                 let mut label = format!("{}", cfg.cuda_arch);
                 if cfg.sanitize {
                     label.push_str("+memcheck");
+                }
+                if producer_cubin_path.is_some() {
+                    label.push_str("+adv-pdl");
                 }
                 let device_name = format!("CUDA GPU #{} ({})", cfg.device_ordinal, cfg.cuda_arch);
                 (
@@ -1294,6 +1337,10 @@ impl GpuExecutor {
                         rt,
                         cubin_path,
                         cuda_src,
+                        cuda_arch: cfg.cuda_arch,
+                        pdl_kernels,
+                        producer_cubin_path,
+                        adversarial_cases: Vec::new(),
                         label,
                         device_name,
                     },
@@ -1484,9 +1531,24 @@ impl GpuExecutor {
             ExecutorBackend::Metal { rt, lib, .. } => {
                 run_metal_guarded_twice(rt, lib, bufs, steps, guard_bytes, self.timing)?
             }
-            ExecutorBackend::Cuda { rt, cubin_path, .. } => {
-                run_cuda_guarded_twice(rt, cubin_path, bufs, steps, guard_bytes, self.timing)?
-            }
+            ExecutorBackend::Cuda {
+                rt,
+                cubin_path,
+                pdl_kernels,
+                producer_cubin_path,
+                adversarial_cases,
+                ..
+            } => run_cuda_guarded_twice(
+                rt,
+                cubin_path,
+                bufs,
+                steps,
+                guard_bytes,
+                self.timing,
+                producer_cubin_path.as_deref(),
+                pdl_kernels,
+                adversarial_cases,
+            )?,
             ExecutorBackend::Rocm { rt, hsaco_path, .. } => {
                 rocm::run_rocm_guarded_twice(rt, hsaco_path, bufs, steps, guard_bytes, self.timing)?
             }
@@ -1502,6 +1564,58 @@ impl GpuExecutor {
             self.timing_log.push(sample);
         }
         Ok(res)
+    }
+
+    /// Finalizes adversarial PDL stress (running safe empty-context edge shapes on CUDA `sm_90a+`).
+    fn finalize_adversarial_pdl(
+        &mut self,
+        cfg: &VerifyConfig,
+        target: &str,
+    ) -> anyhow::Result<Option<AdversarialPdlReport>> {
+        if !cfg.adversarial_pdl {
+            return Ok(None);
+        }
+        let report = match &mut self.backend {
+            ExecutorBackend::Cuda {
+                rt,
+                cubin_path,
+                cuda_arch,
+                pdl_kernels,
+                producer_cubin_path,
+                adversarial_cases,
+                ..
+            } => {
+                if let Some(prod_path) = producer_cubin_path.as_deref() {
+                    adversarial_pdl::run_adversarial_pdl_edge_suite(
+                        rt,
+                        cubin_path,
+                        prod_path,
+                        pdl_kernels,
+                        cfg.guard_canary_bytes,
+                        DEFAULT_ADVERSARIAL_DELAY_CYCLES,
+                        adversarial_cases,
+                    )?;
+                    AdversarialPdlReport::from_cases(
+                        DEFAULT_ADVERSARIAL_DELAY_CYCLES,
+                        std::mem::take(adversarial_cases),
+                    )
+                } else {
+                    AdversarialPdlReport::inactive(
+                        DEFAULT_ADVERSARIAL_DELAY_CYCLES,
+                        format!(
+                            "CUDA target {cuda_arch} does not support hardware PDL (requires sm_90a / sm_100a / sm_120a)"
+                        ),
+                    )
+                }
+            }
+            _ => AdversarialPdlReport::inactive(
+                DEFAULT_ADVERSARIAL_DELAY_CYCLES,
+                format!(
+                    "adversarial PDL requires CUDA sm_90a/sm_100a/sm_120a (active backend: {target})"
+                ),
+            ),
+        };
+        Ok(Some(report))
     }
 
     /// Collects per-kernel binary/static resource & policy audit statistics across all compiled
@@ -1730,8 +1844,9 @@ fn run_metal_guarded_twice(
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Executes guarded back-to-back CUDA launches with canary verification plus optional CuEvent timing."
+    reason = "Executes guarded back-to-back CUDA launches with canary verification, optional adversarial PDL producer/qNaN poisoning, and CuEvent timing."
 )]
 fn run_cuda_guarded_twice(
     rt: &mut CudaRuntime,
@@ -1740,11 +1855,22 @@ fn run_cuda_guarded_twice(
     steps: &[DispatchStep<'_>],
     guard_bytes: usize,
     timing: Option<KernelTimingConfig>,
+    producer_cubin_path: Option<&Path>,
+    pdl_kernels: &std::collections::BTreeSet<String>,
+    adversarial_cases: &mut Vec<AdversarialPdlCaseResult>,
 ) -> anyhow::Result<GuardedRunResult> {
     let mut funcs = Vec::with_capacity(steps.len());
     for st in steps {
         funcs.push(rt.load_cubin_symbol(cubin_path, st.symbol)?);
     }
+
+    let adv_pdl_active =
+        producer_cubin_path.is_some() && steps.iter().any(|st| pdl_kernels.contains(st.symbol));
+    let producer_fn = if adv_pdl_active && let Some(prod_path) = producer_cubin_path {
+        Some(rt.load_cubin_symbol(prod_path, ADVERSARIAL_PRODUCER_SYMBOL)?)
+    } else {
+        None
+    };
 
     let mut dev_ptrs: Vec<CuDevicePtr> = Vec::with_capacity(bufs.len());
     let mut host_staging: Vec<Vec<u8>> = Vec::with_capacity(bufs.len());
@@ -1755,7 +1881,12 @@ fn run_cuda_guarded_twice(
                 dev_ptrs.push(ptr);
                 let mut staged = vec![0u8; total];
                 let n = b.initial_bytes.len();
-                staged[..n].copy_from_slice(&b.initial_bytes);
+                if adv_pdl_active && b.is_output && !b.is_inout {
+                    // Mode 2: pre-fill pure outputs with qNaN (NOT finite 0xAB) to catch early-exit leaks.
+                    poison_output_buffer_qnan(&mut staged[..n], b.canary);
+                } else {
+                    staged[..n].copy_from_slice(&b.initial_bytes);
+                }
                 fill_qnan_canary(&mut staged[n..], b.canary);
                 host_staging.push(staged);
             }
@@ -1769,10 +1900,63 @@ fn run_cuda_guarded_twice(
         }
     }
 
+    // Optional shadow buffer holding valid input bytes for the first mutable input when running
+    // adversarial delayed PDL producer stress.
+    let adv_input_idx = if producer_fn.is_some() {
+        bufs.iter()
+            .position(|b| !b.is_output && !b.initial_bytes.is_empty())
+    } else {
+        None
+    };
+    let mut adv_shadow_ptr: Option<CuDevicePtr> = None;
+    let mut adv_poisoned_input: Option<Vec<u8>> = None;
+    if let Some(in_idx) = adv_input_idx {
+        let n = bufs[in_idx].initial_bytes.len();
+        match rt.alloc(n) {
+            Ok(sp) => {
+                rt.copy_htod(sp, &bufs[in_idx].initial_bytes)?;
+                let mut pbuf = vec![0u8; n + guard_bytes];
+                poison_output_buffer_qnan(&mut pbuf[..n], bufs[in_idx].canary);
+                fill_qnan_canary(&mut pbuf[n..], bufs[in_idx].canary);
+                adv_shadow_ptr = Some(sp);
+                adv_poisoned_input = Some(pbuf);
+            }
+            Err(e) => {
+                for p in dev_ptrs {
+                    // SAFETY: Newly allocated idle pointers cleaned up on error.
+                    let _ = unsafe { rt.free(p) };
+                }
+                return Err(e);
+            }
+        }
+    }
+
     let exec_result = (|| -> anyhow::Result<GuardedRunResult> {
         let run_once = |rt: &CudaRuntime| -> anyhow::Result<(Vec<Vec<u8>>, bool)> {
-            for (&ptr, staged) in dev_ptrs.iter().zip(&host_staging) {
-                rt.copy_htod(ptr, staged)?;
+            for (idx, (&ptr, staged)) in dev_ptrs.iter().zip(&host_staging).enumerate() {
+                if Some(idx) == adv_input_idx
+                    && let Some(ref poisoned) = adv_poisoned_input
+                {
+                    rt.copy_htod(ptr, poisoned)?;
+                } else {
+                    rt.copy_htod(ptr, staged)?;
+                }
+            }
+            if let (Some(pfn), Some(in_idx), Some(shadow)) =
+                (producer_fn, adv_input_idx, adv_shadow_ptr)
+            {
+                let n = bufs[in_idx].initial_bytes.len();
+                // SAFETY: `dev_ptrs[in_idx]` and `shadow` are valid live allocations of at least `n` bytes.
+                unsafe {
+                    adversarial_pdl::launch_adversarial_producer(
+                        rt,
+                        pfn,
+                        dev_ptrs[in_idx],
+                        shadow,
+                        n,
+                        DEFAULT_ADVERSARIAL_DELAY_CYCLES,
+                    )?;
+                }
             }
             for (st, &func) in steps.iter().zip(&funcs) {
                 let mut ptr_vals: Vec<CuDevicePtr> =
@@ -1795,7 +1979,11 @@ fn run_cuda_guarded_twice(
                 }
                 // SAFETY: `func` was loaded from the canonical bundle with matching ABI and live device pointers.
                 unsafe {
-                    rt.launch_raw(func, st.grid, st.block, 0, rt.stream(), &mut kparams)?;
+                    if adv_pdl_active && pdl_kernels.contains(st.symbol) {
+                        rt.launch_raw_pdl(func, st.grid, st.block, 0, rt.stream(), &mut kparams)?;
+                    } else {
+                        rt.launch_raw(func, st.grid, st.block, 0, rt.stream(), &mut kparams)?;
+                    }
                 }
             }
             rt.sync()?;
@@ -1820,6 +2008,47 @@ fn run_cuda_guarded_twice(
 
         let (run1, c1) = run_once(rt)?;
         let (run2, c2) = run_once(rt)?;
+
+        if adv_pdl_active {
+            let mut total_leaks = 0usize;
+            for (spec, out_bytes) in bufs.iter().zip(&run1) {
+                if spec.is_output && !spec.is_inout {
+                    let fmt = match spec.canary {
+                        GuardCanaryPattern::Bf16QNaN => OutputElemFormat::Bf16,
+                        GuardCanaryPattern::F32QNaN => OutputElemFormat::F32,
+                    };
+                    let leak = detect_qnan_poison_leak(out_bytes, fmt);
+                    total_leaks = total_leaks.saturating_add(leak.exact_qnan_poison_count);
+                }
+            }
+            let primary_sym = steps.first().map_or("unknown", |s| s.symbol);
+            let guard_bad = c1 || c2;
+            let passed = total_leaks == 0 && !guard_bad && run1 == run2;
+            let detail = if passed {
+                None
+            } else {
+                let mut reasons = Vec::new();
+                if total_leaks > 0 {
+                    reasons.push(format!("{total_leaks} qNaN poison element(s) leaked"));
+                }
+                if guard_bad {
+                    reasons.push("guard canary corrupted".to_owned());
+                }
+                if run1 != run2 {
+                    reasons.push("non-deterministic under delayed PDL producer".to_owned());
+                }
+                Some(reasons.join("; "))
+            };
+            adversarial_cases.push(AdversarialPdlCaseResult {
+                kernel: primary_sym.to_owned(),
+                case_name: "delayed_producer_qnan".to_owned(),
+                kind: AdversarialPdlCaseKind::DelayedProducerQNaN,
+                qnan_leaks: total_leaks,
+                guard_corrupted: guard_bad,
+                passed,
+                detail,
+            });
+        }
 
         let timing_sample = if let Some(tcfg) = timing {
             for (&ptr, staged) in dev_ptrs.iter().zip(&host_staging) {
@@ -1880,6 +2109,10 @@ fn run_cuda_guarded_twice(
         })
     })();
 
+    if let Some(sp) = adv_shadow_ptr {
+        // SAFETY: Stream has synchronized; freeing temporary adversarial shadow buffer.
+        let _ = unsafe { rt.free(sp) };
+    }
     for p in dev_ptrs {
         // SAFETY: Stream has synchronized; freeing temporary verification buffers.
         let _ = unsafe { rt.free(p) };
@@ -2371,6 +2604,8 @@ pub(crate) fn run_verify_with_telemetry(
         );
     }
 
+    let adversarial_pdl = exec.finalize_adversarial_pdl(cfg, &target)?;
+
     let audit_by_kernel = if timing.is_some() {
         exec.collect_kernel_audits(&programs)
     } else {
@@ -2396,6 +2631,7 @@ pub(crate) fn run_verify_with_telemetry(
         timings: exec.timing_log,
         audit_by_kernel,
         backend_key,
+        adversarial_pdl,
     })
 }
 

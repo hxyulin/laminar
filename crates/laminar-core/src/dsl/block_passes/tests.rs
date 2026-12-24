@@ -223,6 +223,108 @@ mod unit {
     }
 
     #[test]
+    fn pass2_rejects_pdl_early_return_before_wait_and_accepts_dominated_or_readonly() {
+        let uniform_cond = BlockExpr::Builtin(BlockBuiltin::BlockIdxX)
+            .bin(BlockBinaryOp::Ge, BlockExpr::var("rows"));
+
+        // 1. Negative: UniformEarlyReturn before Pdl(Wait) on a non-read-only PDL kernel (#5088).
+        let mut bad_direct = base_kernel("pdl_early_ret_bad");
+        bad_direct.pdl.enabled = true;
+        bad_direct.body.push(BlockStmt::UniformEarlyReturn {
+            cond: uniform_cond.clone(),
+        });
+        bad_direct.body.push(BlockStmt::Pdl(PdlOp::Wait));
+        let err = run_block_passes(&mut bad_direct)
+            .expect_err("must reject UniformEarlyReturn before Pdl(Wait)");
+        assert!(matches!(
+            err,
+            BlockPassError::PdlEarlyReturnBeforeWait { ref kernel, .. }
+                if kernel == "pdl_early_ret_bad"
+        ));
+
+        // 2. Negative: Pdl(Wait) only on one branch of UniformIf does NOT dominate early return.
+        let mut bad_partial = base_kernel("pdl_early_ret_partial");
+        bad_partial.pdl.enabled = true;
+        bad_partial.body.push(BlockStmt::UniformIf {
+            cond: BlockExpr::var("rows").bin(BlockBinaryOp::Gt, BlockExpr::u32_lit(0)),
+            then_body: vec![BlockStmt::Pdl(PdlOp::Wait)],
+            else_body: Vec::new(),
+        });
+        bad_partial.body.push(BlockStmt::UniformEarlyReturn {
+            cond: uniform_cond.clone(),
+        });
+        let err_partial = run_block_passes(&mut bad_partial)
+            .expect_err("must reject early return not dominated by Pdl(Wait) on all paths");
+        assert!(matches!(
+            err_partial,
+            BlockPassError::PdlEarlyReturnBeforeWait { .. }
+        ));
+
+        // 3. Positive: Pdl(Wait) precedes UniformEarlyReturn -> dominates exit path.
+        let mut good_dom = base_kernel("pdl_early_ret_good");
+        good_dom.pdl.enabled = true;
+        good_dom.body.push(BlockStmt::Pdl(PdlOp::Wait));
+        good_dom.body.push(BlockStmt::UniformEarlyReturn {
+            cond: uniform_cond.clone(),
+        });
+        run_block_passes(&mut good_dom).expect("dominated UniformEarlyReturn must pass");
+
+        // 4. Positive: Pdl(Wait) on BOTH branches of UniformIf dominates early return.
+        let mut good_both = base_kernel("pdl_early_ret_both_branches");
+        good_both.pdl.enabled = true;
+        good_both.body.push(BlockStmt::UniformIf {
+            cond: BlockExpr::var("rows").bin(BlockBinaryOp::Gt, BlockExpr::u32_lit(0)),
+            then_body: vec![BlockStmt::Pdl(PdlOp::Wait)],
+            else_body: vec![BlockStmt::Pdl(PdlOp::Wait)],
+        });
+        good_both.body.push(BlockStmt::UniformEarlyReturn {
+            cond: uniform_cond.clone(),
+        });
+        run_block_passes(&mut good_both)
+            .expect("Pdl(Wait) on both branches dominates early return");
+
+        // 5. Positive: Read-only PDL kernel is exempt.
+        let ro_abi = KernelAbi::from_parts(
+            &[KernelArgSpec {
+                name: "w".to_owned(),
+                role: ArgRole::ReadOnlyWeight,
+                encoding: QuantEncoding::Nvfp4,
+                layout: MemLayout::RowMajor,
+                read_only: true,
+                shape: None,
+            }],
+            &[ScalarParam::new("rows", QuantEncoding::U32)],
+            &[],
+        );
+        let mut good_ro = BlockKernel {
+            name: "pdl_early_ret_readonly".to_owned(),
+            abi: ro_abi,
+            pdl_readonly_buffers: BTreeSet::from(["w".to_owned()]),
+            launch: LaunchGeometry::default(),
+            pdl: PdlPolicy {
+                enabled: true,
+                ..PdlPolicy::disabled()
+            },
+            shared_allocs: Vec::new(),
+            body: vec![
+                BlockStmt::UniformEarlyReturn {
+                    cond: uniform_cond.clone(),
+                },
+                BlockStmt::Pdl(PdlOp::Wait),
+            ],
+        };
+        run_block_passes(&mut good_ro).expect("read-only PDL kernel early return is exempt");
+
+        // 6. Positive: Non-PDL kernel with UniformEarlyReturn passes unaffected.
+        let mut good_nopdl = base_kernel("no_pdl_early_ret");
+        good_nopdl.pdl.enabled = false;
+        good_nopdl
+            .body
+            .push(BlockStmt::UniformEarlyReturn { cond: uniform_cond });
+        run_block_passes(&mut good_nopdl).expect("non-PDL early return must pass");
+    }
+
+    #[test]
     fn pass3_catches_odd_n_blk_misaligned_uint4_and_accepts_runtime_guard() {
         let mk_vec_let = |align: AlignProof| BlockStmt::Let {
             name: "v".to_owned(),

@@ -20,8 +20,9 @@ use laminar_core::dsl::TargetArch;
 use serde::{Deserialize, Serialize};
 
 use crate::verify::{
-    DEFAULT_GUARD_CANARY_BYTES, KernelTimingConfig, KernelTimingSample, VerifyCaseResult,
-    VerifyConfig, VerifyReport, VerifySuiteFilter, VerifyTarget, run_verify_with_telemetry,
+    AdversarialPdlReport, DEFAULT_GUARD_CANARY_BYTES, KernelTimingConfig, KernelTimingSample,
+    VerifyCaseResult, VerifyConfig, VerifyReport, VerifySuiteFilter, VerifyTarget,
+    run_verify_with_telemetry,
 };
 
 /// Current JSON schema version written and validated by [`PerfLedger`].
@@ -337,6 +338,9 @@ pub struct ProveConfig {
     pub rocm_arch: TargetArch,
     /// Maximum allowed latency regression percentage vs baseline ledger (default `5.0`).
     pub max_regression_pct: f64,
+    /// Enable adversarial PDL delayed-producer + `qNaN` output-poisoning & empty-context edge
+    /// stress on CUDA `sm_90a` / `sm_100a` / `sm_120a`.
+    pub adversarial_pdl: bool,
 }
 
 impl Default for ProveConfig {
@@ -353,6 +357,7 @@ impl Default for ProveConfig {
             cuda_arch: TargetArch::CudaSm120a,
             rocm_arch: TargetArch::RocmGfx1201,
             max_regression_pct: DEFAULT_MAX_REGRESSION_PCT,
+            adversarial_pdl: false,
         }
     }
 }
@@ -367,7 +372,10 @@ pub struct ProveReport {
     /// Optional comparison report when a baseline ledger was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<LedgerComparisonReport>,
-    /// Overall gate verdict (`true` iff verification, audit, canary, determinism, and regression gates all passed).
+    /// Optional adversarial PDL + `qNaN` stress report when `--adversarial-pdl` was enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adversarial_pdl: Option<AdversarialPdlReport>,
+    /// Overall gate verdict (`true` iff verification, audit, canary, determinism, adversarial PDL, and regression gates all passed).
     pub passed: bool,
     /// Human-readable gate failure summaries (empty when `passed == true`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -500,6 +508,9 @@ impl ProveReport {
                 self.verify_report.passed_count, self.verify_report.total
             );
         }
+        if let Some(ref adv) = self.adversarial_pdl {
+            out.push_str(&adv.format_table_section());
+        }
         out
     }
 }
@@ -535,6 +546,7 @@ pub fn prove_canonical_kernels(
         cuda_arch: cfg.cuda_arch,
         rocm_arch: cfg.rocm_arch,
         lam_files: Vec::new(),
+        adversarial_pdl: cfg.adversarial_pdl,
     };
 
     let timing_cfg = KernelTimingConfig {
@@ -640,11 +652,29 @@ pub fn prove_canonical_kernels(
         }
     }
 
+    if let Some(ref adv) = telemetry.adversarial_pdl
+        && !adv.passed
+    {
+        for c in &adv.cases {
+            if !c.passed {
+                let detail = c
+                    .detail
+                    .as_deref()
+                    .unwrap_or("adversarial PDL stress failed");
+                gate_failures.push(format!(
+                    "{}: adversarial-pdl ({}) {detail}",
+                    c.kernel, c.case_name
+                ));
+            }
+        }
+    }
+
     let passed = gate_failures.is_empty();
     Ok(ProveReport {
         ledger,
         verify_report: telemetry.report,
         comparison,
+        adversarial_pdl: telemetry.adversarial_pdl,
         passed,
         gate_failures,
     })
@@ -861,5 +891,31 @@ mod tests {
         assert_eq!(rep.failed_count, 0);
         assert_eq!(rep.rows[0].status, LedgerEntryStatus::Speedup);
         assert!((rep.rows[0].delta_pct.expect("delta") - (-18.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prove_with_adversarial_pdl_reports_cleanly_on_non_cuda_backends() {
+        let cfg = ProveConfig {
+            backend: VerifyTarget::CpuRust,
+            kernel_filter: Some("laminar_rmsnorm_bf16".to_owned()),
+            warmup: 1,
+            iters: 1,
+            stress: false,
+            guard_canary_bytes: 256,
+            adversarial_pdl: true,
+            ..ProveConfig::default()
+        };
+        let rep = prove_canonical_kernels(&cfg, None).expect("prove with adversarial_pdl on cpu");
+        assert!(rep.passed);
+        let adv = rep
+            .adversarial_pdl
+            .as_ref()
+            .expect("adversarial_pdl report must be populated");
+        assert!(adv.enabled);
+        assert!(!adv.active_on_target);
+        assert!(adv.passed);
+        let table = rep.format_table();
+        assert!(table.contains("Adversarial PDL + qNaN Stress"));
+        assert!(table.contains("INACTIVE"));
     }
 }
