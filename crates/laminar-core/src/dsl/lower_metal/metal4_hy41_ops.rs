@@ -52,6 +52,14 @@ struct IhcFusedParams {
     float hc_mag;
 };
 
+struct CompressedIndexerScoreParams {
+    uint n_queries;
+    uint n_groups;
+    uint n_heads;
+    uint head_dim;
+    float scale;
+};
+
 template <uint NT>
 static inline void router_gemm_f32_tn_impl(
     device const bfloat* x,
@@ -604,6 +612,224 @@ kernel void laminar_ihc_post_inject_pre_mix_bf16_fast_f4(
         oh4[bo4 + ulong(i)] = bfloat4(fma(float4(pre0), x0, fma(float4(pre1), x1, fma(float4(pre2), x2, x3 * pre3))));
     }
 }
+
+// --- Zero-Barrier SIMD Vectorized Compressed Indexer Group Scorer (head_dim=128) ---
+// 4 SGs/TG -> 4 groups/TG (grid=[ceil(n_groups/4), n_queries, 1]). Each SG loads K_group[128]
+// ONCE into registers (1 float4 per lane) and loops all n_heads with ZERO CTA barriers!
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_compressed_indexer_group_score_fast_f4(
+    device const float* q [[buffer(0)]],
+    device const float* k_group [[buffer(1)]],
+    device const float* weights [[buffer(2)]],
+    device float* scores_out [[buffer(3)]],
+    constant laminar_hy::CompressedIndexerScoreParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint g = tgid.x * 4u + sg;
+    uint qi = tgid.y;
+    if (g >= p.n_groups || qi >= p.n_queries) return;
+    device const float4* k4 = (device const float4*)(k_group + ulong(g) * 128ul);
+    float4 kv = k4[lane];
+    ulong w_base = ulong(qi) * ulong(p.n_heads);
+    ulong q_tok_base = w_base * 128ul;
+    float total = 0.0f;
+    for (uint h = 0u; h < p.n_heads; ++h) {
+        device const float4* q4 = (device const float4*)(q + q_tok_base + ulong(h) * 128ul);
+        float d = simd_sum(dot(q4[lane], kv));
+        if (d > 0.0f) {
+            total = fma(d, weights[w_base + ulong(h)] * p.scale, total);
+        }
+    }
+    if (lane == 0u) {
+        scores_out[ulong(qi) * ulong(p.n_groups) + ulong(g)] = total;
+    }
+}
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+// --- Metal 4 Neural-Accelerator Flash-MLA Shared-KV Prefill (32 heads x 32 KV, qk_dim=576, v_dim=512) ---
+// Grid = [n_heads / 32, n_tokens, 1]. Skips empty all-invalid 32-KV tiles in O(1).
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_mla_sparse_kv_share_attn_sink_m4_32h(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* kv_cache [[buffer(1)]],
+    device const int* topk_indices [[buffer(2)]],
+    device const float* attn_sink [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant laminar_hy::MlaSparseKvShareParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h0 = tgid.x * 32u;
+    uint t = tgid.y;
+    if (h0 >= p.n_heads || t >= p.n_tokens) return;
+    uint max_pos = p.q_pos0 + t;
+    device const int* idx_row = topk_indices + ulong(t) * ulong(p.topk);
+    float sc_log2 = p.softmax_scale * 1.44269504f;
+
+    threadgroup bfloat s_kv[32 * 64];
+    threadgroup float  s_sc[32 * 32];
+    threadgroup bfloat s_p[32 * 32];
+    threadgroup float  s_m[32];
+    threadgroup float  s_l[32];
+    threadgroup float  s_al[32];
+    threadgroup uint   s_v[32];
+    threadgroup int    s_idx[32];
+    threadgroup uint   s_any_valid;
+
+    if (tid < 32u) { s_m[tid] = -1.0e30f; s_l[tid] = 0.0f; s_v[tid] = 0u; }
+
+    auto tQ0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(q) + (ulong(t) * ulong(p.n_heads) + ulong(h0)) * 576ul,
+        dextents<int, 2>(576, 32)
+    );
+    auto tKV = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_kv, dextents<int, 2>(64, 32));
+    auto tP  = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_p,  dextents<int, 2>(32, 32));
+    auto tV  = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_kv, dextents<int, 2>(64, 32));
+
+    constexpr auto descQK = mpp::tensor_ops::matmul2d_descriptor(
+        32u, 32u, 64u, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<descQK, execution_simdgroups<4>> opQK;
+
+    constexpr auto descPV = mpp::tensor_ops::matmul2d_descriptor(
+        32u, 64u, 32u, false, false, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<descPV, execution_simdgroups<4>> opPV;
+
+    auto o0 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto o1 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto o2 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto o3 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto o4 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto o5 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto o6 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto o7 = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < o0.get_capacity(); ++i) if (o0.is_valid_element(i)) {
+        o0[i] = 0.0f; o1[i] = 0.0f; o2[i] = 0.0f; o3[i] = 0.0f;
+        o4[i] = 0.0f; o5[i] = 0.0f; o6[i] = 0.0f; o7[i] = 0.0f;
+    }
+
+    uint kr = tid >> 2u;
+    uint kc = (tid & 3u) * 16u;
+
+    for (uint j0 = 0u; j0 < p.topk; j0 += 32u) {
+        if (sg == 0u) {
+            uint j = j0 + lane;
+            int raw = (j < p.topk) ? idx_row[j] : -1;
+            if (raw < 0 || uint(raw) >= p.kv_len || (p.causal != 0u && uint(raw) > max_pos)) raw = -1;
+            s_idx[lane] = raw;
+            uint any_v = simd_sum(uint(raw >= 0));
+            if (lane == 0u) s_any_valid = any_v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s_any_valid == 0u) continue;
+
+        auto cS = opQK.template get_destination_cooperative_tensor<decltype(tQ0.slice(0, 0)), decltype(tKV), float>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cS.get_capacity(); ++i) if (cS.is_valid_element(i)) cS[i] = 0.0f;
+
+        int raw_r = s_idx[kr];
+        for (uint d0 = 0u; d0 < 576u; d0 += 64u) {
+            threadgroup uint4* dst_u = (threadgroup uint4*)(&s_kv[kr * 64u + kc]);
+            if (raw_r >= 0) {
+                device const uint4* src_u = (device const uint4*)(kv_cache + ulong(uint(raw_r)) * 576ul + ulong(d0 + kc));
+                dst_u[0] = src_u[0];
+                dst_u[1] = src_u[1];
+            } else {
+                dst_u[0] = uint4(0);
+                dst_u[1] = uint4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tQs = tQ0.slice(int(d0), 0);
+            opQK.run(tQs, tKV, cS);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        auto tS = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_sc, dextents<int, 2>(32, 32));
+        cS.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint hr = sg; hr < 32u; hr += 4u) {
+            bool ok = (s_idx[lane] >= 0);
+            float v = ok ? (s_sc[hr * 32u + lane] * sc_log2) : -1.0e30f;
+            float bmax = simd_max(v);
+            float om = s_m[hr];
+            float nm = max(om, bmax);
+            float al = (s_v[hr] > 0u) ? fast::exp2(om - nm) : 0.0f;
+            float pr = ok ? fast::exp2(v - nm) : 0.0f;
+            float bl = simd_sum(pr);
+            uint bv = simd_sum(uint(ok));
+            s_p[hr * 32u + lane] = bfloat(pr);
+            if (lane == 0u) {
+                s_al[hr] = al;
+                if (bv > 0u) {
+                    s_l[hr] = fma(s_l[hr], al, bl);
+                    s_m[hr] = nm;
+                    s_v[hr] += bv;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < o0.get_capacity(); ++i) {
+            if (o0.is_valid_element(i)) {
+                auto ix = o0.get_multidimensional_index(i);
+                float al = s_al[uint(ix[1])];
+                o0[i] *= al; o1[i] *= al; o2[i] *= al; o3[i] *= al;
+                o4[i] *= al; o5[i] *= al; o6[i] *= al; o7[i] *= al;
+            }
+        }
+
+        #define LAMINAR_MLA_M4_PV(IDX, ACC) do { \
+            threadgroup uint4* dst_u = (threadgroup uint4*)(&s_kv[kr * 64u + kc]); \
+            if (raw_r >= 0) { \
+                device const uint4* src_u = (device const uint4*)(kv_cache + ulong(uint(raw_r)) * 576ul + ulong((IDX) * 64u + kc)); \
+                dst_u[0] = src_u[0]; dst_u[1] = src_u[1]; \
+            } else { \
+                dst_u[0] = uint4(0); dst_u[1] = uint4(0); \
+            } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            opPV.run(tP, tV, ACC); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } while (0)
+        LAMINAR_MLA_M4_PV(0u, o0); LAMINAR_MLA_M4_PV(1u, o1);
+        LAMINAR_MLA_M4_PV(2u, o2); LAMINAR_MLA_M4_PV(3u, o3);
+        LAMINAR_MLA_M4_PV(4u, o4); LAMINAR_MLA_M4_PV(5u, o5);
+        LAMINAR_MLA_M4_PV(6u, o6); LAMINAR_MLA_M4_PV(7u, o7);
+        #undef LAMINAR_MLA_M4_PV
+    }
+
+    if (tid < 32u) {
+        float sk = attn_sink[h0 + tid] * 1.44269504f;
+        float om = s_m[tid];
+        float mf = max(om, sk);
+        float sp = fast::exp2(om - mf);
+        float se = fast::exp2(sk - mf);
+        s_al[tid] = (s_v[tid] > 0u) ? (sp / fma(s_l[tid], sp, se)) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong ob = (ulong(t) * ulong(p.n_heads) + ulong(h0)) * 512ul;
+    #define LAMINAR_MLA_M4_STORE(IDX, ACC) do { \
+        for (int i = 0; i < ACC.get_capacity(); ++i) if (ACC.is_valid_element(i)) { \
+            auto ix = ACC.get_multidimensional_index(i); \
+            uint hr = uint(ix[1]), vc = (IDX) * 64u + uint(ix[0]); \
+            out[ob + ulong(hr) * 512ul + ulong(vc)] = bfloat(ACC[i] * s_al[hr]); \
+        } \
+    } while (0)
+    LAMINAR_MLA_M4_STORE(0u, o0); LAMINAR_MLA_M4_STORE(1u, o1);
+    LAMINAR_MLA_M4_STORE(2u, o2); LAMINAR_MLA_M4_STORE(3u, o3);
+    LAMINAR_MLA_M4_STORE(4u, o4); LAMINAR_MLA_M4_STORE(5u, o5);
+    LAMINAR_MLA_M4_STORE(6u, o6); LAMINAR_MLA_M4_STORE(7u, o7);
+    #undef LAMINAR_MLA_M4_STORE
+}
+#endif
 ";
 
 /// Emits MLA shared-KV fast attention, FP32-output router GEMM (`M=1..N`), parallel router top-K,

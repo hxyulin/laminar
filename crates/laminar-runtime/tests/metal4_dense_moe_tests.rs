@@ -325,6 +325,48 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
             [(n as u32).div_ceil(16), 1, 1],
             &mut rng,
         );
+        {
+            let x_bf: Vec<u16> = (0..k)
+                .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+                .collect();
+            let mut expected = vec![0.0f64; n];
+            for ni in 0..n {
+                let mut sum = 0.0f64;
+                for ki in 0..k {
+                    let sc = f64::from(s_f32[(ni / 128) * kb + (ki / 128)]);
+                    let wv = f64::from(e4m3_to_f32_alu(w_u8[ni * k + ki])) * sc;
+                    sum += bf16_bits_to_f64(x_bf[ki]) * wv;
+                }
+                expected[ni] = sum;
+            }
+            let x_buf = upload_slice(&rt, &x_bf);
+            let y_buf = rt.alloc_buffer(n * 2).expect("y_buf");
+            let p = GemmDims {
+                m: 1,
+                n: n as u32,
+                k: k as u32,
+            };
+            let pipe = rt
+                .library_pipeline(&full_lib, "laminar_gemm_fp8_b128_fast_2r_u4_256")
+                .expect("fp8_2r_u4_256");
+            rt.dispatch_device_buffers(
+                &pipe,
+                &[&x_buf, &w_buf, &s_buf, &y_buf],
+                as_bytes(&p),
+                [(n as u32).div_ceil(16), 1, 1],
+                [256, 1, 1],
+                1,
+            )
+            .expect("fp8_2r_u4_256");
+            let got = read_bf16_f64(&y_buf, n);
+            assert_bf16_close(
+                "laminar_gemm_fp8_b128_fast_2r_u4_256",
+                &got,
+                &expected,
+                2.5e-2,
+                2.5e-2,
+            );
+        }
         for nt in 2usize..=8usize {
             let name = format!("laminar_gemm_fp8_b128_fast_t{nt}");
             check_fp8(&name, nt, [(n as u32).div_ceil(8), 1, 1], &mut rng);
@@ -537,6 +579,28 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                 2.5e-2,
             );
 
+            let h_u4_buf = rt.alloc_buffer(nt * tk * id * 2).expect("h_u4_buf");
+            let p_gu_u4 = rt
+                .library_pipeline(&full_lib, "laminar_moe_int4_g128_gu_fast_u4_16l")
+                .expect("p_gu_u4");
+            rt.dispatch_device_buffers(
+                &p_gu_u4,
+                &[&x_buf, &gup_buf, &gus_buf, &ids_buf, &h_u4_buf],
+                as_bytes(&pg),
+                [(id as u32).div_ceil(8), tk as u32, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("gu m1 u4_16l");
+            let got_gu_u4 = read_bf16_f64(&h_u4_buf, nt * tk * id);
+            assert_bf16_close(
+                "laminar_moe_int4_g128_gu_fast_u4_16l",
+                &got_gu_u4,
+                &exp_gu,
+                2.5e-2,
+                2.5e-2,
+            );
+
             let h_bf_in: Vec<u16> = exp_gu.iter().map(|&v| f32_to_bf16_bits(v as f32)).collect();
             let h_in_buf = upload_slice(&rt, &h_bf_in);
             let y_buf = rt.alloc_buffer(nt * hd * 2).expect("y_buf");
@@ -590,11 +654,46 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                 2.5e-2,
                 2.5e-2,
             );
+
+            let tmp_buf = rt.alloc_buffer(nt * tk * hd * 2).expect("tmp_buf");
+            let y2_buf = rt.alloc_buffer(nt * hd * 2).expect("y2_buf");
+            let p_dn_pe = rt
+                .library_pipeline(&full_lib, "laminar_moe_int4_g128_dn_per_exp_u4_16l_2r")
+                .expect("p_dn_pe");
+            rt.dispatch_device_buffers(
+                &p_dn_pe,
+                &[&h_in_buf, &dnp_buf, &dns_buf, &ids_buf, &tmp_buf],
+                as_bytes(&pd),
+                [(hd as u32).div_ceil(16), tk as u32, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("dn per_exp");
+            let p_comb = rt
+                .library_pipeline(&full_lib, "laminar_moe_weighted_combine_fast_bf4")
+                .expect("p_comb");
+            rt.dispatch_device_buffers(
+                &p_comb,
+                &[&tmp_buf, &ids_buf, &wts_buf, &y2_buf],
+                as_bytes(&pd),
+                [(hd as u32 / 4).div_ceil(128), 1, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("dn comb");
+            let got_dn2 = read_bf16_f64(&y2_buf, nt * hd);
+            assert_bf16_close(
+                "laminar_moe_int4_g128_dn_per_exp_u4_16l_2r+combine",
+                &got_dn2,
+                &exp_dn,
+                2.5e-2,
+                2.5e-2,
+            );
         }
 
-        // 4B. CSR fast_u2 + Metal 4 CSR (M = 20 so expert 0 crosses BM=16 boundary!)
+        // 4B. CSR fast_u2 + Metal 4 CSR (M = 70 so expert 0 crosses BM=64 tile boundary!)
         {
-            let nt = 20usize;
+            let nt = 70usize;
             let x_bf: Vec<u16> = (0..nt * hd)
                 .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
                 .collect();
@@ -775,6 +874,16 @@ struct IhcFusedParams {
     hc_mag: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CompressedIndexerScoreParams {
+    n_queries: u32,
+    n_groups: u32,
+    n_heads: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
 fn read_f32(buf: &MetalBuffer, len: usize) -> Vec<f32> {
     let raw = &buf.as_bytes()[..len * 4];
     raw.as_chunks::<4>()
@@ -943,6 +1052,26 @@ fn metal4_hy41_ops_fast_paths_fp64_parity() {
         .expect("mla_fast_split4");
         let got_s4 = read_bf16_f64(&out_split4, n_tokens * n_heads * v_dim);
         assert_bf16_close("mla_fast_split4", &got_s4, &expected, 1.5e-2, 1.5e-2);
+
+        if has_m4 {
+            let out_m4 = rt
+                .alloc_buffer(n_tokens * n_heads * v_dim * 2)
+                .expect("out_m4");
+            let pipe_m4 = rt
+                .library_pipeline(&lib, "laminar_mla_sparse_kv_share_attn_sink_m4_32h")
+                .expect("mla_m4_32h");
+            rt.dispatch_device_buffers(
+                &pipe_m4,
+                &[&q_buf, &kv_buf, &idx_buf, &sk_buf, &out_m4],
+                as_bytes(&p),
+                [(n_heads as u32) / 32, n_tokens as u32, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("mla_m4_32h");
+            let got_m4 = read_bf16_f64(&out_m4, n_tokens * n_heads * v_dim);
+            assert_bf16_close("mla_m4_32h", &got_m4, &expected, 2.0e-2, 2.0e-2);
+        }
     }
 
     // 2. FP32-output MoE Router GEMM (coop_1r, t2..t8, m4_16x32x64, m4_64x32x64)
@@ -1258,5 +1387,66 @@ fn metal4_hy41_ops_fast_paths_fp64_parity() {
         assert_bf16_close("ihc_streams", &got_st, &exp_streams, 1e-2, 1e-2);
         assert_bf16_close("ihc_hidden", &got_oh, &exp_hidden, 1.5e-2, 1.5e-2);
         assert_bf16_close("ihc_post", &got_op, &exp_post, 1e-3, 1e-3);
+    }
+
+    // 6. Vectorized SIMD Compressed Indexer Group Scorer (head_dim=128)
+    {
+        let n_queries = 5usize;
+        let n_groups = 37usize;
+        let n_heads = 16usize;
+        let head_dim = 128usize;
+        let scale = 1.0f32 / ((n_heads * head_dim) as f32).sqrt();
+        let q: Vec<f32> = (0..n_queries * n_heads * head_dim)
+            .map(|_| rng.next_f32(-0.8, 0.8))
+            .collect();
+        let kg: Vec<f32> = (0..n_groups * head_dim)
+            .map(|_| rng.next_f32(-0.8, 0.8))
+            .collect();
+        let w: Vec<f32> = (0..n_queries * n_heads)
+            .map(|_| rng.next_f32(-0.5, 1.2))
+            .collect();
+        let mut expected = vec![0.0f64; n_queries * n_groups];
+        for qi in 0..n_queries {
+            for g in 0..n_groups {
+                let mut tot = 0.0f64;
+                for h in 0..n_heads {
+                    let mut d = 0.0f64;
+                    for c in 0..head_dim {
+                        d += f64::from(q[(qi * n_heads + h) * head_dim + c])
+                            * f64::from(kg[g * head_dim + c]);
+                    }
+                    tot += d.max(0.0) * f64::from(w[qi * n_heads + h]) * f64::from(scale);
+                }
+                expected[qi * n_groups + g] = tot;
+            }
+        }
+        let q_buf = upload_slice(&rt, &q);
+        let k_buf = upload_slice(&rt, &kg);
+        let w_buf = upload_slice(&rt, &w);
+        let o_buf = rt.alloc_buffer(n_queries * n_groups * 4).expect("o_buf");
+        let p = CompressedIndexerScoreParams {
+            n_queries: n_queries as u32,
+            n_groups: n_groups as u32,
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+            scale,
+        };
+        let pipe = rt
+            .library_pipeline(&lib, "laminar_compressed_indexer_group_score_fast_f4")
+            .expect("idx_score_fast_f4");
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&q_buf, &k_buf, &w_buf, &o_buf],
+            as_bytes(&p),
+            [(n_groups as u32).div_ceil(4), n_queries as u32, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("idx_score_fast_f4");
+        let got: Vec<f64> = read_f32(&o_buf, n_queries * n_groups)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        assert_bf16_close("idx_score_fast_f4", &got, &expected, 1e-4, 1e-4);
     }
 }
