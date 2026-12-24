@@ -211,7 +211,7 @@ static inline void bf16_gemm_tn_impl(
     }
 }
 
-template <uint R, uint NSG = 4u>
+template <uint R, uint NSG = 4u, bool USE_U2 = false>
 static inline void fp8_b128_gemv_u4_impl(
     device const bfloat* x,
     device const uchar* w,
@@ -231,8 +231,8 @@ static inline void fp8_b128_gemv_u4_impl(
     float acc[R];
     #pragma unroll
     for (uint r = 0u; r < R; ++r) acc[r] = 0.0f;
-    device const bfloat4* x4 = (device const bfloat4*)x;
-    if ((ulong(w) & 15ul) == 0ul) {
+    device const uint4* xu = (device const uint4*)x;
+    if constexpr (!USE_U2) {
         device const uint4* wu[R];
         #pragma unroll
         for (uint r = 0u; r < R; ++r) {
@@ -241,10 +241,12 @@ static inline void fp8_b128_gemv_u4_impl(
         }
         for (uint i = lane; i < k16; i += 32u) {
             float sc = s_row[i >> 3u];
-            float4 x0 = float4(x4[i * 4u + 0u]);
-            float4 x1 = float4(x4[i * 4u + 1u]);
-            float4 x2 = float4(x4[i * 4u + 2u]);
-            float4 x3 = float4(x4[i * 4u + 3u]);
+            uint4 xva = xu[i * 2u];
+            uint4 xvb = xu[i * 2u + 1u];
+            float4 x0 = float4(as_type<bfloat4>(xva.xy));
+            float4 x1 = float4(as_type<bfloat4>(xva.zw));
+            float4 x2 = float4(as_type<bfloat4>(xvb.xy));
+            float4 x3 = float4(as_type<bfloat4>(xvb.zw));
             #pragma unroll
             for (uint r = 0u; r < R; ++r) {
                 uint4 wv = wu[r][i];
@@ -262,10 +264,12 @@ static inline void fp8_b128_gemv_u4_impl(
         }
         for (uint i = lane; i < k16; i += 32u) {
             float sc = s_row[i >> 3u];
-            float4 x0 = float4(x4[i * 4u + 0u]);
-            float4 x1 = float4(x4[i * 4u + 1u]);
-            float4 x2 = float4(x4[i * 4u + 2u]);
-            float4 x3 = float4(x4[i * 4u + 3u]);
+            uint4 xva = xu[i * 2u];
+            uint4 xvb = xu[i * 2u + 1u];
+            float4 x0 = float4(as_type<bfloat4>(xva.xy));
+            float4 x1 = float4(as_type<bfloat4>(xva.zw));
+            float4 x2 = float4(as_type<bfloat4>(xvb.xy));
+            float4 x3 = float4(as_type<bfloat4>(xvb.zw));
             #pragma unroll
             for (uint r = 0u; r < R; ++r) {
                 uint2 wa = wu[r][i * 2u];
@@ -620,7 +624,6 @@ kernel void laminar_gemm_fp8_b128_fast_4r_u4(
     laminar_dm::fp8_b128_gemv_u4_impl<4u, 4u>(x, w, s, y, p, tgid, sg, lane);
 }
 
-[[max_total_threads_per_threadgroup(256)]]
 kernel void laminar_gemm_fp8_b128_fast_2r_u4_256(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -631,7 +634,34 @@ kernel void laminar_gemm_fp8_b128_fast_2r_u4_256(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    laminar_dm::fp8_b128_gemv_u4_impl<2u, 8u>(x, w, s, y, p, tgid, sg, lane);
+    laminar_dm::fp8_b128_gemv_u4_impl<2u, 8u, false>(x, w, s, y, p, tgid, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_fp8_b128_fast_2r_u2(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const float* s [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    laminar_dm::fp8_b128_gemv_u4_impl<2u, 4u, true>(x, w, s, y, p, tgid, sg, lane);
+}
+
+kernel void laminar_gemm_fp8_b128_fast_2r_u2_256(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const float* s [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    laminar_dm::fp8_b128_gemv_u4_impl<2u, 8u, true>(x, w, s, y, p, tgid, sg, lane);
 }
 
 // --- Strided Batched BF16 BMM M=1 Vectorized 2r 128-bit ---
@@ -1296,20 +1326,24 @@ kernel void laminar_bmm_strided_bf16_m4_64x32x64(
     laminar_dm::bmm_strided_m4_impl<64u, 32u, 64u>(x, w, y, p, tgid);
 }
 
-// --- Metal 4 CSR INT4-G128 MoE 64x32x64 (4x weight reuse, zero s_g/s_u/s_c TGEMEM!) ---
-[[max_total_threads_per_threadgroup(128)]]
-kernel void laminar_moe_int4_g128_gu_csr_m4(
-    device const bfloat* x [[buffer(0)]],
-    device const uint* gu_p [[buffer(1)]],
-    device const bfloat* gu_s [[buffer(2)]],
-    device const uint* uniq [[buffer(3)]],
-    device const uint* offs [[buffer(4)]],
-    device const uint* srt [[buffer(5)]],
-    device const uint* num_u [[buffer(6)]],
-    device bfloat* y [[buffer(7)]],
-    constant laminar_dm::MoeInt4GuParams& p [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+// --- Metal 4 CSR INT4-G128 MoE (BM=16 & BM=32 templated; zero s_g/s_u/s_c TGEMEM!) ---
+template <uint BM>
+static inline void moe_int4_gu_csr_m4_impl(
+    device const bfloat* x,
+    device const uint* gu_p,
+    device const bfloat* gu_s,
+    device const uint* uniq,
+    device const uint* offs,
+    device const uint* srt,
+    device const uint* num_u,
+    device bfloat* y,
+    threadgroup bfloat* s_x,
+    threadgroup bfloat* s_wg,
+    threadgroup bfloat* s_wu,
+    threadgroup uint* s_slot,
+    laminar_dm::MoeInt4GuParams p,
+    uint2 tgid,
+    uint tid
 ) {
     uint u = tgid.y;
     if (u >= num_u[0]) return;
@@ -1323,17 +1357,12 @@ kernel void laminar_moe_int4_g128_gu_csr_m4(
     uint kg = (p.hidden_dim + 127u) >> 7u;
     ulong two_i = ulong(p.inter_dim) * 2ul;
 
-    threadgroup bfloat s_x[64 * 64];
-    threadgroup bfloat s_wg[32 * 64];
-    threadgroup bfloat s_wu[32 * 64];
-    threadgroup uint   s_slot[64];
-
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        64u, 32u, 64u, false, true, false,
+        BM, 32u, 64u, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_x,  dextents<int, 2>(64, 64));
+    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_x,  dextents<int, 2>(64, BM));
     auto tG = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_wg, dextents<int, 2>(64, 32));
     auto tU = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_wu, dextents<int, 2>(64, 32));
 
@@ -1343,10 +1372,11 @@ kernel void laminar_moe_int4_g128_gu_csr_m4(
     bool col_ok = col_g < p.inter_dim;
     ulong gr = ulong(eid) * two_i + ulong(col_ok ? col_g : 0u);
     ulong ur = gr + ulong(p.inter_dim);
+    constexpr uint REPS = BM / 16u;
 
-    for (uint ti = 0u; ti < cnt; ti += 64u) {
-        uint bm = min(64u, cnt - ti);
-        if (tid < 64u) s_slot[tid] = (tid < bm) ? srt[lo + ti + tid] : 0u;
+    for (uint ti = 0u; ti < cnt; ti += BM) {
+        uint bm = min(BM, cnt - ti);
+        if (tid < BM) s_slot[tid] = (tid < bm) ? srt[lo + ti + tid] : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto cg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tG), float>();
         auto cu = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tU), float>();
@@ -1356,7 +1386,7 @@ kernel void laminar_moe_int4_g128_gu_csr_m4(
         }
         for (uint k0 = 0u; k0 < p.hidden_dim; k0 += 64u) {
             #pragma unroll
-            for (uint rep = 0u; rep < 4u; ++rep) {
+            for (uint rep = 0u; rep < REPS; ++rep) {
                 uint r = (tid >> 3u) + rep * 16u;
                 uint c = (tid & 7u) * 8u;
                 threadgroup bfloat4* sx4 = (threadgroup bfloat4*)(&s_x[r * 64u + c]);
@@ -1374,20 +1404,24 @@ kernel void laminar_moe_int4_g128_gu_csr_m4(
             if (col_ok && kc < p.hidden_dim) {
                 uint wi = kc >> 3u;
                 uint grp = kc >> 7u;
-                float gsc = float(gu_s[gr * ulong(kg) + ulong(grp)]);
-                float usc = float(gu_s[ur * ulong(kg) + ulong(grp)]);
+                half gsc = half(float(gu_s[gr * ulong(kg) + ulong(grp)]));
+                half usc = half(float(gu_s[ur * ulong(kg) + ulong(grp)]));
+                uint2 gw2 = ((device const uint2*)(gu_p + gr * ulong(kw)))[wi >> 1u];
+                uint2 uw2 = ((device const uint2*)(gu_p + ur * ulong(kw)))[wi >> 1u];
+                uint gws[2] = {gw2.x, gw2.y};
+                uint uws[2] = {uw2.x, uw2.y};
                 #pragma unroll
                 for (uint wj = 0u; wj < 2u; ++wj) {
-                    uint gw = gu_p[gr * ulong(kw) + ulong(wi + wj)];
-                    uint uw = gu_p[ur * ulong(kw) + ulong(wi + wj)];
+                    uint gw = gws[wj];
+                    uint uw = uws[wj];
                     ushort4 ga = ushort4((gw&0xfu)|0x6400u, ((gw>>4u)&0xfu)|0x6400u, ((gw>>8u)&0xfu)|0x6400u, ((gw>>12u)&0xfu)|0x6400u);
                     ushort4 gb = ushort4(((gw>>16u)&0xfu)|0x6400u, ((gw>>20u)&0xfu)|0x6400u, ((gw>>24u)&0xfu)|0x6400u, (gw>>28u)|0x6400u);
                     ushort4 ua = ushort4((uw&0xfu)|0x6400u, ((uw>>4u)&0xfu)|0x6400u, ((uw>>8u)&0xfu)|0x6400u, ((uw>>12u)&0xfu)|0x6400u);
                     ushort4 ub = ushort4(((uw>>16u)&0xfu)|0x6400u, ((uw>>20u)&0xfu)|0x6400u, ((uw>>24u)&0xfu)|0x6400u, (uw>>28u)|0x6400u);
-                    sg4[wj * 2u]      = bfloat4(float4(as_type<half4>(ga) - half4(1032.0h)) * gsc);
-                    sg4[wj * 2u + 1u] = bfloat4(float4(as_type<half4>(gb) - half4(1032.0h)) * gsc);
-                    su4[wj * 2u]      = bfloat4(float4(as_type<half4>(ua) - half4(1032.0h)) * usc);
-                    su4[wj * 2u + 1u] = bfloat4(float4(as_type<half4>(ub) - half4(1032.0h)) * usc);
+                    sg4[wj * 2u]      = bfloat4((as_type<half4>(ga) - half4(1032.0h)) * gsc);
+                    sg4[wj * 2u + 1u] = bfloat4((as_type<half4>(gb) - half4(1032.0h)) * gsc);
+                    su4[wj * 2u]      = bfloat4((as_type<half4>(ua) - half4(1032.0h)) * usc);
+                    su4[wj * 2u + 1u] = bfloat4((as_type<half4>(ub) - half4(1032.0h)) * usc);
                 }
             } else {
                 #pragma unroll
@@ -1414,19 +1448,22 @@ kernel void laminar_moe_int4_g128_gu_csr_m4(
     }
 }
 
-[[max_total_threads_per_threadgroup(128)]]
-kernel void laminar_moe_int4_g128_dn_csr_m4(
-    device const bfloat* h [[buffer(0)]],
-    device const uint* dn_p [[buffer(1)]],
-    device const bfloat* dn_s [[buffer(2)]],
-    device const uint* uniq [[buffer(3)]],
-    device const uint* offs [[buffer(4)]],
-    device const uint* srt [[buffer(5)]],
-    device const uint* num_u [[buffer(6)]],
-    device bfloat* y [[buffer(7)]],
-    constant laminar_dm::MoeInt4DnParams& p [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+template <uint BM>
+static inline void moe_int4_dn_csr_m4_impl(
+    device const bfloat* h,
+    device const uint* dn_p,
+    device const bfloat* dn_s,
+    device const uint* uniq,
+    device const uint* offs,
+    device const uint* srt,
+    device const uint* num_u,
+    device bfloat* y,
+    threadgroup bfloat* s_h,
+    threadgroup bfloat* s_w,
+    threadgroup uint* s_slot,
+    laminar_dm::MoeInt4DnParams p,
+    uint2 tgid,
+    uint tid
 ) {
     uint u = tgid.y;
     if (u >= num_u[0]) return;
@@ -1439,16 +1476,12 @@ kernel void laminar_moe_int4_g128_dn_csr_m4(
     uint kw = p.inter_dim >> 3u;
     uint kg = (p.inter_dim + 127u) >> 7u;
 
-    threadgroup bfloat s_h[64 * 64];
-    threadgroup bfloat s_w[32 * 64];
-    threadgroup uint   s_slot[64];
-
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        64u, 32u, 64u, false, true, false,
+        BM, 32u, 64u, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_h, dextents<int, 2>(64, 64));
+    auto tA = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_h, dextents<int, 2>(64, BM));
     auto tB = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w, dextents<int, 2>(64, 32));
 
     uint wr_l = tid >> 2u;
@@ -1456,17 +1489,18 @@ kernel void laminar_moe_int4_g128_dn_csr_m4(
     uint col_g = n0 + wr_l;
     bool col_ok = col_g < p.hidden_dim;
     ulong dr = ulong(eid) * ulong(p.hidden_dim) + ulong(col_ok ? col_g : 0u);
+    constexpr uint REPS = BM / 16u;
 
-    for (uint ti = 0u; ti < cnt; ti += 64u) {
-        uint bm = min(64u, cnt - ti);
-        if (tid < 64u) s_slot[tid] = (tid < bm) ? srt[lo + ti + tid] : 0u;
+    for (uint ti = 0u; ti < cnt; ti += BM) {
+        uint bm = min(BM, cnt - ti);
+        if (tid < BM) s_slot[tid] = (tid < bm) ? srt[lo + ti + tid] : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto cc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
         #pragma clang loop unroll(full)
         for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = 0.0f;
         for (uint k0 = 0u; k0 < p.inter_dim; k0 += 64u) {
             #pragma unroll
-            for (uint rep = 0u; rep < 4u; ++rep) {
+            for (uint rep = 0u; rep < REPS; ++rep) {
                 uint r = (tid >> 3u) + rep * 16u;
                 uint c = (tid & 7u) * 8u;
                 threadgroup bfloat4* sh4 = (threadgroup bfloat4*)(&s_h[r * 64u + c]);
@@ -1482,14 +1516,16 @@ kernel void laminar_moe_int4_g128_dn_csr_m4(
             if (col_ok && kc < p.inter_dim) {
                 uint wi = kc >> 3u;
                 uint grp = kc >> 7u;
-                float dsc = float(dn_s[dr * ulong(kg) + ulong(grp)]);
+                half dsc = half(float(dn_s[dr * ulong(kg) + ulong(grp)]));
+                uint2 dw2 = ((device const uint2*)(dn_p + dr * ulong(kw)))[wi >> 1u];
+                uint dws[2] = {dw2.x, dw2.y};
                 #pragma unroll
                 for (uint wj = 0u; wj < 2u; ++wj) {
-                    uint dw = dn_p[dr * ulong(kw) + ulong(wi + wj)];
+                    uint dw = dws[wj];
                     ushort4 da = ushort4((dw&0xfu)|0x6400u, ((dw>>4u)&0xfu)|0x6400u, ((dw>>8u)&0xfu)|0x6400u, ((dw>>12u)&0xfu)|0x6400u);
                     ushort4 db = ushort4(((dw>>16u)&0xfu)|0x6400u, ((dw>>20u)&0xfu)|0x6400u, ((dw>>24u)&0xfu)|0x6400u, (dw>>28u)|0x6400u);
-                    sw4[wj * 2u]      = bfloat4(float4(as_type<half4>(da) - half4(1032.0h)) * dsc);
-                    sw4[wj * 2u + 1u] = bfloat4(float4(as_type<half4>(db) - half4(1032.0h)) * dsc);
+                    sw4[wj * 2u]      = bfloat4((as_type<half4>(da) - half4(1032.0h)) * dsc);
+                    sw4[wj * 2u + 1u] = bfloat4((as_type<half4>(db) - half4(1032.0h)) * dsc);
                 }
             } else {
                 #pragma unroll
@@ -1512,6 +1548,82 @@ kernel void laminar_moe_int4_g128_dn_csr_m4(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_int4_g128_gu_csr_m4(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* gu_p [[buffer(1)]],
+    device const bfloat* gu_s [[buffer(2)]],
+    device const uint* uniq [[buffer(3)]],
+    device const uint* offs [[buffer(4)]],
+    device const uint* srt [[buffer(5)]],
+    device const uint* num_u [[buffer(6)]],
+    device bfloat* y [[buffer(7)]],
+    constant laminar_dm::MoeInt4GuParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat s_x[16 * 64], s_wg[32 * 64], s_wu[32 * 64];
+    threadgroup uint s_slot[16];
+    moe_int4_gu_csr_m4_impl<16u>(x, gu_p, gu_s, uniq, offs, srt, num_u, y, s_x, s_wg, s_wu, s_slot, p, tgid, tid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_int4_g128_gu_csr_m4_32(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* gu_p [[buffer(1)]],
+    device const bfloat* gu_s [[buffer(2)]],
+    device const uint* uniq [[buffer(3)]],
+    device const uint* offs [[buffer(4)]],
+    device const uint* srt [[buffer(5)]],
+    device const uint* num_u [[buffer(6)]],
+    device bfloat* y [[buffer(7)]],
+    constant laminar_dm::MoeInt4GuParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat s_x[32 * 64], s_wg[32 * 64], s_wu[32 * 64];
+    threadgroup uint s_slot[32];
+    moe_int4_gu_csr_m4_impl<32u>(x, gu_p, gu_s, uniq, offs, srt, num_u, y, s_x, s_wg, s_wu, s_slot, p, tgid, tid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_int4_g128_dn_csr_m4(
+    device const bfloat* h [[buffer(0)]],
+    device const uint* dn_p [[buffer(1)]],
+    device const bfloat* dn_s [[buffer(2)]],
+    device const uint* uniq [[buffer(3)]],
+    device const uint* offs [[buffer(4)]],
+    device const uint* srt [[buffer(5)]],
+    device const uint* num_u [[buffer(6)]],
+    device bfloat* y [[buffer(7)]],
+    constant laminar_dm::MoeInt4DnParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat s_h[16 * 64], s_w[32 * 64];
+    threadgroup uint s_slot[16];
+    moe_int4_dn_csr_m4_impl<16u>(h, dn_p, dn_s, uniq, offs, srt, num_u, y, s_h, s_w, s_slot, p, tgid, tid);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_int4_g128_dn_csr_m4_32(
+    device const bfloat* h [[buffer(0)]],
+    device const uint* dn_p [[buffer(1)]],
+    device const bfloat* dn_s [[buffer(2)]],
+    device const uint* uniq [[buffer(3)]],
+    device const uint* offs [[buffer(4)]],
+    device const uint* srt [[buffer(5)]],
+    device const uint* num_u [[buffer(6)]],
+    device bfloat* y [[buffer(7)]],
+    constant laminar_dm::MoeInt4DnParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat s_h[32 * 64], s_w[32 * 64];
+    threadgroup uint s_slot[32];
+    moe_int4_dn_csr_m4_impl<32u>(h, dn_p, dn_s, uniq, offs, srt, num_u, y, s_h, s_w, s_slot, p, tgid, tid);
 }
 #endif
 ";

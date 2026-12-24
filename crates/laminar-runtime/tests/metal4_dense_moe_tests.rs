@@ -346,26 +346,38 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                 n: n as u32,
                 k: k as u32,
             };
-            let pipe = rt
-                .library_pipeline(&full_lib, "laminar_gemm_fp8_b128_fast_2r_u4_256")
-                .expect("fp8_2r_u4_256");
-            rt.dispatch_device_buffers(
-                &pipe,
-                &[&x_buf, &w_buf, &s_buf, &y_buf],
-                as_bytes(&p),
-                [(n as u32).div_ceil(16), 1, 1],
-                [256, 1, 1],
-                1,
-            )
-            .expect("fp8_2r_u4_256");
-            let got = read_bf16_f64(&y_buf, n);
-            assert_bf16_close(
+            for entry in [
                 "laminar_gemm_fp8_b128_fast_2r_u4_256",
-                &got,
-                &expected,
-                2.5e-2,
-                2.5e-2,
-            );
+                "laminar_gemm_fp8_b128_fast_2r_u2_256",
+            ] {
+                let pipe = rt.library_pipeline(&full_lib, entry).expect(entry);
+                rt.dispatch_device_buffers(
+                    &pipe,
+                    &[&x_buf, &w_buf, &s_buf, &y_buf],
+                    as_bytes(&p),
+                    [(n as u32).div_ceil(16), 1, 1],
+                    [256, 1, 1],
+                    1,
+                )
+                .expect(entry);
+                let got = read_bf16_f64(&y_buf, n);
+                assert_bf16_close(entry, &got, &expected, 2.5e-2, 2.5e-2);
+            }
+            {
+                let entry = "laminar_gemm_fp8_b128_fast_2r_u2";
+                let pipe = rt.library_pipeline(&full_lib, entry).expect(entry);
+                rt.dispatch_device_buffers(
+                    &pipe,
+                    &[&x_buf, &w_buf, &s_buf, &y_buf],
+                    as_bytes(&p),
+                    [(n as u32).div_ceil(8), 1, 1],
+                    [128, 1, 1],
+                    1,
+                )
+                .expect(entry);
+                let got = read_bf16_f64(&y_buf, n);
+                assert_bf16_close(entry, &got, &expected, 2.5e-2, 2.5e-2);
+            }
         }
         for nt in 2usize..=8usize {
             let name = format!("laminar_gemm_fp8_b128_fast_t{nt}");
@@ -772,8 +784,12 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                     "laminar_moe_int4_g128_gu_csr_m4",
                     [(id as u32).div_ceil(32), nu, 1],
                 ),
+                (
+                    "laminar_moe_int4_g128_gu_csr_m4_32",
+                    [(id as u32).div_ceil(32), nu, 1],
+                ),
             ] {
-                if entry.ends_with("_m4") && !has_m4 {
+                if (entry.ends_with("_m4") || entry.ends_with("_m4_32")) && !has_m4 {
                     continue;
                 }
                 let out_buf = rt.alloc_buffer(nt * tk * id * 2).expect("out_buf");
@@ -802,8 +818,12 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                     "laminar_moe_int4_g128_dn_csr_m4",
                     [(hd as u32).div_ceil(32), nu, 1],
                 ),
+                (
+                    "laminar_moe_int4_g128_dn_csr_m4_32",
+                    [(hd as u32).div_ceil(32), nu, 1],
+                ),
             ] {
-                if entry.ends_with("_m4") && !has_m4 {
+                if (entry.ends_with("_m4") || entry.ends_with("_m4_32")) && !has_m4 {
                     continue;
                 }
                 let out_buf = rt.alloc_buffer(nt * tk * hd * 2).expect("out_buf");
