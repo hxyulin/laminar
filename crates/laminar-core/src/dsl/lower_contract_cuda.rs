@@ -246,7 +246,9 @@ fn emit_dense_gemv_cuda(
     }
 
     if pdl_enabled {
-        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+        // Unconditional `griddepcontrol.wait` guarantees PDL CFG-completeness (#5088) across
+        // all CTA paths (and is a hardware no-op when launched without a PDL predecessor).
+        let _ = writeln!(out, "    (void)pdl_active;\n    siphon_dsl::pdl_wait();");
     } else {
         let _ = writeln!(out, "    (void)pdl_active;");
     }
