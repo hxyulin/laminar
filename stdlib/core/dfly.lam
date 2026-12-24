@@ -290,3 +290,292 @@ kernel laminar_mla_sparse_kv_share_attn_sink_bf16(
     }
 }
 
+
+#[doc("Canonical fused MLA KV RMSNorm + interleaved RoPE into compressed KV cache and absorbed Q rotary slice (zero CPU-GPU sync).")]
+kernel laminar_mla_kv_rope_prep_bf16(
+    act q_buf: bf16,
+    act kv_a: bf16,
+    weight kv_a_norm_w: bf16,
+    state kv_cache: bf16,
+    state q_abs: bf16,
+    param n_toks: u32,
+    param n_q: u32,
+    param kv_lora: u32,
+    param qk_nope: u32,
+    param qk_rope: u32,
+    param pos0: u32,
+    param kv_dst_base: u32,
+    param rms_eps: f32,
+    param rope_theta: f32,
+) {
+    block {
+        shared s_red: [f32; 128];
+
+        let b: u32 = bid_x();
+        let t: u32 = bid_y();
+        if_uniform (b > n_q || t >= n_toks) { return; }
+        let tid: u32 = tid_x();
+        let pos: u32 = pos0 + t;
+        let latent_dim: u32 = kv_lora + qk_rope;
+        let half_rope: u32 = qk_rope >> 1u;
+        if_uniform (b == n_q) {
+            let src_base: u64 = u64(t) * u64(latent_dim);
+            let dst_base: u64 = u64(kv_dst_base + t) * u64(latent_dim);
+            let sum_sq: f32 = 0.0;
+            lane_for d in tid..kv_lora step 128u {
+                let v: f32 = bf16_to_f32(kv_a[src_base + u64(d)]);
+                sum_sq = fma(v, v, sum_sq);
+            }
+            let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 128);
+            let inv_rms: f32 = rsqrt(total_sq / f32(kv_lora) + rms_eps);
+            lane_for d in tid..kv_lora step 128u {
+                let v: f32 = bf16_to_f32(kv_a[src_base + u64(d)]);
+                let w: f32 = bf16_to_f32(kv_a_norm_w[u64(d)]);
+                kv_cache[dst_base + u64(d)] = f32_to_bf16(v * inv_rms * w);
+            }
+            lane_for i in tid..half_rope step 128u {
+                let freq: f32 = f32(pos) * pow(rope_theta, -f32(i << 1u) / f32(qk_rope));
+                let cs: f32 = cos(freq);
+                let sn: f32 = sin(freq);
+                let r_off: u64 = u64(kv_lora) + u64(i << 1u);
+                let x0: f32 = bf16_to_f32(kv_a[src_base + r_off]);
+                let x1: f32 = bf16_to_f32(kv_a[src_base + r_off + 1u64]);
+                kv_cache[dst_base + r_off] = f32_to_bf16(x0 * cs - x1 * sn);
+                kv_cache[dst_base + r_off + 1u64] = f32_to_bf16(fma(x0, sn, x1 * cs));
+            }
+        } else {
+            let qk_dim: u32 = qk_nope + qk_rope;
+            let q_src_base: u64 = (u64(t) * u64(n_q) + u64(b)) * u64(qk_dim) + u64(qk_nope);
+            let q_dst_base: u64 = (u64(t) * u64(n_q) + u64(b)) * u64(latent_dim) + u64(kv_lora);
+            lane_for i in tid..half_rope step 128u {
+                let freq: f32 = f32(pos) * pow(rope_theta, -f32(i << 1u) / f32(qk_rope));
+                let cs: f32 = cos(freq);
+                let sn: f32 = sin(freq);
+                let off: u64 = u64(i << 1u);
+                let x0: f32 = bf16_to_f32(q_buf[q_src_base + off]);
+                let x1: f32 = bf16_to_f32(q_buf[q_src_base + off + 1u64]);
+                q_abs[q_dst_base + off] = f32_to_bf16(x0 * cs - x1 * sn);
+                q_abs[q_dst_base + off + 1u64] = f32_to_bf16(fma(x0, sn, x1 * cs));
+            }
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical GPU sliding-window / full-causal MLA top-K index builder: topk_indices[t, j] = (start + j <= pos) ? (start + j) : -1.")]
+kernel laminar_mla_swa_topk_i32(
+    out topk_indices: i32,
+    param n_toks: u32,
+    param topk_w: u32,
+    param pos0: u32,
+    param window: u32,
+) {
+    block {
+        let t: u32 = bid_y();
+        if_uniform (t >= n_toks) { return; }
+        let j: u32 = bid_x() * 128u + tid_x();
+        lane_if (j < topk_w) {
+            let pos: u32 = pos0 + t;
+            let start: u32 = select(pos + 1u > window, pos + 1u - window, 0u);
+            let cand: u32 = start + j;
+            let val: i32 = select(cand <= pos, i32(cand), -1i);
+            topk_indices[u64(t) * u64(topk_w) + u64(j)] = val;
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical GPU BF16 -> FP32 slice append for compressed indexer token keys.")]
+kernel laminar_indexer_tok_k_append_f32(
+    act src_bf16: bf16,
+    state dst_f32: f32,
+    param n_toks: u32,
+    param dim: u32,
+    param dst_row_base: u32,
+) {
+    block {
+        let t: u32 = bid_x();
+        if_uniform (t >= n_toks) { return; }
+        let src_base: u64 = u64(t) * u64(dim);
+        let dst_base: u64 = u64(dst_row_base + t) * u64(dim);
+        lane_for d in tid_x()..dim step 128u {
+            dst_f32[dst_base + u64(d)] = bf16_to_f32(src_bf16[src_base + u64(d)]);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical fused compressed indexer FP32 gated group-pooling + BF16 round-trip + interleaved RoPE writing directly into idx_grp_k.")]
+kernel laminar_compressed_indexer_key_pool_rope_f32(
+    act tok_keys: f32,
+    weight w_v: f32,
+    weight w_g: f32,
+    weight pos_bias: f32,
+    weight norm_w: f32,
+    state grp_keys: f32,
+    param n_groups: u32,
+    param group_size: u32,
+    param head_dim: u32,
+    param rope_offset: u32,
+    param rope_dim: u32,
+    param tok_row_base: u32,
+    param grp_row_base: u32,
+    param first_group_pos: u32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    block {
+        shared s_buf: [f32; 256];
+        shared s_red: [f32; 128];
+
+        let gi: u32 = bid_x();
+        if_uniform (gi >= n_groups) { return; }
+        let tid: u32 = tid_x();
+        let sum_sq: f32 = 0.0;
+        lane_for d in tid..head_dim step 128u {
+            let w_row: u64 = u64(d) * u64(head_dim);
+            let max_g: f32 = 0.0;
+            let sum_e: f32 = 0.0;
+            let acc_v: f32 = 0.0;
+            lane_for r in 0u..group_size {
+                let k_base: u64 = u64(tok_row_base + gi * group_size + r) * u64(head_dim);
+                let v_dot: f32 = 0.0;
+                let g_dot: f32 = pos_bias[u64(r) * u64(head_dim) + u64(d)];
+                lane_for k in 0u..head_dim {
+                    let kv: f32 = tok_keys[k_base + u64(k)];
+                    v_dot = fma(w_v[w_row + u64(k)], kv, v_dot);
+                    g_dot = fma(w_g[w_row + u64(k)], kv, g_dot);
+                }
+                let new_max: f32 = select(r == 0u, g_dot, max(max_g, g_dot));
+                let rescale: f32 = select(r == 0u, 0.0, exp(max_g - new_max));
+                let e_val: f32 = exp(g_dot - new_max);
+                sum_e = fma(sum_e, rescale, e_val);
+                acc_v = fma(acc_v, rescale, e_val * v_dot);
+                max_g = new_max;
+            }
+            let pooled: f32 = acc_v / sum_e;
+            store<f32>(shared, s_buf, d, pooled, scope = disjoint);
+            sum_sq = fma(pooled, pooled, sum_sq);
+        }
+        let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 128);
+        let inv_rms: f32 = rsqrt(total_sq / f32(head_dim) + eps);
+        lane_for d in tid..head_dim step 128u {
+            let normed: f32 = load<f32>(shared, s_buf, d, scope = disjoint) * inv_rms * norm_w[u64(d)];
+            store<f32>(shared, s_buf, d, bf16_to_f32(f32_to_bf16(normed)), scope = disjoint);
+        }
+        sync(cta, shared);
+        let out_base: u64 = u64(grp_row_base + gi) * u64(head_dim);
+        lane_for d in tid..rope_offset step 128u {
+            grp_keys[out_base + u64(d)] = load<f32>(shared, s_buf, d, scope = disjoint);
+        }
+        let half_rope: u32 = rope_dim >> 1u;
+        let pos: u32 = (first_group_pos + gi) * group_size;
+        lane_for i in tid..half_rope step 128u {
+            let freq: f32 = f32(pos) * pow(rope_theta, -f32(i << 1u) / f32(rope_dim));
+            let cs: f32 = cos(freq);
+            let sn: f32 = sin(freq);
+            let idx0: u32 = rope_offset + (i << 1u);
+            let x0: f32 = load<f32>(shared, s_buf, idx0, scope = disjoint);
+            let x1: f32 = load<f32>(shared, s_buf, idx0 + 1u, scope = disjoint);
+            grp_keys[out_base + u64(idx0)] = x0 * cs - x1 * sn;
+            grp_keys[out_base + u64(idx0 + 1u)] = fma(x0, sn, x1 * cs);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical GPU HYV4FlashEngramLayer gated residual injection directly into iHC streams [n_toks, hc_mult, hidden] (zero CPU-GPU sync).")]
+kernel laminar_engram_gated_residual_bf16(
+    act val_proj: bf16,
+    act key_projs: bf16,
+    weight val_bias: f32,
+    weight key_biases: f32,
+    weight norm_key: f32,
+    weight norm_query: f32,
+    weight pre_gamma: f32,
+    weight hc_scales: f32,
+    meta active_mask: u32,
+    state streams: bf16,
+    param n_toks: u32,
+    param hc_mult: u32,
+    param hidden: u32,
+    param eps: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let t: u32 = bid_x();
+        if_uniform (t >= n_toks) { return; }
+        if_uniform (active_mask[u64(t)] == 0u) { return; }
+        let tid: u32 = tid_x();
+        let h64: u64 = u64(hidden);
+        let val_base: u64 = u64(t) * h64;
+        let v_sq: f32 = 0.0;
+        lane_for d in tid..hidden step 256u {
+            let vv: f32 = bf16_to_f32(val_proj[val_base + u64(d)]) + val_bias[u64(d)];
+            v_sq = fma(vv, vv, v_sq);
+        }
+        let v_tot: f32 = block_reduce_sum(v_sq, s_red, 256);
+        let v_inv_rms: f32 = rsqrt(v_tot / f32(hidden) + eps);
+        let inv_sqrt_h: f32 = rsqrt(f32(hidden));
+        let tok_key_stride: u64 = u64(n_toks) * h64;
+        for_uniform s in 0u..hc_mult {
+            let s_param_base: u64 = u64(s) * h64;
+            let key_base: u64 = u64(s) * tok_key_stride + val_base;
+            let st_base: u64 = (u64(t) * u64(hc_mult) + u64(s)) * h64;
+            let k_sq: f32 = 0.0;
+            let q_sq: f32 = 0.0;
+            lane_for d in tid..hidden step 256u {
+                let d64: u64 = u64(d);
+                let kv: f32 = bf16_to_f32(key_projs[key_base + d64]) + key_biases[s_param_base + d64];
+                let qv: f32 = bf16_to_f32(streams[st_base + d64]);
+                k_sq = fma(kv, kv, k_sq);
+                q_sq = fma(qv, qv, q_sq);
+            }
+            let k_tot: f32 = block_reduce_sum(k_sq, s_red, 256);
+            let q_tot: f32 = block_reduce_sum(q_sq, s_red, 256);
+            let k_inv_rms: f32 = rsqrt(k_tot / f32(hidden) + eps);
+            let q_inv_rms: f32 = rsqrt(q_tot / f32(hidden) + eps);
+            let dot: f32 = 0.0;
+            lane_for d in tid..hidden step 256u {
+                let d64: u64 = u64(d);
+                let kv: f32 = (bf16_to_f32(key_projs[key_base + d64]) + key_biases[s_param_base + d64]) * k_inv_rms * norm_key[s_param_base + d64];
+                let qv: f32 = bf16_to_f32(streams[st_base + d64]) * q_inv_rms * norm_query[s_param_base + d64];
+                dot = fma(kv, qv, dot);
+            }
+            let total_dot: f32 = block_reduce_sum(dot, s_red, 256);
+            let g_raw: f32 = total_dot * inv_sqrt_h;
+            let g_mag: f32 = sqrt(max(abs(g_raw), 1e-6));
+            let g_signed: f32 = select(g_raw < 0.0, -g_mag, g_mag);
+            let gate: f32 = sigmoid(g_signed);
+            lane_for d in tid..hidden step 256u {
+                let d64: u64 = u64(d);
+                let main_d: f32 = (bf16_to_f32(val_proj[val_base + d64]) + val_bias[d64]) * v_inv_rms * pre_gamma[d64];
+                let prev: f32 = bf16_to_f32(streams[st_base + d64]);
+                let delta: f32 = (gate + hc_scales[s_param_base + d64]) * main_d;
+                streams[st_base + d64] = f32_to_bf16(prev + delta);
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+

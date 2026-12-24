@@ -155,7 +155,7 @@ kernel laminar_gemm_fp8_b32_ue8m0_bf16 {
     );
 }
 
-#[doc("Canonical block-128x128 FP8 E4M3fn + FP32 scale W8A16 GEMM: Y[m, n] = sum_k X[m, k] * dequant_e4m3(W[n, k]) * S[n/128, k/128].")]
+#[doc("Canonical block-128x128 FP8 E4M3fn + FP32 scale W8A16 GEMM (BM=4 M-tiled): Y[m, n] = sum_k X[m, k] * dequant_e4m3(W[n, k]) * S[n/128, k/128].")]
 kernel laminar_gemm_fp8_b128_bf16(
     act x: bf16,
     weight w: u8,
@@ -166,47 +166,110 @@ kernel laminar_gemm_fp8_b128_bf16(
     param k: u32,
 ) {
     block {
-        let row: u32 = bid_y();
-        if_uniform (row >= m) { return; }
+        let m0: u32 = bid_y() * 4u;
+        if_uniform (m0 >= m) { return; }
         let w_id: u32 = warp_id();
         let lane: u32 = lane_id();
         let col: u32 = bid_x() * 4u + w_id;
         let col_ok: bool = col < n;
         let k_blocks: u32 = k + 127u >> 7u;
-        let x_base: u64 = u64(row) * u64(k);
         let w_base: u64 = u64(col) * u64(k);
         let s_row_base: u64 = u64(col >> 7u) * u64(k_blocks);
-        let acc: f32 = 0.0;
-        lane_if (col_ok) {
-            lane_for blk in 0u..k_blocks {
-                let k_start: u32 = blk << 7u;
-                let sc: f32 = scales[s_row_base + u64(blk)];
-                lane_if (k_start + 128u <= k) {
-                    let k0: u32 = k_start + (lane << 2u);
-                    let xb: u64 = x_base + u64(k0);
-                    let wb: u64 = w_base + u64(k0);
-                    let b0: f32 = bf16_to_f32(x[xb + 0u64]) * e4m3_to_f32(w[wb + 0u64]);
-                    let b1: f32 = bf16_to_f32(x[xb + 1u64]) * e4m3_to_f32(w[wb + 1u64]);
-                    let b2: f32 = bf16_to_f32(x[xb + 2u64]) * e4m3_to_f32(w[wb + 2u64]);
-                    let b3: f32 = bf16_to_f32(x[xb + 3u64]) * e4m3_to_f32(w[wb + 3u64]);
-                    acc = fma(b0 + b1 + (b2 + b3), sc, acc);
-                } else {
-                    let blk_acc: f32 = 0.0;
-                    lane_for sub in 0u..4u {
-                        let kk: u32 = k_start + (lane << 2u) + sub;
-                        lane_if (kk < k) {
-                            let xv: f32 = bf16_to_f32(x[x_base + u64(kk)]);
-                            let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]);
-                            blk_acc = fma(xv, wv, blk_acc);
+        if_uniform (m0 + 1u == m) {
+            let x_base: u64 = u64(m0) * u64(k);
+            let acc: f32 = 0.0;
+            lane_if (col_ok) {
+                lane_for blk in 0u..k_blocks {
+                    let k_start: u32 = blk << 7u;
+                    let sc: f32 = scales[s_row_base + u64(blk)];
+                    lane_if (k_start + 128u <= k) {
+                        let k0: u32 = k_start + (lane << 2u);
+                        let xb: u64 = x_base + u64(k0);
+                        let wb: u64 = w_base + u64(k0);
+                        let b0: f32 = bf16_to_f32(x[xb + 0u64]) * e4m3_to_f32(w[wb + 0u64]);
+                        let b1: f32 = bf16_to_f32(x[xb + 1u64]) * e4m3_to_f32(w[wb + 1u64]);
+                        let b2: f32 = bf16_to_f32(x[xb + 2u64]) * e4m3_to_f32(w[wb + 2u64]);
+                        let b3: f32 = bf16_to_f32(x[xb + 3u64]) * e4m3_to_f32(w[wb + 3u64]);
+                        acc = fma(b0 + b1 + (b2 + b3), sc, acc);
+                    } else {
+                        let blk_acc: f32 = 0.0;
+                        lane_for sub in 0u..4u {
+                            let kk: u32 = k_start + (lane << 2u) + sub;
+                            lane_if (kk < k) {
+                                let xv: f32 = bf16_to_f32(x[x_base + u64(kk)]);
+                                let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]);
+                                blk_acc = fma(xv, wv, blk_acc);
+                            }
                         }
+                        acc = fma(blk_acc, sc, acc);
                     }
-                    acc = fma(blk_acc, sc, acc);
                 }
             }
-        }
-        let total: f32 = warp_reduce_sum(acc);
-        lane_if (col_ok && lane == 0u) {
-            y[u64(row) * u64(n) + u64(col)] = f32_to_bf16(total);
+            let total: f32 = warp_reduce_sum(acc);
+            lane_if (col_ok && lane == 0u) {
+                y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(total);
+            }
+        } else {
+            let m1: u32 = min(m0 + 1u, m - 1u);
+            let m2: u32 = min(m0 + 2u, m - 1u);
+            let m3: u32 = min(m0 + 3u, m - 1u);
+            let x0_base: u64 = u64(m0) * u64(k);
+            let x1_base: u64 = u64(m1) * u64(k);
+            let x2_base: u64 = u64(m2) * u64(k);
+            let x3_base: u64 = u64(m3) * u64(k);
+            let acc0: f32 = 0.0;
+            let acc1: f32 = 0.0;
+            let acc2: f32 = 0.0;
+            let acc3: f32 = 0.0;
+            lane_if (col_ok) {
+                lane_for blk in 0u..k_blocks {
+                    let k_start: u32 = blk << 7u;
+                    let sc: f32 = scales[s_row_base + u64(blk)];
+                    lane_if (k_start + 128u <= k) {
+                        let k0: u32 = k_start + (lane << 2u);
+                        let wb: u64 = w_base + u64(k0);
+                        let w0: f32 = e4m3_to_f32(w[wb + 0u64]) * sc;
+                        let w1: f32 = e4m3_to_f32(w[wb + 1u64]) * sc;
+                        let w2: f32 = e4m3_to_f32(w[wb + 2u64]) * sc;
+                        let w3: f32 = e4m3_to_f32(w[wb + 3u64]) * sc;
+                        let xb0: u64 = x0_base + u64(k0);
+                        acc0 = fma(bf16_to_f32(x[xb0 + 0u64]), w0, fma(bf16_to_f32(x[xb0 + 1u64]), w1, fma(bf16_to_f32(x[xb0 + 2u64]), w2, fma(bf16_to_f32(x[xb0 + 3u64]), w3, acc0))));
+                        let xb1: u64 = x1_base + u64(k0);
+                        acc1 = fma(bf16_to_f32(x[xb1 + 0u64]), w0, fma(bf16_to_f32(x[xb1 + 1u64]), w1, fma(bf16_to_f32(x[xb1 + 2u64]), w2, fma(bf16_to_f32(x[xb1 + 3u64]), w3, acc1))));
+                        let xb2: u64 = x2_base + u64(k0);
+                        acc2 = fma(bf16_to_f32(x[xb2 + 0u64]), w0, fma(bf16_to_f32(x[xb2 + 1u64]), w1, fma(bf16_to_f32(x[xb2 + 2u64]), w2, fma(bf16_to_f32(x[xb2 + 3u64]), w3, acc2))));
+                        let xb3: u64 = x3_base + u64(k0);
+                        acc3 = fma(bf16_to_f32(x[xb3 + 0u64]), w0, fma(bf16_to_f32(x[xb3 + 1u64]), w1, fma(bf16_to_f32(x[xb3 + 2u64]), w2, fma(bf16_to_f32(x[xb3 + 3u64]), w3, acc3))));
+                    } else {
+                        lane_for sub in 0u..4u {
+                            let kk: u32 = k_start + (lane << 2u) + sub;
+                            lane_if (kk < k) {
+                                let wv: f32 = e4m3_to_f32(w[w_base + u64(kk)]) * sc;
+                                acc0 = fma(bf16_to_f32(x[x0_base + u64(kk)]), wv, acc0);
+                                acc1 = fma(bf16_to_f32(x[x1_base + u64(kk)]), wv, acc1);
+                                acc2 = fma(bf16_to_f32(x[x2_base + u64(kk)]), wv, acc2);
+                                acc3 = fma(bf16_to_f32(x[x3_base + u64(kk)]), wv, acc3);
+                            }
+                        }
+                    }
+                }
+            }
+            let t0: f32 = warp_reduce_sum(acc0);
+            let t1: f32 = warp_reduce_sum(acc1);
+            let t2: f32 = warp_reduce_sum(acc2);
+            let t3: f32 = warp_reduce_sum(acc3);
+            lane_if (col_ok && lane == 0u) {
+                y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(t0);
+                lane_if (m0 + 1u < m) {
+                    y[u64(m0 + 1u) * u64(n) + u64(col)] = f32_to_bf16(t1);
+                }
+                lane_if (m0 + 2u < m) {
+                    y[u64(m0 + 2u) * u64(n) + u64(col)] = f32_to_bf16(t2);
+                }
+                lane_if (m0 + 3u < m) {
+                    y[u64(m0 + 3u) * u64(n) + u64(col)] = f32_to_bf16(t3);
+                }
+            }
         }
     }
     schedule {
@@ -216,7 +279,7 @@ kernel laminar_gemm_fp8_b128_bf16(
 }
 
 
-#[doc("Canonical symmetric packed INT4 group-128 (8x4-bit nibbles per u32, zero-point 8) W4A16 GEMM: Y[m, n] = sum_k X[m, k] * (nibble(W_packed[n, k/8], k%8) - 8) * S[n, k/128].")]
+#[doc("Canonical symmetric packed INT4 group-128 (8x4-bit nibbles per u32, zero-point 8) W4A16 GEMM (BM=4 M-tiled): Y[m, n] = sum_k X[m, k] * (nibble(W_packed[n, k/8], k%8) - 8) * S[n, k/128].")]
 kernel laminar_gemm_int4_g128_bf16(
     act x: bf16,
     weight w_packed: u32,
@@ -227,46 +290,217 @@ kernel laminar_gemm_int4_g128_bf16(
     param k: u32,
 ) {
     block {
-        let row: u32 = bid_y();
-        if_uniform (row >= m) { return; }
+        let m0: u32 = bid_y() * 4u;
+        if_uniform (m0 >= m) { return; }
         let w_id: u32 = warp_id();
         let lane: u32 = lane_id();
         let col: u32 = bid_x() * 4u + w_id;
         let col_ok: bool = col < n;
         let k_words: u32 = k + 7u >> 3u;
         let k_groups: u32 = k + 127u >> 7u;
-        let x_base: u64 = u64(row) * u64(k);
         let w_row_base: u64 = u64(col) * u64(k_words);
         let s_row_base: u64 = u64(col) * u64(k_groups);
-        let acc: f32 = 0.0;
-        lane_if (col_ok) {
-            lane_for w_idx in lane..k_words step 32u {
-                let word: u32 = w_packed[w_row_base + u64(w_idx)];
-                let sc: f32 = bf16_to_f32(scales[s_row_base + u64(w_idx >> 4u)]);
-                let k0: u32 = w_idx << 3u;
-                lane_if (k0 + 8u <= k) {
-                    let xb: u64 = x_base + u64(k0);
-                    let a0: f32 = fma(bf16_to_f32(x[xb + 0u64]), f32(word & 15u) - 8.0, bf16_to_f32(x[xb + 1u64]) * (f32(word >> 4u & 15u) - 8.0));
-                    let a1: f32 = fma(bf16_to_f32(x[xb + 2u64]), f32(word >> 8u & 15u) - 8.0, bf16_to_f32(x[xb + 3u64]) * (f32(word >> 12u & 15u) - 8.0));
-                    let a2: f32 = fma(bf16_to_f32(x[xb + 4u64]), f32(word >> 16u & 15u) - 8.0, bf16_to_f32(x[xb + 5u64]) * (f32(word >> 20u & 15u) - 8.0));
-                    let a3: f32 = fma(bf16_to_f32(x[xb + 6u64]), f32(word >> 24u & 15u) - 8.0, bf16_to_f32(x[xb + 7u64]) * (f32(word >> 28u & 15u) - 8.0));
-                    acc = fma(a0 + a1 + (a2 + a3), sc, acc);
-                } else {
-                    let sub_acc: f32 = 0.0;
-                    lane_for nib in 0u..8u {
-                        let kk: u32 = k0 + nib;
-                        lane_if (kk < k) {
-                            let qv: f32 = f32(word >> (nib << 2u) & 15u) - 8.0;
-                            sub_acc = fma(bf16_to_f32(x[x_base + u64(kk)]), qv, sub_acc);
+        if_uniform (m0 + 1u == m) {
+            let x_base: u64 = u64(m0) * u64(k);
+            let acc: f32 = 0.0;
+            lane_if (col_ok) {
+                lane_for w_idx in lane..k_words step 32u {
+                    let word: u32 = w_packed[w_row_base + u64(w_idx)];
+                    let sc: f32 = bf16_to_f32(scales[s_row_base + u64(w_idx >> 4u)]);
+                    let k0: u32 = w_idx << 3u;
+                    lane_if (k0 + 8u <= k) {
+                        let xb: u64 = x_base + u64(k0);
+                        let a0: f32 = fma(bf16_to_f32(x[xb + 0u64]), f32(word & 15u) - 8.0, bf16_to_f32(x[xb + 1u64]) * (f32(word >> 4u & 15u) - 8.0));
+                        let a1: f32 = fma(bf16_to_f32(x[xb + 2u64]), f32(word >> 8u & 15u) - 8.0, bf16_to_f32(x[xb + 3u64]) * (f32(word >> 12u & 15u) - 8.0));
+                        let a2: f32 = fma(bf16_to_f32(x[xb + 4u64]), f32(word >> 16u & 15u) - 8.0, bf16_to_f32(x[xb + 5u64]) * (f32(word >> 20u & 15u) - 8.0));
+                        let a3: f32 = fma(bf16_to_f32(x[xb + 6u64]), f32(word >> 24u & 15u) - 8.0, bf16_to_f32(x[xb + 7u64]) * (f32(word >> 28u & 15u) - 8.0));
+                        acc = fma(a0 + a1 + (a2 + a3), sc, acc);
+                    } else {
+                        let sub_acc: f32 = 0.0;
+                        lane_for nib in 0u..8u {
+                            let kk: u32 = k0 + nib;
+                            lane_if (kk < k) {
+                                let qv: f32 = f32(word >> (nib << 2u) & 15u) - 8.0;
+                                sub_acc = fma(bf16_to_f32(x[x_base + u64(kk)]), qv, sub_acc);
+                            }
+                        }
+                        acc = fma(sub_acc, sc, acc);
+                    }
+                }
+            }
+            let total: f32 = warp_reduce_sum(acc);
+            lane_if (col_ok && lane == 0u) {
+                y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(total);
+            }
+        } else {
+            let m1: u32 = min(m0 + 1u, m - 1u);
+            let m2: u32 = min(m0 + 2u, m - 1u);
+            let m3: u32 = min(m0 + 3u, m - 1u);
+            let x0_base: u64 = u64(m0) * u64(k);
+            let x1_base: u64 = u64(m1) * u64(k);
+            let x2_base: u64 = u64(m2) * u64(k);
+            let x3_base: u64 = u64(m3) * u64(k);
+            let acc0: f32 = 0.0;
+            let acc1: f32 = 0.0;
+            let acc2: f32 = 0.0;
+            let acc3: f32 = 0.0;
+            lane_if (col_ok) {
+                lane_for w_idx in lane..k_words step 32u {
+                    let word: u32 = w_packed[w_row_base + u64(w_idx)];
+                    let sc: f32 = bf16_to_f32(scales[s_row_base + u64(w_idx >> 4u)]);
+                    let k0: u32 = w_idx << 3u;
+                    lane_if (k0 + 8u <= k) {
+                        let q0: f32 = (f32(word & 15u) - 8.0) * sc;
+                        let q1: f32 = (f32(word >> 4u & 15u) - 8.0) * sc;
+                        let q2: f32 = (f32(word >> 8u & 15u) - 8.0) * sc;
+                        let q3: f32 = (f32(word >> 12u & 15u) - 8.0) * sc;
+                        let q4: f32 = (f32(word >> 16u & 15u) - 8.0) * sc;
+                        let q5: f32 = (f32(word >> 20u & 15u) - 8.0) * sc;
+                        let q6: f32 = (f32(word >> 24u & 15u) - 8.0) * sc;
+                        let q7: f32 = (f32(word >> 28u & 15u) - 8.0) * sc;
+                        let xb0: u64 = x0_base + u64(k0);
+                        acc0 = fma(bf16_to_f32(x[xb0 + 0u64]), q0, fma(bf16_to_f32(x[xb0 + 1u64]), q1, fma(bf16_to_f32(x[xb0 + 2u64]), q2, fma(bf16_to_f32(x[xb0 + 3u64]), q3, acc0))));
+                        acc0 = fma(bf16_to_f32(x[xb0 + 4u64]), q4, fma(bf16_to_f32(x[xb0 + 5u64]), q5, fma(bf16_to_f32(x[xb0 + 6u64]), q6, fma(bf16_to_f32(x[xb0 + 7u64]), q7, acc0))));
+                        let xb1: u64 = x1_base + u64(k0);
+                        acc1 = fma(bf16_to_f32(x[xb1 + 0u64]), q0, fma(bf16_to_f32(x[xb1 + 1u64]), q1, fma(bf16_to_f32(x[xb1 + 2u64]), q2, fma(bf16_to_f32(x[xb1 + 3u64]), q3, acc1))));
+                        acc1 = fma(bf16_to_f32(x[xb1 + 4u64]), q4, fma(bf16_to_f32(x[xb1 + 5u64]), q5, fma(bf16_to_f32(x[xb1 + 6u64]), q6, fma(bf16_to_f32(x[xb1 + 7u64]), q7, acc1))));
+                        let xb2: u64 = x2_base + u64(k0);
+                        acc2 = fma(bf16_to_f32(x[xb2 + 0u64]), q0, fma(bf16_to_f32(x[xb2 + 1u64]), q1, fma(bf16_to_f32(x[xb2 + 2u64]), q2, fma(bf16_to_f32(x[xb2 + 3u64]), q3, acc2))));
+                        acc2 = fma(bf16_to_f32(x[xb2 + 4u64]), q4, fma(bf16_to_f32(x[xb2 + 5u64]), q5, fma(bf16_to_f32(x[xb2 + 6u64]), q6, fma(bf16_to_f32(x[xb2 + 7u64]), q7, acc2))));
+                        let xb3: u64 = x3_base + u64(k0);
+                        acc3 = fma(bf16_to_f32(x[xb3 + 0u64]), q0, fma(bf16_to_f32(x[xb3 + 1u64]), q1, fma(bf16_to_f32(x[xb3 + 2u64]), q2, fma(bf16_to_f32(x[xb3 + 3u64]), q3, acc3))));
+                        acc3 = fma(bf16_to_f32(x[xb3 + 4u64]), q4, fma(bf16_to_f32(x[xb3 + 5u64]), q5, fma(bf16_to_f32(x[xb3 + 6u64]), q6, fma(bf16_to_f32(x[xb3 + 7u64]), q7, acc3))));
+                    } else {
+                        lane_for nib in 0u..8u {
+                            let kk: u32 = k0 + nib;
+                            lane_if (kk < k) {
+                                let qv: f32 = (f32(word >> (nib << 2u) & 15u) - 8.0) * sc;
+                                acc0 = fma(bf16_to_f32(x[x0_base + u64(kk)]), qv, acc0);
+                                acc1 = fma(bf16_to_f32(x[x1_base + u64(kk)]), qv, acc1);
+                                acc2 = fma(bf16_to_f32(x[x2_base + u64(kk)]), qv, acc2);
+                                acc3 = fma(bf16_to_f32(x[x3_base + u64(kk)]), qv, acc3);
+                            }
                         }
                     }
-                    acc = fma(sub_acc, sc, acc);
+                }
+            }
+            let t0: f32 = warp_reduce_sum(acc0);
+            let t1: f32 = warp_reduce_sum(acc1);
+            let t2: f32 = warp_reduce_sum(acc2);
+            let t3: f32 = warp_reduce_sum(acc3);
+            lane_if (col_ok && lane == 0u) {
+                y[u64(m0) * u64(n) + u64(col)] = f32_to_bf16(t0);
+                lane_if (m0 + 1u < m) {
+                    y[u64(m0 + 1u) * u64(n) + u64(col)] = f32_to_bf16(t1);
+                }
+                lane_if (m0 + 2u < m) {
+                    y[u64(m0 + 2u) * u64(n) + u64(col)] = f32_to_bf16(t2);
+                }
+                lane_if (m0 + 3u < m) {
+                    y[u64(m0 + 3u) * u64(n) + u64(col)] = f32_to_bf16(t3);
                 }
             }
         }
-        let total: f32 = warp_reduce_sum(acc);
-        lane_if (col_ok && lane == 0u) {
-            y[u64(row) * u64(n) + u64(col)] = f32_to_bf16(total);
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical strided multi-head batched BF16 GEMM (BM=4 M-tiled): Y[(m*H + h)*y_hs + n] = sum_k X[(m*H + h)*x_hs + k] * W[(h*N + n)*K + k].")]
+kernel laminar_bmm_strided_bf16(
+    act x: bf16,
+    weight w: bf16,
+    state y: bf16,
+    param m: u32,
+    param n_heads: u32,
+    param n: u32,
+    param k: u32,
+    param x_head_stride: u32,
+    param y_head_stride: u32,
+) {
+    block {
+        let h: u32 = bid_y();
+        let m0: u32 = bid_z() * 4u;
+        if_uniform (h >= n_heads || m0 >= m) { return; }
+        let w_id: u32 = warp_id();
+        let lane: u32 = lane_id();
+        let col: u32 = bid_x() * 4u + w_id;
+        let col_ok: bool = col < n;
+        let w_base: u64 = (u64(h) * u64(n) + u64(col)) * u64(k);
+        let x_tok_stride: u64 = u64(n_heads) * u64(x_head_stride);
+        let y_tok_stride: u64 = u64(n_heads) * u64(y_head_stride);
+        let x_h_off: u64 = u64(h) * u64(x_head_stride);
+        let y_h_off: u64 = u64(h) * u64(y_head_stride);
+        if_uniform (m0 + 1u == m) {
+            let x_base: u64 = u64(m0) * x_tok_stride + x_h_off;
+            let acc: f32 = 0.0;
+            lane_if (col_ok) {
+                lane_for c in lane * 2u..k step 64u {
+                    lane_if (c + 1u < k) {
+                        let c64: u64 = u64(c);
+                        let p0: f32 = bf16_to_f32(x[x_base + c64]) * bf16_to_f32(w[w_base + c64]);
+                        let p1: f32 = bf16_to_f32(x[x_base + c64 + 1u64]) * bf16_to_f32(w[w_base + c64 + 1u64]);
+                        acc = acc + p0 + p1;
+                    } else {
+                        let c64: u64 = u64(c);
+                        acc = fma(bf16_to_f32(x[x_base + c64]), bf16_to_f32(w[w_base + c64]), acc);
+                    }
+                }
+            }
+            let total: f32 = warp_reduce_sum(acc);
+            lane_if (col_ok && lane == 0u) {
+                y[u64(m0) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(total);
+            }
+        } else {
+            let m1: u32 = min(m0 + 1u, m - 1u);
+            let m2: u32 = min(m0 + 2u, m - 1u);
+            let m3: u32 = min(m0 + 3u, m - 1u);
+            let x0_base: u64 = u64(m0) * x_tok_stride + x_h_off;
+            let x1_base: u64 = u64(m1) * x_tok_stride + x_h_off;
+            let x2_base: u64 = u64(m2) * x_tok_stride + x_h_off;
+            let x3_base: u64 = u64(m3) * x_tok_stride + x_h_off;
+            let acc0: f32 = 0.0;
+            let acc1: f32 = 0.0;
+            let acc2: f32 = 0.0;
+            let acc3: f32 = 0.0;
+            lane_if (col_ok) {
+                lane_for c in lane * 2u..k step 64u {
+                    let c64: u64 = u64(c);
+                    lane_if (c + 1u < k) {
+                        let w0: f32 = bf16_to_f32(w[w_base + c64]);
+                        let w1: f32 = bf16_to_f32(w[w_base + c64 + 1u64]);
+                        acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, fma(bf16_to_f32(x[x0_base + c64 + 1u64]), w1, acc0));
+                        acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, fma(bf16_to_f32(x[x1_base + c64 + 1u64]), w1, acc1));
+                        acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, fma(bf16_to_f32(x[x2_base + c64 + 1u64]), w1, acc2));
+                        acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, fma(bf16_to_f32(x[x3_base + c64 + 1u64]), w1, acc3));
+                    } else {
+                        let w0: f32 = bf16_to_f32(w[w_base + c64]);
+                        acc0 = fma(bf16_to_f32(x[x0_base + c64]), w0, acc0);
+                        acc1 = fma(bf16_to_f32(x[x1_base + c64]), w0, acc1);
+                        acc2 = fma(bf16_to_f32(x[x2_base + c64]), w0, acc2);
+                        acc3 = fma(bf16_to_f32(x[x3_base + c64]), w0, acc3);
+                    }
+                }
+            }
+            let t0: f32 = warp_reduce_sum(acc0);
+            let t1: f32 = warp_reduce_sum(acc1);
+            let t2: f32 = warp_reduce_sum(acc2);
+            let t3: f32 = warp_reduce_sum(acc3);
+            lane_if (col_ok && lane == 0u) {
+                y[u64(m0) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t0);
+                lane_if (m0 + 1u < m) {
+                    y[u64(m0 + 1u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t1);
+                }
+                lane_if (m0 + 2u < m) {
+                    y[u64(m0 + 2u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t2);
+                }
+                lane_if (m0 + 3u < m) {
+                    y[u64(m0 + 3u) * y_tok_stride + y_h_off + u64(col)] = f32_to_bf16(t3);
+                }
+            }
         }
     }
     schedule {

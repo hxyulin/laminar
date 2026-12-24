@@ -79,7 +79,8 @@ pub fn canonical_block_launch(
         | "laminar_mhc_pre_rmsnorm_bf16"
         | "laminar_ihc_pre_mix_bf16"
         | "laminar_dfly_mtp_fusion_bf16"
-        | "laminar_dfly_slot_scale_residual_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
+        | "laminar_dfly_slot_scale_residual_bf16"
+        | "laminar_engram_gated_residual_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
         // Single-CTA 256-thread deterministic unique-expert CSR grouping
         "laminar_moe_csr_group_u32" => Some(([1, 1, 1], [256, 1, 1])),
         // Routed expert dense Gate+Up+SwiGLU & W1+Act
@@ -113,9 +114,10 @@ pub fn canonical_block_launch(
             Some(([u(0)?, 1, 1], [64, 1, 1]))
         }
         // 128-thread token/group-per-CTA
-        "laminar_moe_router_sigmoid_bias_topk" | "laminar_compressed_indexer_key_pool_f32" => {
-            Some(([u(0)?, 1, 1], [128, 1, 1]))
-        }
+        "laminar_moe_router_sigmoid_bias_topk"
+        | "laminar_compressed_indexer_key_pool_f32"
+        | "laminar_indexer_tok_k_append_f32"
+        | "laminar_compressed_indexer_key_pool_rope_f32" => Some(([u(0)?, 1, 1], [128, 1, 1])),
         // mHC & stream ops: [n_tokens, num_streams, dim, ...]
         "laminar_mhc_mix_bf16" | "laminar_gated_stream_inject_bf16" => {
             Some(([u(0)?, u(1)?, 1], [256, 1, 1]))
@@ -139,8 +141,13 @@ pub fn canonical_block_launch(
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(8), 1], [128, 1, 1]))
         }
         "laminar_gemm_fp8_b128_bf16" | "laminar_gemm_int4_g128_bf16" => {
-            Some(([u(1)?.div_ceil(4), u(0)?, 1], [128, 1, 1]))
+            Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(4), 1], [128, 1, 1]))
         }
+        "laminar_bmm_strided_bf16" => {
+            Some(([u(2)?.div_ceil(4), u(1)?, u(0)?.div_ceil(4)], [128, 1, 1]))
+        }
+        "laminar_mla_kv_rope_prep_bf16" => Some(([u(1)? + 1, u(0)?, 1], [128, 1, 1])),
+        "laminar_mla_swa_topk_i32" => Some(([u(1)?.div_ceil(128), u(0)?, 1], [128, 1, 1])),
         // DFlash-2
         "laminar_dflash_attn_bf16" => Some(([u(3)?, u(1)?, 1], [128, 1, 1])),
         "laminar_dflash_conv_apply" | "laminar_dflash_pack_taps" => {

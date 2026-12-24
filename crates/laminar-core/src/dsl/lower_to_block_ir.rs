@@ -93,6 +93,7 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_gemm_fp8_b128_bf16",
     "laminar_gemm_int4_g128_bf16",
+    "laminar_bmm_strided_bf16",
     "laminar_quant_pack_nvfp4_b16_bf16",
     "laminar_ihc_pre_mix_bf16",
     "laminar_ihc_post_inject_bf16",
@@ -104,6 +105,11 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_dfly_mtp_fusion_bf16",
     "laminar_dfly_slot_scale_residual_bf16",
     "laminar_mla_sparse_kv_share_attn_sink_bf16",
+    "laminar_mla_kv_rope_prep_bf16",
+    "laminar_mla_swa_topk_i32",
+    "laminar_indexer_tok_k_append_f32",
+    "laminar_compressed_indexer_key_pool_rope_f32",
+    "laminar_engram_gated_residual_bf16",
 ];
 
 /// All generic 2D/4D spatial ML operators from `stdlib/core/spatial.lam` lowered through `BlockIr`.
@@ -248,11 +254,17 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_attn_sigmoid_gate_bf16",
     "laminar_gemm_fp8_b128_bf16",
     "laminar_gemm_int4_g128_bf16",
+    "laminar_bmm_strided_bf16",
     "laminar_moe_int4_g128_gate_up_swiglu_bf16",
     "laminar_moe_int4_g128_down_combine_bf16",
     "laminar_dfly_mtp_fusion_bf16",
     "laminar_dfly_slot_scale_residual_bf16",
     "laminar_mla_sparse_kv_share_attn_sink_bf16",
+    "laminar_mla_kv_rope_prep_bf16",
+    "laminar_mla_swa_topk_i32",
+    "laminar_indexer_tok_k_append_f32",
+    "laminar_compressed_indexer_key_pool_rope_f32",
+    "laminar_engram_gated_residual_bf16",
 ];
 
 /// Attempts to lower `program` into a 4-pass-verified [`BlockKernel`].

@@ -310,6 +310,7 @@ kernel laminar_moe_router_group_topk(
         shared s_grp: [f32; 64];
         shared s_grp_ok: [u32; 64];
         shared s_red: [f32; 256];
+        shared s_red_idx: [u32; 256];
 
         let tok: u32 = bid_x();
         if_uniform (tok >= n_tokens) { return; }
@@ -354,27 +355,29 @@ kernel laminar_moe_router_group_topk(
             store<f32>(shared, s_sel, e, sel, scope = disjoint);
         }
         sync(cta, shared);
-        lane_if (tid_x() == 0u) {
-            lane_if (n_group > 1u && topk_group < n_group) {
-                let gs: u32 = num_experts / n_group;
-                lane_for g in 0u..n_group {
-                    let b1: f32 = -1.0000000150474662e30;
-                    let b2: f32 = -1.0000000150474662e30;
-                    let g_base: u32 = g * gs;
-                    lane_for j in 0u..gs {
-                        let sv: f32 = s_sel[g_base + j];
-                        lane_if (sv > b1) {
-                            b2 = b1;
-                            b1 = sv;
-                        } else {
-                            lane_if (sv > b2) {
-                                b2 = sv;
-                            }
+        if_uniform (n_group > 1u && topk_group < n_group) {
+            let gs: u32 = num_experts / n_group;
+            lane_if (tid_x() < n_group) {
+                let g: u32 = tid_x();
+                let b1: f32 = -1.0000000150474662e30;
+                let b2: f32 = -1.0000000150474662e30;
+                let g_base: u32 = g * gs;
+                lane_for j in 0u..gs {
+                    let sv: f32 = s_sel[g_base + j];
+                    lane_if (sv > b1) {
+                        b2 = b1;
+                        b1 = sv;
+                    } else {
+                        lane_if (sv > b2) {
+                            b2 = sv;
                         }
                     }
-                    s_grp[g] = select(gs >= 2u, b1 + b2, b1);
-                    s_grp_ok[g] = 0u;
                 }
+                s_grp[g] = select(gs >= 2u, b1 + b2, b1);
+                s_grp_ok[g] = 0u;
+            }
+            sync(cta, shared);
+            lane_if (tid_x() == 0u) {
                 lane_for gk in 0u..topk_group {
                     let best_gv: f32 = -3.4028234663852886e38;
                     let best_gi: u32 = 0u;
@@ -389,30 +392,55 @@ kernel laminar_moe_router_group_topk(
                     }
                     s_grp_ok[best_gi] = 1u;
                 }
-                lane_for e in 0u..num_experts {
-                    lane_if (s_grp_ok[e / gs] == 0u) {
-                        s_sel[e] = -1.0000000150474662e30;
-                    }
+            }
+            sync(cta, shared);
+            lane_for e in tid_x()..num_experts step 256u {
+                lane_if (s_grp_ok[e / gs] == 0u) {
+                    store<f32>(shared, s_sel, e, -1.0000000150474662e30, scope = disjoint);
                 }
             }
-            let out_base: u64 = u64(tok) * u64(top_k);
-            let w_sum: f32 = 0.0;
-            lane_for k in 0u..top_k {
-                let best_v: f32 = -3.4028234663852886e38;
-                let best_e: u32 = 0u;
-                lane_for e in 0u..num_experts {
-                    let sv: f32 = s_sel[e];
-                    lane_if (sv > best_v) {
-                        best_v = sv;
-                        best_e = e;
+            sync(cta, shared);
+        }
+        let out_base: u64 = u64(tok) * u64(top_k);
+        let w_sum: f32 = 0.0;
+        for_uniform k in 0u..top_k {
+            let lv: f32 = -3.4028234663852886e38;
+            let le: u32 = 4294967295u;
+            lane_for e in tid_x()..num_experts step 256u {
+                let sv: f32 = s_sel[e];
+                lane_if (sv > lv) {
+                    lv = sv;
+                    le = e;
+                }
+            }
+            s_red[tid_x()] = lv;
+            s_red_idx[tid_x()] = le;
+            sync(cta, shared);
+            for_uniform sh in 0u..8u {
+                let stride: u32 = 128u >> sh;
+                lane_if (tid_x() < stride) {
+                    let ov: f32 = s_red[tid_x() + stride];
+                    let oe: u32 = s_red_idx[tid_x() + stride];
+                    let mv: f32 = s_red[tid_x()];
+                    let me: u32 = s_red_idx[tid_x()];
+                    lane_if (ov > mv || ov == mv && oe < me) {
+                        s_red[tid_x()] = ov;
+                        s_red_idx[tid_x()] = oe;
                     }
                 }
+                sync(cta, shared);
+            }
+            lane_if (tid_x() == 0u) {
+                let best_e: u32 = s_red_idx[0u];
                 let w_val: f32 = s_scores[best_e];
                 s_sel[best_e] = -1.0000000150474662e30;
                 store<u32>(global, topk_ids, out_base + u64(k), best_e, scope = single_thread);
                 store<f32>(global, topk_weights, out_base + u64(k), w_val, scope = single_thread);
                 w_sum = w_sum + w_val;
             }
+            sync(cta, shared);
+        }
+        lane_if (tid_x() == 0u) {
             let scale: f32 = select(renorm != 0u, routed_scaling_factor / (w_sum + 9.999999682655225e-21), routed_scaling_factor);
             lane_for k in 0u..top_k {
                 let w_idx: u64 = out_base + u64(k);
@@ -653,17 +681,17 @@ kernel laminar_moe_int4_g128_down_combine_bf16(
         let i_words: u32 = inter_dim + 7u >> 3u;
         let i_groups: u32 = inter_dim + 127u >> 7u;
         let combined: f32 = 0.0;
-        lane_if (col_ok) {
-            lane_for slot in 0u..topk {
-                let slot_idx: u64 = u64(tok) * u64(topk) + u64(slot);
-                let eid: u32 = topk_ids[slot_idx];
+        for_uniform slot in 0u..topk {
+            let slot_idx: u64 = u64(tok) * u64(topk) + u64(slot);
+            let eid: u32 = topk_ids[slot_idx];
+            if_uniform (eid < num_experts) {
                 let w_tok: f32 = topk_weights[slot_idx];
-                lane_if (eid < num_experts) {
-                    let h_base: u64 = slot_idx * u64(inter_dim);
-                    let row_id: u64 = u64(eid) * u64(hidden_dim) + u64(col);
-                    let w_row_base: u64 = row_id * u64(i_words);
-                    let s_row_base: u64 = row_id * u64(i_groups);
-                    let acc: f32 = 0.0;
+                let h_base: u64 = slot_idx * u64(inter_dim);
+                let row_id: u64 = u64(eid) * u64(hidden_dim) + u64(col);
+                let w_row_base: u64 = row_id * u64(i_words);
+                let s_row_base: u64 = row_id * u64(i_groups);
+                let acc: f32 = 0.0;
+                lane_if (col_ok) {
                     lane_for w_idx in lane..i_words step 32u {
                         let word: u32 = down_packed[w_row_base + u64(w_idx)];
                         let sc: f32 = bf16_to_f32(down_scales[s_row_base + u64(w_idx >> 4u)]);
@@ -687,7 +715,9 @@ kernel laminar_moe_int4_g128_down_combine_bf16(
                             acc = fma(sub_acc, sc, acc);
                         }
                     }
-                    let dot: f32 = warp_reduce_sum(acc);
+                }
+                let dot: f32 = warp_reduce_sum(acc);
+                lane_if (col_ok) {
                     combined = fma(w_tok, dot, combined);
                 }
             }

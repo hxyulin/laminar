@@ -167,11 +167,17 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_attn_sigmoid_gate_bf16",
     "laminar_gemm_fp8_b128_bf16",
     "laminar_gemm_int4_g128_bf16",
+    "laminar_bmm_strided_bf16",
     "laminar_moe_int4_g128_gate_up_swiglu_bf16",
     "laminar_moe_int4_g128_down_combine_bf16",
     "laminar_dfly_mtp_fusion_bf16",
     "laminar_dfly_slot_scale_residual_bf16",
     "laminar_mla_sparse_kv_share_attn_sink_bf16",
+    "laminar_mla_kv_rope_prep_bf16",
+    "laminar_mla_swa_topk_i32",
+    "laminar_indexer_tok_k_append_f32",
+    "laminar_compressed_indexer_key_pool_rope_f32",
+    "laminar_engram_gated_residual_bf16",
 ];
 
 /// Canonical names of the 5 generic 2D/4D spatial ML operators in `stdlib/core/spatial.lam`.
@@ -270,6 +276,7 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_gemm_fp8_b128_bf16",
     "laminar_gemm_int4_g128_bf16",
+    "laminar_bmm_strided_bf16",
     "laminar_gemv_int8_rowwise_f32",
     // Attention & RoPE (16)
     "laminar_qk_norm_rope_kv_append_bf16",
@@ -375,10 +382,15 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_maxpool2d_nchw_f32",
     "laminar_bilinear_resize_add_nchw_f32",
     "laminar_softmax2d_spatial_f32",
-    // DFly-2.1 Speculative Drafter & Sparse Shared-KV MLA Primitives (3 — stdlib/core/dfly.lam)
+    // DFly-2.1 Speculative Drafter & Sparse Shared-KV MLA Primitives (8 — stdlib/core/dfly.lam)
     "laminar_dfly_mtp_fusion_bf16",
     "laminar_dfly_slot_scale_residual_bf16",
     "laminar_mla_sparse_kv_share_attn_sink_bf16",
+    "laminar_mla_kv_rope_prep_bf16",
+    "laminar_mla_swa_topk_i32",
+    "laminar_indexer_tok_k_append_f32",
+    "laminar_compressed_indexer_key_pool_rope_f32",
+    "laminar_engram_gated_residual_bf16",
 ];
 
 /// Weight precision family requested for a canonical decoder bundle.
