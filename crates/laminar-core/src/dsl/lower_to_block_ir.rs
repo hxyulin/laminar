@@ -113,6 +113,9 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_mla_swa_topk_i32",
     "laminar_indexer_tok_k_append_f32",
     "laminar_compressed_indexer_key_pool_rope_f32",
+    "laminar_compressed_indexer_q_rope_f32",
+    "laminar_compressed_indexer_select_topk_i32",
+    "laminar_compressed_indexer_expand_groups_i32",
     "laminar_engram_gated_residual_bf16",
 ];
 
@@ -272,6 +275,9 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_mla_swa_topk_i32",
     "laminar_indexer_tok_k_append_f32",
     "laminar_compressed_indexer_key_pool_rope_f32",
+    "laminar_compressed_indexer_q_rope_f32",
+    "laminar_compressed_indexer_select_topk_i32",
+    "laminar_compressed_indexer_expand_groups_i32",
     "laminar_engram_gated_residual_bf16",
 ];
 

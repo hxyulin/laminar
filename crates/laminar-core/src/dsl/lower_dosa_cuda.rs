@@ -265,6 +265,91 @@ extern "C" __global__ __launch_bounds__(128, 2) void laminar_dosa_fold_q_bf16w(
     }
 }
 
+extern "C" __global__ __launch_bounds__(128, 2) void laminar_dosa_fold_q_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ weights,
+    __nv_bfloat16* __restrict__ q_fold,
+    uint32_t n_tokens,
+    uint32_t n_heads,
+    uint32_t head_dim
+) {
+    const uint32_t t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    const uint64_t w_base = static_cast<uint64_t>(t) * n_heads;
+    const uint64_t q_tok = w_base * head_dim;
+
+    float pos_sum = 0.0f;
+    for (uint32_t h = 0u; h < n_heads; ++h) {
+        pos_sum += fmaxf(weights[w_base + h], 0.0f);
+    }
+    const bool use_pos = (pos_sum > 1e-8f);
+
+    float norm_sq_local = 0.0f;
+    float e0 = 0.0f, o0 = 0.0f;
+    float e1 = 0.0f, o1 = 0.0f;
+    if (tid < head_dim) {
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float w = weights[w_base + h];
+            const float we = use_pos ? fmaxf(w, 0.0f) : w;
+            const float qv = q[q_tok + static_cast<uint64_t>(h) * head_dim + tid];
+            if ((h & 1u) == 0u) e0 = fmaf(we, qv, e0); else o0 = fmaf(we, qv, o0);
+        }
+        norm_sq_local = fmaf(e0, e0, fmaf(o0, o0, norm_sq_local));
+    }
+    if (tid + 128u < head_dim) {
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float w = weights[w_base + h];
+            const float we = use_pos ? fmaxf(w, 0.0f) : w;
+            const float qv = q[q_tok + static_cast<uint64_t>(h) * head_dim + (tid + 128u)];
+            if ((h & 1u) == 0u) e1 = fmaf(we, qv, e1); else o1 = fmaf(we, qv, o1);
+        }
+        norm_sq_local = fmaf(e1, e1, fmaf(o1, o1, norm_sq_local));
+    }
+    for (uint32_t d = tid + 256u; d < head_dim; d += 128u) {
+        float ae = 0.0f, ao = 0.0f;
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float w = weights[w_base + h];
+            const float we = use_pos ? fmaxf(w, 0.0f) : w;
+            const float qv = q[q_tok + static_cast<uint64_t>(h) * head_dim + d];
+            if ((h & 1u) == 0u) ae = fmaf(we, qv, ae); else ao = fmaf(we, qv, ao);
+        }
+        norm_sq_local = fmaf(ae, ae, fmaf(ao, ao, norm_sq_local));
+    }
+
+    __shared__ float s_red[4];
+    const float ws = laminar_dosa::warp_sum_f32(norm_sq_local);
+    if (lane == 0u) s_red[wid] = ws;
+    __syncthreads();
+    const float total_sq = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    const float inv_norm = (total_sq > 1e-12f) ? rsqrtf(total_sq) : 0.0f;
+
+    const uint64_t dst0 = static_cast<uint64_t>(t * 2u) * static_cast<uint64_t>(head_dim);
+    const uint64_t dst1 = static_cast<uint64_t>(t * 2u + 1u) * static_cast<uint64_t>(head_dim);
+    if (tid < head_dim) {
+        q_fold[dst0 + tid] = __float2bfloat16_rn(e0 * inv_norm);
+        q_fold[dst1 + tid] = __float2bfloat16_rn(o0 * inv_norm);
+    }
+    if (tid + 128u < head_dim) {
+        q_fold[dst0 + tid + 128u] = __float2bfloat16_rn(e1 * inv_norm);
+        q_fold[dst1 + tid + 128u] = __float2bfloat16_rn(o1 * inv_norm);
+    }
+    for (uint32_t d = tid + 256u; d < head_dim; d += 128u) {
+        float ae = 0.0f, ao = 0.0f;
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float w = weights[w_base + h];
+            const float we = use_pos ? fmaxf(w, 0.0f) : w;
+            const float qv = q[q_tok + static_cast<uint64_t>(h) * head_dim + d];
+            if ((h & 1u) == 0u) ae = fmaf(we, qv, ae); else ao = fmaf(we, qv, ao);
+        }
+        q_fold[dst0 + d] = __float2bfloat16_rn(ae * inv_norm);
+        q_fold[dst1 + d] = __float2bfloat16_rn(ao * inv_norm);
+    }
+}
+
 // ============================================================================
 // Stage 1: Tile-Pooled Key Screening (K_TILE = 64 keys/CTA, 16 KiB SMEM s_q)
 // ============================================================================
@@ -376,6 +461,130 @@ extern "C" __global__ __launch_bounds__(128, 2) void laminar_dosa_screen_keys_bf
                 float pd0 = 0.0f, pd1 = 0.0f;
                 for (uint32_t d = lane; d < head_dim; d += 32u) {
                     const float kv = __bfloat162float(k[k_row + d]);
+                    pd0 = fmaf(__bfloat162float(q_fold[q0_row + d]), kv, pd0);
+                    pd1 = fmaf(__bfloat162float(q_fold[q1_row + d]), kv, pd1);
+                }
+                const float d0 = laminar_dosa::warp_sum_f32(pd0);
+                const float d1 = laminar_dosa::warp_sum_f32(pd1);
+                const float sc = (d0 > 0.0f || d1 > 0.0f) ? (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f)) : fmaxf(d0, d1);
+                best = fmaxf(best, sc);
+            }
+            if (lane == 0u) screen_scores[out_row + s] = best;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void laminar_dosa_screen_keys_f32(
+    const __nv_bfloat16* __restrict__ q_fold,
+    const float* __restrict__ k,
+    float* __restrict__ screen_scores,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint32_t kv_len,
+    uint32_t start_pos,
+    uint32_t ratio,
+    uint32_t tile_g,
+    uint32_t local_window,
+    uint32_t strict_prior
+) {
+    const uint32_t tile_id = blockIdx.y;
+    const uint32_t t0 = tile_id * tile_g;
+    if (t0 >= n_tokens) return;
+    const uint32_t tile_len = min(tile_g, n_tokens - t0);
+    const uint32_t k_base = blockIdx.x * 64u;
+    if (k_base >= kv_len) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t tile_min_valid = (strict_prior != 0u)
+        ? ((start_pos + t0) / ratio)
+        : ((start_pos + t0 + 1u) / ratio);
+    const uint32_t tile_max_valid = min(
+        kv_len,
+        (strict_prior != 0u)
+            ? ((start_pos + t0 + tile_len - 1u) / ratio)
+            : ((start_pos + t0 + tile_len) / ratio)
+    );
+    const uint32_t local_start = (tile_min_valid > local_window) ? (tile_min_valid - local_window) : 0u;
+    const uint64_t out_row = static_cast<uint64_t>(tile_id) * kv_len;
+    const float neg_inf = __int_as_float(0xff800000);
+
+    if (k_base >= tile_max_valid) {
+        if (tid < 64u && k_base + tid < kv_len) {
+            screen_scores[out_row + k_base + tid] = neg_inf;
+        }
+        return;
+    }
+    if (k_base >= local_start) {
+        if (tid < 64u && k_base + tid < kv_len) {
+            const uint32_t s = k_base + tid;
+            screen_scores[out_row + s] = (s < tile_max_valid) ? 3.402823e38f : neg_inf;
+        }
+        return;
+    }
+
+    if (head_dim == 128u && tile_len <= 32u) {
+        __shared__ uint2 s_q[64 * 32];
+        const uint32_t total_v4 = tile_len * 64u;
+        const uint2* q4 = reinterpret_cast<const uint2*>(q_fold + static_cast<uint64_t>(t0 * 2u) * 128ull);
+        for (uint32_t i = tid; i < total_v4; i += 128u) {
+            s_q[i] = q4[i];
+        }
+        __syncthreads();
+
+        for (uint32_t step = 0u; step < 16u; ++step) {
+            const uint32_t s = k_base + step * 4u + wid;
+            if (s >= kv_len) continue;
+            if (s >= tile_max_valid) {
+                if (lane == 0u) screen_scores[out_row + s] = neg_inf;
+                continue;
+            }
+            if (s >= local_start) {
+                if (lane == 0u) screen_scores[out_row + s] = 3.402823e38f;
+                continue;
+            }
+            const float4 kv = *reinterpret_cast<const float4*>(k + static_cast<uint64_t>(s) * 128ull + lane * 4u);
+            float best = -3.402823e38f;
+            for (uint32_t l = 0u; l < tile_len; ++l) {
+                const uint2 q0 = s_q[(l * 2u) * 32u + lane];
+                const uint2 q1 = s_q[(l * 2u + 1u) * 32u + lane];
+                const float p0 = fmaf(laminar_dosa::bf16_lo(q0.x), kv.x,
+                                 fmaf(laminar_dosa::bf16_hi(q0.x), kv.y,
+                                 fmaf(laminar_dosa::bf16_lo(q0.y), kv.z,
+                                      laminar_dosa::bf16_hi(q0.y) * kv.w)));
+                const float p1 = fmaf(laminar_dosa::bf16_lo(q1.x), kv.x,
+                                 fmaf(laminar_dosa::bf16_hi(q1.x), kv.y,
+                                 fmaf(laminar_dosa::bf16_lo(q1.y), kv.z,
+                                      laminar_dosa::bf16_hi(q1.y) * kv.w)));
+                const float d0 = laminar_dosa::warp_sum_f32(p0);
+                const float d1 = laminar_dosa::warp_sum_f32(p1);
+                const float sc = (d0 > 0.0f || d1 > 0.0f) ? (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f)) : fmaxf(d0, d1);
+                best = fmaxf(best, sc);
+            }
+            if (lane == 0u) screen_scores[out_row + s] = best;
+        }
+    } else {
+        for (uint32_t step = 0u; step < 16u; ++step) {
+            const uint32_t s = k_base + step * 4u + wid;
+            if (s >= kv_len) continue;
+            if (s >= tile_max_valid) {
+                if (lane == 0u) screen_scores[out_row + s] = neg_inf;
+                continue;
+            }
+            if (s >= local_start) {
+                if (lane == 0u) screen_scores[out_row + s] = 3.402823e38f;
+                continue;
+            }
+            const uint64_t k_row = static_cast<uint64_t>(s) * head_dim;
+            float best = -3.402823e38f;
+            for (uint32_t l = 0u; l < tile_len; ++l) {
+                const uint64_t q0_row = static_cast<uint64_t>((t0 + l) * 2u) * head_dim;
+                const uint64_t q1_row = static_cast<uint64_t>((t0 + l) * 2u + 1u) * head_dim;
+                float pd0 = 0.0f, pd1 = 0.0f;
+                for (uint32_t d = lane; d < head_dim; d += 32u) {
+                    const float kv = k[k_row + d];
                     pd0 = fmaf(__bfloat162float(q_fold[q0_row + d]), kv, pd0);
                     pd1 = fmaf(__bfloat162float(q_fold[q1_row + d]), kv, pd1);
                 }
@@ -771,6 +980,68 @@ extern "C" __global__ __launch_bounds__(128, 2) void laminar_dosa_rerank_bf16(
             }
             const float dt = laminar_dosa::warp_sum_f32(pd);
             if (lane == 0u) total = fmaf(fmaxf(dt, 0.0f), weights[w_base + h], total);
+        }
+    }
+    if (lane == 0u) rerank_scores[out_idx] = total;
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void laminar_dosa_rerank_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ weights,
+    const int32_t* __restrict__ cand_ids,
+    float* __restrict__ rerank_scores,
+    uint32_t n_tokens,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t kv_len,
+    uint32_t start_pos,
+    uint32_t ratio,
+    uint32_t tile_g,
+    uint32_t m_cand,
+    uint32_t strict_prior,
+    float weights_scale
+) {
+    const uint32_t wid = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t c = blockIdx.x * 4u + wid;
+    const uint32_t t = blockIdx.y;
+    if (c >= m_cand || t >= n_tokens) return;
+
+    const uint32_t tile_id = t / tile_g;
+    const int32_t k_pos = cand_ids[static_cast<uint64_t>(tile_id) * m_cand + c];
+    const uint32_t comp_len_t = (strict_prior != 0u)
+        ? ((start_pos + t) / ratio)
+        : ((start_pos + t + 1u) / ratio);
+    const uint64_t out_idx = static_cast<uint64_t>(t) * m_cand + c;
+    if (k_pos < 0 || static_cast<uint32_t>(k_pos) >= comp_len_t || static_cast<uint32_t>(k_pos) >= kv_len) {
+        if (lane == 0u) rerank_scores[out_idx] = __int_as_float(0xff800000);
+        return;
+    }
+
+    const uint32_t s = static_cast<uint32_t>(k_pos);
+    const uint64_t w_base = static_cast<uint64_t>(t) * n_heads;
+    float total = 0.0f;
+    if (head_dim == 128u) {
+        const float4 kv = *reinterpret_cast<const float4*>(k + static_cast<uint64_t>(s) * 128ull + lane * 4u);
+        const uint64_t q_tok = w_base * 128ull + lane * 4u;
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float4 qv = *reinterpret_cast<const float4*>(q + q_tok + static_cast<uint64_t>(h) * 128ull);
+            const float partial = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+            const float d = laminar_dosa::warp_sum_f32(partial);
+            if (lane == 0u) total = fmaf(fmaxf(d, 0.0f), weights[w_base + h] * weights_scale, total);
+        }
+    } else {
+        const uint64_t k_row = static_cast<uint64_t>(s) * head_dim;
+        const uint64_t q_tok = w_base * head_dim;
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const uint64_t q_row = q_tok + static_cast<uint64_t>(h) * head_dim;
+            float pd = 0.0f;
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                pd = fmaf(q[q_row + d], k[k_row + d], pd);
+            }
+            const float dt = laminar_dosa::warp_sum_f32(pd);
+            if (lane == 0u) total = fmaf(fmaxf(dt, 0.0f), weights[w_base + h] * weights_scale, total);
         }
     }
     if (lane == 0u) rerank_scores[out_idx] = total;

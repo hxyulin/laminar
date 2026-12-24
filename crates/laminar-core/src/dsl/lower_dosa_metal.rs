@@ -246,6 +246,90 @@ kernel void laminar_dosa_fold_q_bf16w(
     }
 }
 
+kernel void laminar_dosa_fold_q_f32(
+    device const float* q [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device bfloat* q_fold [[buffer(2)]],
+    constant DosaFoldF32WParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint t = tgid;
+    if (t >= p.n_tokens) return;
+
+    ulong w_base = ulong(t) * ulong(p.n_heads);
+    ulong q_tok = w_base * ulong(p.head_dim);
+
+    float pos_sum = 0.0f;
+    for (uint h = 0u; h < p.n_heads; ++h) {
+        pos_sum += max(weights[w_base + h], 0.0f);
+    }
+    bool use_pos = (pos_sum > 1e-8f);
+
+    float norm_sq_local = 0.0f;
+    float e0 = 0.0f, o0 = 0.0f;
+    float e1 = 0.0f, o1 = 0.0f;
+    if (tid < p.head_dim) {
+        for (uint h = 0u; h < p.n_heads; ++h) {
+            float w = weights[w_base + h];
+            float we = use_pos ? max(w, 0.0f) : w;
+            float qv = q[q_tok + ulong(h) * ulong(p.head_dim) + tid];
+            if ((h & 1u) == 0u) e0 = fma(we, qv, e0); else o0 = fma(we, qv, o0);
+        }
+        norm_sq_local = fma(e0, e0, fma(o0, o0, norm_sq_local));
+    }
+    if (tid + 128u < p.head_dim) {
+        for (uint h = 0u; h < p.n_heads; ++h) {
+            float w = weights[w_base + h];
+            float we = use_pos ? max(w, 0.0f) : w;
+            float qv = q[q_tok + ulong(h) * ulong(p.head_dim) + (tid + 128u)];
+            if ((h & 1u) == 0u) e1 = fma(we, qv, e1); else o1 = fma(we, qv, o1);
+        }
+        norm_sq_local = fma(e1, e1, fma(o1, o1, norm_sq_local));
+    }
+    for (uint d = tid + 256u; d < p.head_dim; d += 128u) {
+        float ae = 0.0f, ao = 0.0f;
+        for (uint h = 0u; h < p.n_heads; ++h) {
+            float w = weights[w_base + h];
+            float we = use_pos ? max(w, 0.0f) : w;
+            float qv = q[q_tok + ulong(h) * ulong(p.head_dim) + d];
+            if ((h & 1u) == 0u) ae = fma(we, qv, ae); else ao = fma(we, qv, ao);
+        }
+        norm_sq_local = fma(ae, ae, fma(ao, ao, norm_sq_local));
+    }
+
+    threadgroup float s_red[4];
+    float sg_sum = simd_sum(norm_sq_local);
+    if (lane == 0u) s_red[sg] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sq = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    float inv_norm = (total_sq > 1e-12f) ? rsqrt(total_sq) : 0.0f;
+
+    ulong dst0 = ulong(t * 2u) * ulong(p.head_dim);
+    ulong dst1 = ulong(t * 2u + 1u) * ulong(p.head_dim);
+    if (tid < p.head_dim) {
+        q_fold[dst0 + tid] = bfloat(e0 * inv_norm);
+        q_fold[dst1 + tid] = bfloat(o0 * inv_norm);
+    }
+    if (tid + 128u < p.head_dim) {
+        q_fold[dst0 + tid + 128u] = bfloat(e1 * inv_norm);
+        q_fold[dst1 + tid + 128u] = bfloat(o1 * inv_norm);
+    }
+    for (uint d = tid + 256u; d < p.head_dim; d += 128u) {
+        float ae = 0.0f, ao = 0.0f;
+        for (uint h = 0u; h < p.n_heads; ++h) {
+            float w = weights[w_base + h];
+            float we = use_pos ? max(w, 0.0f) : w;
+            float qv = q[q_tok + ulong(h) * ulong(p.head_dim) + d];
+            if ((h & 1u) == 0u) ae = fma(we, qv, ae); else ao = fma(we, qv, ao);
+        }
+        q_fold[dst0 + d] = bfloat(ae * inv_norm);
+        q_fold[dst1 + d] = bfloat(ao * inv_norm);
+    }
+}
+
 // ============================================================================
 // Stage 1: Tile-Pooled Key Screening (K_TILE = 64 keys/CTA, 16 KiB SMEM s_q)
 // ============================================================================
@@ -350,6 +434,127 @@ kernel void laminar_dosa_screen_keys_bf16(
                 float pd0 = 0.0f, pd1 = 0.0f;
                 for (uint d = lane; d < p.head_dim; d += 32u) {
                     float kv = float(k[k_row + d]);
+                    pd0 = fma(float(q_fold[q0_row + d]), kv, pd0);
+                    pd1 = fma(float(q_fold[q1_row + d]), kv, pd1);
+                }
+                float d0 = simd_sum(pd0);
+                float d1 = simd_sum(pd1);
+                float sc = (d0 > 0.0f || d1 > 0.0f) ? (max(d0, 0.0f) + max(d1, 0.0f)) : max(d0, d1);
+                best = max(best, sc);
+            }
+            if (lane == 0u) screen_scores[out_row + ulong(s)] = best;
+        }
+    }
+}
+
+struct DosaScreenF32Params {
+    uint n_tokens;
+    uint head_dim;
+    uint kv_len;
+    uint start_pos;
+    uint ratio;
+    uint tile_g;
+    uint local_window;
+    uint strict_prior;
+};
+
+kernel void laminar_dosa_screen_keys_f32(
+    device const bfloat* q_fold [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device float* screen_scores [[buffer(2)]],
+    constant DosaScreenF32Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tile_id = tgid.y;
+    uint t0 = tile_id * p.tile_g;
+    if (t0 >= p.n_tokens) return;
+    uint tile_len = min(p.tile_g, p.n_tokens - t0);
+    uint k_base = tgid.x * 64u;
+    if (k_base >= p.kv_len) return;
+
+    uint tile_min_valid = (p.strict_prior != 0u)
+        ? ((p.start_pos + t0) / p.ratio)
+        : ((p.start_pos + t0 + 1u) / p.ratio);
+    uint tile_max_valid = min(
+        p.kv_len,
+        (p.strict_prior != 0u)
+            ? ((p.start_pos + t0 + tile_len - 1u) / p.ratio)
+            : ((p.start_pos + t0 + tile_len) / p.ratio)
+    );
+    uint local_start = (tile_min_valid > p.local_window) ? (tile_min_valid - p.local_window) : 0u;
+    ulong out_row = ulong(tile_id) * ulong(p.kv_len);
+    float neg_inf = as_type<float>(0xff800000u);
+
+    if (k_base >= tile_max_valid) {
+        if (tid < 64u && k_base + tid < p.kv_len) {
+            screen_scores[out_row + ulong(k_base + tid)] = neg_inf;
+        }
+        return;
+    }
+    if (k_base >= local_start) {
+        if (tid < 64u && k_base + tid < p.kv_len) {
+            uint s = k_base + tid;
+            screen_scores[out_row + ulong(s)] = (s < tile_max_valid) ? 3.402823e38f : neg_inf;
+        }
+        return;
+    }
+
+    if (p.head_dim == 128u && tile_len <= 32u) {
+        threadgroup bfloat s_q[64 * 128];
+        uint total_v4 = tile_len * 64u;
+        device const bfloat4* q4 = (device const bfloat4*)(q_fold + ulong(t0 * 2u) * 128ul);
+        threadgroup bfloat4* sq4 = (threadgroup bfloat4*)s_q;
+        for (uint i = tid; i < total_v4; i += 128u) {
+            sq4[i] = q4[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint step = 0u; step < 16u; ++step) {
+            uint s = k_base + step * 4u + sg;
+            if (s >= p.kv_len) continue;
+            if (s >= tile_max_valid) {
+                if (lane == 0u) screen_scores[out_row + ulong(s)] = neg_inf;
+                continue;
+            }
+            if (s >= local_start) {
+                if (lane == 0u) screen_scores[out_row + ulong(s)] = 3.402823e38f;
+                continue;
+            }
+            float4 kv = *(device const float4*)(k + ulong(s) * 128ul + ulong(lane) * 4ul);
+            float best = -3.402823e38f;
+            for (uint l = 0u; l < tile_len; ++l) {
+                float4 q0 = float4(sq4[(l * 2u) * 32u + lane]);
+                float4 q1 = float4(sq4[(l * 2u + 1u) * 32u + lane]);
+                float d0 = simd_sum(dot(q0, kv));
+                float d1 = simd_sum(dot(q1, kv));
+                float sc = (d0 > 0.0f || d1 > 0.0f) ? (max(d0, 0.0f) + max(d1, 0.0f)) : max(d0, d1);
+                best = max(best, sc);
+            }
+            if (lane == 0u) screen_scores[out_row + ulong(s)] = best;
+        }
+    } else {
+        for (uint step = 0u; step < 16u; ++step) {
+            uint s = k_base + step * 4u + sg;
+            if (s >= p.kv_len) continue;
+            if (s >= tile_max_valid) {
+                if (lane == 0u) screen_scores[out_row + ulong(s)] = neg_inf;
+                continue;
+            }
+            if (s >= local_start) {
+                if (lane == 0u) screen_scores[out_row + ulong(s)] = 3.402823e38f;
+                continue;
+            }
+            ulong k_row = ulong(s) * ulong(p.head_dim);
+            float best = -3.402823e38f;
+            for (uint l = 0u; l < tile_len; ++l) {
+                ulong q0_row = ulong((t0 + l) * 2u) * ulong(p.head_dim);
+                ulong q1_row = ulong((t0 + l) * 2u + 1u) * ulong(p.head_dim);
+                float pd0 = 0.0f, pd1 = 0.0f;
+                for (uint d = lane; d < p.head_dim; d += 32u) {
+                    float kv = k[k_row + d];
                     pd0 = fma(float(q_fold[q0_row + d]), kv, pd0);
                     pd1 = fma(float(q_fold[q1_row + d]), kv, pd1);
                 }
@@ -738,6 +943,76 @@ kernel void laminar_dosa_rerank_bf16(
             float dt = simd_sum(pd);
             if (lane == 0u) {
                 total = fma(max(dt, 0.0f), weights[w_base + ulong(h)], total);
+            }
+        }
+    }
+    if (lane == 0u) rerank_scores[out_idx] = total;
+}
+
+struct DosaRerankF32Params {
+    uint n_tokens;
+    uint n_heads;
+    uint head_dim;
+    uint kv_len;
+    uint start_pos;
+    uint ratio;
+    uint tile_g;
+    uint m_cand;
+    uint strict_prior;
+    float weights_scale;
+};
+
+kernel void laminar_dosa_rerank_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* weights [[buffer(2)]],
+    device const int* cand_ids [[buffer(3)]],
+    device float* rerank_scores [[buffer(4)]],
+    constant DosaRerankF32Params& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint c = tgid.x * 4u + sg;
+    uint t = tgid.y;
+    if (c >= p.m_cand || t >= p.n_tokens) return;
+
+    uint tile_id = t / p.tile_g;
+    int k_pos = cand_ids[ulong(tile_id) * ulong(p.m_cand) + ulong(c)];
+    uint comp_len_t = (p.strict_prior != 0u)
+        ? ((p.start_pos + t) / p.ratio)
+        : ((p.start_pos + t + 1u) / p.ratio);
+    ulong out_idx = ulong(t) * ulong(p.m_cand) + ulong(c);
+    if (k_pos < 0 || uint(k_pos) >= comp_len_t || uint(k_pos) >= p.kv_len) {
+        if (lane == 0u) rerank_scores[out_idx] = as_type<float>(0xff800000u);
+        return;
+    }
+
+    uint s = uint(k_pos);
+    ulong w_base = ulong(t) * ulong(p.n_heads);
+    float total = 0.0f;
+    if (p.head_dim == 128u) {
+        float4 kv = *(device const float4*)(k + ulong(s) * 128ul + ulong(lane) * 4ul);
+        ulong q_tok = w_base * 128ul + ulong(lane) * 4ul;
+        for (uint h = 0u; h < p.n_heads; ++h) {
+            float4 qv = *(device const float4*)(q + q_tok + ulong(h) * 128ul);
+            float d = simd_sum(dot(qv, kv));
+            if (lane == 0u) {
+                total = fma(max(d, 0.0f), weights[w_base + ulong(h)] * p.weights_scale, total);
+            }
+        }
+    } else {
+        ulong k_row = ulong(s) * ulong(p.head_dim);
+        ulong q_tok = w_base * ulong(p.head_dim);
+        for (uint h = 0u; h < p.n_heads; ++h) {
+            ulong q_row = q_tok + ulong(h) * ulong(p.head_dim);
+            float pd = 0.0f;
+            for (uint d = lane; d < p.head_dim; d += 32u) {
+                pd = fma(q[q_row + d], k[k_row + d], pd);
+            }
+            float dt = simd_sum(pd);
+            if (lane == 0u) {
+                total = fma(max(dt, 0.0f), weights[w_base + ulong(h)] * p.weights_scale, total);
             }
         }
     }

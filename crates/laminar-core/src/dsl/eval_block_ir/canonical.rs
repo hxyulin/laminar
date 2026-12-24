@@ -81,7 +81,8 @@ pub fn canonical_block_launch(
         | "laminar_ihc_post_inject_pre_mix_bf16"
         | "laminar_dfly_mtp_fusion_bf16"
         | "laminar_dfly_slot_scale_residual_bf16"
-        | "laminar_engram_gated_residual_bf16" => Some(([u(0)?, 1, 1], [256, 1, 1])),
+        | "laminar_engram_gated_residual_bf16"
+        | "laminar_compressed_indexer_select_topk_i32" => Some(([u(0)?, 1, 1], [256, 1, 1])),
         // Single-CTA 256-thread deterministic unique-expert CSR grouping
         "laminar_moe_csr_group_u32" => Some(([1, 1, 1], [256, 1, 1])),
         // Routed expert dense Gate+Up+SwiGLU & W1+Act
@@ -127,7 +128,8 @@ pub fn canonical_block_launch(
         "laminar_moe_router_sigmoid_bias_topk"
         | "laminar_compressed_indexer_key_pool_f32"
         | "laminar_indexer_tok_k_append_f32"
-        | "laminar_compressed_indexer_key_pool_rope_f32" => Some(([u(0)?, 1, 1], [128, 1, 1])),
+        | "laminar_compressed_indexer_key_pool_rope_f32"
+        | "laminar_compressed_indexer_expand_groups_i32" => Some(([u(0)?, 1, 1], [128, 1, 1])),
         // mHC & stream ops: [n_tokens, num_streams, dim, ...]
         "laminar_mhc_mix_bf16" | "laminar_gated_stream_inject_bf16" => {
             Some(([u(0)?, u(1)?, 1], [256, 1, 1]))
@@ -189,6 +191,7 @@ pub fn canonical_block_launch(
         | "laminar_sparse_kv_attn_sink_bf16"
         | "laminar_sparse_kv_attn_sink_nvfp4"
         | "laminar_compressed_indexer_group_score_f32"
+        | "laminar_compressed_indexer_q_rope_f32"
         | "laminar_mla_sparse_kv_share_attn_sink_bf16" => Some(([u(1)?, u(0)?, 1], [128, 1, 1])),
         "laminar_gqa_attn_bf16_splitk" => Some(([u(2)?, u(1)?, u(9)?], [128, 1, 1])),
         "laminar_gqa_attn_bf16_batched_splitk" => Some(([u(1)?, u(0)?, u(8)?], [128, 1, 1])),

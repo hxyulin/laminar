@@ -2383,5 +2383,296 @@ pub(super) fn verify_hy41_dfly_suite(
         }
     }
 
+    // 22. laminar_compressed_indexer_q_rope_f32
+    if cfg.matches_kernel("laminar_compressed_indexer_q_rope_f32") {
+        let (n_queries, n_heads, head_dim, rope_offset, rope_dim, pos0) =
+            (3usize, 4usize, 128usize, 64usize, 64usize, 2051usize);
+        let rope_theta = 1_000_000.0_f32;
+        let q_in = synth_bf16(
+            n_queries * n_heads * head_dim,
+            TestInputSuite::NormalRandom,
+            9101,
+        );
+        let w_in = synth_bf16(n_queries * n_heads, TestInputSuite::NormalRandom, 9102);
+        let mut expected_q = vec![0.0_f64; n_queries * n_heads * head_dim];
+        let mut expected_w = vec![0.0_f64; n_queries * n_heads];
+        for q_idx in 0..n_queries {
+            let pos = (pos0 + q_idx) as f64;
+            for h in 0..n_heads {
+                expected_w[q_idx * n_heads + h] = bf16_to_f64(w_in[q_idx * n_heads + h]);
+                let base = (q_idx * n_heads + h) * head_dim;
+                for d in 0..rope_offset {
+                    expected_q[base + d] = bf16_to_f64(q_in[base + d]);
+                }
+                for i in 0..(rope_dim / 2) {
+                    let ang =
+                        pos * f64::from(rope_theta).powf(-((2 * i) as f64) / (rope_dim as f64));
+                    let (cs, sn) = (ang.cos(), ang.sin());
+                    let x0 = bf16_to_f64(q_in[base + rope_offset + 2 * i]);
+                    let x1 = bf16_to_f64(q_in[base + rope_offset + 2 * i + 1]);
+                    expected_q[base + rope_offset + 2 * i] = x0 * cs - x1 * sn;
+                    expected_q[base + rope_offset + 2 * i + 1] = x0 * sn + x1 * cs;
+                }
+                for d in (rope_offset + rope_dim)..head_dim {
+                    expected_q[base + d] = bf16_to_f64(q_in[base + d]);
+                }
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&q_in),
+            GuardedBufArg::input_bf16(&w_in),
+            GuardedBufArg::output_f32(n_queries * n_heads * head_dim),
+            GuardedBufArg::output_f32(n_queries * n_heads),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_compressed_indexer_q_rope_f32",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::U32(n_queries as u32),
+                ScalarArg::U32(n_heads as u32),
+                ScalarArg::U32(head_dim as u32),
+                ScalarArg::U32(rope_offset as u32),
+                ScalarArg::U32(rope_dim as u32),
+                ScalarArg::U32(pos0 as u32),
+                ScalarArg::F32(rope_theta),
+            ],
+            grid: [n_heads as u32, n_queries as u32, 1],
+            block: [128, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_compressed_indexer_q_rope_f32",
+            "q3_h4_d128_pos2051_q",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::F32,
+            &expected_q,
+            &out.run1[2],
+            &out.run2[2],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 2e-3,
+                max_rel_l2_err: 2e-3,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+        results.push(evaluate_output_contract(
+            "laminar_compressed_indexer_q_rope_f32",
+            "q3_h4_d128_pos2051_w",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::F32,
+            &expected_w,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 1e-6,
+                max_rel_l2_err: 1e-6,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 23. laminar_compressed_indexer_select_topk_i32 (avail <= budget, avail > budget, exact ties)
+    if cfg.matches_kernel("laminar_compressed_indexer_select_topk_i32") {
+        let (n_queries, n_groups, pos0, kpool, index_topk) =
+            (4usize, 64usize, 18usize, 4usize, 24usize);
+        let mut scores = synth_f32_det(n_queries * n_groups, 9201, 5.0);
+        // Inject explicit tie cluster at the boundary in row 3 (avail = (18+3)/4 = 5, budget = 5)
+        // and row 2 (with larger pos0 below). Also test avail > budget + exact ties!
+        let (queries_tie, groups_tie, pos0_tie, kpool_tie, topk_tie) =
+            (3usize, 80usize, 121usize, 4usize, 24usize);
+        let mut scores_tie = synth_f32_det(queries_tie * groups_tie, 9202, 5.0);
+        // Inject ties across multiple groups in row 1
+        for g in [3usize, 7, 11, 15, 19, 23, 27] {
+            scores_tie[groups_tie + g] = 4.25_f32;
+        }
+        // Inject negative zeros & identical zeros in row 2
+        for g in 0..groups_tie {
+            scores_tie[2 * groups_tie + g] = if g % 3 == 0 { 0.0_f32 } else { -0.0_f32 };
+        }
+        // Keep scores used for case 1 (avail <= budget: own_group = 4..5, prior_group_budget = 5)
+        scores[0] = 3.5;
+        scores[1] = 3.5;
+
+        for (case_name, nq, ng, p0, kp, tk, sc) in [
+            (
+                "avail_le_budget_k4",
+                n_queries,
+                n_groups,
+                pos0,
+                kpool,
+                index_topk,
+                &scores,
+            ),
+            (
+                "avail_gt_budget_ties_k4",
+                queries_tie,
+                groups_tie,
+                pos0_tie,
+                kpool_tie,
+                topk_tie,
+                &scores_tie,
+            ),
+        ] {
+            let mut expected = vec![0.0_f64; nq * tk];
+            for q_idx in 0..nq {
+                let mut row_out = vec![-1i32; tk];
+                let pos = p0 + q_idx;
+                let own_group = pos / kp;
+                let prior_budget = tk.saturating_sub(kp);
+                let prior_group_budget = prior_budget / kp;
+                let row_sc = &sc[q_idx * ng..(q_idx + 1) * ng];
+                let mut cursor = 0usize;
+                if own_group > 0 && prior_group_budget > 0 {
+                    let avail = own_group.min(ng);
+                    let take = prior_group_budget.min(avail);
+                    let mut order: Vec<usize> = (0..avail).collect();
+                    order.sort_by(|&a, &b| row_sc[b].total_cmp(&row_sc[a]).then_with(|| a.cmp(&b)));
+                    for &g in order.iter().take(take) {
+                        for r in 0..kp {
+                            if cursor < prior_budget && cursor < tk {
+                                row_out[cursor] = i32::try_from(g * kp + r).unwrap_or(i32::MAX);
+                                cursor += 1;
+                            }
+                        }
+                    }
+                }
+                let own_start = own_group * kp;
+                for r in 0..kp {
+                    let tok_pos = own_start + r;
+                    let slot = prior_budget + r;
+                    if tok_pos <= pos && slot < tk {
+                        row_out[slot] = i32::try_from(tok_pos).unwrap_or(i32::MAX);
+                    }
+                }
+                for (j, &v) in row_out.iter().enumerate() {
+                    expected[q_idx * tk + j] = f64::from(v.cast_unsigned());
+                }
+            }
+            let bufs = vec![
+                GuardedBufArg::input_f32(sc),
+                GuardedBufArg::output_u32(nq * tk),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_compressed_indexer_select_topk_i32",
+                buf_indices: vec![0, 1],
+                scalars: vec![
+                    ScalarArg::U32(nq as u32),
+                    ScalarArg::U32(ng as u32),
+                    ScalarArg::U32(p0 as u32),
+                    ScalarArg::U32(kp as u32),
+                    ScalarArg::U32(tk as u32),
+                ],
+                grid: [nq as u32, 1, 1],
+                block: [256, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            results.push(evaluate_output_contract(
+                "laminar_compressed_indexer_select_topk_i32",
+                case_name,
+                VerifyInputSuite::NormalRandom,
+                &backend,
+                OutputElemFormat::U32,
+                &expected,
+                &out.run1[1],
+                &out.run2[1],
+                out.guard_corrupted,
+                &VerifyContract {
+                    max_abs_err: 0.0,
+                    max_rel_l2_err: 0.0,
+                    guard_canary_bytes: guard,
+                    ..VerifyContract::default()
+                },
+            ));
+        }
+    }
+
+    // 24. laminar_compressed_indexer_expand_groups_i32
+    if cfg.matches_kernel("laminar_compressed_indexer_expand_groups_i32") {
+        let (n_queries, n_sel_groups, pos0, kpool, index_topk) =
+            (3usize, 5usize, 41usize, 4usize, 24usize);
+        let signed_group_ids: Vec<i32> = vec![
+            0, 2, 5, 9, -1, // pos=41 -> own_group=10, all < 10 except -1
+            1, 4, 10, 8, 3, // pos=42 -> own_group=10, 10 is filtered out!
+            2, 6, 7, 9, 10, // pos=43 -> own_group=10, 10 is filtered out!
+        ];
+        let raw_bits_group_ids: Vec<u32> = signed_group_ids
+            .iter()
+            .map(|&v| v.cast_unsigned())
+            .collect();
+        let prior_budget = index_topk - kpool;
+        let mut expected = vec![0.0_f64; n_queries * index_topk];
+        for q_idx in 0..n_queries {
+            let pos = pos0 + q_idx;
+            let own_group = pos / kpool;
+            for j in 0..index_topk {
+                let val: i32 = if j < prior_budget {
+                    let gi = j / kpool;
+                    let r = j % kpool;
+                    if gi < n_sel_groups {
+                        let g_raw = signed_group_ids[q_idx * n_sel_groups + gi];
+                        if let Ok(g_u) = usize::try_from(g_raw)
+                            && g_u < own_group
+                        {
+                            i32::try_from(g_u * kpool + r).unwrap_or(i32::MAX)
+                        } else {
+                            -1
+                        }
+                    } else {
+                        -1
+                    }
+                } else {
+                    let r = j - prior_budget;
+                    let tok_pos = own_group * kpool + r;
+                    if r < kpool && tok_pos <= pos {
+                        i32::try_from(tok_pos).unwrap_or(i32::MAX)
+                    } else {
+                        -1
+                    }
+                };
+                expected[q_idx * index_topk + j] = f64::from(val.cast_unsigned());
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_u32(&raw_bits_group_ids),
+            GuardedBufArg::output_u32(n_queries * index_topk),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_compressed_indexer_expand_groups_i32",
+            buf_indices: vec![0, 1],
+            scalars: vec![
+                ScalarArg::U32(n_queries as u32),
+                ScalarArg::U32(n_sel_groups as u32),
+                ScalarArg::U32(pos0 as u32),
+                ScalarArg::U32(kpool as u32),
+                ScalarArg::U32(index_topk as u32),
+            ],
+            grid: [n_queries as u32, 1, 1],
+            block: [128, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_compressed_indexer_expand_groups_i32",
+            "q3_g5_k4_causal_filter",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::U32,
+            &expected,
+            &out.run1[1],
+            &out.run2[1],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.0,
+                max_rel_l2_err: 0.0,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
     Ok(())
 }

@@ -500,6 +500,418 @@ kernel laminar_compressed_indexer_key_pool_rope_f32(
 }
 
 
+#[doc("Canonical GPU BF16 -> FP32 conversion + interleaved RoPE for compressed indexer queries q_in [n_queries, n_heads, head_dim] and head weights w_in [n_queries, n_heads].")]
+kernel laminar_compressed_indexer_q_rope_f32(
+    act q_in: bf16,
+    act w_in: bf16,
+    out q_out: f32,
+    out w_out: f32,
+    param n_queries: u32,
+    param n_heads: u32,
+    param head_dim: u32,
+    param rope_offset: u32,
+    param rope_dim: u32,
+    param pos0: u32,
+    param rope_theta: f32,
+) {
+    block {
+        let h: u32 = bid_x();
+        let q_idx: u32 = bid_y();
+        if_uniform (h >= n_heads || q_idx >= n_queries) { return; }
+        let tid: u32 = tid_x();
+        let pos: u32 = pos0 + q_idx;
+        let q_base: u64 = (u64(q_idx) * u64(n_heads) + u64(h)) * u64(head_dim);
+        lane_for d in tid..rope_offset step 128u {
+            q_out[q_base + u64(d)] = bf16_to_f32(q_in[q_base + u64(d)]);
+        }
+        let half_rope: u32 = rope_dim >> 1u;
+        lane_for i in tid..half_rope step 128u {
+            let freq: f32 = f32(pos) * pow(rope_theta, -f32(i << 1u) / f32(rope_dim));
+            let cs: f32 = cos(freq);
+            let sn: f32 = sin(freq);
+            let idx0: u32 = rope_offset + (i << 1u);
+            let x0: f32 = bf16_to_f32(q_in[q_base + u64(idx0)]);
+            let x1: f32 = bf16_to_f32(q_in[q_base + u64(idx0 + 1u)]);
+            q_out[q_base + u64(idx0)] = x0 * cs - x1 * sn;
+            q_out[q_base + u64(idx0 + 1u)] = fma(x0, sn, x1 * cs);
+        }
+        let rope_end: u32 = rope_offset + rope_dim;
+        let tail_start: u32 = rope_end + tid;
+        lane_for d in tail_start..head_dim step 128u {
+            q_out[q_base + u64(d)] = bf16_to_f32(q_in[q_base + u64(d)]);
+        }
+        lane_if (tid == 0u) {
+            let w_off: u64 = u64(q_idx) * u64(n_heads) + u64(h);
+            w_out[w_off] = bf16_to_f32(w_in[w_off]);
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical GPU O(avail) 4-pass 256-bin radix-histogram exact top-K compressed indexer group selector + kpool token expansion + own-group causal tail padded with -1.")]
+kernel laminar_compressed_indexer_select_topk_i32(
+    act group_scores: f32,
+    out out_indices: i32,
+    param n_queries: u32,
+    param n_groups: u32,
+    param pos0: u32,
+    param kpool: u32,
+    param index_topk: u32,
+) {
+    block {
+        shared s_hist: [u32; 256];
+        shared s_tie_cnt: [u32; 256];
+        shared s_cand_key: [u32; 1024];
+        shared s_cand_g: [u32; 1024];
+        shared s_meta: [u32; 16];
+        shared s_pos: [u32; 1];
+
+        let q_idx: u32 = bid_x();
+        if_uniform (q_idx >= n_queries || index_topk == 0u || kpool == 0u) { return; }
+        let tid: u32 = tid_x();
+        let pos: u32 = pos0 + q_idx;
+        let own_group: u32 = pos / kpool;
+        let prior_budget: u32 = select(index_topk > kpool, index_topk - kpool, 0u);
+        let prior_group_budget: u32 = prior_budget / kpool;
+        let avail: u32 = select(own_group < n_groups, own_group, n_groups);
+        let take: u32 = select(prior_group_budget < avail, prior_group_budget, avail);
+        let score_base: u64 = u64(q_idx) * u64(n_groups);
+        let out_base: u64 = u64(q_idx) * u64(index_topk);
+        lane_for j in tid..index_topk step 256u {
+            out_indices[out_base + u64(j)] = -1i;
+        }
+        let own_start: u32 = own_group * kpool;
+        lane_for r in tid..kpool step 256u {
+            let tok_pos: u32 = own_start + r;
+            let slot: u32 = prior_budget + r;
+            lane_if (tok_pos <= pos && slot < index_topk) {
+                out_indices[out_base + u64(slot)] = i32(tok_pos);
+            }
+        }
+        if_uniform (take > 0u) {
+            let use_smem: bool = take <= 1024u;
+            if_uniform (use_smem) {
+                lane_for i in tid..1024u step 256u {
+                    store<u32>(shared, s_cand_key, i, 0u, scope = disjoint);
+                    store<u32>(shared, s_cand_g, i, 4294967295u, scope = disjoint);
+                }
+            }
+            lane_if (tid < 16u) {
+                s_meta[tid] = 0u;
+            }
+            lane_if (tid == 0u) {
+                s_pos[0u] = 0u;
+            }
+            sync(cta, shared);
+            if_uniform (avail <= take) {
+                if_uniform (use_smem) {
+                    lane_for g in tid..avail step 256u {
+                        let key: u32 = f32_to_ordered_u32(group_scores[score_base + u64(g)]);
+                        store<u32>(shared, s_cand_key, g, key, scope = disjoint);
+                        store<u32>(shared, s_cand_g, g, g, scope = disjoint);
+                    }
+                    sync(cta, shared);
+                } else {
+                    lane_for g in tid..avail step 256u {
+                        let base_tok: u32 = g * kpool;
+                        let base_slot: u32 = g * kpool;
+                        lane_for r in 0u..kpool {
+                            let slot: u32 = base_slot + r;
+                            lane_if (slot < prior_budget && slot < index_topk) {
+                                out_indices[out_base + u64(slot)] = i32(base_tok + r);
+                            }
+                        }
+                    }
+                }
+            } else {
+                s_hist[tid] = 0u;
+                sync(cta, shared);
+                lane_for g in tid..avail step 256u {
+                    let key: u32 = f32_to_ordered_u32(group_scores[score_base + u64(g)]);
+                    atomic_add(shared, s_hist[key >> 24u], 1u);
+                }
+                sync(cta, shared);
+                lane_if (tid == 0u) {
+                    let cum: u32 = 0u;
+                    let b_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..256u {
+                        lane_if (!found) {
+                            let b: u32 = 255u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= take) {
+                                b_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    s_meta[0u] = b_sel;
+                    s_meta[1u] = cum;
+                }
+                sync(cta, shared);
+                let p0: u32 = s_meta[0u];
+                s_hist[tid] = 0u;
+                sync(cta, shared);
+                lane_for g in tid..avail step 256u {
+                    let key: u32 = f32_to_ordered_u32(group_scores[score_base + u64(g)]);
+                    lane_if (key >> 24u == p0) {
+                        atomic_add(shared, s_hist[key >> 16u & 255u], 1u);
+                    }
+                }
+                sync(cta, shared);
+                lane_if (tid == 0u) {
+                    let cum: u32 = s_meta[1u];
+                    let b_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..256u {
+                        lane_if (!found) {
+                            let b: u32 = 255u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= take) {
+                                b_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    s_meta[2u] = p0 << 8u | b_sel;
+                    s_meta[3u] = cum;
+                }
+                sync(cta, shared);
+                let p1: u32 = s_meta[2u];
+                s_hist[tid] = 0u;
+                sync(cta, shared);
+                lane_for g in tid..avail step 256u {
+                    let key: u32 = f32_to_ordered_u32(group_scores[score_base + u64(g)]);
+                    lane_if (key >> 16u == p1) {
+                        atomic_add(shared, s_hist[key >> 8u & 255u], 1u);
+                    }
+                }
+                sync(cta, shared);
+                lane_if (tid == 0u) {
+                    let cum: u32 = s_meta[3u];
+                    let b_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..256u {
+                        lane_if (!found) {
+                            let b: u32 = 255u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= take) {
+                                b_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    s_meta[4u] = p1 << 8u | b_sel;
+                    s_meta[5u] = cum;
+                }
+                sync(cta, shared);
+                let p2: u32 = s_meta[4u];
+                s_hist[tid] = 0u;
+                sync(cta, shared);
+                lane_for g in tid..avail step 256u {
+                    let key: u32 = f32_to_ordered_u32(group_scores[score_base + u64(g)]);
+                    lane_if (key >> 8u == p2) {
+                        atomic_add(shared, s_hist[key & 255u], 1u);
+                    }
+                }
+                sync(cta, shared);
+                lane_if (tid == 0u) {
+                    let cum: u32 = s_meta[5u];
+                    let b_sel: u32 = 0u;
+                    let found: bool = false;
+                    lane_for bi in 0u..256u {
+                        lane_if (!found) {
+                            let b: u32 = 255u - bi;
+                            let c: u32 = s_hist[b];
+                            lane_if (cum + c >= take) {
+                                b_sel = b;
+                                found = true;
+                            } else {
+                                cum = cum + c;
+                            }
+                        }
+                    }
+                    s_meta[6u] = p2 << 8u | b_sel;
+                    s_meta[7u] = cum;
+                    s_pos[0u] = 0u;
+                }
+                sync(cta, shared);
+                let kth_key: u32 = s_meta[6u];
+                let strict_above: u32 = s_meta[7u];
+                let tie_need: u32 = take - strict_above;
+                let chunk: u32 = avail + 255u >> 8u;
+                let lo: u32 = tid * chunk;
+                let hi: u32 = select(lo + chunk < avail, lo + chunk, avail);
+                let local_ties: u32 = 0u;
+                lane_for g in lo..hi {
+                    let key: u32 = f32_to_ordered_u32(group_scores[score_base + u64(g)]);
+                    lane_if (key > kth_key) {
+                        let dst: u32 = 0u;
+                        atomic_add(shared, s_pos[0u], 1u) -> dst;
+                        lane_if (dst < strict_above) {
+                            lane_if (use_smem) {
+                                store<u32>(shared, s_cand_key, dst, key, scope = disjoint);
+                                store<u32>(shared, s_cand_g, dst, g, scope = disjoint);
+                            } else {
+                                let base_tok: u32 = g * kpool;
+                                let base_slot: u32 = dst * kpool;
+                                lane_for r in 0u..kpool {
+                                    let slot: u32 = base_slot + r;
+                                    lane_if (slot < prior_budget && slot < index_topk) {
+                                        out_indices[out_base + u64(slot)] = i32(base_tok + r);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        lane_if (key == kth_key) {
+                            local_ties = local_ties + 1u;
+                        }
+                    }
+                }
+                s_tie_cnt[tid] = local_ties;
+                sync(cta, shared);
+                lane_if (tid == 0u) {
+                    let pref: u32 = 0u;
+                    lane_for i in 0u..256u {
+                        let c: u32 = s_tie_cnt[i];
+                        s_hist[i] = pref;
+                        pref = pref + c;
+                    }
+                }
+                sync(cta, shared);
+                let tie_off: u32 = s_hist[tid];
+                lane_if (local_ties > 0u && tie_off < tie_need) {
+                    lane_for g in lo..hi {
+                        lane_if (tie_off < tie_need) {
+                            let key: u32 = f32_to_ordered_u32(group_scores[score_base + u64(g)]);
+                            lane_if (key == kth_key) {
+                                let dst: u32 = strict_above + tie_off;
+                                lane_if (use_smem) {
+                                    store<u32>(shared, s_cand_key, dst, key, scope = disjoint);
+                                    store<u32>(shared, s_cand_g, dst, g, scope = disjoint);
+                                } else {
+                                    let base_tok: u32 = g * kpool;
+                                    let base_slot: u32 = dst * kpool;
+                                    lane_for r in 0u..kpool {
+                                        let slot: u32 = base_slot + r;
+                                        lane_if (slot < prior_budget && slot < index_topk) {
+                                            out_indices[out_base + u64(slot)] = i32(base_tok + r);
+                                        }
+                                    }
+                                }
+                                tie_off = tie_off + 1u;
+                            }
+                        }
+                    }
+                }
+                sync(cta, shared);
+            }
+            if_uniform (use_smem) {
+                for_uniform stage in 1u..11u {
+                    let ks: u32 = 1u << stage;
+                    for_uniform js in 1u << stage - 1u..0u shr 1 {
+                        for_uniform half_p in 0u..2u {
+                            let pair_id: u32 = tid + half_p * 256u;
+                            let blk_id: u32 = pair_id / js;
+                            let in_blk: u32 = pair_id % js;
+                            let ix: u32 = blk_id * (js << 1u) + in_blk;
+                            let iy: u32 = ix + js;
+                            let ka: u32 = load<u32>(shared, s_cand_key, ix, scope = disjoint);
+                            let kb: u32 = load<u32>(shared, s_cand_key, iy, scope = disjoint);
+                            let ga: u32 = load<u32>(shared, s_cand_g, ix, scope = disjoint);
+                            let gb: u32 = load<u32>(shared, s_cand_g, iy, scope = disjoint);
+                            let asc: bool = ix & ks == 0u;
+                            let a_worse: bool = ga == 4294967295u && gb != 4294967295u || ga != 4294967295u && gb != 4294967295u && (ka < kb || ka == kb && ga > gb);
+                            let b_worse: bool = gb == 4294967295u && ga != 4294967295u || ga != 4294967295u && gb != 4294967295u && (kb < ka || kb == ka && gb > ga);
+                            lane_if (asc && a_worse || !asc && b_worse) {
+                                store<u32>(shared, s_cand_key, ix, kb, scope = disjoint);
+                                store<u32>(shared, s_cand_key, iy, ka, scope = disjoint);
+                                store<u32>(shared, s_cand_g, ix, gb, scope = disjoint);
+                                store<u32>(shared, s_cand_g, iy, ga, scope = disjoint);
+                            }
+                        }
+                        sync(cta, shared);
+                    }
+                }
+                lane_for i in tid..take step 256u {
+                    let g_sel: u32 = load<u32>(shared, s_cand_g, i, scope = disjoint);
+                    let base_tok: u32 = g_sel * kpool;
+                    let base_slot: u32 = i * kpool;
+                    lane_for r in 0u..kpool {
+                        let slot: u32 = base_slot + r;
+                        lane_if (slot < prior_budget && slot < index_topk) {
+                            out_indices[out_base + u64(slot)] = i32(base_tok + r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 1,
+    }
+}
+
+
+#[doc("Canonical GPU compressed indexer group-to-token expansion (DoSA++ / pre-selected prior group IDs): expands valid group_ids[q, gi] < own_group to kpool tokens and places own-group causal tokens at [prior_budget .. index_topk) padded with -1.")]
+kernel laminar_compressed_indexer_expand_groups_i32(
+    meta group_ids: i32,
+    out out_indices: i32,
+    param n_queries: u32,
+    param n_sel_groups: u32,
+    param pos0: u32,
+    param kpool: u32,
+    param index_topk: u32,
+) {
+    block {
+        let q_idx: u32 = bid_x();
+        if_uniform (q_idx >= n_queries || index_topk == 0u || kpool == 0u) { return; }
+        let tid: u32 = tid_x();
+        let pos: u32 = pos0 + q_idx;
+        let own_group: u32 = pos / kpool;
+        let prior_budget: u32 = select(index_topk > kpool, index_topk - kpool, 0u);
+        let in_base: u64 = u64(q_idx) * u64(n_sel_groups);
+        let out_base: u64 = u64(q_idx) * u64(index_topk);
+        lane_for j in tid..index_topk step 128u {
+            let val: i32 = -1i;
+            lane_if (j < prior_budget) {
+                let gi: u32 = j / kpool;
+                let r: u32 = j % kpool;
+                lane_if (gi < n_sel_groups) {
+                    let g_raw: i32 = group_ids[in_base + u64(gi)];
+                    lane_if (g_raw >= 0i && u32(g_raw) < own_group) {
+                        val = i32(u32(g_raw) * kpool + r);
+                    }
+                }
+            } else {
+                let r: u32 = j - prior_budget;
+                let tok_pos: u32 = own_group * kpool + r;
+                lane_if (r < kpool && tok_pos <= pos) {
+                    val = i32(tok_pos);
+                }
+            }
+            out_indices[out_base + u64(j)] = val;
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical GPU HYV4FlashEngramLayer gated residual injection directly into iHC streams [n_toks, hc_mult, hidden] (zero CPU-GPU sync).")]
 kernel laminar_engram_gated_residual_bf16(
     act val_proj: bf16,

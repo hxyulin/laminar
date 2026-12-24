@@ -1079,7 +1079,7 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_maxpool2d_nchw_f32",
     "laminar_bilinear_resize_add_nchw_f32",
     "laminar_softmax2d_spatial_f32",
-    // DFly-2.1 Speculative Drafter & Sparse Shared-KV MLA Primitives (8 — stdlib/core/dfly.lam)
+    // DFly-2.1 Speculative Drafter & Sparse Shared-KV MLA Primitives (11 — stdlib/core/dfly.lam)
     "laminar_dfly_mtp_fusion_bf16",
     "laminar_dfly_slot_scale_residual_bf16",
     "laminar_mla_sparse_kv_share_attn_sink_bf16",
@@ -1087,6 +1087,9 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_mla_swa_topk_i32",
     "laminar_indexer_tok_k_append_f32",
     "laminar_compressed_indexer_key_pool_rope_f32",
+    "laminar_compressed_indexer_q_rope_f32",
+    "laminar_compressed_indexer_select_topk_i32",
+    "laminar_compressed_indexer_expand_groups_i32",
     "laminar_engram_gated_residual_bf16",
 ];
 
