@@ -379,6 +379,17 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
     "laminar_mla_splitk_reduce_bf16",
     "laminar_argmax_f32_fast_f4",
+    // Decode fusion, high-BW M=1 MoE DN+Combine, compressed indexer, and DFly2.1 fast paths (10)
+    "laminar_moe_int4_g128_dn_combine_fast_m1",
+    "laminar_ihc_post_inject_add_pre_mix_rmsnorm_bf16_fast_f4",
+    "laminar_ihc_post_inject_add_pre_mix_rmsnorm_split_s1_f4",
+    "laminar_ihc_post_inject_add_pre_mix_rmsnorm_split_s2_f4",
+    "laminar_indexer_rmsnorm_tok_k_append_f32_fast",
+    "laminar_compressed_indexer_q_rope_f32_fast",
+    "laminar_compressed_indexer_select_expand_topk_i32_fast",
+    "laminar_dfly_mtp_fusion_bf16_fast_bf4",
+    "laminar_dfly_mtp_slot_add_bf16_fast_bf4",
+    "laminar_dfly_build_draft_idx_i32_fast_i4",
 ];
 
 /// Feature toggles selecting which Apple10 Metal 4 and MSL 3.1+ fast-path families are emitted
@@ -871,6 +882,16 @@ impl Metal4FastPathFlags {
                 "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
                 "laminar_mla_splitk_reduce_bf16",
                 "laminar_argmax_f32_fast_f4",
+                "laminar_moe_int4_g128_dn_combine_fast_m1",
+                "laminar_ihc_post_inject_add_pre_mix_rmsnorm_bf16_fast_f4",
+                "laminar_ihc_post_inject_add_pre_mix_rmsnorm_split_s1_f4",
+                "laminar_ihc_post_inject_add_pre_mix_rmsnorm_split_s2_f4",
+                "laminar_indexer_rmsnorm_tok_k_append_f32_fast",
+                "laminar_compressed_indexer_q_rope_f32_fast",
+                "laminar_compressed_indexer_select_expand_topk_i32_fast",
+                "laminar_dfly_mtp_fusion_bf16_fast_bf4",
+                "laminar_dfly_mtp_slot_add_bf16_fast_bf4",
+                "laminar_dfly_build_draft_idx_i32_fast_i4",
             ]);
         }
         names

@@ -18,6 +18,7 @@ use crate::dsl::{
 mod metal4;
 mod metal4_attn;
 mod metal4_decode_fast;
+mod metal4_decode_fusion;
 mod metal4_dense_moe;
 mod metal4_gemm;
 mod metal4_hy41_ops;

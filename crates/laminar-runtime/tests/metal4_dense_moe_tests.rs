@@ -6,6 +6,8 @@
 
 #[path = "metal4_dense_moe/common.rs"]
 mod common;
+#[path = "metal4_dense_moe/decode_fusion_tests.rs"]
+mod decode_fusion_tests;
 #[path = "metal4_dense_moe/decode_prefill_fast_tests.rs"]
 mod decode_prefill_fast_tests;
 #[path = "metal4_dense_moe/dense_tests.rs"]
