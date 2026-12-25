@@ -330,6 +330,17 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_int4_g128_gu_csr_fast_u4_16l",
     "laminar_moe_int4_g128_dn_csr_fast_u2",
     "laminar_moe_int4_g128_dn_csr_fast_u4_16l",
+    // Zero-spill INT4-G128 MoE M=1 single-stage combine & M=2..8 CSR fast paths (10)
+    "laminar_moe_int4_g128_gu_m1_fast_u4_16l",
+    "laminar_moe_int4_g128_gu_m1_fast_u2_16l",
+    "laminar_moe_int4_g128_dn_combine_fast_s16_2r_u4",
+    "laminar_moe_int4_g128_dn_combine_fast_s16_2r_u2",
+    "laminar_moe_int4_g128_dn_combine_fast_s8_2r_u4",
+    "laminar_moe_int4_g128_dn_combine_fast_s8_2r_u2",
+    "laminar_moe_int4_g128_gu_csr_zspill_u4_16l",
+    "laminar_moe_int4_g128_gu_csr_zspill_u2_16l",
+    "laminar_moe_int4_g128_dn_csr_zspill_u4_16l_2r",
+    "laminar_moe_int4_g128_dn_csr_zspill_u2_16l_2r",
     // MLA Shared-KV SIMD-1Q/Split-4, SwiGLU/Add, Parallel DFly LC, Router GEMM, Top-K, RMSNorm & iHC (17)
     "laminar_mla_sparse_kv_share_attn_sink_fast_1q",
     "laminar_mla_sparse_kv_share_attn_sink_fast_split4",
@@ -350,6 +361,16 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_rmsnorm_bf16_fast_bf4",
     "laminar_ihc_post_inject_pre_mix_bf16_fast_f4",
     "laminar_compressed_indexer_group_score_fast_f4",
+    // Hy4.1 Engram, Indexer Key Pool, MLA KV+Q RoPE Prep, Fused iHC+RMSNorm & DFly fast paths (9)
+    "laminar_engram_gated_residual_bf16_fast",
+    "laminar_compressed_indexer_key_pool_rope_f32_fast",
+    "laminar_mla_kv_rope_prep_bf16_fast_h1",
+    "laminar_mla_kv_rope_prep_bf16_fast_h4",
+    "laminar_ihc_post_inject_pre_mix_rmsnorm_bf16_fast_f4",
+    "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s1_f4",
+    "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s2_f4",
+    "laminar_dfly_lc_embed_norm_concat_bf16_fast_bf4",
+    "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
 ];
 
 /// Feature toggles selecting which Apple10 Metal 4 and MSL 3.1+ fast-path families are emitted
@@ -796,6 +817,16 @@ impl Metal4FastPathFlags {
                 "laminar_moe_int4_g128_gu_csr_fast_u4_16l",
                 "laminar_moe_int4_g128_dn_csr_fast_u2",
                 "laminar_moe_int4_g128_dn_csr_fast_u4_16l",
+                "laminar_moe_int4_g128_gu_m1_fast_u4_16l",
+                "laminar_moe_int4_g128_gu_m1_fast_u2_16l",
+                "laminar_moe_int4_g128_dn_combine_fast_s16_2r_u4",
+                "laminar_moe_int4_g128_dn_combine_fast_s16_2r_u2",
+                "laminar_moe_int4_g128_dn_combine_fast_s8_2r_u4",
+                "laminar_moe_int4_g128_dn_combine_fast_s8_2r_u2",
+                "laminar_moe_int4_g128_gu_csr_zspill_u4_16l",
+                "laminar_moe_int4_g128_gu_csr_zspill_u2_16l",
+                "laminar_moe_int4_g128_dn_csr_zspill_u4_16l_2r",
+                "laminar_moe_int4_g128_dn_csr_zspill_u2_16l_2r",
                 "laminar_mla_sparse_kv_share_attn_sink_fast_1q",
                 "laminar_mla_sparse_kv_share_attn_sink_fast_split4",
                 "laminar_swiglu_bf16_fast_bf4",
@@ -815,6 +846,15 @@ impl Metal4FastPathFlags {
                 "laminar_rmsnorm_bf16_fast_bf4",
                 "laminar_ihc_post_inject_pre_mix_bf16_fast_f4",
                 "laminar_compressed_indexer_group_score_fast_f4",
+                "laminar_engram_gated_residual_bf16_fast",
+                "laminar_compressed_indexer_key_pool_rope_f32_fast",
+                "laminar_mla_kv_rope_prep_bf16_fast_h1",
+                "laminar_mla_kv_rope_prep_bf16_fast_h4",
+                "laminar_ihc_post_inject_pre_mix_rmsnorm_bf16_fast_f4",
+                "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s1_f4",
+                "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s2_f4",
+                "laminar_dfly_lc_embed_norm_concat_bf16_fast_bf4",
+                "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
             ]);
         }
         names
