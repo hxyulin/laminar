@@ -171,6 +171,7 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_bmm_strided_bf16",
     "laminar_moe_int4_g128_gate_up_swiglu_bf16",
     "laminar_moe_int4_g128_down_combine_bf16",
+    "laminar_moe_csr_group_u32",
     "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
     "laminar_moe_int4_g128_down_csr_bf16",
     "laminar_moe_weighted_combine_bf16",
@@ -188,6 +189,7 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_dfly_mtp_slot_add_bf16",
     "laminar_dfly_build_draft_idx_i32",
     "laminar_dfly_lc_add_argmax_conf_bf16",
+    "laminar_dfly_lc_embed_norm_concat_bf16",
 ];
 
 /// Canonical names of the 5 generic 2D/4D spatial ML operators in `stdlib/core/spatial.lam`.
@@ -411,6 +413,7 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_dfly_mtp_slot_add_bf16",
     "laminar_dfly_build_draft_idx_i32",
     "laminar_dfly_lc_add_argmax_conf_bf16",
+    "laminar_dfly_lc_embed_norm_concat_bf16",
 ];
 
 /// Weight precision family requested for a canonical decoder bundle.

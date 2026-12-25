@@ -60,6 +60,15 @@ struct CompressedIndexerScoreParams {
     float scale;
 };
 
+struct DflyLcAddArgmaxConfParams {
+    uint vocab;
+    uint h_dim;
+    uint lc_rank;
+    float scale;
+    float conf_bias;
+    uint compute_conf;
+};
+
 template <uint NT>
 static inline void router_gemm_f32_tn_impl(
     device const bfloat* x,
@@ -327,6 +336,166 @@ kernel void laminar_mla_sparse_kv_share_attn_sink_fast_split4(
         out4[lane * 4u + 1u] = bfloat4(o1 * inv);
         out4[lane * 4u + 2u] = bfloat4(o2 * inv);
         out4[lane * 4u + 3u] = bfloat4(o3 * inv);
+    }
+}
+
+// --- Vectorized bfloat4 SwiGLU (n_elems % 4 == 0) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_swiglu_bf16_fast_bf4(
+    device const bfloat* gate [[buffer(0)]],
+    device const bfloat* up [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant uint& n_elems [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint n4 = n_elems >> 2u;
+    if (gid >= n4) return;
+    float4 g = float4(((device const bfloat4*)gate)[gid]);
+    float4 u = float4(((device const bfloat4*)up)[gid]);
+    float4 s = g / (float4(1.0f) + exp(-g));
+    ((device bfloat4*)y)[gid] = bfloat4(s * u);
+}
+
+// --- Vectorized bfloat4 In-Place Residual Add (n_elems % 4 == 0) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_add_inplace_bf16_fast_bf4(
+    device bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    constant uint& n_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint n4 = n_elems >> 2u;
+    if (gid >= n4) return;
+    device bfloat4* a4 = (device bfloat4*)a;
+    device const bfloat4* b4 = (device const bfloat4*)b;
+    a4[gid] = bfloat4(float4(a4[gid]) + float4(b4[gid]));
+}
+
+// --- Parallel Multi-TG DFly2.1 LC Add + Argmax Stage 1 (64 TGs x 128 threads, bfloat4) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_dfly_lc_add_argmax_part_bf4(
+    device const bfloat* base_logits [[buffer(0)]],
+    device const bfloat* delta [[buffer(1)]],
+    device float* part_v [[buffer(2)]],
+    device uint* part_i [[buffer(3)]],
+    constant laminar_hy::DflyLcAddArgmaxConfParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint n4 = p.vocab >> 2u;
+    uint chunk4 = (n4 + 63u) >> 6u;
+    uint lo4 = tgid * chunk4;
+    uint hi4 = min(n4, lo4 + chunk4);
+    float bv = -3.4028234663852886e38f;
+    uint bi = 0xFFFFFFFFu;
+    device const bfloat4* b4 = (device const bfloat4*)base_logits;
+    if (p.scale == 0.0f) {
+        for (uint i = lo4 + tid; i < hi4; i += 128u) {
+            float4 v = float4(b4[i]);
+            uint base = i << 2u;
+            if (bi == 0xFFFFFFFFu || v.x > bv || (v.x == bv && base < bi)) { bv = v.x; bi = base; }
+            if (v.y > bv || (v.y == bv && base + 1u < bi)) { bv = v.y; bi = base + 1u; }
+            if (v.z > bv || (v.z == bv && base + 2u < bi)) { bv = v.z; bi = base + 2u; }
+            if (v.w > bv || (v.w == bv && base + 3u < bi)) { bv = v.w; bi = base + 3u; }
+        }
+    } else {
+        device const bfloat4* d4 = (device const bfloat4*)delta;
+        float4 sc = float4(p.scale);
+        for (uint i = lo4 + tid; i < hi4; i += 128u) {
+            float4 v = fma(sc, float4(d4[i]), float4(b4[i]));
+            uint base = i << 2u;
+            if (bi == 0xFFFFFFFFu || v.x > bv || (v.x == bv && base < bi)) { bv = v.x; bi = base; }
+            if (v.y > bv || (v.y == bv && base + 1u < bi)) { bv = v.y; bi = base + 1u; }
+            if (v.z > bv || (v.z == bv && base + 2u < bi)) { bv = v.z; bi = base + 2u; }
+            if (v.w > bv || (v.w == bv && base + 3u < bi)) { bv = v.w; bi = base + 3u; }
+        }
+    }
+    threadgroup float s_v[128];
+    threadgroup uint s_i[128];
+    s_v[tid] = bv;
+    s_i[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            uint oi = s_i[tid + s];
+            float ov = s_v[tid + s];
+            uint ci = s_i[tid];
+            float cv = s_v[tid];
+            if (oi != 0xFFFFFFFFu && (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci))) {
+                s_v[tid] = ov;
+                s_i[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        part_v[tgid] = s_v[0];
+        part_i[tgid] = s_i[0];
+    }
+}
+
+// --- Parallel Multi-TG DFly2.1 LC Argmax Reduce + Vectorized Confidence Head Stage 2 ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_dfly_lc_add_argmax_reduce_conf_bf4(
+    device const float* part_v [[buffer(0)]],
+    device const uint* part_i [[buffer(1)]],
+    device const bfloat* h_row [[buffer(2)]],
+    device const bfloat* lc_feat [[buffer(3)]],
+    device const float* conf_w [[buffer(4)]],
+    device uint* out_res [[buffer(5)]],
+    constant laminar_hy::DflyLcAddArgmaxConfParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float s_v[64];
+    threadgroup uint s_i[64];
+    if (tid < 64u) {
+        s_v[tid] = part_v[tid];
+        s_i[tid] = part_i[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            uint oi = s_i[tid + s];
+            float ov = s_v[tid + s];
+            uint ci = s_i[tid];
+            float cv = s_v[tid];
+            if (oi != 0xFFFFFFFFu && (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci))) {
+                s_v[tid] = ov;
+                s_i[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float conf_val = 1.0f;
+    if (p.compute_conf != 0u) {
+        float pdot = 0.0f;
+        uint h4 = p.h_dim >> 2u;
+        device const bfloat4* hr4 = (device const bfloat4*)h_row;
+        device const float4* cw4 = (device const float4*)conf_w;
+        for (uint i = tid; i < h4; i += 128u) {
+            pdot += dot(cw4[i], float4(hr4[i]));
+        }
+        uint r4 = p.lc_rank >> 2u;
+        device const bfloat4* lf4 = (device const bfloat4*)lc_feat;
+        device const float4* cwr4 = (device const float4*)(conf_w + p.h_dim);
+        for (uint i = tid; i < r4; i += 128u) {
+            pdot += dot(cwr4[i], float4(lf4[i]));
+        }
+        pdot = simd_sum(pdot);
+        threadgroup float s_sg[4];
+        if (lane == 0u) s_sg[sg] = pdot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+        conf_val = 1.0f / (1.0f + exp(-(tot + p.conf_bias)));
+    }
+    if (tid == 0u) {
+        uint win = s_i[0];
+        out_res[0] = (win == 0xFFFFFFFFu) ? 0u : win;
+        out_res[1] = as_type<uint>(conf_val);
     }
 }
 

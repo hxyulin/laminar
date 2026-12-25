@@ -84,10 +84,10 @@ pub fn canonical_block_launch(
         | "laminar_dfly_slot_scale_residual_bf16"
         | "laminar_engram_gated_residual_bf16"
         | "laminar_compressed_indexer_select_topk_i32" => Some(([u(0)?, 1, 1], [256, 1, 1])),
-        // Single-CTA 256-thread deterministic unique-expert CSR grouping & DFly2.1 LC argmax+conf
-        "laminar_moe_csr_group_u32" | "laminar_dfly_lc_add_argmax_conf_bf16" => {
-            Some(([1, 1, 1], [256, 1, 1]))
-        }
+        // Single-CTA 256-thread deterministic unique-expert CSR grouping & DFly2.1 LC ops
+        "laminar_moe_csr_group_u32"
+        | "laminar_dfly_lc_add_argmax_conf_bf16"
+        | "laminar_dfly_lc_embed_norm_concat_bf16" => Some(([1, 1, 1], [256, 1, 1])),
         // Routed expert dense Gate+Up+SwiGLU & W1+Act
         "laminar_moe_bf16_gate_up_swiglu"
         | "laminar_moe_nvfp4_gate_up_swiglu"

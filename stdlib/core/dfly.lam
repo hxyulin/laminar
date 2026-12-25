@@ -1161,3 +1161,46 @@ kernel laminar_dfly_lc_add_argmax_conf_bf16(
     }
 }
 
+
+#[doc("Canonical GPU DFly-2.1 LC input builder: gathers embed_bf16[tok_ids[slot_idx * tok_stride]], applies embed_norm RMSNorm, and concatenates [normed_h[slot_idx], normed_emb] into lc_in[0..2*hidden] for zero-sync GPU-chained LC loops.")]
+kernel laminar_dfly_lc_embed_norm_concat_bf16(
+    meta tok_ids: u32,
+    weight embed_bf16: bf16,
+    weight embed_norm: bf16,
+    act normed_h: bf16,
+    out lc_in: bf16,
+    param slot_idx: u32,
+    param tok_stride: u32,
+    param hidden: u32,
+    param eps: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let b: u32 = bid_x();
+        if_uniform (b >= 1u) { return; }
+        let tid: u32 = tid_x();
+        let tok: u32 = tok_ids[u64(slot_idx) * u64(tok_stride)];
+        let emb_base: u64 = u64(tok) * u64(hidden);
+        let h_base: u64 = u64(slot_idx) * u64(hidden);
+        let sum_sq: f32 = 0.0;
+        lane_for d in tid..hidden step 256u {
+            let v: f32 = bf16_to_f32(embed_bf16[emb_base + u64(d)]);
+            sum_sq = fma(v, v, sum_sq);
+        }
+        let total_sq: f32 = block_reduce_sum(sum_sq, s_red, 256);
+        let inv_rms: f32 = rsqrt(total_sq / f32(hidden) + eps);
+        lane_for d in tid..hidden step 256u {
+            let d64: u64 = u64(d);
+            lc_in[d64] = normed_h[h_base + d64];
+            let v: f32 = bf16_to_f32(embed_bf16[emb_base + d64]);
+            let w: f32 = bf16_to_f32(embed_norm[d64]);
+            lc_in[u64(hidden) + d64] = f32_to_bf16(v * inv_rms * w);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+

@@ -2901,5 +2901,66 @@ pub(super) fn verify_hy41_dfly_suite(
         ));
     }
 
+    // 28. laminar_dfly_lc_embed_norm_concat_bf16
+    if cfg.matches_kernel("laminar_dfly_lc_embed_norm_concat_bf16") {
+        let (vocab, hidden, slot_idx, tok_stride) = (64usize, 128usize, 2usize, 2usize);
+        let eps = 1e-6_f32;
+        let tok_ids: Vec<u32> = vec![5, 0, 17, 0, 41, 0, 3, 0];
+        let embed = synth_bf16(vocab * hidden, TestInputSuite::NormalRandom, 9020);
+        let embed_norm = synth_bf16(hidden, TestInputSuite::NormalRandom, 9021);
+        let normed_h = synth_bf16(4 * hidden, TestInputSuite::NormalRandom, 9022);
+        let tok = tok_ids[slot_idx * tok_stride] as usize;
+        let mut ssq = 0.0_f64;
+        for d in 0..hidden {
+            let v = bf16_to_f64(embed[tok * hidden + d]);
+            ssq += v * v;
+        }
+        let inv_rms = (ssq / (hidden as f64) + f64::from(eps)).sqrt().recip();
+        let mut expected = vec![0.0_f64; 2 * hidden];
+        for d in 0..hidden {
+            expected[d] = bf16_to_f64(normed_h[slot_idx * hidden + d]);
+            let v = bf16_to_f64(embed[tok * hidden + d]);
+            let w = bf16_to_f64(embed_norm[d]);
+            expected[hidden + d] = v * inv_rms * w;
+        }
+        let bufs = vec![
+            GuardedBufArg::input_u32(&tok_ids),
+            GuardedBufArg::input_bf16(&embed),
+            GuardedBufArg::input_bf16(&embed_norm),
+            GuardedBufArg::input_bf16(&normed_h),
+            GuardedBufArg::output_bf16(2 * hidden),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_dfly_lc_embed_norm_concat_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4],
+            scalars: vec![
+                ScalarArg::U32(slot_idx as u32),
+                ScalarArg::U32(tok_stride as u32),
+                ScalarArg::U32(hidden as u32),
+                ScalarArg::F32(eps),
+            ],
+            grid: [1, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_dfly_lc_embed_norm_concat_bf16",
+            "v64_h128_s2",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[4],
+            &out.run2[4],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 2e-2,
+                max_rel_l2_err: 1e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
     Ok(())
 }

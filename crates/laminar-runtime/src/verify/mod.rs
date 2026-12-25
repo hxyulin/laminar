@@ -1094,6 +1094,7 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_dfly_mtp_slot_add_bf16",
     "laminar_dfly_build_draft_idx_i32",
     "laminar_dfly_lc_add_argmax_conf_bf16",
+    "laminar_dfly_lc_embed_norm_concat_bf16",
 ];
 
 fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {

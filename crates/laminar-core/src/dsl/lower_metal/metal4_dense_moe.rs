@@ -586,6 +586,58 @@ static inline void bmm_strided_m4_impl(
 
 #endif
 
+// --- Strided Batched BF16 BMM M=2..8 128-bit 16-lane sub-SG (k % 8 == 0, 500+ GB/s) ---
+template <uint NT>
+static inline void bmm_strided_bf16_128b_tn_impl(
+    device const bfloat* x,
+    device const bfloat* w,
+    device bfloat* y,
+    BmmStridedParams p,
+    uint3 tgid,
+    uint sg,
+    uint lane
+) {
+    uint sub = lane >> 4u;
+    uint sl = lane & 15u;
+    uint r = tgid.x * 8u + sg * 2u + sub;
+    uint h = tgid.y;
+    if (r >= p.n || h >= p.h) return;
+    uint k8 = p.k >> 3u;
+    device const bfloat4* w4 = (device const bfloat4*)(w + (ulong(h) * ulong(p.n) + ulong(r)) * ulong(p.k));
+    ulong x_row_s = ulong(p.h) * ulong(p.sx);
+    ulong y_row_s = ulong(p.h) * ulong(p.sy);
+    ulong xh = ulong(h) * ulong(p.sx);
+    ulong yh = ulong(h) * ulong(p.sy);
+    device const bfloat4* x_ptrs[NT];
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        x_ptrs[t] = (device const bfloat4*)(x + ulong(t) * x_row_s + xh);
+        acc[t] = 0.0f;
+    }
+    for (uint i = sl; i < k8; i += 16u) {
+        float4 wv0 = float4(w4[i * 2u + 0u]);
+        float4 wv1 = float4(w4[i * 2u + 1u]);
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            float4 xv0 = float4(x_ptrs[t][i * 2u + 0u]);
+            float4 xv1 = float4(x_ptrs[t][i * 2u + 1u]);
+            acc[t] += dot(xv0, wv0) + dot(xv1, wv1);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        float v = acc[t];
+        v += simd_shuffle_xor(v, 8);
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        if (sl == 0u) {
+            y[ulong(t) * y_row_s + yh + ulong(r)] = bfloat(v);
+        }
+    }
+}
+
 } // namespace laminar_dm
 ";
 
@@ -1482,6 +1534,95 @@ kernel void laminar_moe_int4_g128_dn_csr_fast_u4_16l(
     }
 }
 
+// --- Dense INT4-G128 M=1 128-bit uint4 + 16-lane sub-SG (k % 32 == 0, 16B aligned w, 540+ GB/s) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_int4_g128_fast_u4_16l(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* w_packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint sub = lane >> 4u;
+    uint sl = lane & 15u;
+    uint row = tgid * 8u + sg * 2u + sub;
+    if (row >= p.n) return;
+    uint kw4 = p.k >> 5u;
+    ulong kw = ulong(p.k >> 3u);
+    uint kg = (p.k + 127u) >> 7u;
+    device const uint4* wp = (device const uint4*)(w_packed + ulong(row) * kw);
+    device const bfloat* sp = scales + ulong(row) * ulong(kg);
+    device const bfloat4* x4 = (device const bfloat4*)x;
+    float acc = 0.0f;
+    for (uint wi = sl; wi < kw4; wi += 16u) {
+        uint grp = wi >> 2u;
+        uint4 w4 = wp[wi];
+        float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+        float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+        float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+        float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+        float d = (laminar_dm::q4_sym_dot(w4.x, f0, f1) + laminar_dm::q4_sym_dot(w4.y, f2, f3))
+                + (laminar_dm::q4_sym_dot(w4.z, f4, f5) + laminar_dm::q4_sym_dot(w4.w, f6, f7));
+        acc = fma(d, float(sp[grp]), acc);
+    }
+    acc += simd_shuffle_xor(acc, 8);
+    acc += simd_shuffle_xor(acc, 4);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    if (sl == 0u) y[row] = bfloat(acc);
+}
+
+// --- Dense INT4-G128 M=2..8 128-bit uint4 + 16-lane sub-SG (k % 32 == 0, 16B aligned w) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_int4_g128_fast_u4_m8(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* w_packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint sub = lane >> 4u;
+    uint sl = lane & 15u;
+    uint row = tgid * 8u + sg * 2u + sub;
+    if (row >= p.n) return;
+    uint bm = min(8u, p.m);
+    uint kw4 = p.k >> 5u;
+    ulong kw = ulong(p.k >> 3u);
+    uint kg = (p.k + 127u) >> 7u;
+    device const uint4* wp = (device const uint4*)(w_packed + ulong(row) * kw);
+    device const bfloat* sp = scales + ulong(row) * ulong(kg);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint wi = sl; wi < kw4; wi += 16u) {
+        uint grp = wi >> 2u;
+        uint4 w4 = wp[wi];
+        float sc = float(sp[grp]);
+        for (uint t = 0u; t < bm; ++t) {
+            device const bfloat4* x4 = (device const bfloat4*)(x + ulong(t) * ulong(p.k));
+            float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+            float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+            float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+            float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+            float d = (laminar_dm::q4_sym_dot(w4.x, f0, f1) + laminar_dm::q4_sym_dot(w4.y, f2, f3))
+                    + (laminar_dm::q4_sym_dot(w4.z, f4, f5) + laminar_dm::q4_sym_dot(w4.w, f6, f7));
+            acc[t] = fma(d, sc, acc[t]);
+        }
+    }
+    for (uint t = 0u; t < bm; ++t) {
+        float v = acc[t];
+        v += simd_shuffle_xor(v, 8);
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        if (sl == 0u) y[ulong(t) * ulong(p.n) + ulong(row)] = bfloat(v);
+    }
+}
+
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 
 // --- Metal 4 Direct-Device BF16 matmul2d ---
@@ -1932,6 +2073,19 @@ kernel void laminar_gemm_fp8_b128_fast_u4_t{nt}(
     uint lane [[thread_index_in_simdgroup]]
 ) {{
     laminar_dm::fp8_b128_gemm_tn_u4_impl<{nt}u>(x, w, s, y, p, tgid, sg, lane);
+}}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_bmm_strided_bf16_fast_128b_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant laminar_dm::BmmStridedParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    laminar_dm::bmm_strided_bf16_128b_tn_impl<{nt}u>(x, w, y, p, tgid, sg, lane);
 }}
 "
         );

@@ -467,6 +467,10 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
             [(n as u32).div_ceil(8), h as u32, 1],
             &mut rng,
         );
+        for nt in 2usize..=8 {
+            let name = format!("laminar_bmm_strided_bf16_fast_128b_t{nt}");
+            check_bmm(&name, nt, [(n as u32).div_ceil(8), h as u32, 1], &mut rng);
+        }
         check_bmm(
             "laminar_bmm_strided_bf16_fast_2r",
             6,
@@ -1478,5 +1482,215 @@ fn metal4_hy41_ops_fast_paths_fp64_parity() {
             .map(f64::from)
             .collect();
         assert_bf16_close("idx_score_fast_f4", &got, &expected, 1e-4, 1e-4);
+    }
+
+    // 7. Dense INT4-G128 fast_u4_16l (M=1) & fast_u4_m8 (M=5)
+    {
+        let (n, k) = (73usize, 256usize);
+        let kg = k / 128;
+        let kw = k / 8;
+        let mut w_p = vec![0u32; n * kw];
+        let mut w_s = vec![0u16; n * kg];
+        for r in 0..n {
+            for g in 0..kg {
+                w_s[r * kg + g] = f32_to_bf16_bits(rng.next_f32(0.02, 0.2));
+            }
+            for w in 0..kw {
+                let mut pack = 0u32;
+                for nib in 0..8 {
+                    let q = (rng.next_u32() % 15) + 1; // 1..=15 -> -7..=+7
+                    pack |= (q & 0xFu32) << (nib * 4);
+                }
+                w_p[r * kw + w] = pack;
+            }
+        }
+        let wp_buf = upload_slice(&rt, &w_p);
+        let ws_buf = upload_slice(&rt, &w_s);
+        for (entry, m) in [
+            ("laminar_gemm_int4_g128_fast_u4_16l", 1usize),
+            ("laminar_gemm_int4_g128_fast_u4_m8", 5usize),
+        ] {
+            let x_bf: Vec<u16> = (0..m * k)
+                .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+                .collect();
+            let mut expected = vec![0.0f64; m * n];
+            for mi in 0..m {
+                for r in 0..n {
+                    let mut sum = 0.0f64;
+                    for ci in 0..k {
+                        let word = w_p[r * kw + ci / 8];
+                        let q = ((word >> ((ci % 8) * 4)) & 0xFu32) as i32 - 8;
+                        let sc = bf16_bits_to_f64(w_s[r * kg + ci / 128]);
+                        let xv = bf16_bits_to_f64(x_bf[mi * k + ci]);
+                        sum += xv * f64::from(q) * sc;
+                    }
+                    expected[mi * n + r] = sum;
+                }
+            }
+            let x_buf = upload_slice(&rt, &x_bf);
+            let y_buf = upload_slice(&rt, &vec![0u16; m * n]);
+            let p = GemmDims {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+            };
+            let pipe = rt.library_pipeline(&lib, entry).expect(entry);
+            rt.dispatch_device_buffers(
+                &pipe,
+                &[&x_buf, &wp_buf, &ws_buf, &y_buf],
+                as_bytes(&p),
+                [(n as u32).div_ceil(8), 1, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect(entry);
+            let got = read_bf16_f64(&y_buf, m * n);
+            assert_bf16_close(entry, &got, &expected, 3e-2, 2e-2);
+        }
+    }
+
+    // 8. Vectorized SwiGLU BF4, AddInplace BF4, and Parallel DFly2.1 LC Argmax+Conf
+    {
+        let n = 4096usize;
+        let g_bf: Vec<u16> = (0..n)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-3.0, 3.0)))
+            .collect();
+        let u_bf: Vec<u16> = (0..n)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-2.0, 2.0)))
+            .collect();
+        let exp_sw: Vec<f64> = g_bf
+            .iter()
+            .zip(&u_bf)
+            .map(|(&g, &u)| {
+                let gf = bf16_bits_to_f64(g);
+                (gf / (1.0 + (-gf).exp())) * bf16_bits_to_f64(u)
+            })
+            .collect();
+        let g_buf = upload_slice(&rt, &g_bf);
+        let u_buf = upload_slice(&rt, &u_bf);
+        let y_buf = upload_slice(&rt, &vec![0u16; n]);
+        let n32 = n as u32;
+        let p_sw = rt
+            .library_pipeline(&lib, "laminar_swiglu_bf16_fast_bf4")
+            .expect("swiglu_bf4");
+        rt.dispatch_device_buffers(
+            &p_sw,
+            &[&g_buf, &u_buf, &y_buf],
+            as_bytes(&n32),
+            [((n as u32) >> 2).div_ceil(128), 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("swiglu_bf4");
+        assert_bf16_close("swiglu_bf4", &read_bf16_f64(&y_buf, n), &exp_sw, 2e-2, 2e-2);
+
+        let exp_add: Vec<f64> = g_bf
+            .iter()
+            .zip(&u_bf)
+            .map(|(&a, &b)| bf16_bits_to_f64(a) + bf16_bits_to_f64(b))
+            .collect();
+        let a_buf = upload_slice(&rt, &g_bf);
+        let p_add = rt
+            .library_pipeline(&lib, "laminar_add_inplace_bf16_fast_bf4")
+            .expect("add_bf4");
+        rt.dispatch_device_buffers(
+            &p_add,
+            &[&a_buf, &u_buf],
+            as_bytes(&n32),
+            [((n as u32) >> 2).div_ceil(128), 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect("add_bf4");
+        assert_bf16_close("add_bf4", &read_bf16_f64(&a_buf, n), &exp_add, 2e-2, 2e-2);
+
+        // Parallel 2-stage DFly2.1 LC Add + Argmax + Conf
+        {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct LcP {
+                vocab: u32,
+                h_dim: u32,
+                lc_rank: u32,
+                scale: f32,
+                conf_bias: f32,
+                compute_conf: u32,
+            }
+            let (vocab, h_dim, lc_rank) = (4096usize, 128usize, 32usize);
+            let scale = 1.25f32;
+            let conf_bias = -0.3f32;
+            let mut bl: Vec<u16> = (0..vocab)
+                .map(|_| f32_to_bf16_bits(rng.next_f32(-2.0, 2.0)))
+                .collect();
+            let dl: Vec<u16> = (0..vocab)
+                .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+                .collect();
+            bl[3117] = f32_to_bf16_bits(9.5);
+            let hr: Vec<u16> = (0..h_dim)
+                .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+                .collect();
+            let lf: Vec<u16> = (0..lc_rank)
+                .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+                .collect();
+            let cw: Vec<f32> = (0..h_dim + lc_rank)
+                .map(|_| rng.next_f32(-0.2, 0.2))
+                .collect();
+            let mut dot = f64::from(conf_bias);
+            for d in 0..h_dim {
+                dot += f64::from(cw[d]) * bf16_bits_to_f64(hr[d]);
+            }
+            for r in 0..lc_rank {
+                dot += f64::from(cw[h_dim + r]) * bf16_bits_to_f64(lf[r]);
+            }
+            let exp_conf = 1.0 / (1.0 + (-dot).exp());
+            let bl_buf = upload_slice(&rt, &bl);
+            let dl_buf = upload_slice(&rt, &dl);
+            let pv_buf = rt.alloc_buffer(64 * 4).expect("pv");
+            let pi_buf = rt.alloc_buffer(64 * 4).expect("pi");
+            let hr_buf = upload_slice(&rt, &hr);
+            let lf_buf = upload_slice(&rt, &lf);
+            let cw_buf = upload_slice(&rt, &cw);
+            let out_res = rt.alloc_buffer(8).expect("out_res");
+            let lp = LcP {
+                vocab: vocab as u32,
+                h_dim: h_dim as u32,
+                lc_rank: lc_rank as u32,
+                scale,
+                conf_bias,
+                compute_conf: 1,
+            };
+            let p_part = rt
+                .library_pipeline(&lib, "laminar_dfly_lc_add_argmax_part_bf4")
+                .expect("lc_part");
+            let p_red = rt
+                .library_pipeline(&lib, "laminar_dfly_lc_add_argmax_reduce_conf_bf4")
+                .expect("lc_red");
+            rt.dispatch_device_buffers(
+                &p_part,
+                &[&bl_buf, &dl_buf, &pv_buf, &pi_buf],
+                as_bytes(&lp),
+                [64, 1, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("lc_part");
+            rt.dispatch_device_buffers(
+                &p_red,
+                &[&pv_buf, &pi_buf, &hr_buf, &lf_buf, &cw_buf, &out_res],
+                as_bytes(&lp),
+                [1, 1, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect("lc_red");
+            let raw_out = out_res.as_bytes();
+            let got_tok = u32::from_le_bytes(raw_out[0..4].try_into().unwrap());
+            let got_conf = f32::from_le_bytes(raw_out[4..8].try_into().unwrap());
+            assert_eq!(got_tok, 3117, "lc parallel argmax mismatch");
+            assert!(
+                (f64::from(got_conf) - exp_conf).abs() < 1e-3,
+                "lc conf mismatch: got={got_conf} exp={exp_conf}"
+            );
+        }
     }
 }
