@@ -11,14 +11,15 @@ mod commands;
 
 use commands::{
     GraphPlanOptions, SolveCliOptions, audit_command, auto_schedule_command, autotune_command,
-    compile_graph_command, compile_model_command, coopt_command, doctor_command,
-    eval_graph_command, expand_command, graph_command, inspect_command, jit_command, load_stdlib,
-    lsp_command, manifest_command, prove_command, recipes_command, run_audit, run_audit_lowered,
-    run_auto_schedule, run_autotune, run_bindgen, run_build, run_check_with_options,
-    run_compile_graph, run_compile_model, run_coopt, run_doctor, run_emit, run_emit_keel,
-    run_eval_graph, run_expand, run_export_stdlib, run_fmt, run_graph, run_inspect, run_jit,
-    run_list, run_lsp, run_manifest, run_prove, run_recipes, run_solve, run_symbols, run_targets,
-    run_verify, solve_command, stdlib_arg, symbols_command, targets_command, verify_command,
+    bench_metal_command, compile_graph_command, compile_model_command, coopt_command,
+    doctor_command, eval_graph_command, expand_command, graph_command, inspect_command,
+    jit_command, load_stdlib, lsp_command, manifest_command, prove_command, recipes_command,
+    run_audit, run_audit_lowered, run_auto_schedule, run_autotune, run_bench_metal, run_bindgen,
+    run_build, run_check_with_options, run_compile_graph, run_compile_model, run_coopt, run_doctor,
+    run_emit, run_emit_keel, run_eval_graph, run_expand, run_export_stdlib, run_fmt, run_graph,
+    run_inspect, run_jit, run_list, run_lsp, run_manifest, run_prove, run_recipes, run_solve,
+    run_symbols, run_targets, run_verify, solve_command, stdlib_arg, symbols_command,
+    targets_command, verify_command,
 };
 
 #[expect(
@@ -316,6 +317,7 @@ fn command() -> Command {
             eval_graph_command(),
             verify_command(),
             prove_command(),
+            bench_metal_command(),
             symbols_command(),
             expand_command(),
             lsp_command(),
@@ -1042,6 +1044,38 @@ fn main() -> ExitCode {
                 warmup,
                 iters,
                 adversarial_pdl,
+                json,
+            )
+        }
+        "bench-metal" => {
+            let kernel = sub_m
+                .remove_one::<String>("kernel")
+                .expect("--kernel is required");
+            let shape = sub_m
+                .remove_one::<String>("shape")
+                .expect("--shape is required");
+            let dtype = sub_m
+                .remove_one::<String>("dtype")
+                .unwrap_or_else(|| "bf16".to_owned());
+            let grid = sub_m.remove_one::<String>("grid");
+            let tg = sub_m.remove_one::<String>("tg");
+            let file = sub_m.remove_one::<PathBuf>("file");
+            let slc_cold = sub_m.get_flag("slc_cold");
+            let warmup = sub_m.remove_one::<u32>("warmup").unwrap_or(5);
+            let iters = sub_m.remove_one::<u32>("iters").unwrap_or(20);
+            let verify_fp64 = sub_m.get_flag("verify_fp64");
+            let json = sub_m.get_flag("json");
+            run_bench_metal(
+                kernel,
+                &shape,
+                &dtype,
+                grid.as_deref(),
+                tg.as_deref(),
+                file,
+                slc_cold,
+                warmup,
+                iters,
+                verify_fp64,
                 json,
             )
         }

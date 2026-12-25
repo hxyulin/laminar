@@ -5,15 +5,21 @@
 //! `AttentionSpec`, `DflashSpec`, `UtilitySpec`, `MoeSpec`), `codegen_rust`, `typecheck`, and
 //! `laminar-runtime`'s Vulkan/Metal verifiers.
 
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt::Write as _,
+    sync::OnceLock,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
+    canonical::{CANONICAL_CORE_KERNEL_NAMES, CANONICAL_SPATIAL_KERNEL_NAMES},
     epilogue_expr::TileParam,
     ext::CustomKernelOp,
     schedule::TargetArch,
-    spec::{KernelArgSpec, KernelBody, KernelProgram, QuantEncoding},
+    spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, QuantEncoding},
+    stdlib::embedded_program,
 };
 
 /// Strongly-typed scalar kernel parameter pairing identifier and element encoding.
@@ -359,6 +365,40 @@ impl KernelAbi {
         }
         false
     }
+
+    /// Bitmask of 0-based storage buffer indices written (mutated) by this kernel.
+    ///
+    /// Bit `i` is set for every buffer parameter `i < 32` that is writable (`!read_only` or
+    /// [`ArgRole::Output`]), covering `Out` and `InOut` (`State` / `Scratch`) buffers. Downstream
+    /// concurrent encoders (e.g. Metal 4 Bernstein hazard tracking) can use this together with
+    /// [`Self::read_buf_mask`] to compute exact RAW / WAR / WAW barriers without hand-maintained
+    /// kernel tables.
+    #[must_use]
+    pub fn written_buf_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (idx, arg) in self.buffers().enumerate() {
+            if idx < 32 && (!arg.read_only || arg.role == ArgRole::Output) {
+                mask |= 1u32 << idx;
+            }
+        }
+        mask
+    }
+
+    /// Bitmask of 0-based storage buffer indices read by this kernel (`In` and `InOut` buffers).
+    ///
+    /// Bit `i` is set for every buffer parameter `i < 32` that is either `read_only` (`In`) or
+    /// a non-[`ArgRole::Output`] mutable buffer such as [`ArgRole::State`] / [`ArgRole::Scratch`]
+    /// (`InOut`). Pure write-only [`ArgRole::Output`] buffers have their read bit cleared.
+    #[must_use]
+    pub fn read_buf_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (idx, arg) in self.buffers().enumerate() {
+            if idx < 32 && (arg.read_only || arg.role != ArgRole::Output) {
+                mask |= 1u32 << idx;
+            }
+        }
+        mask
+    }
 }
 
 /// Complete backend launch & ABI metadata resolved for a [`KernelProgram`].
@@ -457,6 +497,64 @@ impl KernelProgram {
             KernelBody::Custom(c) => Some(KernelAbi::from_custom(c)),
         }
     }
+
+    /// Bitmask of 0-based storage buffer indices written (mutated) by this kernel, derived from
+    /// [`Self::kernel_abi`]. Returns `0` if the program exposes no structured [`KernelAbi`].
+    #[must_use]
+    pub fn written_buf_mask(&self) -> u32 {
+        self.kernel_abi().map_or(0, |abi| abi.written_buf_mask())
+    }
+
+    /// Bitmask of 0-based storage buffer indices read by this kernel (`In` + `InOut`), derived
+    /// from [`Self::kernel_abi`]. Returns `0` if the program exposes no structured [`KernelAbi`].
+    #[must_use]
+    pub fn read_buf_mask(&self) -> u32 {
+        self.kernel_abi().map_or(0, |abi| abi.read_buf_mask())
+    }
+}
+
+/// Returns `(read_mask, write_mask)` for a canonical or embedded stdlib kernel by name (or entry
+/// symbol), derived directly from its [`KernelAbi`].
+///
+/// - Bit `i` of `read_mask` is set iff storage buffer slot `i` is read (`In` or `InOut`).
+/// - Bit `i` of `write_mask` is set iff storage buffer slot `i` is written (`Out` or `InOut`).
+///
+/// Returns `None` if `name` is unknown, exposes no structured [`KernelAbi`], or binds more than
+/// 32 storage buffers (allowing callers to fall back to a conservative barrier).
+#[must_use]
+pub fn canonical_written_buf_mask(name: &str) -> Option<(u32, u32)> {
+    static CORE_CACHE: OnceLock<HashMap<String, (u32, u32)>> = OnceLock::new();
+    let cache = CORE_CACHE.get_or_init(|| {
+        let mut map = HashMap::with_capacity(
+            CANONICAL_CORE_KERNEL_NAMES.len() + CANONICAL_SPATIAL_KERNEL_NAMES.len(),
+        );
+        for &kname in CANONICAL_CORE_KERNEL_NAMES
+            .iter()
+            .chain(CANONICAL_SPATIAL_KERNEL_NAMES.iter())
+        {
+            if let Some(prog) = embedded_program(kname)
+                && let Some(abi) = prog.kernel_abi()
+                && abi.buffers().count() <= 32
+            {
+                let masks = (abi.read_buf_mask(), abi.written_buf_mask());
+                map.insert(kname.to_owned(), masks);
+                let sym = program_entry_symbol(&prog);
+                if sym != kname {
+                    map.insert(sym.to_owned(), masks);
+                }
+            }
+        }
+        map
+    });
+    if let Some(&masks) = cache.get(name) {
+        return Some(masks);
+    }
+    let prog = embedded_program(name)?;
+    let abi = prog.kernel_abi()?;
+    if abi.buffers().count() > 32 {
+        return None;
+    }
+    Some((abi.read_buf_mask(), abi.written_buf_mask()))
 }
 
 fn program_entry_symbol(program: &KernelProgram) -> &str {
@@ -683,5 +781,99 @@ mod tests {
                 .rust_param_struct_source("EmptyParams")
                 .contains("pub struct EmptyParams {}")
         );
+    }
+
+    #[test]
+    fn written_and_read_buf_masks_distinguish_in_out_and_inout_buffers() {
+        use crate::dsl::spec::MemLayout;
+
+        let mk_buf = |name: &str, role: ArgRole, read_only: bool| {
+            KernelAbiParam::Buffer(KernelArgSpec {
+                name: name.to_owned(),
+                role,
+                encoding: QuantEncoding::Bf16,
+                layout: MemLayout::RowMajor,
+                read_only,
+                shape: None,
+            })
+        };
+
+        let abi = KernelAbi {
+            params: vec![
+                mk_buf("x", ArgRole::ActivationIn, true),
+                mk_buf("w", ArgRole::ReadOnlyWeight, true),
+                mk_buf("state", ArgRole::State, false),
+                KernelAbiParam::Scalar(ScalarParam::new("n", QuantEncoding::U32)),
+                mk_buf("out", ArgRole::Output, false),
+                mk_buf("scratch", ArgRole::Scratch, false),
+            ],
+        };
+        // Buffer indices ignore interleaved scalars: 0=x(In), 1=w(In), 2=state(InOut), 3=out(Out), 4=scratch(InOut).
+        assert_eq!(
+            abi.read_buf_mask(),
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4)
+        );
+        assert_eq!(abi.written_buf_mask(), (1 << 2) | (1 << 3) | (1 << 4));
+    }
+
+    #[test]
+    fn canonical_written_buf_mask_matches_stdlib_kernel_abis() {
+        // In-place add: state a (InOut, slot 0), act b (In, slot 1).
+        assert_eq!(
+            canonical_written_buf_mask("laminar_add_inplace_bf16"),
+            Some(((1 << 0) | (1 << 1), 1 << 0))
+        );
+        let add_prog = embedded_program("laminar_add_inplace_bf16").expect("add_inplace");
+        assert_eq!(add_prog.read_buf_mask(), (1 << 0) | (1 << 1));
+        assert_eq!(add_prog.written_buf_mask(), 1 << 0);
+
+        // Engram gated residual: 9 read-only inputs (slots 0..=8) + state streams (InOut, slot 9).
+        assert_eq!(
+            canonical_written_buf_mask("laminar_engram_gated_residual_bf16"),
+            Some(((1 << 10) - 1, 1 << 9))
+        );
+
+        // MoE router group top-k: logits, bias (In, slots 0..=1) + topk_ids, topk_weights (Out, slots 2..=3).
+        assert_eq!(
+            canonical_written_buf_mask("laminar_moe_router_group_topk"),
+            Some(((1 << 0) | (1 << 1), (1 << 2) | (1 << 3)))
+        );
+
+        // MoE CSR grouping: topk_ids (In, slot 0) + 4 Out buffers (slots 1..=4).
+        assert_eq!(
+            canonical_written_buf_mask("laminar_moe_csr_group_u32"),
+            Some((1 << 0, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)))
+        );
+
+        // FP8 B128 GEMM: x, w, scales (In, slots 0..=2) + y (Out, slot 3).
+        assert_eq!(
+            canonical_written_buf_mask("laminar_gemm_fp8_b128_bf16"),
+            Some(((1 << 0) | (1 << 1) | (1 << 2), 1 << 3))
+        );
+
+        // Fused iHC post-inject + pre-mix: state streams (InOut, slot 0), 5 In (slots 1..=5), 2 Out (slots 6..=7).
+        assert_eq!(
+            canonical_written_buf_mask("laminar_ihc_post_inject_pre_mix_bf16"),
+            Some(((1 << 6) - 1, (1 << 0) | (1 << 6) | (1 << 7)))
+        );
+
+        // Pure output generator: topk_indices (Out, slot 0).
+        assert_eq!(
+            canonical_written_buf_mask("laminar_mla_swa_topk_i32"),
+            Some((0, 1 << 0))
+        );
+
+        // Unknown kernel returns None.
+        assert_eq!(canonical_written_buf_mask("does_not_exist_kernel"), None);
+
+        // Every canonical core kernel must resolve and write at least one buffer.
+        for &name in CANONICAL_CORE_KERNEL_NAMES {
+            let (rmask, wmask) = canonical_written_buf_mask(name)
+                .unwrap_or_else(|| panic!("canonical kernel `{name}` missing buf mask"));
+            assert_ne!(
+                wmask, 0,
+                "canonical kernel `{name}` must write at least one buffer (read_mask={rmask:#x})"
+            );
+        }
     }
 }

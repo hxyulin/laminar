@@ -20,6 +20,7 @@ pub mod dlpack;
 pub mod dynlib;
 pub mod ffi;
 pub mod metal;
+pub mod metal_bench;
 #[cfg(feature = "autotune")]
 pub mod metal_tools;
 pub mod parity;
@@ -80,6 +81,10 @@ pub use dlpack::{
 pub use metal::{
     MetalBuffer, MetalFnConstant, MetalLanguageVersion, MetalLibrary, MetalPipeline,
     MetalPipelineOptions, MetalPipelineStats, MetalRuntime,
+};
+pub use metal_bench::{
+    MetalBenchConfig, MetalBenchDtype, MetalBenchParity, MetalBenchReport, SLC_COLD_TARGET_BYTES,
+    gemm_bytes_per_iter, infer_gemm_launch, parse_u32_triple, run_metal_bench,
 };
 #[cfg(feature = "autotune")]
 pub use metal_tools::{

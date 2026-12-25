@@ -24,6 +24,7 @@ mod metal4_macro_fused;
 mod metal4_relu2_sparse;
 mod metal4_t16_prefill;
 mod metal4_verify;
+mod nvfp4_fast;
 mod parametric_gemm;
 
 pub use metal4::{append_canonical_metal4_fast_paths, emit_canonical_metal4_fast_paths_source};

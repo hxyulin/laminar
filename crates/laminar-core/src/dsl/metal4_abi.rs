@@ -18,7 +18,7 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     "laminar_grouped_fp8_b32_m4_128x64x64",
     "laminar_fp8_b32_gate_up_swiglu_m4_64x32x64",
     "laminar_fp8_b32_gate_up_swiglu_m4_128x64x64",
-    // NVFP4 E2M1 + Block-16 FP8-E4M3 Neural Accelerator GEMMs (8)
+    // NVFP4 E2M1 + Block-16 FP8-E4M3 Neural Accelerator GEMMs (11)
     "laminar_nvfp4_gemm_m4_64x32x64",
     "laminar_nvfp4_gemm_m4_128x64x64",
     "laminar_nvfp4_gemm_m4_64x32x64_f32",
@@ -27,6 +27,9 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     "laminar_grouped_nvfp4_m4_128x64x64",
     "laminar_nvfp4_gate_up_swiglu_m4_64x32x64",
     "laminar_nvfp4_gate_up_swiglu_m4_128x64x64",
+    "laminar_nvfp4_gemm_m4_sk4_8x16x64",
+    "laminar_nvfp4_gemm_m4_sk7_8x16x64",
+    "laminar_nvfp4_gemm_m4_sk14_8x16x64",
     // Rowwise INT8 LM Head, Direct-Device BF16 Scaled GEMM, & Split-K mHC Projection (3)
     "laminar_gemm_int8_rowwise_m4_64x32x64",
     "laminar_bf16_gemm_f32_scale_m4_64x32x64",
@@ -164,6 +167,21 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t6",
     "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t7",
     "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t8",
+    // Zero-TGEMEM Apple10 NVFP4 fast decode (M=1) & 2-phase split-X verify (M=2..8) (14)
+    "laminar_nvfp4_gemm_fast_u4_16l1r_t1",
+    "laminar_nvfp4_gemm_fast_u2_16l1r_t1",
+    "laminar_nvfp4_gemm_fast_32l4r_t2",
+    "laminar_nvfp4_gemm_fast_32l4r_t3",
+    "laminar_nvfp4_gemm_fast_32l4r_t4",
+    "laminar_nvfp4_gemm_fast_32l4r_t5",
+    "laminar_nvfp4_gemm_fast_32l4r_t6",
+    "laminar_nvfp4_gemm_fast_32l2r_t2",
+    "laminar_nvfp4_gemm_fast_32l2r_t3",
+    "laminar_nvfp4_gemm_fast_32l2r_t4",
+    "laminar_nvfp4_gemm_fast_32l2r_t5",
+    "laminar_nvfp4_gemm_fast_32l2r_t6",
+    "laminar_nvfp4_gemm_fast_32l2r_t7",
+    "laminar_nvfp4_gemm_fast_32l2r_t8",
     // Shared-KV NVFP4 LUT Attention (hd=512, 1Q & 2Q low-batch fast paths) (2)
     "laminar_sparse_kv_attn_1q_lut_nvfp4_hd512",
     "laminar_sparse_kv_attn_2q_lut_nvfp4_hd512",
@@ -391,6 +409,9 @@ impl Metal4FastPathFlags {
                 "laminar_grouped_nvfp4_m4_128x64x64",
                 "laminar_nvfp4_gate_up_swiglu_m4_64x32x64",
                 "laminar_nvfp4_gate_up_swiglu_m4_128x64x64",
+                "laminar_nvfp4_gemm_m4_sk4_8x16x64",
+                "laminar_nvfp4_gemm_m4_sk7_8x16x64",
+                "laminar_nvfp4_gemm_m4_sk14_8x16x64",
             ]);
         }
         if self.int8_rowwise {
@@ -557,6 +578,20 @@ impl Metal4FastPathFlags {
                 "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t6",
                 "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t7",
                 "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t8",
+                "laminar_nvfp4_gemm_fast_u4_16l1r_t1",
+                "laminar_nvfp4_gemm_fast_u2_16l1r_t1",
+                "laminar_nvfp4_gemm_fast_32l4r_t2",
+                "laminar_nvfp4_gemm_fast_32l4r_t3",
+                "laminar_nvfp4_gemm_fast_32l4r_t4",
+                "laminar_nvfp4_gemm_fast_32l4r_t5",
+                "laminar_nvfp4_gemm_fast_32l4r_t6",
+                "laminar_nvfp4_gemm_fast_32l2r_t2",
+                "laminar_nvfp4_gemm_fast_32l2r_t3",
+                "laminar_nvfp4_gemm_fast_32l2r_t4",
+                "laminar_nvfp4_gemm_fast_32l2r_t5",
+                "laminar_nvfp4_gemm_fast_32l2r_t6",
+                "laminar_nvfp4_gemm_fast_32l2r_t7",
+                "laminar_nvfp4_gemm_fast_32l2r_t8",
             ]);
         }
         if self.sparse_kv_attn_nvfp4_hd512 {

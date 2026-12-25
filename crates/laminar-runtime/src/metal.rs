@@ -359,6 +359,66 @@ int laminar_metal_dispatch_device_buffers(
     }
 }
 
+int laminar_metal_dispatch_device_buffer_sets(
+    void* raw_ctx,
+    void* raw_pipe,
+    uint32_t num_sets,
+    uint32_t bufs_per_set,
+    void* const* flat_bufs,
+    const void* params_ptr,
+    uint64_t params_bytes,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
+    uint32_t iters,
+    double* out_gpu_secs
+) {
+    @autoreleasepool {
+        auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw_ctx);
+        auto* pipe = reinterpret_cast<LaminarMetalPipeline*>(raw_pipe);
+        if (!ctx || !pipe) return -1;
+        if (num_sets == 0 || bufs_per_set == 0 || bufs_per_set > 32) {
+            ctx->last_error = "invalid buffer set dimensions";
+            return -2;
+        }
+        uint32_t n_iters = iters > 0 ? iters : 1;
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pipe->pso];
+        if (params_ptr != nullptr && params_bytes > 0) {
+            [enc setBytes:params_ptr length:static_cast<size_t>(params_bytes) atIndex:bufs_per_set];
+        }
+        MTLSize grid = MTLSizeMake(grid_x, grid_y, grid_z);
+        MTLSize tg = MTLSizeMake(tg_x, tg_y, tg_z);
+        for (uint32_t it = 0; it < n_iters; ++it) {
+            uint32_t s = it % num_sets;
+            for (uint32_t i = 0; i < bufs_per_set; ++i) {
+                auto* b = reinterpret_cast<LaminarMetalBuffer*>(
+                    flat_bufs[static_cast<size_t>(s) * bufs_per_set + i]);
+                if (!b) {
+                    ctx->last_error = "null Metal buffer handle";
+                    return -4;
+                }
+                [enc setBuffer:b->buf offset:0 atIndex:i];
+            }
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            NSError* err = [cb error];
+            ctx->last_error = err ? [[err localizedDescription] UTF8String] : "MTLCommandBuffer failed";
+            return -3;
+        }
+        if (out_gpu_secs) {
+            double start = [cb GPUStartTime];
+            double end = [cb GPUEndTime];
+            *out_gpu_secs = (end > start) ? (end - start) : 0.0;
+        }
+        return 0;
+    }
+}
+
 int laminar_metal_dispatch_buffers(
     void* raw_ctx,
     void* raw_pipe,
@@ -533,6 +593,23 @@ pub struct MetalRuntime {
     dispatch_device_fn: unsafe extern "C" fn(
         *mut c_void,
         *mut c_void,
+        u32,
+        *const *mut c_void,
+        *const c_void,
+        u64,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut f64,
+    ) -> c_int,
+    dispatch_device_sets_fn: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
         u32,
         *const *mut c_void,
         *const c_void,
@@ -858,6 +935,27 @@ impl MetalRuntime {
                 *mut f64,
             ) -> c_int
         );
+        let dispatch_device_sets_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_dispatch_device_buffer_sets",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                *const *mut c_void,
+                *const c_void,
+                u64,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                *mut f64,
+            ) -> c_int
+        );
         let dispatch_fn = load_metal_sym!(
             lib,
             "laminar_metal_dispatch_buffers",
@@ -900,6 +998,7 @@ impl MetalRuntime {
             buffer_contents_fn,
             destroy_buffer_fn,
             dispatch_device_fn,
+            dispatch_device_sets_fn,
             dispatch_fn,
         })
     }
@@ -1160,6 +1259,75 @@ impl MetalRuntime {
         if rc != 0 {
             bail!(
                 "Metal device-buffer dispatch failed (rc={rc}): {}",
+                self.last_error()
+            );
+        }
+        Ok(gpu_secs)
+    }
+
+    /// Dispatches `pipeline` for `iters` back-to-back iterations inside ONE `MTLCommandBuffer`,
+    /// cycling across `buffer_sets[iter % buffer_sets.len()]` (all sets must have equal length).
+    ///
+    /// Eliminates per-command-buffer submit/wait overhead while streaming across independent
+    /// weight buffer sets (e.g. `>= 200 MiB` SLC-cold microbenchmarking on Apple Silicon).
+    pub fn dispatch_device_buffer_sets(
+        &self,
+        pipeline: &MetalPipeline,
+        buffer_sets: &[&[&MetalBuffer]],
+        params_bytes: &[u8],
+        grid: [u32; 3],
+        threadgroup: [u32; 3],
+        iters: u32,
+    ) -> anyhow::Result<f64> {
+        ensure!(
+            !buffer_sets.is_empty(),
+            "buffer_sets must contain at least one set"
+        );
+        let bufs_per_set = buffer_sets[0].len();
+        ensure!(
+            bufs_per_set > 0 && bufs_per_set <= 32,
+            "buffer set length must be in 1..=32 (got {bufs_per_set})"
+        );
+        let mut flat_bufs = Vec::with_capacity(buffer_sets.len() * bufs_per_set);
+        for set in buffer_sets {
+            ensure!(
+                set.len() == bufs_per_set,
+                "all buffer sets must have equal length ({} != {bufs_per_set})",
+                set.len()
+            );
+            for b in *set {
+                flat_bufs.push(b.raw);
+            }
+        }
+        let params_ptr = if params_bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            params_bytes.as_ptr().cast::<c_void>()
+        };
+        let mut gpu_secs = 0.0f64;
+        // SAFETY: All `MetalBuffer` handles and `pipeline` are live for the duration of the call.
+        let rc = unsafe {
+            (self.dispatch_device_sets_fn)(
+                self.ctx,
+                pipeline.raw,
+                u32::try_from(buffer_sets.len())?,
+                u32::try_from(bufs_per_set)?,
+                flat_bufs.as_ptr(),
+                params_ptr,
+                params_bytes.len() as u64,
+                grid[0],
+                grid[1],
+                grid[2],
+                threadgroup[0],
+                threadgroup[1],
+                threadgroup[2],
+                iters.max(1),
+                &raw mut gpu_secs,
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "Metal multi-set device-buffer dispatch failed (rc={rc}): {}",
                 self.last_error()
             );
         }

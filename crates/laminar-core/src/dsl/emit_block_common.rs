@@ -1,13 +1,27 @@
 //! Shared utilities across all `BlockIr` backend emitters (`CUDA`, `ROCm`, `Metal`, `Vulkan`,
 //! `LevelZero`, `WGSL`, `CPU`).
 
+#[cfg(any(feature = "backend-cuda", feature = "backend-rocm"))]
 use std::collections::BTreeMap;
 
-use crate::dsl::block_ir::{
-    BlockBinaryOp, BlockExpr, BlockStmt, BlockUnaryOp, CodecConvertOp, ScalarType, SwizzleMode,
-};
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-rocm",
+    feature = "backend-metal",
+    feature = "backend-vulkan",
+))]
+use crate::dsl::block_ir::BlockBinaryOp;
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-rocm",
+    feature = "backend-cpu-cpp",
+))]
+use crate::dsl::block_ir::SwizzleMode;
+#[cfg(any(feature = "backend-cuda", feature = "backend-rocm"))]
+use crate::dsl::block_ir::{BlockExpr, BlockStmt, BlockUnaryOp, CodecConvertOp, ScalarType};
 
 /// Returns `true` if any statement in `stmts` contains a [`BlockStmt::BlockReduce`].
+#[cfg(any(feature = "backend-cuda", feature = "backend-rocm"))]
 #[must_use]
 pub(crate) fn block_stmts_has_block_reduce(stmts: &[BlockStmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
@@ -23,6 +37,11 @@ pub(crate) fn block_stmts_has_block_reduce(stmts: &[BlockStmt]) -> bool {
 }
 
 /// Formats a C/CUDA/HIP/MSL/OpenCL `float` literal (`f` suffix, finite clamp for infinities).
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-rocm",
+    feature = "backend-metal",
+))]
 #[must_use]
 pub(crate) fn format_f32_lit(v: f64) -> String {
     if v.is_infinite() {
@@ -44,6 +63,7 @@ pub(crate) fn format_f32_lit(v: f64) -> String {
 }
 
 /// Formats a C/CUDA/HIP `double` literal.
+#[cfg(any(feature = "backend-cuda", feature = "backend-rocm"))]
 #[must_use]
 pub(crate) fn format_f64_lit(v: f64) -> String {
     let s = format!("{v}");
@@ -55,6 +75,11 @@ pub(crate) fn format_f64_lit(v: f64) -> String {
 }
 
 /// Emits a `size_t` C++ swizzled 2D shared-memory offset expression.
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-rocm",
+    feature = "backend-cpu-cpp",
+))]
 #[must_use]
 pub(crate) fn c_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str) -> String {
     match swizzle {
@@ -71,6 +96,12 @@ pub(crate) fn c_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, strid
 }
 
 /// Maps infix [`BlockBinaryOp`] variants to their C/GLSL/MSL/WGSL operator token.
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-rocm",
+    feature = "backend-metal",
+    feature = "backend-vulkan",
+))]
 #[must_use]
 pub(crate) const fn c_binary_op_token(op: BlockBinaryOp) -> &'static str {
     match op {
@@ -97,6 +128,7 @@ pub(crate) const fn c_binary_op_token(op: BlockBinaryOp) -> &'static str {
 }
 
 /// Returns `true` when `expr` evaluates to a floating-point scalar given `var_types`.
+#[cfg(any(feature = "backend-cuda", feature = "backend-rocm"))]
 #[must_use]
 pub(crate) fn is_float_block_expr(
     expr: &BlockExpr,

@@ -19,6 +19,7 @@ use laminar_core::{
 
 pub(crate) mod audit_jit;
 pub(crate) mod autotune;
+pub(crate) mod bench_metal;
 pub(crate) mod emit_build;
 pub(crate) mod graph_solve;
 pub(crate) mod inspect_manifest;
@@ -29,6 +30,7 @@ pub(crate) mod verify;
 
 pub(crate) use audit_jit::{audit_command, jit_command, run_audit, run_audit_lowered, run_jit};
 pub(crate) use autotune::{autotune_command, run_autotune};
+pub(crate) use bench_metal::{bench_metal_command, run_bench_metal};
 #[cfg(test)]
 pub(crate) use emit_build::run_check;
 pub(crate) use emit_build::{

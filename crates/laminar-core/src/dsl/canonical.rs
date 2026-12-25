@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::dsl::abi::canonical_written_buf_mask;
+
 use crate::{
     dsl::{
         KernelProgram, TargetArch, embedded_program, emit_cuda_bundle, emit_level_zero_bundle,

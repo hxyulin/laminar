@@ -1989,6 +1989,7 @@ pub(super) fn emit_parametric_metal_gemm_kernels(out: &mut String, flags: Metal4
         emit_decode_entrypoints(out, &NVFP4_ENTRY_CFG);
         emit_m4_entrypoints(out, &NVFP4_ENTRY_CFG);
         out.push_str(PGEMM_NVFP4_FC_AND_SPLITK_MSL);
+        super::nvfp4_fast::emit_nvfp4_fast_kernels(out);
     }
 
     if flags.int8_rowwise {

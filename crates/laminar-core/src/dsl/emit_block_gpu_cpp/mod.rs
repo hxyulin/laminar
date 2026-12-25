@@ -25,7 +25,15 @@ use crate::dsl::{
 /// Selects between NVIDIA CUDA C++ and AMD ROCm HIP C++ code generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuCppDialect {
+    #[cfg_attr(
+        not(feature = "backend-cuda"),
+        expect(dead_code, reason = "Constructed only when `backend-cuda` is enabled")
+    )]
     Cuda { is_sm89: bool, pdl_enabled: bool },
+    #[cfg_attr(
+        not(feature = "backend-rocm"),
+        expect(dead_code, reason = "Constructed only when `backend-rocm` is enabled")
+    )]
     Rocm,
 }
 
