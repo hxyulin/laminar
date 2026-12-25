@@ -182,22 +182,39 @@ static inline void bf16_gemm_tn_impl(
 ) {
     uint n0 = tgid.x * 8u + sg * 2u;
     if (n0 >= p.n) return;
-    uint k4 = p.k >> 2u;
     uint r0 = n0;
     uint r1 = min(n0 + 1u, p.n - 1u);
-    device const bfloat4* w0 = (device const bfloat4*)(w + ulong(r0) * ulong(p.k));
-    device const bfloat4* w1 = (device const bfloat4*)(w + ulong(r1) * ulong(p.k));
     float a0[NT], a1[NT];
     #pragma unroll
     for (uint t = 0u; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
-    for (uint i = lane; i < k4; i += 32u) {
-        float4 wv0 = float4(w0[i]);
-        float4 wv1 = float4(w1[i]);
-        #pragma unroll
-        for (uint t = 0u; t < NT; ++t) {
-            float4 xv = float4(((device const bfloat4*)(x + ulong(t) * ulong(p.k)))[i]);
-            a0[t] += dot(xv, wv0);
-            a1[t] += dot(xv, wv1);
+    if ((p.k & 7u) == 0u) {
+        uint k8 = p.k >> 3u;
+        device const bfloat4* w0 = (device const bfloat4*)(w + ulong(r0) * ulong(p.k));
+        device const bfloat4* w1 = (device const bfloat4*)(w + ulong(r1) * ulong(p.k));
+        for (uint i = lane; i < k8; i += 32u) {
+            float4 w0a = float4(w0[i * 2u]), w0b = float4(w0[i * 2u + 1u]);
+            float4 w1a = float4(w1[i * 2u]), w1b = float4(w1[i * 2u + 1u]);
+            #pragma unroll
+            for (uint t = 0u; t < NT; ++t) {
+                device const bfloat4* xt = (device const bfloat4*)(x + ulong(t) * ulong(p.k));
+                float4 xa = float4(xt[i * 2u]), xb = float4(xt[i * 2u + 1u]);
+                a0[t] += dot(xa, w0a) + dot(xb, w0b);
+                a1[t] += dot(xa, w1a) + dot(xb, w1b);
+            }
+        }
+    } else {
+        uint k4 = p.k >> 2u;
+        device const bfloat4* w0 = (device const bfloat4*)(w + ulong(r0) * ulong(p.k));
+        device const bfloat4* w1 = (device const bfloat4*)(w + ulong(r1) * ulong(p.k));
+        for (uint i = lane; i < k4; i += 32u) {
+            float4 wv0 = float4(w0[i]);
+            float4 wv1 = float4(w1[i]);
+            #pragma unroll
+            for (uint t = 0u; t < NT; ++t) {
+                float4 xv = float4(((device const bfloat4*)(x + ulong(t) * ulong(p.k)))[i]);
+                a0[t] += dot(xv, wv0);
+                a1[t] += dot(xv, wv1);
+            }
         }
     }
     #pragma unroll
@@ -332,6 +349,52 @@ static inline void fp8_b128_gemm_tn_impl(
             y[ulong(t) * ulong(p.n) + ulong(r0)] = bfloat(v0);
             if (n0 + 1u < p.n) y[ulong(t) * ulong(p.n) + ulong(r1)] = bfloat(v1);
         }
+    }
+}
+
+// 1-row/SG 128-bit uint4 FP8-B128 GEMM for M=2..8 (k % 16 == 0, 16B-aligned w -> 476-536 GB/s).
+template <uint NT>
+static inline void fp8_b128_gemm_tn_u4_impl(
+    device const bfloat* x,
+    device const uchar* w,
+    device const float* s,
+    device bfloat* y,
+    GemmDimsParams p,
+    uint2 tgid,
+    uint sg,
+    uint lane
+) {
+    uint r = tgid.x * 4u + sg;
+    if (r >= p.n) return;
+    uint k16 = p.k >> 4u;
+    uint kb = (p.k + 127u) >> 7u;
+    device const uint4* wu = (device const uint4*)(w + ulong(r) * ulong(p.k));
+    device const float* s_row = s + ulong(r >> 7u) * ulong(kb);
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) acc[t] = 0.0f;
+    for (uint i = lane; i < k16; i += 32u) {
+        float sc = s_row[i >> 3u];
+        uint4 wv = wu[i];
+        float4 f0 = fp8x4_f4(wv.x) * sc;
+        float4 f1 = fp8x4_f4(wv.y) * sc;
+        float4 f2 = fp8x4_f4(wv.z) * sc;
+        float4 f3 = fp8x4_f4(wv.w) * sc;
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            device const uint4* xu = (device const uint4*)(x + ulong(t) * ulong(p.k));
+            uint4 xa = xu[i * 2u];
+            uint4 xb = xu[i * 2u + 1u];
+            acc[t] += (dot(float4(as_type<bfloat4>(xa.xy)), f0)
+                     + dot(float4(as_type<bfloat4>(xa.zw)), f1))
+                    + (dot(float4(as_type<bfloat4>(xb.xy)), f2)
+                     + dot(float4(as_type<bfloat4>(xb.zw)), f3));
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        float v = simd_sum(acc[t]);
+        if (lane == 0u) y[ulong(t) * ulong(p.n) + ulong(r)] = bfloat(v);
     }
 }
 
@@ -1224,6 +1287,201 @@ kernel void laminar_moe_int4_g128_dn_csr_fast_u2(
     }
 }
 
+// --- INT4-G128 MoE CSR 16-lane sub-SG + 128-bit uint4 (M=2..64 GU & DN, 540+ GB/s SLC-cold) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_int4_g128_gu_csr_fast_u4_16l(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* gu_p [[buffer(1)]],
+    device const bfloat* gu_s [[buffer(2)]],
+    device const uint* uniq [[buffer(3)]],
+    device const uint* offs [[buffer(4)]],
+    device const uint* srt [[buffer(5)]],
+    device const uint* num_u [[buffer(6)]],
+    device bfloat* y [[buffer(7)]],
+    constant laminar_dm::MoeInt4GuParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint u = tgid.y;
+    if (u >= num_u[0]) return;
+    uint lo = offs[u], hi = offs[u + 1u];
+    uint sub = lane >> 4u, sl = lane & 15u;
+    uint c = tgid.x * 8u + sg * 2u + sub;
+    if (lo >= hi || c >= p.inter_dim) return;
+    uint eid = uniq[u];
+    if (eid >= p.num_experts) return;
+    uint kw4 = p.hidden_dim >> 5u;
+    ulong kw = ulong(p.hidden_dim >> 3u);
+    uint kg = (p.hidden_dim + 127u) >> 7u;
+    ulong two_i = ulong(p.inter_dim) * 2ul;
+    ulong gr = ulong(eid) * two_i + ulong(c);
+    ulong ur = gr + ulong(p.inter_dim);
+    device const uint4* gw = (device const uint4*)(gu_p + gr * kw);
+    device const uint4* uw = (device const uint4*)(gu_p + ur * kw);
+    device const bfloat* gs = gu_s + gr * ulong(kg);
+    device const bfloat* us = gu_s + ur * ulong(kg);
+    if (hi - lo == 1u) {
+        uint s = srt[lo];
+        device const bfloat4* x4 = (device const bfloat4*)(x + ulong(s / p.topk) * ulong(p.hidden_dim));
+        float ga = 0.0f, ua = 0.0f;
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            uint4 g4 = gw[wi], u4 = uw[wi];
+            float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+            float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+            float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+            float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+            float gd = (laminar_dm::q4_sym_dot(g4.x, f0, f1) + laminar_dm::q4_sym_dot(g4.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(g4.z, f4, f5) + laminar_dm::q4_sym_dot(g4.w, f6, f7));
+            float ud = (laminar_dm::q4_sym_dot(u4.x, f0, f1) + laminar_dm::q4_sym_dot(u4.y, f2, f3))
+                     + (laminar_dm::q4_sym_dot(u4.z, f4, f5) + laminar_dm::q4_sym_dot(u4.w, f6, f7));
+            ga = fma(gd, float(gs[grp]), ga);
+            ua = fma(ud, float(us[grp]), ua);
+        }
+        ga += simd_shuffle_xor(ga, 8); ua += simd_shuffle_xor(ua, 8);
+        ga += simd_shuffle_xor(ga, 4); ua += simd_shuffle_xor(ua, 4);
+        ga += simd_shuffle_xor(ga, 2); ua += simd_shuffle_xor(ua, 2);
+        ga += simd_shuffle_xor(ga, 1); ua += simd_shuffle_xor(ua, 1);
+        if (sl == 0u) y[ulong(s) * ulong(p.inter_dim) + ulong(c)] = bfloat(laminar_dm::swiglu_act(ga, ua, p.swiglu_limit));
+        return;
+    }
+    for (uint ti = lo; ti < hi; ti += 4u) {
+        uint cnt = min(4u, hi - ti);
+        uint s_arr[4];
+        ulong x_off[4];
+        float ga[4] = {0, 0, 0, 0}, ua[4] = {0, 0, 0, 0};
+        for (uint k = 0u; k < cnt; ++k) {
+            uint s = srt[ti + k];
+            s_arr[k] = s;
+            x_off[k] = ulong(s / p.topk) * ulong(p.hidden_dim);
+        }
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            uint4 g4 = gw[wi], u4 = uw[wi];
+            float gsc = float(gs[grp]), usc = float(us[grp]);
+            for (uint k = 0u; k < cnt; ++k) {
+                device const bfloat4* x4 = (device const bfloat4*)(x + x_off[k]);
+                float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+                float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+                float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+                float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+                float gd = (laminar_dm::q4_sym_dot(g4.x, f0, f1) + laminar_dm::q4_sym_dot(g4.y, f2, f3))
+                         + (laminar_dm::q4_sym_dot(g4.z, f4, f5) + laminar_dm::q4_sym_dot(g4.w, f6, f7));
+                float ud = (laminar_dm::q4_sym_dot(u4.x, f0, f1) + laminar_dm::q4_sym_dot(u4.y, f2, f3))
+                         + (laminar_dm::q4_sym_dot(u4.z, f4, f5) + laminar_dm::q4_sym_dot(u4.w, f6, f7));
+                ga[k] = fma(gd, gsc, ga[k]);
+                ua[k] = fma(ud, usc, ua[k]);
+            }
+        }
+        for (uint k = 0u; k < cnt; ++k) {
+            float g = ga[k], uv = ua[k];
+            g += simd_shuffle_xor(g, 8); uv += simd_shuffle_xor(uv, 8);
+            g += simd_shuffle_xor(g, 4); uv += simd_shuffle_xor(uv, 4);
+            g += simd_shuffle_xor(g, 2); uv += simd_shuffle_xor(uv, 2);
+            g += simd_shuffle_xor(g, 1); uv += simd_shuffle_xor(uv, 1);
+            if (sl == 0u) y[ulong(s_arr[k]) * ulong(p.inter_dim) + ulong(c)] = bfloat(laminar_dm::swiglu_act(g, uv, p.swiglu_limit));
+        }
+    }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_moe_int4_g128_dn_csr_fast_u4_16l(
+    device const bfloat* h [[buffer(0)]],
+    device const uint* dn_p [[buffer(1)]],
+    device const bfloat* dn_s [[buffer(2)]],
+    device const uint* uniq [[buffer(3)]],
+    device const uint* offs [[buffer(4)]],
+    device const uint* srt [[buffer(5)]],
+    device const uint* num_u [[buffer(6)]],
+    device bfloat* y [[buffer(7)]],
+    constant laminar_dm::MoeInt4DnParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint u = tgid.y;
+    if (u >= num_u[0]) return;
+    uint lo = offs[u], hi = offs[u + 1u];
+    uint sub = lane >> 4u, sl = lane & 15u;
+    uint c0 = tgid.x * 16u + sg * 4u + sub * 2u;
+    if (lo >= hi || c0 >= p.hidden_dim) return;
+    uint eid = uniq[u];
+    if (eid >= p.num_experts) return;
+    bool ok1 = (c0 + 1u) < p.hidden_dim;
+    uint c1 = ok1 ? (c0 + 1u) : c0;
+    uint kw4 = p.inter_dim >> 5u;
+    ulong kw = ulong(p.inter_dim >> 3u);
+    uint kg = (p.inter_dim + 127u) >> 7u;
+    ulong dr0 = ulong(eid) * ulong(p.hidden_dim) + ulong(c0);
+    ulong dr1 = ulong(eid) * ulong(p.hidden_dim) + ulong(c1);
+    device const uint4* dw0 = (device const uint4*)(dn_p + dr0 * kw);
+    device const uint4* dw1 = (device const uint4*)(dn_p + dr1 * kw);
+    device const bfloat* ds0 = dn_s + dr0 * ulong(kg);
+    device const bfloat* ds1 = dn_s + dr1 * ulong(kg);
+    if (hi - lo == 1u) {
+        uint s = srt[lo];
+        device const bfloat4* h4 = (device const bfloat4*)(h + ulong(s) * ulong(p.inter_dim));
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            uint4 d0 = dw0[wi], d1 = dw1[wi];
+            float4 f0 = float4(h4[wi * 8u + 0u]), f1 = float4(h4[wi * 8u + 1u]);
+            float4 f2 = float4(h4[wi * 8u + 2u]), f3 = float4(h4[wi * 8u + 3u]);
+            float4 f4 = float4(h4[wi * 8u + 4u]), f5 = float4(h4[wi * 8u + 5u]);
+            float4 f6 = float4(h4[wi * 8u + 6u]), f7 = float4(h4[wi * 8u + 7u]);
+            a0 = fma((laminar_dm::q4_sym_dot(d0.x, f0, f1) + laminar_dm::q4_sym_dot(d0.y, f2, f3))
+                   + (laminar_dm::q4_sym_dot(d0.z, f4, f5) + laminar_dm::q4_sym_dot(d0.w, f6, f7)), float(ds0[grp]), a0);
+            a1 = fma((laminar_dm::q4_sym_dot(d1.x, f0, f1) + laminar_dm::q4_sym_dot(d1.y, f2, f3))
+                   + (laminar_dm::q4_sym_dot(d1.z, f4, f5) + laminar_dm::q4_sym_dot(d1.w, f6, f7)), float(ds1[grp]), a1);
+        }
+        a0 += simd_shuffle_xor(a0, 8); a1 += simd_shuffle_xor(a1, 8);
+        a0 += simd_shuffle_xor(a0, 4); a1 += simd_shuffle_xor(a1, 4);
+        a0 += simd_shuffle_xor(a0, 2); a1 += simd_shuffle_xor(a1, 2);
+        a0 += simd_shuffle_xor(a0, 1); a1 += simd_shuffle_xor(a1, 1);
+        if (sl == 0u) {
+            ulong ob = ulong(s) * ulong(p.hidden_dim);
+            y[ob + ulong(c0)] = bfloat(a0);
+            if (ok1) y[ob + ulong(c1)] = bfloat(a1);
+        }
+        return;
+    }
+    for (uint ti = lo; ti < hi; ti += 4u) {
+        uint cnt = min(4u, hi - ti);
+        uint s_arr[4];
+        float a0[4] = {0, 0, 0, 0}, a1[4] = {0, 0, 0, 0};
+        for (uint k = 0u; k < cnt; ++k) s_arr[k] = srt[ti + k];
+        for (uint wi = sl; wi < kw4; wi += 16u) {
+            uint grp = wi >> 2u;
+            uint4 d0 = dw0[wi], d1 = dw1[wi];
+            float sc0 = float(ds0[grp]), sc1 = float(ds1[grp]);
+            for (uint k = 0u; k < cnt; ++k) {
+                device const bfloat4* h4 = (device const bfloat4*)(h + ulong(s_arr[k]) * ulong(p.inter_dim));
+                float4 f0 = float4(h4[wi * 8u + 0u]), f1 = float4(h4[wi * 8u + 1u]);
+                float4 f2 = float4(h4[wi * 8u + 2u]), f3 = float4(h4[wi * 8u + 3u]);
+                float4 f4 = float4(h4[wi * 8u + 4u]), f5 = float4(h4[wi * 8u + 5u]);
+                float4 f6 = float4(h4[wi * 8u + 6u]), f7 = float4(h4[wi * 8u + 7u]);
+                a0[k] = fma((laminar_dm::q4_sym_dot(d0.x, f0, f1) + laminar_dm::q4_sym_dot(d0.y, f2, f3))
+                          + (laminar_dm::q4_sym_dot(d0.z, f4, f5) + laminar_dm::q4_sym_dot(d0.w, f6, f7)), sc0, a0[k]);
+                a1[k] = fma((laminar_dm::q4_sym_dot(d1.x, f0, f1) + laminar_dm::q4_sym_dot(d1.y, f2, f3))
+                          + (laminar_dm::q4_sym_dot(d1.z, f4, f5) + laminar_dm::q4_sym_dot(d1.w, f6, f7)), sc1, a1[k]);
+            }
+        }
+        for (uint k = 0u; k < cnt; ++k) {
+            float v0 = a0[k], v1 = a1[k];
+            v0 += simd_shuffle_xor(v0, 8); v1 += simd_shuffle_xor(v1, 8);
+            v0 += simd_shuffle_xor(v0, 4); v1 += simd_shuffle_xor(v1, 4);
+            v0 += simd_shuffle_xor(v0, 2); v1 += simd_shuffle_xor(v1, 2);
+            v0 += simd_shuffle_xor(v0, 1); v1 += simd_shuffle_xor(v1, 1);
+            if (sl == 0u) {
+                ulong ob = ulong(s_arr[k]) * ulong(p.hidden_dim);
+                y[ob + ulong(c0)] = bfloat(v0);
+                if (ok1) y[ob + ulong(c1)] = bfloat(v1);
+            }
+        }
+    }
+}
+
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 
 // --- Metal 4 Direct-Device BF16 matmul2d ---
@@ -1661,6 +1919,19 @@ kernel void laminar_gemm_fp8_b128_fast_t{nt}(
     uint lane [[thread_index_in_simdgroup]]
 ) {{
     laminar_dm::fp8_b128_gemm_tn_impl<{nt}u>(x, w, s, y, p, tgid, sg, lane);
+}}
+
+kernel void laminar_gemm_fp8_b128_fast_u4_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const float* s [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    laminar_dm::fp8_b128_gemm_tn_u4_impl<{nt}u>(x, w, s, y, p, tgid, sg, lane);
 }}
 "
         );

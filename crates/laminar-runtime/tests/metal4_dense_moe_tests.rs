@@ -382,6 +382,8 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
         for nt in 2usize..=8usize {
             let name = format!("laminar_gemm_fp8_b128_fast_t{nt}");
             check_fp8(&name, nt, [(n as u32).div_ceil(8), 1, 1], &mut rng);
+            let name_u4 = format!("laminar_gemm_fp8_b128_fast_u4_t{nt}");
+            check_fp8(&name_u4, nt, [(n as u32).div_ceil(4), 1, 1], &mut rng);
         }
         if has_m4 {
             check_fp8(
@@ -781,6 +783,10 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                     [(id as u32).div_ceil(8), nu, 1],
                 ),
                 (
+                    "laminar_moe_int4_g128_gu_csr_fast_u4_16l",
+                    [(id as u32).div_ceil(8), nu, 1],
+                ),
+                (
                     "laminar_moe_int4_g128_gu_csr_m4",
                     [(id as u32).div_ceil(32), nu, 1],
                 ),
@@ -813,6 +819,10 @@ fn metal4_dense_moe_fast_paths_match_fp64_oracle() {
                 (
                     "laminar_moe_int4_g128_dn_csr_fast_u2",
                     [(hd as u32).div_ceil(8), nu, 1],
+                ),
+                (
+                    "laminar_moe_int4_g128_dn_csr_fast_u4_16l",
+                    [(hd as u32).div_ceil(16), nu, 1],
                 ),
                 (
                     "laminar_moe_int4_g128_dn_csr_m4",

@@ -1091,6 +1091,9 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_compressed_indexer_select_topk_i32",
     "laminar_compressed_indexer_expand_groups_i32",
     "laminar_engram_gated_residual_bf16",
+    "laminar_dfly_mtp_slot_add_bf16",
+    "laminar_dfly_build_draft_idx_i32",
+    "laminar_dfly_lc_add_argmax_conf_bf16",
 ];
 
 fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {

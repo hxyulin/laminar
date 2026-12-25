@@ -991,3 +991,173 @@ kernel laminar_engram_gated_residual_bf16(
     }
 }
 
+
+#[doc("Canonical DFly-2.1 AngelSpec MTPFusion (fuse012/slot0) residual slot-gate injection: out_hidden[s, d] = emb[s, d] + (s < n_gated ? slot_gates[s, d] * fused[d] : 0).")]
+kernel laminar_dfly_mtp_slot_add_bf16(
+    act emb: bf16,
+    act fused: bf16,
+    weight slot_gates: f32,
+    out out_hidden: bf16,
+    param n_slots: u32,
+    param n_gated: u32,
+    param dim: u32,
+) {
+    block {
+        let s: u32 = bid_x();
+        if_uniform (s >= n_slots) { return; }
+        let tid: u32 = tid_x();
+        let row_base: u64 = u64(s) * u64(dim);
+        if_uniform (s < n_gated) {
+            lane_for d in tid..dim step 256u {
+                let d64: u64 = u64(d);
+                let e: f32 = bf16_to_f32(emb[row_base + d64]);
+                let f: f32 = bf16_to_f32(fused[d64]);
+                let g: f32 = slot_gates[row_base + d64];
+                out_hidden[row_base + d64] = f32_to_bf16(fma(g, f, e));
+            }
+        } else {
+            lane_for d in tid..dim step 256u {
+                let d64: u64 = u64(d);
+                out_hidden[row_base + d64] = emb[row_base + d64];
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical GPU DFly-2.1 sparse attention index table builder [block_size, ctx_k_len + block_size] from GPU-resident target top-K slab (or identity 0..ctx_len) + intra-block draft indices.")]
+kernel laminar_dfly_build_draft_idx_i32(
+    meta ctx_topk: i32,
+    out out_idx: i32,
+    param block_size: u32,
+    param ctx_len: u32,
+    param ctx_k_len: u32,
+    param row_idx: u32,
+    param stride: u32,
+    param causal_block: u32,
+    param use_identity: u32,
+) {
+    block {
+        let s: u32 = bid_x();
+        if_uniform (s >= block_size) { return; }
+        let tid: u32 = tid_x();
+        let total_k: u32 = ctx_k_len + block_size;
+        let out_base: u64 = u64(s) * u64(total_k);
+        let in_base: u64 = u64(row_idx) * u64(stride);
+        let draft_lim: u32 = select(causal_block != 0u, s + 1u, block_size);
+        lane_for j in tid..total_k step 128u {
+            let val: i32 = -1i;
+            lane_if (j < ctx_k_len) {
+                lane_if (use_identity != 0u) {
+                    lane_if (j < ctx_len) {
+                        val = i32(j);
+                    }
+                } else {
+                    let raw: i32 = ctx_topk[in_base + u64(j)];
+                    lane_if (raw >= 0i && u32(raw) < ctx_len) {
+                        val = raw;
+                    }
+                }
+            } else {
+                let d: u32 = j - ctx_k_len;
+                lane_if (d < draft_lim) {
+                    val = i32(ctx_len + d);
+                }
+            }
+            out_idx[out_base + u64(j)] = val;
+        }
+    }
+    schedule {
+        threads: 128,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical GPU DFly-2.1 low-rank logit correction add + greedy argmax + confidence head sigmoid: out_res[0] = argmax_v(base[v] + scale * delta[v]), out_res[1] = f32_bits(sigmoid(dot(conf_w, h_row :: lc_feat) + conf_bias)).")]
+kernel laminar_dfly_lc_add_argmax_conf_bf16(
+    act base_logits: bf16,
+    act delta: bf16,
+    act h_row: bf16,
+    act lc_feat: bf16,
+    weight conf_w: f32,
+    out out_res: u32,
+    param vocab: u32,
+    param h_dim: u32,
+    param lc_rank: u32,
+    param scale: f32,
+    param conf_bias: f32,
+    param compute_conf: u32,
+) {
+    block {
+        shared s_v: [f32; 256];
+        shared s_i: [u32; 256];
+
+        let b: u32 = bid_x();
+        if_uniform (b >= 1u) { return; }
+        let tid: u32 = tid_x();
+        let best_v: f32 = -3.4028234663852886e38;
+        let best_i: u32 = 4294967295u;
+        if_uniform (scale == 0.0) {
+            lane_for v in tid..vocab step 256u {
+                let val: f32 = bf16_to_f32(base_logits[u64(v)]);
+                lane_if (best_i == 4294967295u || (val > best_v || val == best_v && v < best_i)) {
+                    best_v = val;
+                    best_i = v;
+                }
+            }
+        } else {
+            lane_for v in tid..vocab step 256u {
+                let bv: f32 = bf16_to_f32(base_logits[u64(v)]);
+                let dv: f32 = bf16_to_f32(delta[u64(v)]);
+                let val: f32 = fma(scale, dv, bv);
+                lane_if (best_i == 4294967295u || (val > best_v || val == best_v && v < best_i)) {
+                    best_v = val;
+                    best_i = v;
+                }
+            }
+        }
+        s_v[tid] = best_v;
+        s_i[tid] = best_i;
+        sync(cta, shared);
+        for_uniform stride in 128u..0u shr 1 {
+            lane_if (tid < stride) {
+                let oi: u32 = s_i[tid + stride];
+                let ov: f32 = s_v[tid + stride];
+                let ci: u32 = s_i[tid];
+                let cv: f32 = s_v[tid];
+                lane_if (oi != 4294967295u && (ci == 4294967295u || (ov > cv || ov == cv && oi < ci))) {
+                    s_v[tid] = ov;
+                    s_i[tid] = oi;
+                }
+            }
+            sync(cta, shared);
+        }
+        let win: u32 = s_i[0u];
+        let conf_val: f32 = 1.0;
+        if_uniform (compute_conf != 0u) {
+            let pdot: f32 = 0.0;
+            lane_for d in tid..h_dim step 256u {
+                pdot = fma(conf_w[u64(d)], bf16_to_f32(h_row[u64(d)]), pdot);
+            }
+            lane_for r in tid..lc_rank step 256u {
+                pdot = fma(conf_w[u64(h_dim + r)], bf16_to_f32(lc_feat[u64(r)]), pdot);
+            }
+            let tot_dot: f32 = block_reduce_sum(pdot, s_v, 256);
+            conf_val = sigmoid(tot_dot + conf_bias);
+        }
+        lane_if (tid == 0u) {
+            out_res[0u64] = select(win == 4294967295u, 0u, win);
+            out_res[1u64] = f32_bits_to_u32(conf_val);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+

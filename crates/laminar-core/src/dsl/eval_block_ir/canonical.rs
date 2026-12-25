@@ -80,11 +80,14 @@ pub fn canonical_block_launch(
         | "laminar_ihc_pre_mix_bf16"
         | "laminar_ihc_post_inject_pre_mix_bf16"
         | "laminar_dfly_mtp_fusion_bf16"
+        | "laminar_dfly_mtp_slot_add_bf16"
         | "laminar_dfly_slot_scale_residual_bf16"
         | "laminar_engram_gated_residual_bf16"
         | "laminar_compressed_indexer_select_topk_i32" => Some(([u(0)?, 1, 1], [256, 1, 1])),
-        // Single-CTA 256-thread deterministic unique-expert CSR grouping
-        "laminar_moe_csr_group_u32" => Some(([1, 1, 1], [256, 1, 1])),
+        // Single-CTA 256-thread deterministic unique-expert CSR grouping & DFly2.1 LC argmax+conf
+        "laminar_moe_csr_group_u32" | "laminar_dfly_lc_add_argmax_conf_bf16" => {
+            Some(([1, 1, 1], [256, 1, 1]))
+        }
         // Routed expert dense Gate+Up+SwiGLU & W1+Act
         "laminar_moe_bf16_gate_up_swiglu"
         | "laminar_moe_nvfp4_gate_up_swiglu"
@@ -129,7 +132,8 @@ pub fn canonical_block_launch(
         | "laminar_compressed_indexer_key_pool_f32"
         | "laminar_indexer_tok_k_append_f32"
         | "laminar_compressed_indexer_key_pool_rope_f32"
-        | "laminar_compressed_indexer_expand_groups_i32" => Some(([u(0)?, 1, 1], [128, 1, 1])),
+        | "laminar_compressed_indexer_expand_groups_i32"
+        | "laminar_dfly_build_draft_idx_i32" => Some(([u(0)?, 1, 1], [128, 1, 1])),
         // mHC & stream ops: [n_tokens, num_streams, dim, ...]
         "laminar_mhc_mix_bf16" | "laminar_gated_stream_inject_bf16" => {
             Some(([u(0)?, u(1)?, 1], [256, 1, 1]))

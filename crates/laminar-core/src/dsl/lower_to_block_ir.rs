@@ -117,6 +117,9 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_compressed_indexer_select_topk_i32",
     "laminar_compressed_indexer_expand_groups_i32",
     "laminar_engram_gated_residual_bf16",
+    "laminar_dfly_mtp_slot_add_bf16",
+    "laminar_dfly_build_draft_idx_i32",
+    "laminar_dfly_lc_add_argmax_conf_bf16",
 ];
 
 /// All generic 2D/4D spatial ML operators from `stdlib/core/spatial.lam` lowered through `BlockIr`.
@@ -279,6 +282,9 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_compressed_indexer_select_topk_i32",
     "laminar_compressed_indexer_expand_groups_i32",
     "laminar_engram_gated_residual_bf16",
+    "laminar_dfly_mtp_slot_add_bf16",
+    "laminar_dfly_build_draft_idx_i32",
+    "laminar_dfly_lc_add_argmax_conf_bf16",
 ];
 
 /// Attempts to lower `program` into a 4-pass-verified [`BlockKernel`].

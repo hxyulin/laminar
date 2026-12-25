@@ -2674,5 +2674,232 @@ pub(super) fn verify_hy41_dfly_suite(
         ));
     }
 
+    // 25. laminar_dfly_mtp_slot_add_bf16
+    if cfg.matches_kernel("laminar_dfly_mtp_slot_add_bf16") {
+        let (n_slots, n_gated, dim) = (8usize, 3usize, 128usize);
+        let emb = synth_bf16(n_slots * dim, TestInputSuite::NormalRandom, 9001);
+        let fused = synth_bf16(dim, TestInputSuite::NormalRandom, 9002);
+        let gates = synth_f32_det(n_gated * dim, 9003, 0.5);
+        let mut expected = vec![0.0_f64; n_slots * dim];
+        for s in 0..n_slots {
+            for d in 0..dim {
+                let e = f64::from(f32::from_bits(u32::from(emb[s * dim + d]) << 16));
+                let v = if s < n_gated {
+                    let f = f64::from(f32::from_bits(u32::from(fused[d]) << 16));
+                    let g = f64::from(gates[s * dim + d]);
+                    g * f + e
+                } else {
+                    e
+                };
+                expected[s * dim + d] = v;
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&emb),
+            GuardedBufArg::input_bf16(&fused),
+            GuardedBufArg::input_f32(&gates),
+            GuardedBufArg::output_bf16(n_slots * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_dfly_mtp_slot_add_bf16",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::U32(n_slots as u32),
+                ScalarArg::U32(n_gated as u32),
+                ScalarArg::U32(dim as u32),
+            ],
+            grid: [n_slots as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_dfly_mtp_slot_add_bf16",
+            "s8_g3_d128",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 2.5e-2,
+                max_rel_l2_err: 2.0e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 26. laminar_dfly_build_draft_idx_i32
+    if cfg.matches_kernel("laminar_dfly_build_draft_idx_i32") {
+        let (block_size, ctx_len, ctx_k_len, row_idx, stride) =
+            (8usize, 40usize, 12usize, 2usize, 16usize);
+        let total_k = ctx_k_len + block_size;
+        let mut slab = vec![-1i32; 4 * stride];
+        let row_vals: [i32; 12] = [0, 3, 7, 15, 22, 39, 40, -1, 5, 11, 18, 33];
+        for (j, &v) in row_vals.iter().enumerate() {
+            slab[row_idx * stride + j] = v;
+        }
+        let slab_u32: Vec<u32> = slab.iter().map(|&v| v.cast_unsigned()).collect();
+        for (case_name, causal, use_id) in [("topk_causal", 1u32, 0u32), ("id_full", 0u32, 1u32)] {
+            let mut expected = vec![0.0_f64; block_size * total_k];
+            for s in 0..block_size {
+                let dlim = if causal != 0 { s + 1 } else { block_size };
+                for j in 0..total_k {
+                    let v: i32 = if j < ctx_k_len {
+                        if use_id != 0 {
+                            if j < ctx_len {
+                                i32::try_from(j).unwrap_or(i32::MAX)
+                            } else {
+                                -1
+                            }
+                        } else {
+                            let raw = slab[row_idx * stride + j];
+                            if let Ok(ru) = usize::try_from(raw)
+                                && ru < ctx_len
+                            {
+                                raw
+                            } else {
+                                -1
+                            }
+                        }
+                    } else {
+                        let d = j - ctx_k_len;
+                        if d < dlim {
+                            i32::try_from(ctx_len + d).unwrap_or(i32::MAX)
+                        } else {
+                            -1
+                        }
+                    };
+                    expected[s * total_k + j] = f64::from(v.cast_unsigned());
+                }
+            }
+            let bufs = vec![
+                GuardedBufArg::input_u32(&slab_u32),
+                GuardedBufArg::output_u32(block_size * total_k),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_dfly_build_draft_idx_i32",
+                buf_indices: vec![0, 1],
+                scalars: vec![
+                    ScalarArg::U32(block_size as u32),
+                    ScalarArg::U32(ctx_len as u32),
+                    ScalarArg::U32(ctx_k_len as u32),
+                    ScalarArg::U32(row_idx as u32),
+                    ScalarArg::U32(stride as u32),
+                    ScalarArg::U32(causal),
+                    ScalarArg::U32(use_id),
+                ],
+                grid: [block_size as u32, 1, 1],
+                block: [128, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            results.push(evaluate_output_contract(
+                "laminar_dfly_build_draft_idx_i32",
+                case_name,
+                VerifyInputSuite::NormalRandom,
+                &backend,
+                OutputElemFormat::U32,
+                &expected,
+                &out.run1[1],
+                &out.run2[1],
+                out.guard_corrupted,
+                &VerifyContract {
+                    max_abs_err: 0.0,
+                    max_rel_l2_err: 0.0,
+                    guard_canary_bytes: guard,
+                    ..VerifyContract::default()
+                },
+            ));
+        }
+    }
+
+    // 27. laminar_dfly_lc_add_argmax_conf_bf16
+    if cfg.matches_kernel("laminar_dfly_lc_add_argmax_conf_bf16") {
+        let (vocab, h_dim, lc_rank) = (1024usize, 128usize, 32usize);
+        let scale = 1.15_f32;
+        let conf_bias = -0.25_f32;
+        let mut base_lg = synth_bf16(vocab, TestInputSuite::NormalRandom, 9010);
+        let mut delta = synth_bf16(vocab, TestInputSuite::NormalRandom, 9011);
+        base_lg[731] = (3.5_f32.to_bits() >> 16) as u16;
+        delta[731] = (4.0_f32.to_bits() >> 16) as u16;
+        let h_row = synth_bf16(h_dim, TestInputSuite::NormalRandom, 9012);
+        let lc_feat = synth_bf16(lc_rank, TestInputSuite::NormalRandom, 9013);
+        let conf_w = synth_f32_det(h_dim + lc_rank, 9014, 0.25);
+        let mut best_v = f32::NEG_INFINITY;
+        let mut best_i = 0u32;
+        for v in 0..vocab {
+            let bv = f32::from_bits(u32::from(base_lg[v]) << 16);
+            let dv = f32::from_bits(u32::from(delta[v]) << 16);
+            let val = scale.mul_add(dv, bv);
+            if val > best_v {
+                best_v = val;
+                best_i = v as u32;
+            }
+        }
+        let mut dot = f64::from(conf_bias);
+        for d in 0..h_dim {
+            dot += f64::from(conf_w[d]) * f64::from(f32::from_bits(u32::from(h_row[d]) << 16));
+        }
+        for r in 0..lc_rank {
+            dot += f64::from(conf_w[h_dim + r])
+                * f64::from(f32::from_bits(u32::from(lc_feat[r]) << 16));
+        }
+        let exp_conf = (1.0_f64 / (1.0_f64 + (-dot).exp())) as f32;
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&base_lg),
+            GuardedBufArg::input_bf16(&delta),
+            GuardedBufArg::input_bf16(&h_row),
+            GuardedBufArg::input_bf16(&lc_feat),
+            GuardedBufArg::input_f32(&conf_w),
+            GuardedBufArg::output_u32(2),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_dfly_lc_add_argmax_conf_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4, 5],
+            scalars: vec![
+                ScalarArg::U32(vocab as u32),
+                ScalarArg::U32(h_dim as u32),
+                ScalarArg::U32(lc_rank as u32),
+                ScalarArg::F32(scale),
+                ScalarArg::F32(conf_bias),
+                ScalarArg::U32(1),
+            ],
+            grid: [1, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let got_tok = u32::from_le_bytes(out.run1[5][0..4].try_into().unwrap());
+        let got_conf = f32::from_le_bytes(out.run1[5][4..8].try_into().unwrap());
+        let ok_tok = got_tok == best_i;
+        let conf_err = (f64::from(got_conf) - f64::from(exp_conf)).abs();
+        let expected_pair = [
+            f64::from(best_i),
+            if ok_tok && conf_err <= 1e-4 {
+                f64::from(got_conf.to_bits())
+            } else {
+                f64::from(exp_conf.to_bits())
+            },
+        ];
+        results.push(evaluate_output_contract(
+            "laminar_dfly_lc_add_argmax_conf_bf16",
+            "v1024_h128_r32_conf",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::U32,
+            &expected_pair,
+            &out.run1[5],
+            &out.run2[5],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.0,
+                max_rel_l2_err: 0.0,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
     Ok(())
 }
