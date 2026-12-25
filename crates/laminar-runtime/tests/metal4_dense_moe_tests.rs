@@ -1210,7 +1210,7 @@ fn metal4_hy41_ops_fast_paths_fp64_parity() {
                 &[&l_buf, &b_buf, &ids_buf, &wts_buf],
                 as_bytes(&p),
                 [n_tokens as u32, 1, 1],
-                [128, 1, 1],
+                [32, 1, 1],
                 1,
             )
             .expect("router_group_topk_fast");
@@ -2254,6 +2254,315 @@ fn metal4_fp8_8l2r_int4_t_bmm_2r_and_relu2_sparse_parity() {
             &expected,
             3e-2,
             3e-2,
+        );
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CsrGroupP {
+    total_slots: u32,
+    num_experts: u32,
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    reason = "end-to-end FP64 parity test covering BF16 16l2r, FP8 16l1r/8l1r, BMM 8l2r, INT4 4l/coop, and parallel CSR group kernels"
+)]
+fn metal_apple10_fp8_16l1r_8l1r_bf16_16l2r_bmm_8l2r_int4_4l_csr_fast_fp64_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = KernelCache::new(dir.path()).expect("KernelCache::new");
+    let rt = MetalRuntime::new(&cache).expect("Apple Silicon Metal runtime");
+    let mut spec = CanonicalBundleSpec::default();
+    spec.weight_precisions.push(CanonicalWeightPrecision::Bf16);
+    spec.include_frontier_ops = true;
+    let msl = emit_canonical_metal4_fast_paths_source(&spec).expect("emit fast paths");
+    let lib = rt
+        .compile_library_with_version(&msl, MetalLanguageVersion::Auto)
+        .expect("compile dense_moe_fast MSL");
+    let mut rng = Rng::new(0xA10F_2026);
+
+    // 1. BF16 16l2r_t{2..8} FP64 parity (covers odd/unaligned N edge cases too)
+    for nt in 2usize..=8usize {
+        let (rows_n, cols_k) = (97usize, 128usize);
+        let x_bf: Vec<u16> = (0..nt * cols_k)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-0.8, 0.8)))
+            .collect();
+        let w_bf: Vec<u16> = (0..rows_n * cols_k)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-0.8, 0.8)))
+            .collect();
+        let mut expected = vec![0.0f64; nt * rows_n];
+        for t in 0..nt {
+            for r in 0..rows_n {
+                let mut acc = 0.0f64;
+                for c in 0..cols_k {
+                    acc += bf16_bits_to_f64(x_bf[t * cols_k + c])
+                        * bf16_bits_to_f64(w_bf[r * cols_k + c]);
+                }
+                expected[t * rows_n + r] = acc;
+            }
+        }
+        let xb = upload_slice(&rt, &x_bf);
+        let wb = upload_slice(&rt, &w_bf);
+        let yb = rt.alloc_buffer(nt * rows_n * 2).expect("bf16_16l2r_y");
+        let dims = GemmDims {
+            m: nt as u32,
+            n: rows_n as u32,
+            k: cols_k as u32,
+        };
+        let entry = format!("laminar_gemm_bf16_fast_16l2r_t{nt}");
+        let pipe = rt.library_pipeline(&lib, &entry).expect(&entry);
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&xb, &wb, &yb],
+            as_bytes(&dims),
+            [(rows_n as u32).div_ceil(16), 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect(&entry);
+        assert_bf16_close(
+            &entry,
+            &read_bf16_f64(&yb, nt * rows_n),
+            &expected,
+            2e-2,
+            2e-2,
+        );
+    }
+
+    // 2. FP8-B128 16l1r_t{2..8} and 8l1r_t{2..8} FP64 parity
+    for nt in 2usize..=8usize {
+        let (rows_n, cols_k) = (257usize, 256usize);
+        let kb = cols_k.div_ceil(128);
+        let nb = rows_n.div_ceil(128);
+        let x_bf: Vec<u16> = (0..nt * cols_k)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-1.0, 1.0)))
+            .collect();
+        let w_u8: Vec<u8> = (0..rows_n * cols_k)
+            .map(|_| {
+                let mut byte = (rng.next_u32() & 0xff) as u8;
+                if (byte & 0x7f) == 0x7f {
+                    byte = 0;
+                }
+                byte
+            })
+            .collect();
+        let sc_f32: Vec<f32> = (0..nb * kb).map(|_| rng.next_f32(0.01, 0.25)).collect();
+        let mut expected = vec![0.0f64; nt * rows_n];
+        for t in 0..nt {
+            for r in 0..rows_n {
+                let mut acc = 0.0f64;
+                for c in 0..cols_k {
+                    let sc = f64::from(sc_f32[(r / 128) * kb + (c / 128)]);
+                    let wf = f64::from(e4m3_to_f32_alu(w_u8[r * cols_k + c])) * sc;
+                    acc += bf16_bits_to_f64(x_bf[t * cols_k + c]) * wf;
+                }
+                expected[t * rows_n + r] = acc;
+            }
+        }
+        let xb = upload_slice(&rt, &x_bf);
+        let wb = upload_slice(&rt, &w_u8);
+        let sb = upload_slice(&rt, &sc_f32);
+        let dims = GemmDims {
+            m: nt as u32,
+            n: rows_n as u32,
+            k: cols_k as u32,
+        };
+        for (suffix, rpt) in [("16l1r", 8u32), ("8l1r", 16u32)] {
+            let yb = rt.alloc_buffer(nt * rows_n * 2).expect("fp8_y");
+            let entry = format!("laminar_gemm_fp8_b128_fast_u4_{suffix}_t{nt}");
+            let pipe = rt.library_pipeline(&lib, &entry).expect(&entry);
+            rt.dispatch_device_buffers(
+                &pipe,
+                &[&xb, &wb, &sb, &yb],
+                as_bytes(&dims),
+                [(rows_n as u32).div_ceil(rpt), 1, 1],
+                [128, 1, 1],
+                1,
+            )
+            .expect(&entry);
+            assert_bf16_close(
+                &entry,
+                &read_bf16_f64(&yb, nt * rows_n),
+                &expected,
+                2e-2,
+                2e-2,
+            );
+        }
+    }
+
+    // 3. Strided BF16 BMM 8l2r_t{2..8} FP64 parity (exact Hy4.1 w_kc_t K=192 shape!)
+    for nt in 2usize..=8usize {
+        let (heads, rows_n, cols_k, sx, sy) = (4usize, 97usize, 192usize, 256usize, 576usize);
+        let x_bf: Vec<u16> = (0..nt * heads * sx)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+            .collect();
+        let w_bf: Vec<u16> = (0..heads * rows_n * cols_k)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-0.5, 0.5)))
+            .collect();
+        let mut expected = vec![0.0f64; nt * heads * rows_n];
+        for t in 0..nt {
+            for hi in 0..heads {
+                for r in 0..rows_n {
+                    let mut acc = 0.0f64;
+                    for c in 0..cols_k {
+                        acc += bf16_bits_to_f64(x_bf[(t * heads + hi) * sx + c])
+                            * bf16_bits_to_f64(w_bf[(hi * rows_n + r) * cols_k + c]);
+                    }
+                    expected[(t * heads + hi) * rows_n + r] = acc;
+                }
+            }
+        }
+        let xb = upload_slice(&rt, &x_bf);
+        let wb = upload_slice(&rt, &w_bf);
+        let yb = rt.alloc_buffer(nt * heads * sy * 2).expect("bmm_8l2r_y");
+        let bp = BmmDims {
+            m: nt as u32,
+            h: heads as u32,
+            n: rows_n as u32,
+            k: cols_k as u32,
+            sx: sx as u32,
+            sy: sy as u32,
+        };
+        let entry = format!("laminar_bmm_strided_bf16_fast_128b_8l2r_t{nt}");
+        let pipe = rt.library_pipeline(&lib, &entry).expect(&entry);
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&xb, &wb, &yb],
+            as_bytes(&bp),
+            [(rows_n as u32).div_ceil(32), heads as u32, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect(&entry);
+        let raw_y = read_bf16_f64(&yb, nt * heads * sy);
+        let mut got = Vec::with_capacity(nt * heads * rows_n);
+        for t in 0..nt {
+            for hi in 0..heads {
+                let base = (t * heads + hi) * sy;
+                got.extend_from_slice(&raw_y[base..base + rows_n]);
+            }
+        }
+        assert_bf16_close(&entry, &got, &expected, 2e-2, 2e-2);
+    }
+
+    // 4. INT4-G128 M=1 4l (K=128) & coop (N=67, K=512) FP64 parity
+    for (entry, rows_n, cols_k, gx) in [
+        (
+            "laminar_gemm_int4_g128_fast_u4_4l",
+            131usize,
+            128usize,
+            131u32.div_ceil(32),
+        ),
+        (
+            "laminar_gemm_int4_g128_fast_u4_coop",
+            67usize,
+            512usize,
+            67u32,
+        ),
+    ] {
+        let kw = cols_k / 8;
+        let kg = cols_k.div_ceil(128);
+        let x_bf: Vec<u16> = (0..cols_k)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(-0.8, 0.8)))
+            .collect();
+        let wp: Vec<u32> = (0..rows_n * kw).map(|_| rng.next_u32()).collect();
+        let sc: Vec<u16> = (0..rows_n * kg)
+            .map(|_| f32_to_bf16_bits(rng.next_f32(0.02, 0.25)))
+            .collect();
+        let mut expected = vec![0.0f64; rows_n];
+        for r in 0..rows_n {
+            let mut acc = 0.0f64;
+            for c in 0..cols_k {
+                let word = wp[r * kw + (c / 8)];
+                let q = f64::from(((word >> ((c % 8) * 4)) & 0xf).cast_signed() - 8);
+                let sv = bf16_bits_to_f64(sc[r * kg + (c / 128)]);
+                acc += bf16_bits_to_f64(x_bf[c]) * q * sv;
+            }
+            expected[r] = acc;
+        }
+        let xb = upload_slice(&rt, &x_bf);
+        let wpb = upload_slice(&rt, &wp);
+        let scb = upload_slice(&rt, &sc);
+        let yb = rt.alloc_buffer(rows_n * 2).expect("int4_y");
+        let dims = GemmDims {
+            m: 1,
+            n: rows_n as u32,
+            k: cols_k as u32,
+        };
+        let pipe = rt.library_pipeline(&lib, entry).expect(entry);
+        rt.dispatch_device_buffers(
+            &pipe,
+            &[&xb, &wpb, &scb, &yb],
+            as_bytes(&dims),
+            [gx, 1, 1],
+            [128, 1, 1],
+            1,
+        )
+        .expect(entry);
+        assert_bf16_close(entry, &read_bf16_f64(&yb, rows_n), &expected, 2e-2, 2e-2);
+    }
+
+    // 5. Parallel 256-thread MoE CSR grouping bit-exact parity (including masked u32::MAX slots)
+    let pipe_csr = rt
+        .library_pipeline(&lib, "laminar_moe_csr_group_u32_fast")
+        .expect("csr_group_fast");
+    for &(total_slots, num_experts) in &[(64usize, 512usize), (128, 512), (720, 512), (37, 128)] {
+        let topk_ids: Vec<u32> = (0..total_slots)
+            .map(|i| {
+                if i % 19 == 0 {
+                    u32::MAX
+                } else {
+                    rng.next_u32() % (num_experts as u32)
+                }
+            })
+            .collect();
+        let mut buckets = vec![Vec::<u32>::new(); num_experts];
+        for (slot, &e) in topk_ids.iter().enumerate() {
+            if (e as usize) < num_experts {
+                buckets[e as usize].push(slot as u32);
+            }
+        }
+        let mut exp_u = Vec::new();
+        let mut exp_o = Vec::new();
+        let mut exp_s = Vec::new();
+        for (e, slots) in buckets.iter().enumerate() {
+            if !slots.is_empty() {
+                exp_u.push(e as u32);
+                exp_o.push(exp_s.len() as u32);
+                exp_s.extend_from_slice(slots);
+            }
+        }
+        exp_o.push(exp_s.len() as u32);
+
+        let id_b = upload_slice(&rt, &topk_ids);
+        let u_b = rt.alloc_buffer(num_experts * 4).expect("uniq");
+        let o_b = rt.alloc_buffer((num_experts + 1) * 4).expect("offs");
+        let s_b = rt.alloc_buffer(total_slots * 4).expect("srt");
+        let nu_b = rt.alloc_buffer(4).expect("nu");
+        let cp = CsrGroupP {
+            total_slots: total_slots as u32,
+            num_experts: num_experts as u32,
+        };
+        rt.dispatch_device_buffers(
+            &pipe_csr,
+            &[&id_b, &u_b, &o_b, &s_b, &nu_b],
+            as_bytes(&cp),
+            [1, 1, 1],
+            [256, 1, 1],
+            1,
+        )
+        .expect("csr_group_fast");
+        let nu = read_u32(&nu_b, 1)[0] as usize;
+        assert_eq!(nu, exp_u.len(), "csr num_unique mismatch");
+        assert_eq!(read_u32(&u_b, nu), exp_u, "csr unique_expert_ids mismatch");
+        assert_eq!(read_u32(&o_b, nu + 1), exp_o, "csr_offsets mismatch");
+        assert_eq!(
+            read_u32(&s_b, exp_s.len()),
+            exp_s,
+            "sorted_tok_slot mismatch"
         );
     }
 }

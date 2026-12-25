@@ -124,6 +124,15 @@ static inline float q4_sym_dot(uint w, float4 xa, float4 xb) {
     return dot(xa, qa) + dot(xb, qb);
 }
 
+static inline void q4_sym_unpack(uint w, thread float4& qa, thread float4& qb) {
+    ushort4 ua = ushort4((w & 0xfu) | 0x6400u, ((w >> 4u) & 0xfu) | 0x6400u,
+                         ((w >> 8u) & 0xfu) | 0x6400u, ((w >> 12u) & 0xfu) | 0x6400u);
+    ushort4 ub = ushort4(((w >> 16u) & 0xfu) | 0x6400u, ((w >> 20u) & 0xfu) | 0x6400u,
+                         ((w >> 24u) & 0xfu) | 0x6400u, (w >> 28u) | 0x6400u);
+    qa = float4(as_type<half4>(ua) - half4(1032.0h));
+    qb = float4(as_type<half4>(ub) - half4(1032.0h));
+}
+
 static inline float swiglu_act(float g, float u, float lim) {
     if (lim > 0.0f) {
         g = min(g, lim);
@@ -224,6 +233,54 @@ static inline void bf16_gemm_tn_impl(
         if (lane == 0u) {
             y[ulong(t) * ulong(p.n) + ulong(r0)] = bfloat(v0);
             if (n0 + 1u < p.n) y[ulong(t) * ulong(p.n) + ulong(r1)] = bfloat(v1);
+        }
+    }
+}
+
+// 16-lane sub-SG, 2-row/sub-SG (16 rows/TG, 128t, k % 8 == 0): 585 GB/s on large-N BF16 M=2..8!
+template <uint NT>
+static inline void bf16_gemm_16l2r_tn_impl(
+    device const bfloat* x,
+    device const bfloat* w,
+    device bfloat* y,
+    GemmDimsParams p,
+    uint2 tgid,
+    uint tid
+) {
+    uint sub = tid >> 4u;
+    uint sl = tid & 15u;
+    uint r0 = tgid.x * 16u + sub * 2u;
+    if (r0 >= p.n) return;
+    bool ok1 = (r0 + 1u) < p.n;
+    uint r1 = ok1 ? (r0 + 1u) : r0;
+    uint k8 = p.k >> 3u;
+    device const bfloat4* w0 = (device const bfloat4*)(w + ulong(r0) * ulong(p.k));
+    device const bfloat4* w1 = (device const bfloat4*)(w + ulong(r1) * ulong(p.k));
+    float a0[NT], a1[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    for (uint i = sl; i < k8; i += 16u) {
+        float4 w0a = float4(w0[i * 2u]), w0b = float4(w0[i * 2u + 1u]);
+        float4 w1a = float4(w1[i * 2u]), w1b = float4(w1[i * 2u + 1u]);
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            device const bfloat4* xt = (device const bfloat4*)(x + ulong(t) * ulong(p.k));
+            float4 xa = float4(xt[i * 2u]), xb = float4(xt[i * 2u + 1u]);
+            a0[t] += dot(xa, w0a) + dot(xb, w0b);
+            a1[t] += dot(xa, w1a) + dot(xb, w1b);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        float v0 = a0[t], v1 = a1[t];
+        v0 += simd_shuffle_xor(v0, 8); v1 += simd_shuffle_xor(v1, 8);
+        v0 += simd_shuffle_xor(v0, 4); v1 += simd_shuffle_xor(v1, 4);
+        v0 += simd_shuffle_xor(v0, 2); v1 += simd_shuffle_xor(v1, 2);
+        v0 += simd_shuffle_xor(v0, 1); v1 += simd_shuffle_xor(v1, 1);
+        if (sl == 0u) {
+            ulong base = ulong(t) * ulong(p.n);
+            y[base + ulong(r0)] = bfloat(v0);
+            if (ok1) y[base + ulong(r1)] = bfloat(v1);
         }
     }
 }
@@ -498,7 +555,97 @@ static inline void fp8_b128_gemm_tn_u4_sn_impl(
     }
 }
 
-// Compile-time NT-specialized Dense INT4-G128 M=2..8 128-bit uint4 + 16-lane sub-SG (1.81x faster than runtime M!).
+// 16-lane sub-SG, 1-row/sub-SG (8 rows/TG, 128t): eliminates 8l2r register pressure and tail-wave
+// underfill on medium-N / large-K FP8-B128 GEMM at M=2..6 (up to 1.48x faster on o_proj_swa!).
+template <uint NT>
+static inline void fp8_b128_gemm_tn_u4_16l1r_impl(
+    device const bfloat* x,
+    device const uchar* w,
+    device const float* s,
+    device bfloat* y,
+    GemmDimsParams p,
+    uint2 tgid,
+    uint tid
+) {
+    uint sub = tid >> 4u;
+    uint sl = tid & 15u;
+    uint r = tgid.x * 8u + sub;
+    if (r >= p.n) return;
+    uint k16 = p.k >> 4u;
+    uint kb = (p.k + 127u) >> 7u;
+    device const uint4* wu = (device const uint4*)(w + ulong(r) * ulong(p.k));
+    device const float* s_row = s + ulong(r >> 7u) * ulong(kb);
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) acc[t] = 0.0f;
+    for (uint i = sl; i < k16; i += 16u) {
+        float sc = s_row[i >> 3u];
+        uint4 v = wu[i];
+        float4 a0 = fp8x4_f4(v.x), a1 = fp8x4_f4(v.y), a2 = fp8x4_f4(v.z), a3 = fp8x4_f4(v.w);
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            device const bfloat4* xp = (device const bfloat4*)(x + ulong(t) * ulong(p.k) + ulong(i) * 16ul);
+            float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+            acc[t] = fma((dot(x0, a0) + dot(x1, a1)) + (dot(x2, a2) + dot(x3, a3)), sc, acc[t]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        float v = acc[t];
+        v += simd_shuffle_xor(v, 8);
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        if (sl == 0u) y[ulong(t) * ulong(p.n) + ulong(r)] = bfloat(v);
+    }
+}
+
+// 8-lane sub-SG, 1-row/sub-SG (16 rows/TG, 128t): lowest-register M=7..8 FP8-B128 fast path
+// (up to 1.60x faster than 8l2r on o_proj_swa / dfly_down at M=8!).
+template <uint NT>
+static inline void fp8_b128_gemm_tn_u4_8l1r_impl(
+    device const bfloat* x,
+    device const uchar* w,
+    device const float* s,
+    device bfloat* y,
+    GemmDimsParams p,
+    uint2 tgid,
+    uint tid
+) {
+    uint sub = tid >> 3u;
+    uint sl = tid & 7u;
+    uint r = tgid.x * 16u + sub;
+    if (r >= p.n) return;
+    uint k16 = p.k >> 4u;
+    uint kb = (p.k + 127u) >> 7u;
+    device const uint4* wu = (device const uint4*)(w + ulong(r) * ulong(p.k));
+    device const float* s_row = s + ulong(r >> 7u) * ulong(kb);
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) acc[t] = 0.0f;
+    for (uint i = sl; i < k16; i += 8u) {
+        float sc = s_row[i >> 3u];
+        uint4 v = wu[i];
+        float4 a0 = fp8x4_f4(v.x), a1 = fp8x4_f4(v.y), a2 = fp8x4_f4(v.z), a3 = fp8x4_f4(v.w);
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            device const bfloat4* xp = (device const bfloat4*)(x + ulong(t) * ulong(p.k) + ulong(i) * 16ul);
+            float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+            acc[t] = fma((dot(x0, a0) + dot(x1, a1)) + (dot(x2, a2) + dot(x3, a3)), sc, acc[t]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        float v = acc[t];
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        if (sl == 0u) y[ulong(t) * ulong(p.n) + ulong(r)] = bfloat(v);
+    }
+}
+
+// Compile-time NT-specialized Dense INT4-G128 M=2..8 128-bit uint4 + 16-lane sub-SG with hoisted
+// per-uint nibble unpack (unpacks each weight word ONCE across all NT tokens instead of NT times).
 template <uint NT>
 static inline void int4_g128_gemm_tn_u4_impl(
     device const bfloat* x,
@@ -526,17 +673,24 @@ static inline void int4_g128_gemm_tn_u4_impl(
         uint grp = wi >> 2u;
         uint4 w4 = wp[wi];
         float sc = float(sp[grp]);
+        uint wa[4] = {w4.x, w4.y, w4.z, w4.w};
+        float d[NT];
         #pragma unroll
-        for (uint t = 0u; t < NT; ++t) {
-            device const bfloat4* x4 = (device const bfloat4*)(x + ulong(t) * ulong(p.k));
-            float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
-            float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
-            float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
-            float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
-            float d = (q4_sym_dot(w4.x, f0, f1) + q4_sym_dot(w4.y, f2, f3))
-                    + (q4_sym_dot(w4.z, f4, f5) + q4_sym_dot(w4.w, f6, f7));
-            acc[t] = fma(d, sc, acc[t]);
+        for (uint t = 0u; t < NT; ++t) d[t] = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            float4 qa, qb;
+            q4_sym_unpack(wa[j], qa, qb);
+            #pragma unroll
+            for (uint t = 0u; t < NT; ++t) {
+                device const bfloat4* x4 = (device const bfloat4*)(x + ulong(t) * ulong(p.k));
+                float4 xa = float4(x4[wi * 8u + j * 2u]);
+                float4 xb = float4(x4[wi * 8u + j * 2u + 1u]);
+                d[t] += dot(xa, qa) + dot(xb, qb);
+            }
         }
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) acc[t] = fma(d[t], sc, acc[t]);
     }
     #pragma unroll
     for (uint t = 0u; t < NT; ++t) {
@@ -837,6 +991,60 @@ static inline void bmm_strided_bf16_128b_2r_tn_impl(
     for (uint t = 0u; t < NT; ++t) {
         float v0 = acc0[t], v1 = acc1[t];
         v0 += simd_shuffle_xor(v0, 8); v1 += simd_shuffle_xor(v1, 8);
+        v0 += simd_shuffle_xor(v0, 4); v1 += simd_shuffle_xor(v1, 4);
+        v0 += simd_shuffle_xor(v0, 2); v1 += simd_shuffle_xor(v1, 2);
+        v0 += simd_shuffle_xor(v0, 1); v1 += simd_shuffle_xor(v1, 1);
+        if (sl == 0u) {
+            ulong yb = ulong(t) * y_row_s + yh;
+            y[yb + ulong(r0)] = bfloat(v0);
+            if (ok1) y[yb + ulong(r1)] = bfloat(v1);
+        }
+    }
+}
+
+// --- Strided Batched BF16 BMM M=2..8 128-bit 8-lane sub-SG, 2-row/sub-SG (32 rows/TG) ---
+// Eliminates 50% warp divergence on K=192 (k8=24 -> 3 even iters/lane -> 3.0-3.36x faster on w_kc_t!).
+template <uint NT>
+static inline void bmm_strided_bf16_128b_8l2r_tn_impl(
+    device const bfloat* x,
+    device const bfloat* w,
+    device bfloat* y,
+    BmmStridedParams p,
+    uint3 tgid,
+    uint tid
+) {
+    uint sub = tid >> 3u;
+    uint sl = tid & 7u;
+    uint r0 = tgid.x * 32u + sub * 2u;
+    uint h = tgid.y;
+    if (r0 >= p.n || h >= p.h) return;
+    bool ok1 = (r0 + 1u) < p.n;
+    uint r1 = ok1 ? (r0 + 1u) : r0;
+    uint k8 = p.k >> 3u;
+    device const bfloat4* w0 = (device const bfloat4*)(w + (ulong(h) * ulong(p.n) + ulong(r0)) * ulong(p.k));
+    device const bfloat4* w1 = (device const bfloat4*)(w + (ulong(h) * ulong(p.n) + ulong(r1)) * ulong(p.k));
+    ulong x_row_s = ulong(p.h) * ulong(p.sx);
+    ulong y_row_s = ulong(p.h) * ulong(p.sy);
+    ulong xh = ulong(h) * ulong(p.sx);
+    ulong yh = ulong(h) * ulong(p.sy);
+    float acc0[NT], acc1[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    for (uint i = sl; i < k8; i += 8u) {
+        float4 a0 = float4(w0[i * 2u + 0u]), a1 = float4(w0[i * 2u + 1u]);
+        float4 b0 = float4(w1[i * 2u + 0u]), b1 = float4(w1[i * 2u + 1u]);
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            device const bfloat4* xt = (device const bfloat4*)(x + ulong(t) * x_row_s + xh);
+            float4 xv0 = float4(xt[i * 2u + 0u]);
+            float4 xv1 = float4(xt[i * 2u + 1u]);
+            acc0[t] += dot(xv0, a0) + dot(xv1, a1);
+            acc1[t] += dot(xv0, b0) + dot(xv1, b1);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        float v0 = acc0[t], v1 = acc1[t];
         v0 += simd_shuffle_xor(v0, 4); v1 += simd_shuffle_xor(v1, 4);
         v0 += simd_shuffle_xor(v0, 2); v1 += simd_shuffle_xor(v1, 2);
         v0 += simd_shuffle_xor(v0, 1); v1 += simd_shuffle_xor(v1, 1);
@@ -1825,6 +2033,84 @@ kernel void laminar_gemm_int4_g128_fast_u4_16l(
     if (sl == 0u) y[row] = bfloat(acc);
 }
 
+// --- Dense INT4-G128 M=1 4-lane sub-SG (32 rows/TG, 100% active lanes for K=128..256 -> 553 GB/s) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_int4_g128_fast_u4_4l(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* w_packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint sub = tid >> 2u;
+    uint sl = tid & 3u;
+    uint row = tgid * 32u + sub;
+    if (row >= p.n) return;
+    uint kw4 = p.k >> 5u;
+    ulong kw = ulong(p.k >> 3u);
+    uint kg = (p.k + 127u) >> 7u;
+    device const uint4* wp = (device const uint4*)(w_packed + ulong(row) * kw);
+    device const bfloat* sp = scales + ulong(row) * ulong(kg);
+    device const bfloat4* x4 = (device const bfloat4*)x;
+    float acc = 0.0f;
+    for (uint wi = sl; wi < kw4; wi += 4u) {
+        uint grp = wi >> 2u;
+        uint4 w4 = wp[wi];
+        float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+        float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+        float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+        float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+        float d = (laminar_dm::q4_sym_dot(w4.x, f0, f1) + laminar_dm::q4_sym_dot(w4.y, f2, f3))
+                + (laminar_dm::q4_sym_dot(w4.z, f4, f5) + laminar_dm::q4_sym_dot(w4.w, f6, f7));
+        acc = fma(d, float(sp[grp]), acc);
+    }
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    if (sl == 0u) y[row] = bfloat(acc);
+}
+
+// --- Dense INT4-G128 M=1 Cooperative 128-thread/row (small-N, large-K e.g. lc.down_proj 128x3072) ---
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_int4_g128_fast_u4_coop(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* w_packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid;
+    if (row >= p.n) return;
+    uint kw4 = p.k >> 5u;
+    ulong kw = ulong(p.k >> 3u);
+    uint kg = (p.k + 127u) >> 7u;
+    device const uint4* wp = (device const uint4*)(w_packed + ulong(row) * kw);
+    device const bfloat* sp = scales + ulong(row) * ulong(kg);
+    device const bfloat4* x4 = (device const bfloat4*)x;
+    float acc = 0.0f;
+    for (uint wi = tid; wi < kw4; wi += 128u) {
+        uint grp = wi >> 2u;
+        uint4 w4 = wp[wi];
+        float4 f0 = float4(x4[wi * 8u + 0u]), f1 = float4(x4[wi * 8u + 1u]);
+        float4 f2 = float4(x4[wi * 8u + 2u]), f3 = float4(x4[wi * 8u + 3u]);
+        float4 f4 = float4(x4[wi * 8u + 4u]), f5 = float4(x4[wi * 8u + 5u]);
+        float4 f6 = float4(x4[wi * 8u + 6u]), f7 = float4(x4[wi * 8u + 7u]);
+        float d = (laminar_dm::q4_sym_dot(w4.x, f0, f1) + laminar_dm::q4_sym_dot(w4.y, f2, f3))
+                + (laminar_dm::q4_sym_dot(w4.z, f4, f5) + laminar_dm::q4_sym_dot(w4.w, f6, f7));
+        acc = fma(d, float(sp[grp]), acc);
+    }
+    acc = simd_sum(acc);
+    threadgroup float s_sg[4];
+    if (lane == 0u) s_sg[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) y[row] = bfloat(s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]);
+}
+
 // --- Dense INT4-G128 M=2..8 128-bit uint4 + 16-lane sub-SG (k % 32 == 0, 16B aligned w) ---
 [[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemm_int4_g128_fast_u4_m8(
@@ -2303,6 +2589,18 @@ kernel void laminar_gemm_bf16_fast_t{nt}(
 }}
 
 [[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_bf16_fast_16l2r_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {{
+    laminar_dm::bf16_gemm_16l2r_tn_impl<{nt}u>(x, w, y, p, tgid, tid);
+}}
+
+[[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemm_fp8_b128_fast_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -2356,6 +2654,32 @@ kernel void laminar_gemm_fp8_b128_fast_u4_sn_t{nt}(
 }}
 
 [[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_fp8_b128_fast_u4_16l1r_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const float* s [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {{
+    laminar_dm::fp8_b128_gemm_tn_u4_16l1r_impl<{nt}u>(x, w, s, y, p, tgid, tid);
+}}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_fp8_b128_fast_u4_8l1r_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const float* s [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {{
+    laminar_dm::fp8_b128_gemm_tn_u4_8l1r_impl<{nt}u>(x, w, s, y, p, tgid, tid);
+}}
+
+[[max_total_threads_per_threadgroup(128)]]
 kernel void laminar_gemm_int4_g128_fast_u4_t{nt}(
     device const bfloat* x [[buffer(0)]],
     device const uint* w_packed [[buffer(1)]],
@@ -2393,6 +2717,18 @@ kernel void laminar_bmm_strided_bf16_fast_128b_2r_t{nt}(
     uint lane [[thread_index_in_simdgroup]]
 ) {{
     laminar_dm::bmm_strided_bf16_128b_2r_tn_impl<{nt}u>(x, w, y, p, tgid, sg, lane);
+}}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_bmm_strided_bf16_fast_128b_8l2r_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant laminar_dm::BmmStridedParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {{
+    laminar_dm::bmm_strided_bf16_128b_8l2r_tn_impl<{nt}u>(x, w, y, p, tgid, tid);
 }}
 "
         );
