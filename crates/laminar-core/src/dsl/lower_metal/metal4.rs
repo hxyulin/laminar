@@ -11,7 +11,7 @@ use crate::dsl::metal4_abi::Metal4FastPathFlags;
 
 use super::{
     metal4_attn, metal4_dense_moe, metal4_gemm, metal4_hy41_ops, metal4_macro_fused,
-    metal4_t16_prefill, metal4_verify, parametric_gemm,
+    metal4_relu2_sparse, metal4_t16_prefill, metal4_verify, parametric_gemm,
 };
 
 /// Appends the selected canonical Apple10 Metal 4 fast-path kernels (plus MSL 3.1+ companion
@@ -47,6 +47,7 @@ pub fn append_canonical_metal4_fast_paths(out: &mut String, flags: Metal4FastPat
     if flags.dense_moe_fast {
         metal4_dense_moe::emit_metal4_dense_moe_kernels(out);
         metal4_hy41_ops::emit_metal4_hy41_ops_kernels(out);
+        metal4_relu2_sparse::emit_metal4_relu2_sparse_kernels(out);
     }
 }
 
