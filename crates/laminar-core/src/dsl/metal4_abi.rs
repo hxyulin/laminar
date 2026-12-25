@@ -37,6 +37,7 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     "laminar_nvfp4_gemm_m4_128x32x128_db",
     "laminar_nvfp4_gemm_m4_256x32x256_sb",
     "laminar_nvfp4_gemm_m4_256x32x256_db",
+    "laminar_lm_head_nvfp4_f32_fast_m2_8",
     // Rowwise INT8 LM Head, Direct-Device BF16 Scaled GEMM, & Split-K mHC Projection (3)
     "laminar_gemm_int8_rowwise_m4_64x32x64",
     "laminar_bf16_gemm_f32_scale_m4_64x32x64",
@@ -78,6 +79,8 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_int4_g128_gu_csr_m4_32",
     "laminar_moe_int4_g128_dn_csr_m4",
     "laminar_moe_int4_g128_dn_csr_m4_32",
+    "laminar_moe_int4_g128_gu_csr_m4_fast",
+    "laminar_moe_int4_g128_dn_csr_m4_fast",
     "laminar_moe_router_gemm_m4_16x32x64",
     "laminar_moe_router_gemm_m4_64x32x64",
     "laminar_mla_sparse_kv_share_attn_sink_m4_32h",
@@ -206,6 +209,7 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_nvfp4_gemm_alu_coop64_2r_t4",
     "laminar_nvfp4_gemm_alu_coop64_2r_t5",
     "laminar_nvfp4_gemm_alu_coop64_2r_t6",
+    "laminar_lm_head_nvfp4_f32_fast_m1",
     // Shared-KV NVFP4 LUT Attention (hd=512, 1Q & 2Q low-batch fast paths) (2)
     "laminar_sparse_kv_attn_1q_lut_nvfp4_hd512",
     "laminar_sparse_kv_attn_2q_lut_nvfp4_hd512",
@@ -374,6 +378,7 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_dfly_lc_embed_norm_concat_bf16_fast_bf4",
     "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
     "laminar_mla_splitk_reduce_bf16",
+    "laminar_argmax_f32_fast_f4",
 ];
 
 /// Feature toggles selecting which Apple10 Metal 4 and MSL 3.1+ fast-path families are emitted
@@ -485,6 +490,7 @@ impl Metal4FastPathFlags {
                 "laminar_nvfp4_gemm_m4_128x32x128_db",
                 "laminar_nvfp4_gemm_m4_256x32x256_sb",
                 "laminar_nvfp4_gemm_m4_256x32x256_db",
+                "laminar_lm_head_nvfp4_f32_fast_m2_8",
             ]);
         }
         if self.int8_rowwise {
@@ -540,6 +546,8 @@ impl Metal4FastPathFlags {
                 "laminar_moe_int4_g128_gu_csr_m4_32",
                 "laminar_moe_int4_g128_dn_csr_m4",
                 "laminar_moe_int4_g128_dn_csr_m4_32",
+                "laminar_moe_int4_g128_gu_csr_m4_fast",
+                "laminar_moe_int4_g128_dn_csr_m4_fast",
                 "laminar_moe_router_gemm_m4_16x32x64",
                 "laminar_moe_router_gemm_m4_64x32x64",
                 "laminar_mla_sparse_kv_share_attn_sink_m4_32h",
@@ -681,6 +689,7 @@ impl Metal4FastPathFlags {
                 "laminar_nvfp4_gemm_alu_coop64_2r_t4",
                 "laminar_nvfp4_gemm_alu_coop64_2r_t5",
                 "laminar_nvfp4_gemm_alu_coop64_2r_t6",
+                "laminar_lm_head_nvfp4_f32_fast_m1",
             ]);
         }
         if self.sparse_kv_attn_nvfp4_hd512 {
@@ -861,6 +870,7 @@ impl Metal4FastPathFlags {
                 "laminar_dfly_lc_embed_norm_concat_bf16_fast_bf4",
                 "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
                 "laminar_mla_splitk_reduce_bf16",
+                "laminar_argmax_f32_fast_f4",
             ]);
         }
         names
@@ -1397,4 +1407,34 @@ pub struct LaminarWkvNormRopeSwaNvfp4Params {
     pub stage_row_offset: u32,
     /// RMSNorm epsilon.
     pub eps: f32,
+}
+
+/// ABI parameter struct for `laminar_lm_head_nvfp4_f32_fast_{m1,m2_8}` (`[[buffer(4)]]`),
+/// matching canonical `laminar_lm_head_nvfp4_f32` (`LmHeadParams`, 24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarLmHeadNvfp4Params {
+    /// Global NVFP4 tensor scale (`gs2`).
+    pub gs2: f32,
+    /// Post-projection logit multiplier.
+    pub out_mul: f32,
+    /// Logit softcapping threshold (`<= 0.0` disables; `> 0.0` applies `softcap * tanh(v / softcap)`).
+    pub softcap: f32,
+    /// Batch / token count `M`.
+    pub m: u32,
+    /// Vocabulary size `V`.
+    pub vocab: u32,
+    /// Hidden dimension `K` (`K % 16 == 0`).
+    pub k: u32,
+}
+
+/// ABI parameter struct for `laminar_argmax_f32_fast_f4` (`[[buffer(2)]]`),
+/// matching canonical `laminar_argmax_f32` (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaminarArgmaxF32Params {
+    /// Number of rows (`grid.x = n_rows`).
+    pub n_rows: u32,
+    /// Vocabulary size `V`.
+    pub vocab: u32,
 }

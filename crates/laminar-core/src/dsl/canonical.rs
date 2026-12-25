@@ -1459,12 +1459,12 @@ mod tests {
     fn metal4_fast_paths_emit_verify_and_select_cleanly() {
         use crate::dsl::{
             CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
-            LaminarBf16GemmScaleFastParams, LaminarBf16GemmScaleM4Params,
+            LaminarArgmaxF32Params, LaminarBf16GemmScaleFastParams, LaminarBf16GemmScaleM4Params,
             LaminarFp8GateUp2rH4Params, LaminarFp8GateUpM4Params, LaminarFp8Gemm4rH4Params,
             LaminarFp8Gemm4rH4RopeParams, LaminarFp8GemmM4Params, LaminarFp8GemmM4RopeParams,
             LaminarFwht256Params, LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params,
             LaminarGroupedNvfp4M4Params, LaminarGroupedNvfp44rParams,
-            LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params,
+            LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params, LaminarLmHeadNvfp4Params,
             LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarNvfp4GateUp2rParams,
             LaminarNvfp4GateUpM4Params, LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams,
             LaminarNvfp4GemmM4Params, LaminarNvfp4GemmM4RopeParams,
@@ -1534,6 +1534,11 @@ mod tests {
         assert!(bf16_src.contains("laminar_bf16_gemm_f32_scale_m4_64x32x64"));
         assert!(!bf16_src.contains("laminar_fp8_b32_gemm_m4_64x32x64"));
         assert!(!bf16_src.contains("laminar_nvfp4_gemm_m4_64x32x64"));
+        assert!(!bf16_src.contains("laminar_lm_head_nvfp4_f32_fast_m1"));
+        assert!(!bf16_src.contains("laminar_lm_head_nvfp4_f32_fast_m2_8"));
+        assert!(bf16_src.contains("laminar_argmax_f32_fast_f4"));
+        assert!(bf16_src.contains("laminar_moe_int4_g128_gu_csr_m4_fast"));
+        assert!(bf16_src.contains("laminar_moe_int4_g128_dn_csr_m4_fast"));
         assert!(!bf16_src.contains("laminar_t16_k2_gu_prefill_m4_16"));
         assert!(!bf16_src.contains("laminar_sparse_kv_attn_32q_m4_nvfp4_hd512"));
 
@@ -1575,5 +1580,7 @@ mod tests {
         assert_eq!(size_of::<LaminarFwht256Params>(), 8);
         assert_eq!(size_of::<LaminarMhcPostPreRmsParams>(), 16);
         assert_eq!(size_of::<LaminarWkvNormRopeSwaNvfp4Params>(), 40);
+        assert_eq!(size_of::<LaminarLmHeadNvfp4Params>(), 24);
+        assert_eq!(size_of::<LaminarArgmaxF32Params>(), 8);
     }
 }

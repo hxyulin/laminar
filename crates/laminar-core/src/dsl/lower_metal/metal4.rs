@@ -63,6 +63,11 @@ pub fn append_canonical_metal4_fast_paths(out: &mut String, flags: Metal4FastPat
             flags.dense_moe_fast,
             flags.nvfp4_fast,
         );
+        metal4_dense_moe::emit_metal4_prefill_lm_fast_kernels(
+            out,
+            flags.dense_moe_fast,
+            flags.nvfp4_fast,
+        );
     }
 }
 

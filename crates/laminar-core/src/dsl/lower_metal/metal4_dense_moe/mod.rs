@@ -12,6 +12,9 @@ mod fp8;
 mod int4_dense;
 mod int4_moe;
 mod int4_moe_fast;
+mod prefill_lm_fast;
+
+pub(super) use prefill_lm_fast::emit_metal4_prefill_lm_fast_kernels;
 
 const DENSE_MOE_COMMON_HEAD_MSL: &str = r"
 // --- Laminar Dense BF16 / FP8-B128 / Strided BMM / INT4-G128 MoE Metal Fast Paths ---

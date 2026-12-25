@@ -252,19 +252,19 @@ pub use memory_model::{
     VulkanMemoryBarrier, verify_program_memory_model,
 };
 pub use metal4_abi::{
-    CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
+    CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES, LaminarArgmaxF32Params,
     LaminarBf16GemmScaleFastParams, LaminarBf16GemmScaleM4Params, LaminarFp8GateUp2rH4Params,
     LaminarFp8GateUpM4Params, LaminarFp8Gemm4rH4Params, LaminarFp8Gemm4rH4RopeParams,
     LaminarFp8GemmM4Params, LaminarFp8GemmM4RopeParams, LaminarFwht256Params,
     LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params, LaminarGroupedNvfp4M4Params,
     LaminarGroupedNvfp44rParams, LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params,
-    LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarMlaSparseKvShareSplitKParams,
-    LaminarMlaSplitKReduceParams, LaminarNvfp4GateUp2rParams, LaminarNvfp4GateUpM4Params,
-    LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams, LaminarNvfp4GemmM4Params,
-    LaminarNvfp4GemmM4RopeParams, LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams,
-    LaminarT16PrefillGuParams, LaminarT16PrefillW2Params, LaminarT16SlotCombineParams,
-    LaminarT16VerifyGuParams, LaminarT16VerifyW2Params, LaminarWkvNormRopeSwaNvfp4Params,
-    Metal4FastPathFlags,
+    LaminarLmHeadNvfp4Params, LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params,
+    LaminarMlaSparseKvShareSplitKParams, LaminarMlaSplitKReduceParams, LaminarNvfp4GateUp2rParams,
+    LaminarNvfp4GateUpM4Params, LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams,
+    LaminarNvfp4GemmM4Params, LaminarNvfp4GemmM4RopeParams, LaminarSparseKvAttnNvfp4M4Params,
+    LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
+    LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
+    LaminarWkvNormRopeSwaNvfp4Params, Metal4FastPathFlags,
 };
 pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
