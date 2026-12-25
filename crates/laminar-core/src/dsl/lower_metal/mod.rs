@@ -23,6 +23,7 @@ mod metal4_gemm;
 mod metal4_hy41_ops;
 mod metal4_hy41_ops_fast;
 mod metal4_macro_fused;
+mod metal4_mla_fast;
 mod metal4_prefill_fast;
 mod metal4_relu2_sparse;
 mod metal4_t16_prefill;

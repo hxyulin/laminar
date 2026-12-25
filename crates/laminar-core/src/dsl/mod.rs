@@ -258,12 +258,13 @@ pub use metal4_abi::{
     LaminarFp8GemmM4Params, LaminarFp8GemmM4RopeParams, LaminarFwht256Params,
     LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params, LaminarGroupedNvfp4M4Params,
     LaminarGroupedNvfp44rParams, LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params,
-    LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarNvfp4GateUp2rParams,
-    LaminarNvfp4GateUpM4Params, LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams,
-    LaminarNvfp4GemmM4Params, LaminarNvfp4GemmM4RopeParams, LaminarSparseKvAttnNvfp4M4Params,
-    LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
-    LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
-    LaminarWkvNormRopeSwaNvfp4Params, Metal4FastPathFlags,
+    LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarMlaSparseKvShareSplitKParams,
+    LaminarMlaSplitKReduceParams, LaminarNvfp4GateUp2rParams, LaminarNvfp4GateUpM4Params,
+    LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams, LaminarNvfp4GemmM4Params,
+    LaminarNvfp4GemmM4RopeParams, LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams,
+    LaminarT16PrefillGuParams, LaminarT16PrefillW2Params, LaminarT16SlotCombineParams,
+    LaminarT16VerifyGuParams, LaminarT16VerifyW2Params, LaminarWkvNormRopeSwaNvfp4Params,
+    Metal4FastPathFlags,
 };
 pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};

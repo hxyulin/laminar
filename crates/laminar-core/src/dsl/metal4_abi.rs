@@ -81,6 +81,8 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_router_gemm_m4_16x32x64",
     "laminar_moe_router_gemm_m4_64x32x64",
     "laminar_mla_sparse_kv_share_attn_sink_m4_32h",
+    "laminar_mla_sparse_kv_share_attn_sink_m4_32h_fast",
+    "laminar_mla_sparse_kv_share_attn_sink_m4_32h_splitk",
 ];
 
 /// Canonical names of the 51 MSL 3.1+ companion / fast-path kernels paired with the Metal 4
@@ -371,6 +373,7 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s2_f4",
     "laminar_dfly_lc_embed_norm_concat_bf16_fast_bf4",
     "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
+    "laminar_mla_splitk_reduce_bf16",
 ];
 
 /// Feature toggles selecting which Apple10 Metal 4 and MSL 3.1+ fast-path families are emitted
@@ -540,6 +543,8 @@ impl Metal4FastPathFlags {
                 "laminar_moe_router_gemm_m4_16x32x64",
                 "laminar_moe_router_gemm_m4_64x32x64",
                 "laminar_mla_sparse_kv_share_attn_sink_m4_32h",
+                "laminar_mla_sparse_kv_share_attn_sink_m4_32h_fast",
+                "laminar_mla_sparse_kv_share_attn_sink_m4_32h_splitk",
             ]);
         }
         names
@@ -855,6 +860,7 @@ impl Metal4FastPathFlags {
                 "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s2_f4",
                 "laminar_dfly_lc_embed_norm_concat_bf16_fast_bf4",
                 "laminar_rmsnorm_add_inplace_bf16_fast_bf4",
+                "laminar_mla_splitk_reduce_bf16",
             ]);
         }
         names
@@ -1169,6 +1175,44 @@ pub struct LaminarMhcPostPreRmsParams {
     pub has_branch_b: u32,
     /// RMSNorm epsilon.
     pub eps: f32,
+}
+
+/// ABI parameter struct for `laminar_mla_sparse_kv_share_attn_sink_m4_32h_splitk` (`[[buffer(5)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaminarMlaSparseKvShareSplitKParams {
+    /// Number of query tokens `M`.
+    pub n_tokens: u32,
+    /// Number of query heads (`n_heads % 32 == 0`).
+    pub n_heads: u32,
+    /// Query/Key dimension (`576`).
+    pub qk_dim: u32,
+    /// Value dimension (`512`).
+    pub v_dim: u32,
+    /// Number of rows currently valid in `kv_cache`.
+    pub kv_len: u32,
+    /// Number of sparse top-K indices per token.
+    pub topk: u32,
+    /// Starting sequence position of query token 0.
+    pub q_pos0: u32,
+    /// Non-zero to enforce causal masking (`kv_pos <= q_pos0 + t`).
+    pub causal: u32,
+    /// Attention softmax scale (`1 / sqrt(qk_dim)`).
+    pub softmax_scale: f32,
+    /// Number of KV splits (`grid.z = n_splits`).
+    pub n_splits: u32,
+}
+
+/// ABI parameter struct for `laminar_mla_splitk_reduce_bf16` (`[[buffer(4)]]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaminarMlaSplitKReduceParams {
+    /// Number of query tokens `M`.
+    pub n_tokens: u32,
+    /// Number of query heads (`grid.x = n_heads`).
+    pub n_heads: u32,
+    /// Number of KV splits to combine (`>= 1`).
+    pub n_splits: u32,
 }
 
 /// ABI parameter struct for `laminar_fp8_b32_gemm_m4_64x32x64_rope` (`[[buffer(7)]]`).
