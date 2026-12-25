@@ -75,17 +75,21 @@ pub const CANONICAL_METAL4_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_fp8_b128_m4_sk12_8x16x64",
     "laminar_bmm_strided_bf16_m4_16x32x64",
     "laminar_bmm_strided_bf16_m4_64x32x64",
+    "laminar_bmm_strided_bf16_m4_64x64x64",
     "laminar_moe_int4_g128_gu_csr_m4",
     "laminar_moe_int4_g128_gu_csr_m4_32",
     "laminar_moe_int4_g128_dn_csr_m4",
     "laminar_moe_int4_g128_dn_csr_m4_32",
     "laminar_moe_int4_g128_gu_csr_m4_fast",
     "laminar_moe_int4_g128_dn_csr_m4_fast",
+    "laminar_moe_int4_g128_gu_csr_m4_prefill",
+    "laminar_moe_int4_g128_dn_csr_m4_prefill",
     "laminar_moe_router_gemm_m4_16x32x64",
     "laminar_moe_router_gemm_m4_64x32x64",
     "laminar_mla_sparse_kv_share_attn_sink_m4_32h",
     "laminar_mla_sparse_kv_share_attn_sink_m4_32h_fast",
     "laminar_mla_sparse_kv_share_attn_sink_m4_32h_splitk",
+    "laminar_compressed_indexer_group_score_m4_prefill",
 ];
 
 /// Canonical names of the 51 MSL 3.1+ companion / fast-path kernels paired with the Metal 4
@@ -390,6 +394,9 @@ pub const CANONICAL_METAL4_AUX_KERNEL_NAMES: &[&str] = &[
     "laminar_dfly_mtp_fusion_bf16_fast_bf4",
     "laminar_dfly_mtp_slot_add_bf16_fast_bf4",
     "laminar_dfly_build_draft_idx_i32_fast_i4",
+    // Prefill / long-context indexer & grouped router MSL 3.1+ companions (2)
+    "laminar_compressed_indexer_group_score_fast_m2_8",
+    "laminar_moe_router_group_topk_grouped_fast",
 ];
 
 /// Feature toggles selecting which Apple10 Metal 4 and MSL 3.1+ fast-path families are emitted
@@ -467,6 +474,10 @@ impl Metal4FastPathFlags {
     }
 
     /// Returns the ordered list of Metal 4 (`mpp::tensor_ops::matmul2d`) kernel names selected.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Lists all orthogonal Apple10 Metal 4 kernel symbols selected by flags."
+    )]
     #[must_use]
     pub fn selected_metal4_kernel_names(self) -> Vec<&'static str> {
         let mut names = Vec::with_capacity(CANONICAL_METAL4_KERNEL_NAMES.len());
@@ -553,17 +564,21 @@ impl Metal4FastPathFlags {
                 "laminar_gemm_fp8_b128_m4_sk12_8x16x64",
                 "laminar_bmm_strided_bf16_m4_16x32x64",
                 "laminar_bmm_strided_bf16_m4_64x32x64",
+                "laminar_bmm_strided_bf16_m4_64x64x64",
                 "laminar_moe_int4_g128_gu_csr_m4",
                 "laminar_moe_int4_g128_gu_csr_m4_32",
                 "laminar_moe_int4_g128_dn_csr_m4",
                 "laminar_moe_int4_g128_dn_csr_m4_32",
                 "laminar_moe_int4_g128_gu_csr_m4_fast",
                 "laminar_moe_int4_g128_dn_csr_m4_fast",
+                "laminar_moe_int4_g128_gu_csr_m4_prefill",
+                "laminar_moe_int4_g128_dn_csr_m4_prefill",
                 "laminar_moe_router_gemm_m4_16x32x64",
                 "laminar_moe_router_gemm_m4_64x32x64",
                 "laminar_mla_sparse_kv_share_attn_sink_m4_32h",
                 "laminar_mla_sparse_kv_share_attn_sink_m4_32h_fast",
                 "laminar_mla_sparse_kv_share_attn_sink_m4_32h_splitk",
+                "laminar_compressed_indexer_group_score_m4_prefill",
             ]);
         }
         names
@@ -892,6 +907,8 @@ impl Metal4FastPathFlags {
                 "laminar_dfly_mtp_fusion_bf16_fast_bf4",
                 "laminar_dfly_mtp_slot_add_bf16_fast_bf4",
                 "laminar_dfly_build_draft_idx_i32_fast_i4",
+                "laminar_compressed_indexer_group_score_fast_m2_8",
+                "laminar_moe_router_group_topk_grouped_fast",
             ]);
         }
         names

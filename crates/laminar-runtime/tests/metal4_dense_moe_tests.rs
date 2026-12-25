@@ -20,6 +20,8 @@ mod mla_fast_tests;
 mod moe_hy41_fast_tests;
 #[path = "metal4_dense_moe/nvfp4_fast_tests.rs"]
 mod nvfp4_fast_tests;
+#[path = "metal4_dense_moe/prefill_fast_tests.rs"]
+mod prefill_fast_tests;
 #[path = "metal4_dense_moe/prefill_lm_fast_tests.rs"]
 mod prefill_lm_fast_tests;
 #[path = "metal4_dense_moe/relu2_tests.rs"]
