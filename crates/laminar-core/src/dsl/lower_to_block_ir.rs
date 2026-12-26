@@ -87,6 +87,7 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_delta_rule_step_bf16",
     "laminar_gqa_attn_sink_bf16",
     "laminar_rope_interleaved_partial_bf16",
+    "laminar_rope_kv_append_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",

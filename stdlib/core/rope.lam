@@ -91,7 +91,7 @@ kernel laminar_qk_norm_rope_kv_append_bf16(
 }
 
 
-#[doc("Canonical half-split RoPE without QK-norm + BF16 KV cache append (linear or SWA ring).")]
+#[doc("Canonical half-split RoPE without QK-norm + BF16 KV cache append (linear or SWA ring). Preconditions: head_dim must be even and > 0; pos0 + n_toks must not overflow u32; when is_ring != 0, kv_cap > 0 and n_toks <= kv_cap; when is_ring == 0, kv_k/kv_v must cover positions through pos0 + n_toks.")]
 kernel laminar_rope_kv_append_bf16(
     state q: bf16,
     state k: bf16,

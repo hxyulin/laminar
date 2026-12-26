@@ -15,7 +15,7 @@ use super::{
     evaluate_output_contract, f32_slice_to_bytes, synth_bf16, synth_nvfp4_weights,
 };
 
-/// Runs `laminar_rope_kv_append_bf16` and checks Q, the K cache and the raw V cache.
+/// Runs `laminar_rope_kv_append_bf16` and checks Q, in-place K, the K cache, and bit-exact V cache.
 fn verify_rope_kv_append(
     exec: &mut GpuExecutor,
     guard: usize,
@@ -23,7 +23,7 @@ fn verify_rope_kv_append(
     pos0: usize,
     kv_cap: usize,
     is_ring: bool,
-) -> anyhow::Result<[VerifyCaseResult; 3]> {
+) -> anyhow::Result<[VerifyCaseResult; 4]> {
     const SYMBOL: &str = "laminar_rope_kv_append_bf16";
     let (n_q, n_kv, head_dim, n_toks) = (6usize, 2usize, 128usize, 4usize);
     let rope_theta = 500_000.0_f32;
@@ -32,8 +32,9 @@ fn verify_rope_kv_append(
     let q = synth_bf16(n_toks * n_q * head_dim, TestInputSuite::NormalRandom, 1011);
     let k = synth_bf16(n_toks * n_kv * head_dim, TestInputSuite::NormalRandom, 1012);
     let v = synth_bf16(n_toks * n_kv * head_dim, TestInputSuite::NormalRandom, 1013);
-    let kv_k = vec![0u16; kv_cap * n_kv * head_dim];
-    let kv_v = kv_k.clone();
+    // Nonzero sentinels ensure untouched cache rows are not overwritten.
+    let kv_k = synth_bf16(kv_cap * n_kv * head_dim, TestInputSuite::NormalRandom, 1014);
+    let kv_v = synth_bf16(kv_cap * n_kv * head_dim, TestInputSuite::NormalRandom, 1015);
 
     let half = head_dim / 2;
     let rotate = |x: &[u16], heads: usize| -> Vec<f64> {
@@ -51,8 +52,8 @@ fn verify_rope_kv_append(
         out
     };
     let row_w = n_kv * head_dim;
-    let to_cache = |rows: &[f64]| -> Vec<f64> {
-        let mut cache = vec![0.0; kv_cap * row_w];
+    let to_cache = |init: &[u16], rows: &[f64]| -> Vec<f64> {
+        let mut cache = bf16_vec_to_f64(init);
         for (t, row) in rows.chunks_exact(row_w).enumerate() {
             let slot = if is_ring {
                 (pos0 + t) % kv_cap
@@ -94,7 +95,13 @@ fn verify_rope_kv_append(
         guard_canary_bytes: guard,
         ..VerifyContract::default()
     };
-    let check = |name: &str, want: &[f64], buf: usize| {
+    let exact_contract = VerifyContract {
+        max_abs_err: 0.0,
+        max_rel_l2_err: 0.0,
+        guard_canary_bytes: guard,
+        ..VerifyContract::default()
+    };
+    let check = |name: &str, want: &[f64], buf: usize, c: &VerifyContract| {
         evaluate_output_contract(
             SYMBOL,
             &format!("{case}_{name}"),
@@ -105,13 +112,20 @@ fn verify_rope_kv_append(
             &out.run1[buf],
             &out.run2[buf],
             out.guard_corrupted,
-            &contract,
+            c,
         )
     };
+    let rot_k = rotate(&k, n_kv);
     Ok([
-        check("q", &rotate(&q, n_q), 0),
-        check("kv_k", &to_cache(&rotate(&k, n_kv)), 3),
-        check("kv_v", &to_cache(&bf16_vec_to_f64(&v)), 4),
+        check("q", &rotate(&q, n_q), 0, &contract),
+        check("k", &rot_k, 1, &contract),
+        check("kv_k", &to_cache(&kv_k, &rot_k), 3, &contract),
+        check(
+            "kv_v",
+            &to_cache(&kv_v, &bf16_vec_to_f64(&v)),
+            4,
+            &exact_contract,
+        ),
     ])
 }
 
@@ -239,11 +253,12 @@ pub(super) fn verify_attn_suite(
         results.push(if q_check.passed { kv_check } else { q_check });
     }
 
-    // 10b. laminar_rope_kv_append_bf16 against closed-form `f64` RoPE (linear cache and SWA ring)
+    // 10b. laminar_rope_kv_append_bf16 against closed-form `f64` RoPE (linear cache, SWA ring, long pos)
     if cfg.matches_kernel("laminar_rope_kv_append_bf16") {
         for (case, pos0, kv_cap, is_ring) in [
             ("linear_pos12", 12usize, 16usize, false),
             ("ring_wrap_pos4158", 4158, 2080, true),
+            ("ring_long_pos65534", 65534, 2080, true),
         ] {
             results.extend(verify_rope_kv_append(
                 exec, guard, case, pos0, kv_cap, is_ring,

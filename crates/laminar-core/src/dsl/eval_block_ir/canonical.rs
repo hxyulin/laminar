@@ -230,6 +230,37 @@ pub fn eval_canonical_block_ir(
     scalars: &[EvalScalar],
     prec: EvalPrecision,
 ) -> anyhow::Result<()> {
+    if symbol == "laminar_rope_kv_append_bf16" {
+        let u = |idx: usize| -> anyhow::Result<u32> {
+            match scalars.get(idx) {
+                Some(EvalScalar::U32(v)) => Ok(*v),
+                _ => {
+                    anyhow::bail!("laminar_rope_kv_append_bf16: missing u32 scalar at index {idx}")
+                }
+            }
+        };
+        let (pos0, n_toks, head_dim, kv_cap, is_ring) = (u(0)?, u(1)?, u(4)?, u(6)?, u(7)?);
+        anyhow::ensure!(
+            head_dim > 0 && head_dim.is_multiple_of(2),
+            "laminar_rope_kv_append_bf16: head_dim ({head_dim}) must be positive and even"
+        );
+        let end = pos0.checked_add(n_toks).ok_or_else(|| {
+            anyhow::anyhow!(
+                "laminar_rope_kv_append_bf16: pos0 ({pos0}) + n_toks ({n_toks}) overflows u32"
+            )
+        })?;
+        if is_ring != 0 {
+            anyhow::ensure!(
+                kv_cap > 0 && n_toks <= kv_cap,
+                "laminar_rope_kv_append_bf16: invalid ring kv_cap={kv_cap} for n_toks={n_toks}"
+            );
+        } else {
+            anyhow::ensure!(
+                end <= kv_cap,
+                "laminar_rope_kv_append_bf16: linear end ({end}) exceeds kv_cap ({kv_cap})"
+            );
+        }
+    }
     let compiled = canonical_compiled_block_kernel(symbol)
         .with_context(|| format!("canonical BlockKernel `{symbol}` not found in BlockIr cache"))?;
     let (grid, block) = canonical_block_launch(symbol, scalars).with_context(|| {
