@@ -14,11 +14,40 @@ kernel laminar_argmax_f32(
         let base: u64 = u64(row) * u64(vocab);
         let best_v: f32 = -3.4028234663852886e38;
         let best_i: u32 = 4294967295u;
-        lane_for i in tid_x()..vocab step 256u {
-            let v: f32 = logits[base + u64(i)];
-            lane_if (best_i == 4294967295u || (v > best_v || v == best_v && i < best_i)) {
-                best_v = v;
-                best_i = i;
+        if_uniform (vocab & 15u == 0u) {
+            lane_for i in tid_x() * 4u..vocab step 1024u {
+                let vv: f32x4 = vec_load<f32x4>(logits, base + u64(i), align = runtime(16, "vocab"));
+                let v0: f32 = vv.0;
+                lane_if (best_i == 4294967295u || (v0 > best_v || v0 == best_v && i < best_i)) {
+                    best_v = v0;
+                    best_i = i;
+                }
+                let v1: f32 = vv.1;
+                let i1: u32 = i + 1u;
+                lane_if (v1 > best_v || v1 == best_v && i1 < best_i) {
+                    best_v = v1;
+                    best_i = i1;
+                }
+                let v2: f32 = vv.2;
+                let i2: u32 = i + 2u;
+                lane_if (v2 > best_v || v2 == best_v && i2 < best_i) {
+                    best_v = v2;
+                    best_i = i2;
+                }
+                let v3: f32 = vv.3;
+                let i3: u32 = i + 3u;
+                lane_if (v3 > best_v || v3 == best_v && i3 < best_i) {
+                    best_v = v3;
+                    best_i = i3;
+                }
+            }
+        } else {
+            lane_for i in tid_x()..vocab step 256u {
+                let v: f32 = logits[base + u64(i)];
+                lane_if (best_i == 4294967295u || (v > best_v || v == best_v && i < best_i)) {
+                    best_v = v;
+                    best_i = i;
+                }
             }
         }
         s_v[tid_x()] = best_v;

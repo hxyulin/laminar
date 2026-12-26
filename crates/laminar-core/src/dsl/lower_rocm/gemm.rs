@@ -1089,6 +1089,115 @@ fn emit_u32_bf16_gemm_rocm(
     sig: &str,
 ) -> ([u32; 3], [u32; 3]) {
     if spec.is_u32_bf16_gemv() {
+        if spec.output_fusion == OutputFusion::DualSwiGlu {
+            let _ = writeln!(
+                out,
+                "\n// ROCm Dense BF16 cooperative 2-row/CTA 4-wave/row fused Gate+Up+SwiGLU/GeGLU GEMV (64B LDS, 0 spills)\n\
+                 extern \"C\" __global__ __launch_bounds__(256) void {sym}(\n    {sig}\n) {{\n\
+                     __shared__ float s_g[8];\n\
+                     __shared__ float s_u[8];\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t sub_row = warp >> 2u;\n\
+                     const uint32_t sub_w = warp & 3u;\n\
+                     const uint32_t row = blockIdx.x * 2u + sub_row;\n\
+                     const uint32_t row_m = blockIdx.y;\n\
+                     if (row_m >= m) return;\n\
+                     float ag = 0.0f;\n\
+                     float au = 0.0f;\n\
+                     if (row < n) {{\n\
+                         const uint16_t* xr = x + static_cast<uint64_t>(row_m) * static_cast<uint64_t>(k);\n\
+                         const uint16_t* wgr = w_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);\n\
+                         const uint16_t* wur = w_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);\n\
+                         for (uint32_t c = sub_w * 32u + lane; c < k; c += 128u) {{\n\
+                             const float xv = laminar_rocm::bf16_to_f32(xr[c]);\n\
+                             ag = fmaf(laminar_rocm::bf16_to_f32(wgr[c]), xv, ag);\n\
+                             au = fmaf(laminar_rocm::bf16_to_f32(wur[c]), xv, au);\n\
+                         }}\n\
+                     }}\n\
+                     ag = laminar_rocm::warp_sum_f32(ag);\n\
+                     au = laminar_rocm::warp_sum_f32(au);\n\
+                     if (lane == 0u) {{ s_g[warp] = ag; s_u[warp] = au; }}\n\
+                     __syncthreads();\n\
+                     if (sub_w == 0u && lane == 0u && row < n) {{\n\
+                         const uint32_t b = sub_row * 4u;\n\
+                         const float g = s_g[b] + s_g[b + 1u] + s_g[b + 2u] + s_g[b + 3u];\n\
+                         const float u = s_u[b] + s_u[b + 1u] + s_u[b + 2u] + s_u[b + 3u];\n\
+                         float act_g;\n\
+                         if (act_kind == 0u) {{\n\
+                             act_g = g / (1.0f + expf(-g));\n\
+                         }} else {{\n\
+                             const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);\n\
+                             act_g = 0.5f * g * (1.0f + tanhf(inner));\n\
+                         }}\n\
+                         y[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(n) + row] = laminar_rocm::f32_to_bf16(act_g * u);\n\
+                     }}\n\
+                 }}"
+            );
+            return (
+                [
+                    (spec.n as u32).div_ceil(2).max(1),
+                    (spec.m as u32).max(1),
+                    1,
+                ],
+                [256, 1, 1],
+            );
+        }
+        if spec.output_fusion == OutputFusion::MultiConcat {
+            let _ = writeln!(
+                out,
+                "\n// ROCm Dense BF16 cooperative 2-row/CTA 4-wave/row fused Q/K/V + optional bias GEMV (32B LDS, 0 spills)\n\
+                 extern \"C\" __global__ __launch_bounds__(256) void {sym}(\n    {sig}\n) {{\n\
+                     __shared__ float s_red[8];\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t sub_row = warp >> 2u;\n\
+                     const uint32_t sub_w = warp & 3u;\n\
+                     const uint32_t g_row = blockIdx.x * 2u + sub_row;\n\
+                     const uint32_t row_m = blockIdx.y;\n\
+                     const uint32_t n_tot = n_q + n_k + n_v;\n\
+                     if (row_m >= m) return;\n\
+                     const uint16_t* w_ptr = w_q;\n\
+                     const uint16_t* b_ptr = b_q;\n\
+                     uint16_t* y_ptr = y_q;\n\
+                     uint32_t local_row = 0u;\n\
+                     uint32_t local_n = n_q;\n\
+                     if (g_row < n_q) {{\n\
+                         w_ptr = w_q; b_ptr = b_q; y_ptr = y_q; local_row = g_row; local_n = n_q;\n\
+                     }} else if (g_row < n_q + n_k) {{\n\
+                         w_ptr = w_k; b_ptr = b_k; y_ptr = y_k; local_row = g_row - n_q; local_n = n_k;\n\
+                     }} else if (g_row < n_tot) {{\n\
+                         w_ptr = w_v; b_ptr = b_v; y_ptr = y_v; local_row = g_row - n_q - n_k; local_n = n_v;\n\
+                     }}\n\
+                     float acc = 0.0f;\n\
+                     if (g_row < n_tot) {{\n\
+                         const uint16_t* xr = x + static_cast<uint64_t>(row_m) * static_cast<uint64_t>(k);\n\
+                         const uint16_t* wr = w_ptr + static_cast<uint64_t>(local_row) * static_cast<uint64_t>(k);\n\
+                         for (uint32_t c = sub_w * 32u + lane; c < k; c += 128u) {{\n\
+                             acc = fmaf(laminar_rocm::bf16_to_f32(wr[c]), laminar_rocm::bf16_to_f32(xr[c]), acc);\n\
+                         }}\n\
+                     }}\n\
+                     acc = laminar_rocm::warp_sum_f32(acc);\n\
+                     if (lane == 0u) s_red[warp] = acc;\n\
+                     __syncthreads();\n\
+                     if (sub_w == 0u && lane == 0u && g_row < n_tot) {{\n\
+                         float tot = s_red[sub_row * 4u] + s_red[sub_row * 4u + 1u] + s_red[sub_row * 4u + 2u] + s_red[sub_row * 4u + 3u];\n\
+                         if (has_bias != 0u) tot += laminar_rocm::bf16_to_f32(b_ptr[local_row]);\n\
+                         y_ptr[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(local_n) + local_row] = laminar_rocm::f32_to_bf16(tot);\n\
+                     }}\n\
+                 }}"
+            );
+            return (
+                [
+                    (spec.n as u32).div_ceil(2).max(1),
+                    (spec.m as u32).max(1),
+                    1,
+                ],
+                [256, 1, 1],
+            );
+        }
         let is_lm_head = spec.output_fusion == OutputFusion::LmHead
             || matches!(spec.out_enc, QuantEncoding::F32);
         let store_stmt = if is_lm_head {

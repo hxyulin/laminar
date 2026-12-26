@@ -60,6 +60,7 @@ kernel laminar_gemm_bf16 {
 }
 
 #[doc("Canonical M=1 dense BF16 GEMV (2 rows/CTA, 4 warps/row, 32B SMEM, ld.global.cs.v4.u32).")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
 kernel laminar_gemv_bf16 {
     tiled_gemm(
         m = 1,
@@ -74,6 +75,7 @@ kernel laminar_gemv_bf16 {
 }
 
 #[doc("Canonical BF16 LM head producing FP32 logits with optional output multiplier and softcap.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
 kernel laminar_lm_head_bf16_f32 {
     tiled_gemm(
         m = 1,
@@ -83,8 +85,40 @@ kernel laminar_lm_head_bf16_f32 {
         weight = bf16,
         act = bf16,
         out = f32,
-        u32_dims = true,
         fusion = lm_head,
+        u32_dims = true,
+    );
+}
+
+#[doc("Canonical fused M=1 dense BF16 gate+up+activation GEMV (act_kind=0 SwiGLU, 1 GeGLU).")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel laminar_gemv_bf16_dual_act {
+    tiled_gemm(
+        m = 1,
+        n = 16384,
+        k = 4096,
+        tile = (1, 2, 64),
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+        fusion = dual_swiglu,
+        u32_dims = true,
+    );
+}
+
+#[doc("Canonical fused M=1 dense BF16 3-way Q/K/V GEMV with optional inline bias.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel laminar_gemv_bf16_qkv {
+    tiled_gemm(
+        m = 1,
+        n = 8192,
+        k = 4096,
+        tile = (1, 2, 64),
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+        fusion = multi_concat,
+        u32_dims = true,
     );
 }
 

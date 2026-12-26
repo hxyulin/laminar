@@ -1091,7 +1091,8 @@ mod tests {
         let metal_bundle =
             crate::dsl::emit_metal_bundle(&core).expect("emit canonical core Metal bundle");
         assert!(metal_bundle.contains("#if __METAL_VERSION__ >= 400"));
-        assert!(metal_bundle.contains("threadgroup bfloat sTail[2 * 16 * 128]"));
+        assert!(metal_bundle.contains("threadgroup uint4 sTailRaw[2 * 16 * 16]"));
+        assert!(metal_bundle.contains("threadgroup bfloat* sTail = (threadgroup bfloat*)sTailRaw"));
         assert!(metal_bundle.contains("threadgroup bfloat sTail[4 * 16 * 128]"));
         assert!(metal_bundle.contains("::e2m1_u16_to_h4"));
         assert!(metal_bundle.contains("unpack32_nvfp4_to_half4_alu"));

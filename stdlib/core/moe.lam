@@ -169,16 +169,43 @@ kernel laminar_moe_bf16_gate_up_swiglu(
         let in_bounds: bool = out_n < inter_dim;
         let acc_g: f32 = 0.0;
         let acc_u: f32 = 0.0;
-        lane_if (in_bounds) {
-            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
-            let expert_id: u32 = topk_ids[slot_idx];
-            let erow: u64 = u64(expert_id) * u64(inter_dim) + u64(out_n);
-            let x_base: u64 = u64(row) * u64(hidden_dim);
-            let w_base: u64 = erow * u64(hidden_dim);
-            lane_for c in lane..hidden_dim step 32u {
-                let xv: f32 = bf16_to_f32(x[x_base + u64(c)]);
-                acc_g = fma(bf16_to_f32(w_gate[w_base + u64(c)]), xv, acc_g);
-                acc_u = fma(bf16_to_f32(w_up[w_base + u64(c)]), xv, acc_u);
+        if_uniform (hidden_dim & 7u == 0u) {
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                let erow: u64 = u64(expert_id) * u64(inter_dim) + u64(out_n);
+                let x_base: u64 = u64(row) * u64(hidden_dim);
+                let w_base: u64 = erow * u64(hidden_dim);
+                lane_for c in lane * 4u..hidden_dim step 128u {
+                    let xv: bf16x4 = vec_load<bf16x4>(x, x_base + u64(c), align = runtime(8, "hidden_dim"));
+                    let wg: bf16x4 = vec_load<bf16x4>(w_gate, w_base + u64(c), align = runtime(8, "hidden_dim"));
+                    let wu: bf16x4 = vec_load<bf16x4>(w_up, w_base + u64(c), align = runtime(8, "hidden_dim"));
+                    let x0: f32 = bf16_to_f32(xv.0);
+                    acc_g = fma(bf16_to_f32(wg.0), x0, acc_g);
+                    acc_u = fma(bf16_to_f32(wu.0), x0, acc_u);
+                    let x1: f32 = bf16_to_f32(xv.1);
+                    acc_g = fma(bf16_to_f32(wg.1), x1, acc_g);
+                    acc_u = fma(bf16_to_f32(wu.1), x1, acc_u);
+                    let x2: f32 = bf16_to_f32(xv.2);
+                    acc_g = fma(bf16_to_f32(wg.2), x2, acc_g);
+                    acc_u = fma(bf16_to_f32(wu.2), x2, acc_u);
+                    let x3: f32 = bf16_to_f32(xv.3);
+                    acc_g = fma(bf16_to_f32(wg.3), x3, acc_g);
+                    acc_u = fma(bf16_to_f32(wu.3), x3, acc_u);
+                }
+            }
+        } else {
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                let erow: u64 = u64(expert_id) * u64(inter_dim) + u64(out_n);
+                let x_base: u64 = u64(row) * u64(hidden_dim);
+                let w_base: u64 = erow * u64(hidden_dim);
+                lane_for c in lane..hidden_dim step 32u {
+                    let xv: f32 = bf16_to_f32(x[x_base + u64(c)]);
+                    acc_g = fma(bf16_to_f32(w_gate[w_base + u64(c)]), xv, acc_g);
+                    acc_u = fma(bf16_to_f32(w_up[w_base + u64(c)]), xv, acc_u);
+                }
             }
         }
         acc_g = warp_reduce_sum(acc_g);
@@ -217,14 +244,32 @@ kernel laminar_moe_bf16_down_combine(
         let tot: f32 = 0.0;
         for_uniform slot in 0u..topk {
             let acc: f32 = 0.0;
-            lane_if (in_bounds) {
-                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
-                let expert_id: u32 = topk_ids[slot_idx];
-                let erow: u64 = u64(expert_id) * u64(latent_dim) + u64(out_d);
-                let h_base: u64 = slot_idx * u64(hidden_dim);
-                let w_base: u64 = erow * u64(hidden_dim);
-                lane_for c in lane..hidden_dim step 32u {
-                    acc = fma(bf16_to_f32(w2[w_base + u64(c)]), bf16_to_f32(expert_hidden[h_base + u64(c)]), acc);
+            if_uniform (hidden_dim & 7u == 0u) {
+                lane_if (in_bounds) {
+                    let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                    let expert_id: u32 = topk_ids[slot_idx];
+                    let erow: u64 = u64(expert_id) * u64(latent_dim) + u64(out_d);
+                    let h_base: u64 = slot_idx * u64(hidden_dim);
+                    let w_base: u64 = erow * u64(hidden_dim);
+                    lane_for c in lane * 4u..hidden_dim step 128u {
+                        let wv: bf16x4 = vec_load<bf16x4>(w2, w_base + u64(c), align = runtime(8, "hidden_dim"));
+                        let hv: bf16x4 = vec_load<bf16x4>(expert_hidden, h_base + u64(c), align = runtime(8, "hidden_dim"));
+                        acc = fma(bf16_to_f32(wv.0), bf16_to_f32(hv.0), acc);
+                        acc = fma(bf16_to_f32(wv.1), bf16_to_f32(hv.1), acc);
+                        acc = fma(bf16_to_f32(wv.2), bf16_to_f32(hv.2), acc);
+                        acc = fma(bf16_to_f32(wv.3), bf16_to_f32(hv.3), acc);
+                    }
+                }
+            } else {
+                lane_if (in_bounds) {
+                    let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                    let expert_id: u32 = topk_ids[slot_idx];
+                    let erow: u64 = u64(expert_id) * u64(latent_dim) + u64(out_d);
+                    let h_base: u64 = slot_idx * u64(hidden_dim);
+                    let w_base: u64 = erow * u64(hidden_dim);
+                    lane_for c in lane..hidden_dim step 32u {
+                        acc = fma(bf16_to_f32(w2[w_base + u64(c)]), bf16_to_f32(expert_hidden[h_base + u64(c)]), acc);
+                    }
                 }
             }
             acc = warp_reduce_sum(acc);
@@ -264,14 +309,32 @@ kernel laminar_moe_bf16_w1_relu2(
         let out_n: u32 = bid_x() * 4u + warp_id();
         let in_bounds: bool = out_n < hidden_dim;
         let acc: f32 = 0.0;
-        lane_if (in_bounds) {
-            let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
-            let expert_id: u32 = topk_ids[slot_idx];
-            let erow: u64 = u64(expert_id) * u64(hidden_dim) + u64(out_n);
-            let x_base: u64 = u64(row) * u64(latent_dim);
-            let w_base: u64 = erow * u64(latent_dim);
-            lane_for c in lane..latent_dim step 32u {
-                acc = fma(bf16_to_f32(w1[w_base + u64(c)]), bf16_to_f32(latent_in[x_base + u64(c)]), acc);
+        if_uniform (latent_dim & 7u == 0u) {
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                let erow: u64 = u64(expert_id) * u64(hidden_dim) + u64(out_n);
+                let x_base: u64 = u64(row) * u64(latent_dim);
+                let w_base: u64 = erow * u64(latent_dim);
+                lane_for c in lane * 4u..latent_dim step 128u {
+                    let wv: bf16x4 = vec_load<bf16x4>(w1, w_base + u64(c), align = runtime(8, "latent_dim"));
+                    let xv: bf16x4 = vec_load<bf16x4>(latent_in, x_base + u64(c), align = runtime(8, "latent_dim"));
+                    acc = fma(bf16_to_f32(wv.0), bf16_to_f32(xv.0), acc);
+                    acc = fma(bf16_to_f32(wv.1), bf16_to_f32(xv.1), acc);
+                    acc = fma(bf16_to_f32(wv.2), bf16_to_f32(xv.2), acc);
+                    acc = fma(bf16_to_f32(wv.3), bf16_to_f32(xv.3), acc);
+                }
+            }
+        } else {
+            lane_if (in_bounds) {
+                let slot_idx: u64 = u64(row) * u64(topk) + u64(slot);
+                let expert_id: u32 = topk_ids[slot_idx];
+                let erow: u64 = u64(expert_id) * u64(hidden_dim) + u64(out_n);
+                let x_base: u64 = u64(row) * u64(latent_dim);
+                let w_base: u64 = erow * u64(latent_dim);
+                lane_for c in lane..latent_dim step 32u {
+                    acc = fma(bf16_to_f32(w1[w_base + u64(c)]), bf16_to_f32(latent_in[x_base + u64(c)]), acc);
+                }
             }
         }
         acc = warp_reduce_sum(acc);

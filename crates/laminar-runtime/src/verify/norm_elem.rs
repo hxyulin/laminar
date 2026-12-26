@@ -174,6 +174,63 @@ pub(super) fn verify_norm_suite(
         ));
     }
 
+    // 2b. laminar_add_rmsnorm_bf16 (fused residual += sub_out + RMSNorm, standard & 1+w)
+    if cfg.matches_kernel("laminar_add_rmsnorm_bf16") {
+        let rows = 3usize;
+        let dim = 256usize;
+        let eps = 1e-5_f32;
+        let sub_out = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 351);
+        let residual = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 352);
+        let w_next = synth_bf16(dim, TestInputSuite::NormalRandom, 353);
+        let mut ref_res = residual.clone();
+        ref_add_inplace_bf16(&mut ref_res, &sub_out);
+        let ref_norm = ref_rmsnorm_bf16(
+            &ref_res,
+            Some(&w_next),
+            rows,
+            dim,
+            f64::from(eps),
+            laminar_core::dsl::NormWeightMode::Standard,
+        );
+        let bufs = vec![
+            GuardedBufArg::inout_bf16(&residual),
+            GuardedBufArg::input_bf16(&sub_out),
+            GuardedBufArg::input_bf16(&w_next),
+            GuardedBufArg::output_bf16(rows * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_add_rmsnorm_bf16",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::F32(eps),
+                ScalarArg::U32(dim as u32),
+                ScalarArg::U32(rows as u32),
+                ScalarArg::U32(0),
+            ],
+            grid: [rows as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let contract = VerifyContract {
+            max_abs_err: 0.05,
+            max_rel_l2_err: 1.5e-2,
+            guard_canary_bytes: guard,
+            ..VerifyContract::default()
+        };
+        results.push(evaluate_output_contract(
+            "laminar_add_rmsnorm_bf16",
+            "fused_res_and_norm_d256",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &bf16_vec_to_f64(&ref_norm),
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &contract,
+        ));
+    }
+
     // 3. laminar_swiglu_bf16 (partial non-aligned element count = 1031)
     if cfg.matches_kernel("laminar_swiglu_bf16") {
         let n_elems = 1031usize;
@@ -245,6 +302,95 @@ pub(super) fn verify_norm_suite(
             &expected,
             &out.run1[1],
             &out.run2[1],
+            out.guard_corrupted,
+            &contract,
+        ));
+    }
+
+    // 3c. laminar_gelu_bf16 (partial non-aligned element count = 1031)
+    if cfg.matches_kernel("laminar_gelu_bf16") {
+        let n_elems = 1031usize;
+        let x = synth_bf16(n_elems, TestInputSuite::NormalRandom, 461);
+        let expected: Vec<f64> = bf16_vec_to_f64(&x)
+            .into_iter()
+            .map(|v| {
+                let inner = 0.797_884_560_8 * (v + 0.044_715 * v * v * v);
+                0.5 * v * (1.0 + inner.tanh())
+            })
+            .collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::output_bf16(n_elems),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_gelu_bf16",
+            buf_indices: vec![0, 1],
+            scalars: vec![ScalarArg::U32(n_elems as u32)],
+            grid: [(n_elems as u32).div_ceil(256), 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let contract = VerifyContract {
+            max_abs_err: 0.05,
+            max_rel_l2_err: 1.5e-2,
+            guard_canary_bytes: guard,
+            ..VerifyContract::default()
+        };
+        results.push(evaluate_output_contract(
+            "laminar_gelu_bf16",
+            "partial_n1031",
+            VerifyInputSuite::PartialTileAndRingWrap,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[1],
+            &out.run2[1],
+            out.guard_corrupted,
+            &contract,
+        ));
+    }
+
+    // 3d. laminar_geglu_bf16 (partial non-aligned element count = 1031)
+    if cfg.matches_kernel("laminar_geglu_bf16") {
+        let n_elems = 1031usize;
+        let gate = synth_bf16(n_elems, TestInputSuite::NormalRandom, 471);
+        let up = synth_bf16(n_elems, TestInputSuite::NormalRandom, 472);
+        let expected: Vec<f64> = bf16_vec_to_f64(&gate)
+            .into_iter()
+            .zip(bf16_vec_to_f64(&up))
+            .map(|(g, u)| {
+                let inner = 0.797_884_560_8 * (g + 0.044_715 * g * g * g);
+                0.5 * g * (1.0 + inner.tanh()) * u
+            })
+            .collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&gate),
+            GuardedBufArg::input_bf16(&up),
+            GuardedBufArg::output_bf16(n_elems),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_geglu_bf16",
+            buf_indices: vec![0, 1, 2],
+            scalars: vec![ScalarArg::U32(n_elems as u32)],
+            grid: [(n_elems as u32).div_ceil(256), 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let contract = VerifyContract {
+            max_abs_err: 0.05,
+            max_rel_l2_err: 1.5e-2,
+            guard_canary_bytes: guard,
+            ..VerifyContract::default()
+        };
+        results.push(evaluate_output_contract(
+            "laminar_geglu_bf16",
+            "partial_n1031",
+            VerifyInputSuite::PartialTileAndRingWrap,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[2],
+            &out.run2[2],
             out.guard_corrupted,
             &contract,
         ));
@@ -354,57 +500,69 @@ pub(super) fn verify_norm_suite(
         }
     }
 
-    // 6. laminar_argmax_f32 (non-mult-of-4 vocab=1027 + tie breaking + all-negative row)
+    // 6. laminar_argmax_f32 (vectorized vocab=2048 + non-mult-of-4 vocab=1027 + tie breaking + all-negative row)
     if cfg.matches_kernel("laminar_argmax_f32") {
-        let n_rows = 4usize;
-        let vocab = 1027usize;
-        let mut logits = vec![0.0_f32; n_rows * vocab];
-        for r in 0..n_rows {
-            for v in 0..vocab {
-                let x = ((r * 31 + v) as f32 * 0.13).sin() * 5.0;
-                logits[r * vocab + v] = if r == 2 { -10.0 - x.abs() } else { x };
+        for (case_name, vocab, suite_tag) in [
+            (
+                "vec_vocab2048_tiebreak",
+                2048usize,
+                VerifyInputSuite::NormalRandom,
+            ),
+            (
+                "tail_vocab1027_tiebreak",
+                1027usize,
+                VerifyInputSuite::PartialTileAndRingWrap,
+            ),
+        ] {
+            let n_rows = 4usize;
+            let mut logits = vec![0.0_f32; n_rows * vocab];
+            for r in 0..n_rows {
+                for v in 0..vocab {
+                    let x = ((r * 31 + v) as f32 * 0.13).sin() * 5.0;
+                    logits[r * vocab + v] = if r == 2 { -10.0 - x.abs() } else { x };
+                }
             }
-        }
-        // Plant exact tie in row 1 at indices 42 and 900 -> lowest index 42 must win!
-        logits[vocab + 42] = 99.5;
-        logits[vocab + 900] = 99.5;
-        // Plant max in the non-float4 tail of row 3 (index 1026).
-        logits[3 * vocab + 1026] = 123.25;
+            // Plant exact tie in row 1 at indices 42 and 900 -> lowest index 42 must win!
+            logits[vocab + 42] = 99.5;
+            logits[vocab + 900] = 99.5;
+            // Plant max in the last element of row 3.
+            logits[3 * vocab + (vocab - 1)] = 123.25;
 
-        let expected: Vec<f64> = ref_argmax_f32(&logits, n_rows, vocab)
-            .into_iter()
-            .map(f64::from)
-            .collect();
-        let bufs = vec![
-            GuardedBufArg::input_f32(&logits),
-            GuardedBufArg::output_u32(n_rows),
-        ];
-        let steps = vec![DispatchStep {
-            symbol: "laminar_argmax_f32",
-            buf_indices: vec![0, 1],
-            scalars: vec![ScalarArg::U32(n_rows as u32), ScalarArg::U32(vocab as u32)],
-            grid: [n_rows as u32, 1, 1],
-            block: [256, 1, 1],
-        }];
-        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-        let contract = VerifyContract {
-            max_abs_err: 0.0,
-            max_rel_l2_err: 0.0,
-            guard_canary_bytes: guard,
-            ..VerifyContract::default()
-        };
-        results.push(evaluate_output_contract(
-            "laminar_argmax_f32",
-            "tail_vocab1027_tiebreak",
-            VerifyInputSuite::PartialTileAndRingWrap,
-            &backend,
-            OutputElemFormat::U32,
-            &expected,
-            &out.run1[1],
-            &out.run2[1],
-            out.guard_corrupted,
-            &contract,
-        ));
+            let expected: Vec<f64> = ref_argmax_f32(&logits, n_rows, vocab)
+                .into_iter()
+                .map(f64::from)
+                .collect();
+            let bufs = vec![
+                GuardedBufArg::input_f32(&logits),
+                GuardedBufArg::output_u32(n_rows),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_argmax_f32",
+                buf_indices: vec![0, 1],
+                scalars: vec![ScalarArg::U32(n_rows as u32), ScalarArg::U32(vocab as u32)],
+                grid: [n_rows as u32, 1, 1],
+                block: [256, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            let contract = VerifyContract {
+                max_abs_err: 0.0,
+                max_rel_l2_err: 0.0,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            };
+            results.push(evaluate_output_contract(
+                "laminar_argmax_f32",
+                case_name,
+                suite_tag,
+                &backend,
+                OutputElemFormat::U32,
+                &expected,
+                &out.run1[1],
+                &out.run2[1],
+                out.guard_corrupted,
+                &contract,
+            ));
+        }
     }
 
     // 7. laminar_quant_act_nvfp4 (Four-Over-Six NVFP4 activation quantizer: Normal + wide-range odd n_blk)

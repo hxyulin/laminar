@@ -345,6 +345,128 @@ fn emit_u32_bf16_gemm_metal(
     let sig = sig_parts.join(",\n    ");
 
     if spec.is_u32_bf16_gemv() {
+        if spec.output_fusion == super::tiled_gemm_ir::OutputFusion::DualSwiGlu {
+            let _ = writeln!(
+                out,
+                "// Composable TiledGemm IR (dense BF16 cooperative 2-row/TG 4-SG/row fused Gate+Up+SwiGLU/GeGLU GEMV)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     threadgroup float s_g[8];\n\
+                     threadgroup float s_u[8];\n\
+                     uint sub_row = sg >> 2u;\n\
+                     uint sub_w = sg & 3u;\n\
+                     uint row = tgid.x * 2u + sub_row;\n\
+                     uint row_m = tgid.y;\n\
+                     if (row_m >= p.m) return;\n\
+                     float ag = 0.0f;\n\
+                     float au = 0.0f;\n\
+                     if (row < p.n) {{\n\
+                         device const bfloat* xr = x + ulong(row_m) * ulong(p.k);\n\
+                         device const bfloat* wgr = w_gate + ulong(row) * ulong(p.k);\n\
+                         device const bfloat* wur = w_up + ulong(row) * ulong(p.k);\n\
+                         if ((p.k & 3u) == 0u) {{\n\
+                             uint n4 = p.k >> 2u;\n\
+                             device const bfloat4* x4 = (device const bfloat4*)xr;\n\
+                             device const bfloat4* wg4 = (device const bfloat4*)wgr;\n\
+                             device const bfloat4* wu4 = (device const bfloat4*)wur;\n\
+                             for (uint i = sub_w * 32u + lane; i < n4; i += 128u) {{\n\
+                                 float4 xf = float4(x4[i]);\n\
+                                 ag += dot(float4(wg4[i]), xf);\n\
+                                 au += dot(float4(wu4[i]), xf);\n\
+                             }}\n\
+                         }} else {{\n\
+                             for (uint c = sub_w * 32u + lane; c < p.k; c += 128u) {{\n\
+                                 float xf = float(xr[c]);\n\
+                                 ag = fma(float(wgr[c]), xf, ag);\n\
+                                 au = fma(float(wur[c]), xf, au);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     ag = simd_sum(ag);\n\
+                     au = simd_sum(au);\n\
+                     if (lane == 0u) {{ s_g[sg] = ag; s_u[sg] = au; }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     if (sub_w == 0u && lane == 0u && row < p.n) {{\n\
+                         uint b = sub_row * 4u;\n\
+                         float g = s_g[b] + s_g[b + 1u] + s_g[b + 2u] + s_g[b + 3u];\n\
+                         float u = s_u[b] + s_u[b + 1u] + s_u[b + 2u] + s_u[b + 3u];\n\
+                         float act_g;\n\
+                         if (p.act_kind == 0u) {{\n\
+                             act_g = g / (1.0f + exp(-g));\n\
+                         }} else {{\n\
+                             float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);\n\
+                             act_g = 0.5f * g * (1.0f + tanh(inner));\n\
+                         }}\n\
+                         y[ulong(row_m) * ulong(p.n) + row] = bfloat(act_g * u);\n\
+                     }}\n\
+                 }}"
+            );
+            return [
+                (spec.n as u32).div_ceil(2).max(1),
+                (spec.m as u32).max(1),
+                1,
+            ];
+        }
+        if spec.output_fusion == super::tiled_gemm_ir::OutputFusion::MultiConcat {
+            let _ = writeln!(
+                out,
+                "// Composable TiledGemm IR (dense BF16 cooperative 2-row/TG 4-SG/row fused Q/K/V + optional bias GEMV)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     threadgroup float s_red[8];\n\
+                     uint sub_row = sg >> 2u;\n\
+                     uint sub_w = sg & 3u;\n\
+                     uint g_row = tgid.x * 2u + sub_row;\n\
+                     uint row_m = tgid.y;\n\
+                     uint n_tot = p.n_q + p.n_k + p.n_v;\n\
+                     if (row_m >= p.m) return;\n\
+                     device const bfloat* w_ptr = w_q;\n\
+                     device const bfloat* b_ptr = b_q;\n\
+                     device bfloat* y_ptr = y_q;\n\
+                     uint local_row = 0u;\n\
+                     uint local_n = p.n_q;\n\
+                     if (g_row < p.n_q) {{\n\
+                         w_ptr = w_q; b_ptr = b_q; y_ptr = y_q; local_row = g_row; local_n = p.n_q;\n\
+                     }} else if (g_row < p.n_q + p.n_k) {{\n\
+                         w_ptr = w_k; b_ptr = b_k; y_ptr = y_k; local_row = g_row - p.n_q; local_n = p.n_k;\n\
+                     }} else if (g_row < n_tot) {{\n\
+                         w_ptr = w_v; b_ptr = b_v; y_ptr = y_v; local_row = g_row - p.n_q - p.n_k; local_n = p.n_v;\n\
+                     }}\n\
+                     float acc = 0.0f;\n\
+                     if (g_row < n_tot) {{\n\
+                         device const bfloat* xr = x + ulong(row_m) * ulong(p.k);\n\
+                         device const bfloat* wr = w_ptr + ulong(local_row) * ulong(p.k);\n\
+                         if ((p.k & 3u) == 0u) {{\n\
+                             uint n4 = p.k >> 2u;\n\
+                             device const bfloat4* w4 = (device const bfloat4*)wr;\n\
+                             device const bfloat4* x4 = (device const bfloat4*)xr;\n\
+                             for (uint i = sub_w * 32u + lane; i < n4; i += 128u) {{\n\
+                                 acc += dot(float4(w4[i]), float4(x4[i]));\n\
+                             }}\n\
+                         }} else {{\n\
+                             for (uint c = sub_w * 32u + lane; c < p.k; c += 128u) {{\n\
+                                 acc = fma(float(wr[c]), float(xr[c]), acc);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     acc = simd_sum(acc);\n\
+                     if (lane == 0u) s_red[sg] = acc;\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     if (sub_w == 0u && lane == 0u && g_row < n_tot) {{\n\
+                         float tot = s_red[sub_row * 4u] + s_red[sub_row * 4u + 1u] + s_red[sub_row * 4u + 2u] + s_red[sub_row * 4u + 3u];\n\
+                         if (p.has_bias != 0u) tot += float(b_ptr[local_row]);\n\
+                         y_ptr[ulong(row_m) * ulong(local_n) + local_row] = bfloat(tot);\n\
+                     }}\n\
+                 }}"
+            );
+            return [
+                (spec.n as u32).div_ceil(2).max(1),
+                (spec.m as u32).max(1),
+                1,
+            ];
+        }
         let is_lm_head = spec.output_fusion == super::tiled_gemm_ir::OutputFusion::LmHead
             || matches!(spec.out_enc, QuantEncoding::F32);
         let store_stmt = if is_lm_head {

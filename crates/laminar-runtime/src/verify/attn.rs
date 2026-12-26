@@ -459,6 +459,194 @@ pub(super) fn verify_attn_suite(
         }
     }
 
+    // 10c2. laminar_rope_partial_kv_append_bf16 (Pythia rot=16/hd=64 + proportional freq_dim=64)
+    if cfg.matches_kernel("laminar_rope_partial_kv_append_bf16") {
+        let (n_q, n_kv, head_dim, rot_dim, freq_dim, n_toks, pos0, kv_cap) = (
+            4usize, 2usize, 64usize, 16usize, 16usize, 3usize, 10usize, 16usize,
+        );
+        let rope_theta = 10_000.0_f32;
+        let q = synth_bf16(n_toks * n_q * head_dim, TestInputSuite::NormalRandom, 1071);
+        let k = synth_bf16(n_toks * n_kv * head_dim, TestInputSuite::NormalRandom, 1072);
+        let v = synth_bf16(n_toks * n_kv * head_dim, TestInputSuite::NormalRandom, 1073);
+        let kv_k = vec![0x3f80u16; kv_cap * n_kv * head_dim];
+        let kv_v = vec![0x3f80u16; kv_cap * n_kv * head_dim];
+        let half_r = rot_dim / 2;
+        let rotate_partial = |src: &[u16], heads: usize| -> Vec<f64> {
+            let mut out = bf16_vec_to_f64(src);
+            for t in 0..n_toks {
+                let pos = (pos0 + t) as f64;
+                for h in 0..heads {
+                    let base = (t * heads + h) * head_dim;
+                    for d in 0..half_r {
+                        let ang =
+                            pos * f64::from(rope_theta).powf(-((2 * d) as f64) / freq_dim as f64);
+                        let (sin_a, cos_a) = ang.sin_cos();
+                        let (x0, x1) = (out[base + d], out[base + d + half_r]);
+                        out[base + d] = x0 * cos_a - x1 * sin_a;
+                        out[base + d + half_r] = x1 * cos_a + x0 * sin_a;
+                    }
+                }
+            }
+            out
+        };
+        let rot_k = rotate_partial(&k, n_kv);
+        let row_w = n_kv * head_dim;
+        let mut want_kv_k = bf16_vec_to_f64(&kv_k);
+        for (t, row) in rot_k.chunks_exact(row_w).enumerate() {
+            let slot = pos0 + t;
+            want_kv_k[slot * row_w..(slot + 1) * row_w].copy_from_slice(row);
+        }
+        let bufs = vec![
+            GuardedBufArg::inout_bf16(&q),
+            GuardedBufArg::inout_bf16(&k),
+            GuardedBufArg::input_bf16(&v),
+            GuardedBufArg::inout_bf16(&kv_k),
+            GuardedBufArg::inout_bf16(&kv_v),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_rope_partial_kv_append_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4],
+            scalars: vec![
+                ScalarArg::U32(pos0 as u32),
+                ScalarArg::U32(n_toks as u32),
+                ScalarArg::U32(n_q as u32),
+                ScalarArg::U32(n_kv as u32),
+                ScalarArg::U32(head_dim as u32),
+                ScalarArg::U32(rot_dim as u32),
+                ScalarArg::U32(freq_dim as u32),
+                ScalarArg::F32(rope_theta),
+                ScalarArg::U32(kv_cap as u32),
+                ScalarArg::U32(0),
+            ],
+            grid: [(n_q + n_kv) as u32, n_toks as u32, 1],
+            block: [64, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let contract = VerifyContract {
+            max_abs_err: 0.05,
+            max_rel_l2_err: 1.5e-2,
+            guard_canary_bytes: guard,
+            ..VerifyContract::default()
+        };
+        results.push(evaluate_output_contract(
+            "laminar_rope_partial_kv_append_bf16",
+            "partial_rot16_hd64_q",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &rotate_partial(&q, n_q),
+            &out.run1[0],
+            &out.run2[0],
+            out.guard_corrupted,
+            &contract,
+        ));
+        results.push(evaluate_output_contract(
+            "laminar_rope_partial_kv_append_bf16",
+            "partial_rot16_hd64_kv_k",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &want_kv_k,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &contract,
+        ));
+    }
+
+    // 10c3. laminar_rope_partial_kv_append_bf16_batched (multi-stream partial RoPE)
+    if cfg.matches_kernel("laminar_rope_partial_kv_append_bf16_batched") {
+        let pos_ids = [2u32, 7, 13];
+        let (batch, n_q, n_kv, head_dim, rot_dim, freq_dim, kv_cap) = (
+            pos_ids.len(),
+            4usize,
+            2usize,
+            64usize,
+            16usize,
+            64usize,
+            16usize,
+        );
+        let rope_theta = 10_000.0_f32;
+        let slot_kv_stride = kv_cap * n_kv * head_dim;
+        let q = synth_bf16(batch * n_q * head_dim, TestInputSuite::NormalRandom, 1081);
+        let k = synth_bf16(batch * n_kv * head_dim, TestInputSuite::NormalRandom, 1082);
+        let v = synth_bf16(batch * n_kv * head_dim, TestInputSuite::NormalRandom, 1083);
+        let kv_k = vec![0x3f80u16; batch * slot_kv_stride];
+        let kv_v = vec![0x3f80u16; batch * slot_kv_stride];
+        let half_r = rot_dim / 2;
+        let rotate_partial = |src: &[u16], heads: usize| -> Vec<f64> {
+            let mut out = bf16_vec_to_f64(src);
+            for (b, &p) in pos_ids.iter().enumerate() {
+                let pos = f64::from(p);
+                for h in 0..heads {
+                    let base = (b * heads + h) * head_dim;
+                    for d in 0..half_r {
+                        let ang =
+                            pos * f64::from(rope_theta).powf(-((2 * d) as f64) / freq_dim as f64);
+                        let (sin_a, cos_a) = ang.sin_cos();
+                        let (x0, x1) = (out[base + d], out[base + d + half_r]);
+                        out[base + d] = x0 * cos_a - x1 * sin_a;
+                        out[base + d + half_r] = x1 * cos_a + x0 * sin_a;
+                    }
+                }
+            }
+            out
+        };
+        let rot_k = rotate_partial(&k, n_kv);
+        let row_w = n_kv * head_dim;
+        let mut want_kv_k = bf16_vec_to_f64(&kv_k);
+        for (b, &p) in pos_ids.iter().enumerate() {
+            let dst = b * slot_kv_stride + (p as usize) * row_w;
+            want_kv_k[dst..dst + row_w].copy_from_slice(&rot_k[b * row_w..(b + 1) * row_w]);
+        }
+        let pos_bytes: Vec<u8> = pos_ids.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let bufs = vec![
+            GuardedBufArg::inout_bf16(&q),
+            GuardedBufArg::inout_bf16(&k),
+            GuardedBufArg::input_bf16(&v),
+            GuardedBufArg::inout_bf16(&kv_k),
+            GuardedBufArg::inout_bf16(&kv_v),
+            GuardedBufArg::input_u8(pos_bytes),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_rope_partial_kv_append_bf16_batched",
+            buf_indices: vec![0, 1, 2, 3, 4, 5],
+            scalars: vec![
+                ScalarArg::U32(batch as u32),
+                ScalarArg::U32(n_q as u32),
+                ScalarArg::U32(n_kv as u32),
+                ScalarArg::U32(head_dim as u32),
+                ScalarArg::U32(rot_dim as u32),
+                ScalarArg::U32(freq_dim as u32),
+                ScalarArg::F32(rope_theta),
+                ScalarArg::U32(kv_cap as u32),
+                ScalarArg::U32(0),
+                ScalarArg::U32(slot_kv_stride as u32),
+            ],
+            grid: [(n_q + n_kv) as u32, batch as u32, 1],
+            block: [64, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let contract = VerifyContract {
+            max_abs_err: 0.05,
+            max_rel_l2_err: 1.5e-2,
+            guard_canary_bytes: guard,
+            ..VerifyContract::default()
+        };
+        results.push(evaluate_output_contract(
+            "laminar_rope_partial_kv_append_bf16_batched",
+            "batched_rot16_hd64_freq64_kv_k",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &want_kv_k,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &contract,
+        ));
+    }
+
     // 10d. laminar_weighted_qk_norm_rope_kv_append_bf16_batched (linear + wrapped ring, hd=128 & hd=256)
     if cfg.matches_kernel("laminar_weighted_qk_norm_rope_kv_append_bf16_batched") {
         for (case, pos_ids, head_dim, kv_cap, is_ring) in [

@@ -607,7 +607,7 @@ kernel sample_gemv {
         //    for the canonical normalization kernels in stdlib/core/norm.lam.
         let norm_src = include_str!("../../../../stdlib/core/norm.lam");
         let norm_mod = parse_lam_module(norm_src).expect("parse stdlib/core/norm.lam");
-        assert_eq!(norm_mod.kernels.len(), 3);
+        assert_eq!(norm_mod.kernels.len(), 4);
         let formatted_norm = format_lam_module(&norm_mod);
         let reparsed_norm = parse_lam_module(&formatted_norm).expect("reparse formatted core norm");
         assert_eq!(norm_mod, reparsed_norm);

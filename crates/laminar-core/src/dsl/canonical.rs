@@ -213,6 +213,7 @@ pub const CANONICAL_SPATIAL_KERNEL_NAMES: &[&str] = &[
 pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     // Elementwise, norms, residuals, and utilities (27)
     "laminar_rmsnorm_bf16",
+    "laminar_add_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
     "laminar_swiglu_bf16",
@@ -294,6 +295,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_bf16",
     "laminar_gemv_bf16",
     "laminar_lm_head_bf16_f32",
+    "laminar_gemv_bf16_dual_act",
+    "laminar_gemv_bf16_qkv",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_gemm_fp8_b128_bf16",
@@ -303,6 +306,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     // Attention & RoPE (19)
     "laminar_rope_kv_append_bf16",
     "laminar_rope_kv_append_bf16_batched",
+    "laminar_rope_partial_kv_append_bf16",
+    "laminar_rope_partial_kv_append_bf16_batched",
     "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
@@ -643,6 +648,7 @@ impl CanonicalBundleSpec {
 
         // Always-needed core decoder ops
         selected.insert("laminar_rmsnorm_bf16");
+        selected.insert("laminar_add_rmsnorm_bf16");
         selected.insert("laminar_post_norm_add_rmsnorm_bf16");
         selected.insert("laminar_swiglu_bf16");
         selected.insert("laminar_relu2_bf16");
@@ -658,6 +664,8 @@ impl CanonicalBundleSpec {
                     selected.insert("laminar_gemm_bf16");
                     selected.insert("laminar_gemv_bf16");
                     selected.insert("laminar_lm_head_bf16_f32");
+                    selected.insert("laminar_gemv_bf16_dual_act");
+                    selected.insert("laminar_gemv_bf16_qkv");
                     selected.insert("laminar_gemm_bf16_small_n");
                 }
                 CanonicalWeightPrecision::Nvfp4W4A16 => {
@@ -731,8 +739,10 @@ impl CanonicalBundleSpec {
             }
             if want_plain_rope {
                 selected.insert("laminar_rope_kv_append_bf16");
+                selected.insert("laminar_rope_partial_kv_append_bf16");
                 if want_batched {
                     selected.insert("laminar_rope_kv_append_bf16_batched");
+                    selected.insert("laminar_rope_partial_kv_append_bf16_batched");
                 }
             }
             if want_batched {

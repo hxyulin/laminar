@@ -890,7 +890,7 @@ fn emit_epilogue_store(
 /// `laminar_gemm_bf16_small_n` 8-warp K-reduction small-N GEMM) with 0 spills on `sm_89` & `sm_120a`.
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits exact zero-spill Split-K BF16 Tensor Core and small-N K-reduction CUDA kernels."
+    reason = "Emits cooperative 2-row/CTA dense BF16 GEMV/LM-head/DualAct/QKV and Split-K Tensor Core GEMM CUDA kernels."
 )]
 fn emit_u32_bf16_gemm_cuda(
     out: &mut String,
@@ -900,6 +900,163 @@ fn emit_u32_bf16_gemm_cuda(
     attrs: &str,
 ) -> [u32; 3] {
     if spec.is_u32_bf16_gemv() {
+        if spec.output_fusion == super::tiled_gemm_ir::OutputFusion::DualSwiGlu {
+            let _ = writeln!(
+                out,
+                "\n// Composable TiledGemm IR (dense BF16 cooperative 2-row/CTA 4-warp/row fused Gate+Up+SwiGLU/GeGLU GEMV, 64B SMEM, 0 spills)\n\
+                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     __shared__ float s_g[8];\n\
+                     __shared__ float s_u[8];\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t sub_row = warp >> 2u;\n\
+                     const uint32_t sub_w = warp & 3u;\n\
+                     const uint32_t row = blockIdx.x * 2u + sub_row;\n\
+                     const uint32_t row_m = blockIdx.y;\n\
+                     if (row_m >= m) return;\n\
+                     float ag = 0.0f;\n\
+                     float au = 0.0f;\n\
+                     if (row < n) {{\n\
+                         const __nv_bfloat16* xr = x + static_cast<uint64_t>(row_m) * static_cast<uint64_t>(k);\n\
+                         const __nv_bfloat16* wgr = w_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);\n\
+                         const __nv_bfloat16* wur = w_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);\n\
+                         if ((k & 7u) == 0u) {{\n\
+                             const uint32_t n_vec = k >> 3u;\n\
+                             const uint4* xv = reinterpret_cast<const uint4*>(xr);\n\
+                             const uint4* wgv = reinterpret_cast<const uint4*>(wgr);\n\
+                             const uint4* wuv = reinterpret_cast<const uint4*>(wur);\n\
+                             for (uint32_t i = sub_w * 32u + lane; i < n_vec; i += 128u) {{\n\
+                                 const uint4 b = xv[i];\n\
+                                 uint4 g, u;\n\
+                                 asm volatile(\"ld.global.cs.v4.u32 {{%0,%1,%2,%3}}, [%4];\"\n\
+                                              : \"=r\"(g.x), \"=r\"(g.y), \"=r\"(g.z), \"=r\"(g.w)\n\
+                                              : \"l\"(wgv + i));\n\
+                                 asm volatile(\"ld.global.cs.v4.u32 {{%0,%1,%2,%3}}, [%4];\"\n\
+                                              : \"=r\"(u.x), \"=r\"(u.y), \"=r\"(u.z), \"=r\"(u.w)\n\
+                                              : \"l\"(wuv + i));\n\
+                                 {{ const float x0 = siphon_dsl::bf16_lo(b.x), x1 = siphon_dsl::bf16_hi(b.x);\n\
+                                    ag = fmaf(siphon_dsl::bf16_lo(g.x), x0, ag); ag = fmaf(siphon_dsl::bf16_hi(g.x), x1, ag);\n\
+                                    au = fmaf(siphon_dsl::bf16_lo(u.x), x0, au); au = fmaf(siphon_dsl::bf16_hi(u.x), x1, au); }}\n\
+                                 {{ const float x0 = siphon_dsl::bf16_lo(b.y), x1 = siphon_dsl::bf16_hi(b.y);\n\
+                                    ag = fmaf(siphon_dsl::bf16_lo(g.y), x0, ag); ag = fmaf(siphon_dsl::bf16_hi(g.y), x1, ag);\n\
+                                    au = fmaf(siphon_dsl::bf16_lo(u.y), x0, au); au = fmaf(siphon_dsl::bf16_hi(u.y), x1, au); }}\n\
+                                 {{ const float x0 = siphon_dsl::bf16_lo(b.z), x1 = siphon_dsl::bf16_hi(b.z);\n\
+                                    ag = fmaf(siphon_dsl::bf16_lo(g.z), x0, ag); ag = fmaf(siphon_dsl::bf16_hi(g.z), x1, ag);\n\
+                                    au = fmaf(siphon_dsl::bf16_lo(u.z), x0, au); au = fmaf(siphon_dsl::bf16_hi(u.z), x1, au); }}\n\
+                                 {{ const float x0 = siphon_dsl::bf16_lo(b.w), x1 = siphon_dsl::bf16_hi(b.w);\n\
+                                    ag = fmaf(siphon_dsl::bf16_lo(g.w), x0, ag); ag = fmaf(siphon_dsl::bf16_hi(g.w), x1, ag);\n\
+                                    au = fmaf(siphon_dsl::bf16_lo(u.w), x0, au); au = fmaf(siphon_dsl::bf16_hi(u.w), x1, au); }}\n\
+                             }}\n\
+                         }} else {{\n\
+                             for (uint32_t c = sub_w * 32u + lane; c < k; c += 128u) {{\n\
+                                 const float xv = __bfloat162float(xr[c]);\n\
+                                 ag = fmaf(__bfloat162float(wgr[c]), xv, ag);\n\
+                                 au = fmaf(__bfloat162float(wur[c]), xv, au);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     ag = siphon_dsl::warp_sum_f32(ag);\n\
+                     au = siphon_dsl::warp_sum_f32(au);\n\
+                     if (lane == 0u) {{ s_g[warp] = ag; s_u[warp] = au; }}\n\
+                     __syncthreads();\n\
+                     if (sub_w == 0u && lane == 0u && row < n) {{\n\
+                         const uint32_t b = sub_row * 4u;\n\
+                         const float g = s_g[b] + s_g[b + 1u] + s_g[b + 2u] + s_g[b + 3u];\n\
+                         const float u = s_u[b] + s_u[b + 1u] + s_u[b + 2u] + s_u[b + 3u];\n\
+                         float act_g;\n\
+                         if (act_kind == 0u) {{\n\
+                             act_g = g / (1.0f + __expf(-g));\n\
+                         }} else {{\n\
+                             const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);\n\
+                             act_g = 0.5f * g * (1.0f + siphon_dsl::fast_tanh_f32(inner));\n\
+                         }}\n\
+                         y[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(n) + row] = __float2bfloat16_rn(act_g * u);\n\
+                     }}\n\
+                 }}"
+            );
+            return [
+                (spec.n as u32).div_ceil(2).max(1),
+                (spec.m as u32).max(1),
+                1,
+            ];
+        }
+        if spec.output_fusion == super::tiled_gemm_ir::OutputFusion::MultiConcat {
+            let _ = writeln!(
+                out,
+                "\n// Composable TiledGemm IR (dense BF16 cooperative 2-row/CTA 4-warp/row fused Q/K/V + optional bias GEMV, 32B SMEM, 0 spills)\n\
+                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     __shared__ float s_red[8];\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t sub_row = warp >> 2u;\n\
+                     const uint32_t sub_w = warp & 3u;\n\
+                     const uint32_t g_row = blockIdx.x * 2u + sub_row;\n\
+                     const uint32_t row_m = blockIdx.y;\n\
+                     const uint32_t n_tot = n_q + n_k + n_v;\n\
+                     if (row_m >= m) return;\n\
+                     const __nv_bfloat16* w_ptr = nullptr;\n\
+                     const __nv_bfloat16* b_ptr = nullptr;\n\
+                     __nv_bfloat16* y_ptr = nullptr;\n\
+                     uint32_t local_row = 0u;\n\
+                     uint32_t local_n = 0u;\n\
+                     if (g_row < n_q) {{\n\
+                         w_ptr = w_q; b_ptr = b_q; y_ptr = y_q; local_row = g_row; local_n = n_q;\n\
+                     }} else if (g_row < n_q + n_k) {{\n\
+                         w_ptr = w_k; b_ptr = b_k; y_ptr = y_k; local_row = g_row - n_q; local_n = n_k;\n\
+                     }} else if (g_row < n_tot) {{\n\
+                         w_ptr = w_v; b_ptr = b_v; y_ptr = y_v; local_row = g_row - n_q - n_k; local_n = n_v;\n\
+                     }}\n\
+                     float acc = 0.0f;\n\
+                     if (g_row < n_tot) {{\n\
+                         const __nv_bfloat16* xr = x + static_cast<uint64_t>(row_m) * static_cast<uint64_t>(k);\n\
+                         const __nv_bfloat16* wr = w_ptr + static_cast<uint64_t>(local_row) * static_cast<uint64_t>(k);\n\
+                         if ((k & 7u) == 0u) {{\n\
+                             const uint32_t n_vec = k >> 3u;\n\
+                             const uint4* wv = reinterpret_cast<const uint4*>(wr);\n\
+                             const uint4* xv = reinterpret_cast<const uint4*>(xr);\n\
+                             for (uint32_t i = sub_w * 32u + lane; i < n_vec; i += 128u) {{\n\
+                                 uint4 a;\n\
+                                 asm volatile(\"ld.global.cs.v4.u32 {{%0,%1,%2,%3}}, [%4];\"\n\
+                                              : \"=r\"(a.x), \"=r\"(a.y), \"=r\"(a.z), \"=r\"(a.w)\n\
+                                              : \"l\"(wv + i));\n\
+                                 const uint4 b = xv[i];\n\
+                                 acc = fmaf(siphon_dsl::bf16_lo(a.x), siphon_dsl::bf16_lo(b.x), acc);\n\
+                                 acc = fmaf(siphon_dsl::bf16_hi(a.x), siphon_dsl::bf16_hi(b.x), acc);\n\
+                                 acc = fmaf(siphon_dsl::bf16_lo(a.y), siphon_dsl::bf16_lo(b.y), acc);\n\
+                                 acc = fmaf(siphon_dsl::bf16_hi(a.y), siphon_dsl::bf16_hi(b.y), acc);\n\
+                                 acc = fmaf(siphon_dsl::bf16_lo(a.z), siphon_dsl::bf16_lo(b.z), acc);\n\
+                                 acc = fmaf(siphon_dsl::bf16_hi(a.z), siphon_dsl::bf16_hi(b.z), acc);\n\
+                                 acc = fmaf(siphon_dsl::bf16_lo(a.w), siphon_dsl::bf16_lo(b.w), acc);\n\
+                                 acc = fmaf(siphon_dsl::bf16_hi(a.w), siphon_dsl::bf16_hi(b.w), acc);\n\
+                             }}\n\
+                         }} else {{\n\
+                             for (uint32_t c = sub_w * 32u + lane; c < k; c += 128u) {{\n\
+                                 acc = fmaf(__bfloat162float(wr[c]), __bfloat162float(xr[c]), acc);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     acc = siphon_dsl::warp_sum_f32(acc);\n\
+                     if (lane == 0u) s_red[warp] = acc;\n\
+                     __syncthreads();\n\
+                     if (sub_w == 0u && lane == 0u && g_row < n_tot) {{\n\
+                         float tot = s_red[sub_row * 4u] + s_red[sub_row * 4u + 1u] + s_red[sub_row * 4u + 2u] + s_red[sub_row * 4u + 3u];\n\
+                         if (has_bias != 0u) tot += __bfloat162float(b_ptr[local_row]);\n\
+                         y_ptr[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(local_n) + local_row] = __float2bfloat16_rn(tot);\n\
+                     }}\n\
+                 }}"
+            );
+            return [
+                (spec.n as u32).div_ceil(2).max(1),
+                (spec.m as u32).max(1),
+                1,
+            ];
+        }
         let is_lm_head = spec.output_fusion == super::tiled_gemm_ir::OutputFusion::LmHead
             || matches!(spec.out_enc, QuantEncoding::F32);
         let store_stmt = if is_lm_head {

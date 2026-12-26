@@ -259,7 +259,7 @@ fn argmax_f32_fast_f4_exact_parity() {
     let Ok(rt) = MetalRuntime::new(&cache) else {
         return;
     };
-    let spec = CanonicalBundleSpec::dense_bf16_decoder();
+    let spec = CanonicalBundleSpec::full();
     let src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit dense BF16 fast paths");
     let lib = rt
         .compile_library_with_version(&src, MetalLanguageVersion::Auto)
@@ -369,7 +369,7 @@ fn moe_int4_g128_csr_m4_fast_fp64_parity() {
     if !rt.supports_metal4_mpp() {
         return;
     }
-    let spec = CanonicalBundleSpec::dense_bf16_decoder();
+    let spec = CanonicalBundleSpec::full();
     let src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit dense BF16 fast paths");
     let lib = rt
         .compile_library_with_version(&src, MetalLanguageVersion::Auto)

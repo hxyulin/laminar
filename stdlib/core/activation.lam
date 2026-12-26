@@ -68,7 +68,7 @@ kernel laminar_gelu_bf16(
 ) {
     map idx in 0..n_elems {
         let xv = x[idx];
-        let inner = 0.7978845608 * (xv + 0.044715 * xv * xv * xv);
+        let inner = 0.7978845608 * (xv + 4.4715e-2 * xv * xv * xv);
         y[idx] = 0.5 * xv * (1.0 + tanh(inner));
     }
 }
@@ -84,7 +84,7 @@ kernel laminar_geglu_bf16(
     map idx in 0..n_elems {
         let g = gate[idx];
         let u = up[idx];
-        let inner = 0.7978845608 * (g + 0.044715 * g * g * g);
+        let inner = 0.7978845608 * (g + 4.4715e-2 * g * g * g);
         y[idx] = 0.5 * g * (1.0 + tanh(inner)) * u;
     }
 }

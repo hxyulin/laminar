@@ -924,12 +924,15 @@ pub(super) struct GpuExecutor {
 pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     // Norm / Elementwise / Residual / Utility (27)
     "laminar_rmsnorm_bf16",
+    "laminar_add_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
     "laminar_swiglu_bf16",
     "laminar_relu2_bf16",
     "laminar_clipped_swiglu_bf16",
     "laminar_situ_bf16",
+    "laminar_gelu_bf16",
+    "laminar_geglu_bf16",
     "laminar_add_inplace_bf16",
     "laminar_add_bias_bf16",
     "laminar_attn_res_mix_bf16",
@@ -969,6 +972,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gemm_bf16",
     "laminar_gemv_bf16",
     "laminar_lm_head_bf16_f32",
+    "laminar_gemv_bf16_dual_act",
+    "laminar_gemv_bf16_qkv",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_gemm_fp8_b128_bf16",
@@ -977,6 +982,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     // Attention: QK-Norm / RoPE / KV-Append + GQA / Sparse / Indexer (18)
     "laminar_rope_kv_append_bf16",
     "laminar_rope_kv_append_bf16_batched",
+    "laminar_rope_partial_kv_append_bf16",
+    "laminar_rope_partial_kv_append_bf16_batched",
     "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
@@ -1105,9 +1112,12 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
 fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {
     match name {
         "laminar_rmsnorm_bf16"
+        | "laminar_add_rmsnorm_bf16"
         | "laminar_post_norm_add_rmsnorm_bf16"
         | "laminar_swiglu_bf16"
         | "laminar_relu2_bf16"
+        | "laminar_gelu_bf16"
+        | "laminar_geglu_bf16"
         | "laminar_add_inplace_bf16"
         | "laminar_embed_nvfp4_bf16"
         | "laminar_argmax_f32"
@@ -1127,10 +1137,14 @@ fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {
         | "laminar_gemm_bf16"
         | "laminar_gemv_bf16"
         | "laminar_lm_head_bf16_f32"
+        | "laminar_gemv_bf16_dual_act"
+        | "laminar_gemv_bf16_qkv"
         | "laminar_gemm_bf16_small_n" => VerifySuiteFilter::Gemm,
 
         "laminar_rope_kv_append_bf16"
         | "laminar_rope_kv_append_bf16_batched"
+        | "laminar_rope_partial_kv_append_bf16"
+        | "laminar_rope_partial_kv_append_bf16_batched"
         | "laminar_weighted_qk_norm_rope_kv_append_bf16_batched"
         | "laminar_qk_norm_rope_kv_append_bf16"
         | "laminar_qk_norm_rope_kv_append_bf16_batched"

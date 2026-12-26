@@ -1253,8 +1253,54 @@ pub(crate) fn build_gemm_bf16_u32(
     build_tiled_gemm_bf16_mma(name, abi, launch, 16, 16, 32, false)
 }
 
+/// Emits a subgroup-size-agnostic 128-lane tree reduction within each half of a 256-thread CTA
+/// (`sub_row = tid_x >> 7`, `sub_lane = tid_x & 127`). Result for `sub_row` is stored at
+/// `shared_name[sub_row * 128]`. Works identically on Wave8/16/32/64 (NVIDIA, AMD RADV, Intel, CPU).
+fn push_half_cta_sum_reduce(
+    body: &mut Vec<BlockStmt>,
+    shared_name: &'static str,
+    acc_var: &'static str,
+) {
+    let tid = tid_x();
+    body.push(lane_pred(
+        tid.clone().lt(u32_lit(256)),
+        vec![l_store_shared_f32(
+            shared_name,
+            tid.clone(),
+            var(acc_var),
+            AccessScope::DisjointPerLane,
+        )],
+    ));
+    body.push(sync_cta());
+    for stride in [64u32, 32, 16, 8, 4, 2, 1] {
+        body.push(lane_pred(
+            var("sub_lane").lt(u32_lit(stride)),
+            vec![l_assign(
+                acc_var,
+                load_shared_f32(shared_name, tid.clone(), AccessScope::CrossWarp)
+                    + load_shared_f32(
+                        shared_name,
+                        tid.clone() + u32_lit(stride),
+                        AccessScope::CrossWarp,
+                    ),
+            )],
+        ));
+        body.push(sync_cta());
+        body.push(lane_pred(
+            var("sub_lane").lt(u32_lit(stride)),
+            vec![l_store_shared_f32(
+                shared_name,
+                tid.clone(),
+                var(acc_var),
+                AccessScope::DisjointPerLane,
+            )],
+        ));
+        body.push(sync_cta());
+    }
+}
+
 /// Builds a 4-pass-verified universal `BlockKernel` for canonical `laminar_gemv_bf16` and
-/// `laminar_lm_head_bf16_f32` (cooperative 2 rows/CTA, 4 warps/row, 32B SMEM).
+/// `laminar_lm_head_bf16_f32` (subgroup-size-agnostic cooperative 2 rows/CTA, 128 threads/row).
 ///
 /// Launch: `grid = [ceil(n / 2), m, 1]`, `block = [256, 1, 1]`.
 pub(crate) fn build_gemv_bf16_u32(
@@ -1264,14 +1310,12 @@ pub(crate) fn build_gemv_bf16_u32(
     is_lm_head: bool,
 ) -> BlockKernel {
     launch.block_dim = [256, 1, 1];
-    let shared = pack_shared_allocs(&[("s_red", ScalarType::F32, 8)]);
+    let shared = pack_shared_allocs(&[("s_red", ScalarType::F32, 256)]);
     let row_m = bid_y();
-    let w_id = warp_id();
-    let l_id = lane_id();
+    let tid = tid_x();
     let sub_row = var("sub_row");
-    let sub_w = var("sub_w");
+    let sub_lane = var("sub_lane");
     let row = var("row");
-    let acc = var("acc");
     let x_base = var("x_base");
     let w_base = var("w_base");
     let c = var("c");
@@ -1294,10 +1338,10 @@ pub(crate) fn build_gemv_bf16_u32(
         vec![l_store_bf16("y", out_idx, tot)]
     };
 
-    let body = vec![
+    let mut body = vec![
         early_return_if(row_m.clone().ge(var("m"))),
-        let_u32("sub_row", w_id.clone() >> u32_lit(2)),
-        let_u32("sub_w", w_id.clone() & u32_lit(3)),
+        let_u32("sub_row", tid.clone() >> u32_lit(7)),
+        let_u32("sub_lane", tid.clone() & u32_lit(127)),
         let_u32("row", bid_x() * u32_lit(2) + sub_row.clone()),
         let_f32("acc", f32_lit(0.0)),
         lane_pred(
@@ -1307,7 +1351,7 @@ pub(crate) fn build_gemv_bf16_u32(
                 l_let_u64("w_base", row.clone().to_u64() * var("k").to_u64()),
                 l_for_u32(
                     "c",
-                    sub_w.clone() * u32_lit(32) + l_id.clone(),
+                    sub_lane.clone(),
                     var("k"),
                     u32_lit(128),
                     vec![l_fma_assign(
@@ -1318,47 +1362,218 @@ pub(crate) fn build_gemv_bf16_u32(
                 ),
             ],
         ),
-        assign("acc", warp_reduce_sum(acc.clone())),
+    ];
+    push_half_cta_sum_reduce(&mut body, "s_red", "acc");
+    body.push(lane_pred(
+        sub_lane.eq_val(u32_lit(0)).and(row.clone().lt(var("n"))),
+        {
+            let mut stmts = vec![
+                l_let_f32(
+                    "tot",
+                    load_shared_f32("s_red", sub_row * u32_lit(128), AccessScope::CrossWarp),
+                ),
+                l_let_u64("out_idx", row_m.to_u64() * var("n").to_u64() + row.to_u64()),
+            ];
+            stmts.extend(store_stmts);
+            stmts
+        },
+    ));
+
+    mk_kernel(name, abi, launch, shared, body)
+}
+
+/// Builds `BlockKernel` for `laminar_gemv_bf16_dual_act` (subgroup-size-agnostic cooperative
+/// 2-row/CTA fused gate + up + SwiGLU/GeGLU GEMV, `act_kind == 0` -> SwiGLU, `!= 0` -> GeGLU).
+///
+/// Launch: `grid = [ceil(n / 2), m, 1]`, `block = [256, 1, 1]`.
+pub(crate) fn build_gemv_bf16_dual_act_u32(
+    name: &str,
+    abi: KernelAbi,
+    mut launch: LaunchGeometry,
+) -> BlockKernel {
+    launch.block_dim = [256, 1, 1];
+    let shared =
+        pack_shared_allocs(&[("s_g", ScalarType::F32, 256), ("s_u", ScalarType::F32, 256)]);
+    let row_m = bid_y();
+    let tid = tid_x();
+    let sub_row = var("sub_row");
+    let sub_lane = var("sub_lane");
+    let row = var("row");
+    let x_base = var("x_base");
+    let w_base = var("w_base");
+    let c = var("c");
+    let g = var("g");
+    let u = var("u");
+    let silu_g = g.clone() / (f32_lit(1.0) + (f32_lit(0.0) - g.clone()).exp());
+    let gelu_inner =
+        f32_lit(0.797_884_6) * (g.clone() + f32_lit(0.044_715) * g.clone() * g.clone() * g.clone());
+    let gelu_g = f32_lit(0.5) * g.clone() * (f32_lit(1.0) + gelu_inner.tanh());
+    let act_g = select(var("act_kind").eq_val(u32_lit(0)), silu_g, gelu_g);
+
+    let mut body = vec![
+        early_return_if(row_m.clone().ge(var("m"))),
+        let_u32("sub_row", tid.clone() >> u32_lit(7)),
+        let_u32("sub_lane", tid & u32_lit(127)),
+        let_u32("row", bid_x() * u32_lit(2) + sub_row.clone()),
+        let_f32("ag", f32_lit(0.0)),
+        let_f32("au", f32_lit(0.0)),
         lane_pred(
-            l_id.clone().eq_val(u32_lit(0)),
-            vec![l_store_shared_f32(
-                "s_red",
-                w_id,
-                acc,
-                AccessScope::DisjointPerLane,
-            )],
-        ),
-        sync_cta(),
-        lane_pred(
-            sub_w
-                .eq_val(u32_lit(0))
-                .and(l_id.eq_val(u32_lit(0)))
-                .and(row.clone().lt(var("n"))),
-            {
-                let base_w = sub_row * u32_lit(4);
-                let mut stmts = vec![
-                    l_let_f32(
-                        "tot",
-                        load_shared_f32("s_red", base_w.clone(), AccessScope::CrossWarp)
-                            + load_shared_f32(
-                                "s_red",
-                                base_w.clone() + u32_lit(1),
-                                AccessScope::CrossWarp,
-                            )
-                            + load_shared_f32(
-                                "s_red",
-                                base_w.clone() + u32_lit(2),
-                                AccessScope::CrossWarp,
-                            )
-                            + load_shared_f32("s_red", base_w + u32_lit(3), AccessScope::CrossWarp),
-                    ),
-                    l_let_u64("out_idx", row_m.to_u64() * var("n").to_u64() + row.to_u64()),
-                ];
-                stmts.extend(store_stmts);
-                stmts
-            },
+            row.clone().lt(var("n")),
+            vec![
+                l_let_u64("x_base", row_m.clone().to_u64() * var("k").to_u64()),
+                l_let_u64("w_base", row.clone().to_u64() * var("k").to_u64()),
+                l_for_u32(
+                    "c",
+                    sub_lane.clone(),
+                    var("k"),
+                    u32_lit(128),
+                    vec![
+                        l_let_f32("xv", load_bf16("x", x_base + c.clone().to_u64())),
+                        l_fma_assign(
+                            "ag",
+                            load_bf16("w_gate", w_base.clone() + c.clone().to_u64()),
+                            var("xv"),
+                        ),
+                        l_fma_assign(
+                            "au",
+                            load_bf16("w_up", w_base + c.clone().to_u64()),
+                            var("xv"),
+                        ),
+                    ],
+                ),
+            ],
         ),
     ];
+    push_half_cta_sum_reduce(&mut body, "s_g", "ag");
+    push_half_cta_sum_reduce(&mut body, "s_u", "au");
+    body.push(lane_pred(
+        sub_lane.eq_val(u32_lit(0)).and(row.clone().lt(var("n"))),
+        vec![
+            l_let_f32(
+                "g",
+                load_shared_f32(
+                    "s_g",
+                    sub_row.clone() * u32_lit(128),
+                    AccessScope::CrossWarp,
+                ),
+            ),
+            l_let_f32(
+                "u",
+                load_shared_f32("s_u", sub_row * u32_lit(128), AccessScope::CrossWarp),
+            ),
+            l_let_u64("out_idx", row_m.to_u64() * var("n").to_u64() + row.to_u64()),
+            l_store_bf16("y", var("out_idx"), act_g * u),
+        ],
+    ));
+
+    mk_kernel(name, abi, launch, shared, body)
+}
+
+/// Builds `BlockKernel` for `laminar_gemv_bf16_qkv` (subgroup-size-agnostic cooperative
+/// 2-row/CTA fused 3-way Q/K/V GEMV with optional inline bias).
+///
+/// Launch: `grid = [ceil((n_q + n_k + n_v) / 2), m, 1]`, `block = [256, 1, 1]`.
+pub(crate) fn build_gemv_bf16_qkv_u32(
+    name: &str,
+    abi: KernelAbi,
+    mut launch: LaunchGeometry,
+) -> BlockKernel {
+    launch.block_dim = [256, 1, 1];
+    let shared = pack_shared_allocs(&[("s_red", ScalarType::F32, 256)]);
+    let row_m = bid_y();
+    let tid = tid_x();
+    let sub_row = var("sub_row");
+    let sub_lane = var("sub_lane");
+    let g_row = var("g_row");
+    let n_qk = var("n_qk");
+    let n_tot = var("n_tot");
+    let x_base = var("x_base");
+    let c = var("c");
+    let tot = var("tot");
+
+    let dot_loop = |w_buf: &'static str, lrow_expr: BlockExpr| {
+        vec![
+            l_let_u64("w_base", lrow_expr.to_u64() * var("k").to_u64()),
+            l_for_u32(
+                "c",
+                sub_lane.clone(),
+                var("k"),
+                u32_lit(128),
+                vec![l_fma_assign(
+                    "acc",
+                    load_bf16(w_buf, var("w_base") + c.clone().to_u64()),
+                    load_bf16("x", x_base.clone() + c.clone().to_u64()),
+                )],
+            ),
+        ]
+    };
+
+    let store_branch =
+        |b_buf: &'static str, y_buf: &'static str, lrow_expr: BlockExpr, ln_expr: BlockExpr| {
+            vec![
+                l_let_u32("lrow", lrow_expr),
+                l_let_f32(
+                    "val",
+                    select(
+                        var("has_bias").ne_val(u32_lit(0)),
+                        tot.clone() + load_bf16(b_buf, var("lrow").to_u64()),
+                        tot.clone(),
+                    ),
+                ),
+                l_let_u64(
+                    "out_idx",
+                    row_m.clone().to_u64() * ln_expr.to_u64() + var("lrow").to_u64(),
+                ),
+                l_store_bf16(y_buf, var("out_idx"), var("val")),
+            ]
+        };
+
+    let mut body = vec![
+        early_return_if(row_m.clone().ge(var("m"))),
+        let_u32("sub_row", tid.clone() >> u32_lit(7)),
+        let_u32("sub_lane", tid & u32_lit(127)),
+        let_u32("g_row", bid_x() * u32_lit(2) + sub_row.clone()),
+        let_u32("n_qk", var("n_q") + var("n_k")),
+        let_u32("n_tot", n_qk.clone() + var("n_v")),
+        let_u64("x_base", row_m.clone().to_u64() * var("k").to_u64()),
+        let_f32("acc", f32_lit(0.0)),
+        lane_pred(g_row.clone().lt(var("n_q")), dot_loop("w_q", g_row.clone())),
+        lane_pred(
+            g_row
+                .clone()
+                .ge(var("n_q"))
+                .and(g_row.clone().lt(n_qk.clone())),
+            dot_loop("w_k", g_row.clone() - var("n_q")),
+        ),
+        lane_pred(
+            g_row
+                .clone()
+                .ge(n_qk.clone())
+                .and(g_row.clone().lt(n_tot.clone())),
+            dot_loop("w_v", g_row.clone() - n_qk.clone()),
+        ),
+    ];
+    push_half_cta_sum_reduce(&mut body, "s_red", "acc");
+    body.push(lane_pred(
+        sub_lane
+            .eq_val(u32_lit(0))
+            .and(g_row.clone().lt(n_tot.clone())),
+        vec![
+            l_let_f32(
+                "tot",
+                load_shared_f32("s_red", sub_row * u32_lit(128), AccessScope::CrossWarp),
+            ),
+            l_if(
+                g_row.clone().lt(var("n_q")),
+                store_branch("b_q", "y_q", g_row.clone(), var("n_q")),
+                vec![l_if(
+                    g_row.clone().lt(n_qk.clone()),
+                    store_branch("b_k", "y_k", g_row.clone() - var("n_q"), var("n_k")),
+                    store_branch("b_v", "y_v", g_row - n_qk, var("n_v")),
+                )],
+            ),
+        ],
+    ));
 
     mk_kernel(name, abi, launch, shared, body)
 }

@@ -35,8 +35,9 @@ fn lookup_migrated_block_kernel(canonical_name: &str, sym: &str) -> Option<Block
 }
 
 /// Canonical kernel names lowered end-to-end through `BlockIr` in Phase 1 (14 kernels).
-pub const BLOCK_IR_PHASE1_KERNEL_NAMES: [&str; 14] = [
+pub const BLOCK_IR_PHASE1_KERNEL_NAMES: [&str; 15] = [
     "laminar_rmsnorm_bf16",
+    "laminar_add_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_swiglu_bf16",
     "laminar_add_inplace_bf16",
@@ -91,6 +92,8 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_rope_interleaved_partial_bf16",
     "laminar_rope_kv_append_bf16",
     "laminar_rope_kv_append_bf16_batched",
+    "laminar_rope_partial_kv_append_bf16",
+    "laminar_rope_partial_kv_append_bf16_batched",
     "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
     "laminar_sparse_kv_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_nvfp4",
@@ -164,7 +167,7 @@ pub const BLOCK_IR_HORIZON2_KERNEL_NAMES: [&str; 4] = [
 
 /// Canonical Horizon 3 kernel names added to `BlockIr` (16 canonical `core` kernels:
 /// 6 GQA Attention + 1 DFlash-2 Block Attention + 8 Dense MoE Experts + `laminar_gemm_bf16`).
-pub const BLOCK_IR_HORIZON3_KERNEL_NAMES: [&str; 18] = [
+pub const BLOCK_IR_HORIZON3_KERNEL_NAMES: [&str; 20] = [
     "laminar_gqa_attn_bf16",
     "laminar_gqa_attn_bf16_batched",
     "laminar_gqa_attn_bf16_splitk",
@@ -183,12 +186,15 @@ pub const BLOCK_IR_HORIZON3_KERNEL_NAMES: [&str; 18] = [
     "laminar_gemm_bf16",
     "laminar_gemv_bf16",
     "laminar_lm_head_bf16_f32",
+    "laminar_gemv_bf16_dual_act",
+    "laminar_gemv_bf16_qkv",
 ];
 
 /// All canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
 /// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + Phase 3 + Phase 4 + Horizon 2 + Horizon 3 + Frontier Ops + FWHT256 Ops + Spatial Ops).
 pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_rmsnorm_bf16",
+    "laminar_add_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
     "laminar_swiglu_bf16",
@@ -217,6 +223,8 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_bf16",
     "laminar_gemv_bf16",
     "laminar_lm_head_bf16_f32",
+    "laminar_gemv_bf16_dual_act",
+    "laminar_gemv_bf16_qkv",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_dflash_conv_apply",
@@ -262,6 +270,8 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_rope_interleaved_partial_bf16",
     "laminar_rope_kv_append_bf16",
     "laminar_rope_kv_append_bf16_batched",
+    "laminar_rope_partial_kv_append_bf16",
+    "laminar_rope_partial_kv_append_bf16_batched",
     "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
@@ -573,9 +583,25 @@ pub fn try_lower_to_block_ir(
         },
         KernelBody::TiledGemmDesc(g) if g.extra_params.is_empty() && g.epilogue.is_none() => {
             if g.is_u32_bf16_gemv() {
-                let is_lm_head = g.output_fusion == super::tiled_gemm_ir::OutputFusion::LmHead
-                    || matches!(g.out_enc, QuantEncoding::F32);
-                super::lower_to_block_ir_horizon3::build_gemv_bf16_u32(sym, abi, launch, is_lm_head)
+                match g.output_fusion {
+                    super::tiled_gemm_ir::OutputFusion::DualSwiGlu => {
+                        super::lower_to_block_ir_horizon3::build_gemv_bf16_dual_act_u32(
+                            sym, abi, launch,
+                        )
+                    }
+                    super::tiled_gemm_ir::OutputFusion::MultiConcat => {
+                        super::lower_to_block_ir_horizon3::build_gemv_bf16_qkv_u32(sym, abi, launch)
+                    }
+                    super::tiled_gemm_ir::OutputFusion::Single
+                    | super::tiled_gemm_ir::OutputFusion::LmHead => {
+                        let is_lm_head = g.output_fusion
+                            == super::tiled_gemm_ir::OutputFusion::LmHead
+                            || matches!(g.out_enc, QuantEncoding::F32);
+                        super::lower_to_block_ir_horizon3::build_gemv_bf16_u32(
+                            sym, abi, launch, is_lm_head,
+                        )
+                    }
+                }
             } else if g.is_u32_bf16() {
                 if g.bm <= 4 && g.bn <= 8 {
                     lookup_migrated_block_kernel("laminar_gemm_bf16_small_n", sym)?

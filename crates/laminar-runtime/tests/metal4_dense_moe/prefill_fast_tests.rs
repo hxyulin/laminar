@@ -171,7 +171,7 @@ fn compressed_indexer_group_score_prefill_and_m2_8_fp64_parity() {
     let Ok(rt) = MetalRuntime::new(&cache) else {
         return;
     };
-    let spec = CanonicalBundleSpec::dense_bf16_decoder();
+    let spec = CanonicalBundleSpec::full();
     let src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit dense BF16 fast paths");
     let lib = rt
         .compile_library_with_version(&src, MetalLanguageVersion::Auto)
@@ -306,7 +306,7 @@ fn moe_router_group_topk_grouped_fast_fp64_parity() {
     let Ok(rt) = MetalRuntime::new(&cache) else {
         return;
     };
-    let spec = CanonicalBundleSpec::dense_bf16_decoder();
+    let spec = CanonicalBundleSpec::full();
     let src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit dense BF16 fast paths");
     let lib = rt
         .compile_library_with_version(&src, MetalLanguageVersion::Auto)
@@ -530,7 +530,7 @@ fn moe_int4_g128_csr_m4_prefill_fp64_parity() {
     if !rt.supports_metal4_mpp() {
         return;
     }
-    let spec = CanonicalBundleSpec::dense_bf16_decoder();
+    let spec = CanonicalBundleSpec::full();
     let src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit dense BF16 fast paths");
     let lib = rt
         .compile_library_with_version(&src, MetalLanguageVersion::Auto)
@@ -792,7 +792,7 @@ fn bmm_strided_bf16_m4_64x64x64_fp64_parity() {
     if !rt.supports_metal4_mpp() {
         return;
     }
-    let spec = CanonicalBundleSpec::dense_bf16_decoder();
+    let spec = CanonicalBundleSpec::full();
     let src = emit_canonical_metal4_fast_paths_source(&spec).expect("emit dense BF16 fast paths");
     let lib = rt
         .compile_library_with_version(&src, MetalLanguageVersion::Auto)

@@ -636,18 +636,38 @@ impl CpuPrinter {
         for stmt in stmts {
             match stmt {
                 LaneStmt::Let { name, ty, expr } => {
-                    let st = match ty {
-                        BlockType::Scalar(s) => *s,
-                        _ => ScalarType::F32,
-                    };
-                    let rhs = self.emit_expr(expr, true);
-                    let existed = self.scalar_vars.contains(name);
-                    self.scalar_vars.insert(name.clone());
-                    self.var_types.insert(name.clone(), st);
-                    scoped_scalars.push((name.clone(), existed));
-                    let cty = cpu_scalar_type(st);
-                    let sname = cpp_safe_ident(name);
-                    let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname} = {rhs};");
+                    if let (BlockType::Vector { elem, lanes }, BlockExpr::VecLoad(vl)) = (ty, expr)
+                    {
+                        let existed = self.scalar_vars.contains(name);
+                        self.scalar_vars.insert(name.clone());
+                        self.var_types.insert(name.clone(), *elem);
+                        scoped_scalars.push((name.clone(), existed));
+                        let cty = cpu_scalar_type(*elem);
+                        let sname = cpp_safe_ident(name);
+                        let sbuf = cpp_safe_ident(&vl.buf);
+                        let idx = self.emit_expr(&vl.index, true);
+                        let elems: Vec<String> = (0..*lanes)
+                            .map(|i| format!("{sbuf}[({idx}) + {i}u]"))
+                            .collect();
+                        let _ = writeln!(
+                            out,
+                            "{pad}[[maybe_unused]] {cty} {sname}[{lanes}] = {{ {} }};",
+                            elems.join(", ")
+                        );
+                    } else {
+                        let st = match ty {
+                            BlockType::Scalar(s) => *s,
+                            _ => ScalarType::F32,
+                        };
+                        let rhs = self.emit_expr(expr, true);
+                        let existed = self.scalar_vars.contains(name);
+                        self.scalar_vars.insert(name.clone());
+                        self.var_types.insert(name.clone(), st);
+                        scoped_scalars.push((name.clone(), existed));
+                        let cty = cpu_scalar_type(st);
+                        let sname = cpp_safe_ident(name);
+                        let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname} = {rhs};");
+                    }
                 }
                 LaneStmt::LocalArray { name, elem_ty, len } => {
                     let existed = self.scalar_vars.contains(name);
@@ -1223,8 +1243,10 @@ impl CpuPrinter {
                 self.emit_expr(then_val, in_lane),
                 self.emit_expr(else_val, in_lane)
             ),
+            BlockExpr::VecExtract { vec, lane, .. } => {
+                format!("(({})[{lane}])", self.emit_expr(vec, in_lane))
+            }
             BlockExpr::VecLoad(_)
-            | BlockExpr::VecExtract { .. }
             | BlockExpr::QuantRead(_)
             | BlockExpr::WarpShuffleXor { .. }
             | BlockExpr::WarpReduce { .. } => "0.0f".to_owned(),

@@ -182,7 +182,7 @@ fn silu_f64(x: f64) -> f64 {
 )]
 #[test]
 fn all_16_horizon3_descriptors_lower_verify_and_emit_all_backends() {
-    assert_eq!(BLOCK_IR_HORIZON3_KERNEL_NAMES.len(), 16);
+    assert_eq!(BLOCK_IR_HORIZON3_KERNEL_NAMES.len(), 20);
     let l0_target = TargetSpec::for_arch(TargetArch::LevelZero);
 
     for &name in &BLOCK_IR_HORIZON3_KERNEL_NAMES {

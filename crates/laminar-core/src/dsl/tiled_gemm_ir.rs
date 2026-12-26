@@ -426,54 +426,74 @@ impl TiledGemmSpec {
         }
 
         if self.is_u32_bf16() {
-            let mut params = vec![
+            let buf = |name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool| {
                 TileParam::Buffer {
-                    name: "x".to_owned(),
-                    role: ArgRole::ActivationIn,
-                    encoding: QuantEncoding::Bf16,
-                    read_only: true,
+                    name: name.to_owned(),
+                    role,
+                    encoding,
+                    read_only,
                     layout: MemLayout::RowMajor,
                     shape: None,
-                },
-                TileParam::Buffer {
-                    name: "w".to_owned(),
-                    role: ArgRole::ReadOnlyWeight,
-                    encoding: QuantEncoding::Bf16,
-                    read_only: true,
-                    layout: MemLayout::RowMajor,
-                    shape: None,
-                },
-                TileParam::Buffer {
-                    name: "y".to_owned(),
-                    role: ArgRole::Output,
-                    encoding: self.out_enc,
-                    read_only: false,
-                    layout: MemLayout::RowMajor,
-                    shape: None,
-                },
-            ];
-            params.extend(self.extra_params.iter().cloned());
-            params.push(TileParam::Scalar {
-                name: "m".to_owned(),
-                encoding: QuantEncoding::U32,
-            });
-            params.push(TileParam::Scalar {
-                name: "n".to_owned(),
-                encoding: QuantEncoding::U32,
-            });
-            params.push(TileParam::Scalar {
-                name: "k".to_owned(),
-                encoding: QuantEncoding::U32,
-            });
-            if self.output_fusion == OutputFusion::LmHead {
-                params.push(TileParam::Scalar {
-                    name: "out_mul".to_owned(),
-                    encoding: QuantEncoding::F32,
-                });
-                params.push(TileParam::Scalar {
-                    name: "softcap".to_owned(),
-                    encoding: QuantEncoding::F32,
-                });
+                }
+            };
+            let scl = |name: &str, encoding: QuantEncoding| TileParam::Scalar {
+                name: name.to_owned(),
+                encoding,
+            };
+            let mut params = vec![buf("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true)];
+            match self.output_fusion {
+                OutputFusion::DualSwiGlu => {
+                    params.push(buf(
+                        "w_gate",
+                        ArgRole::ReadOnlyWeight,
+                        QuantEncoding::Bf16,
+                        true,
+                    ));
+                    params.push(buf(
+                        "w_up",
+                        ArgRole::ReadOnlyWeight,
+                        QuantEncoding::Bf16,
+                        true,
+                    ));
+                    params.push(buf("y", ArgRole::Output, self.out_enc, false));
+                    params.extend(self.extra_params.iter().cloned());
+                    params.push(scl("m", QuantEncoding::U32));
+                    params.push(scl("n", QuantEncoding::U32));
+                    params.push(scl("k", QuantEncoding::U32));
+                    params.push(scl("act_kind", QuantEncoding::U32));
+                }
+                OutputFusion::MultiConcat => {
+                    for w_name in ["w_q", "w_k", "w_v", "b_q", "b_k", "b_v"] {
+                        params.push(buf(
+                            w_name,
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::Bf16,
+                            true,
+                        ));
+                    }
+                    for y_name in ["y_q", "y_k", "y_v"] {
+                        params.push(buf(y_name, ArgRole::Output, self.out_enc, false));
+                    }
+                    params.extend(self.extra_params.iter().cloned());
+                    params.push(scl("m", QuantEncoding::U32));
+                    params.push(scl("n_q", QuantEncoding::U32));
+                    params.push(scl("n_k", QuantEncoding::U32));
+                    params.push(scl("n_v", QuantEncoding::U32));
+                    params.push(scl("k", QuantEncoding::U32));
+                    params.push(scl("has_bias", QuantEncoding::U32));
+                }
+                OutputFusion::Single | OutputFusion::LmHead => {
+                    params.push(buf("w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true));
+                    params.push(buf("y", ArgRole::Output, self.out_enc, false));
+                    params.extend(self.extra_params.iter().cloned());
+                    params.push(scl("m", QuantEncoding::U32));
+                    params.push(scl("n", QuantEncoding::U32));
+                    params.push(scl("k", QuantEncoding::U32));
+                    if self.output_fusion == OutputFusion::LmHead {
+                        params.push(scl("out_mul", QuantEncoding::F32));
+                        params.push(scl("softcap", QuantEncoding::F32));
+                    }
+                }
             }
             return params;
         }
@@ -722,7 +742,11 @@ impl TiledGemmSpec {
         }
         if self.is_u32_bf16() {
             if self.is_u32_bf16_gemv() {
-                return 8 * 4;
+                return if self.output_fusion == OutputFusion::DualSwiGlu {
+                    16 * 4
+                } else {
+                    8 * 4
+                };
             }
             if self.bm <= 4 && self.bn <= 8 {
                 return 8 * 8 * 4;
@@ -1024,8 +1048,8 @@ mod tests {
             .collect();
         assert_eq!(
             tiled.len(),
-            21,
-            "expected all 21 canonical hardware-fast-path NVFP4 + BF16 GEMV/GEMM kernels to use TiledGemmDesc"
+            25,
+            "expected all 25 canonical hardware-fast-path NVFP4 + BF16 GEMV/GEMM kernels to use TiledGemmDesc"
         );
         assert!(
             progs.iter().any(|p| p.name == "laminar_gemm_bf16_small_n"

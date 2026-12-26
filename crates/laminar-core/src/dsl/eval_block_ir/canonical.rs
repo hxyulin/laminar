@@ -44,7 +44,9 @@ pub fn canonical_block_launch(
     let u = |i: usize| scalars.get(i).map(|s| s.as_u32());
     match symbol {
         // Row-per-CTA 256-thread reductions
-        "laminar_rmsnorm_bf16" | "laminar_layernorm_bf16" => Some(([u(2)?, 1, 1], [256, 1, 1])),
+        "laminar_rmsnorm_bf16" | "laminar_add_rmsnorm_bf16" | "laminar_layernorm_bf16" => {
+            Some(([u(2)?, 1, 1], [256, 1, 1]))
+        }
         "laminar_post_norm_add_rmsnorm_bf16" | "laminar_embed_nvfp4_bf16" => {
             Some(([u(3)?, 1, 1], [256, 1, 1]))
         }
@@ -154,8 +156,11 @@ pub fn canonical_block_launch(
         }
         // GEMMs
         "laminar_gemm_bf16" => Some(([u(1)?.div_ceil(16), u(0)?.div_ceil(16), 1], [128, 1, 1])),
-        "laminar_gemv_bf16" | "laminar_lm_head_bf16_f32" => {
+        "laminar_gemv_bf16" | "laminar_lm_head_bf16_f32" | "laminar_gemv_bf16_dual_act" => {
             Some(([u(1)?.div_ceil(2), u(0)?, 1], [256, 1, 1]))
+        }
+        "laminar_gemv_bf16_qkv" => {
+            Some(([(u(1)? + u(2)? + u(3)?).div_ceil(2), u(0)?, 1], [256, 1, 1]))
         }
         "laminar_gemm_bf16_small_n" => {
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(2), 1], [256, 1, 1]))
@@ -209,10 +214,11 @@ pub fn canonical_block_launch(
         "laminar_gqa_attn_splitk_reduce" => Some(([u(1)?, u(0)?, 1], [u(2)?.max(1), 1, 1])),
         "laminar_indexer_score_bf16" => Some(([u(3)?, u(0)?, 1], [128, 1, 1])),
         "laminar_rope_interleaved_partial_bf16" => Some(([u(1)?, u(0)?, 1], [64, 1, 1])),
-        "laminar_rope_kv_append_bf16" | "laminar_qk_norm_rope_kv_append_bf16" => {
-            Some(([u(2)? + u(3)?, u(1)?, 1], [64, 1, 1]))
-        }
+        "laminar_rope_kv_append_bf16"
+        | "laminar_rope_partial_kv_append_bf16"
+        | "laminar_qk_norm_rope_kv_append_bf16" => Some(([u(2)? + u(3)?, u(1)?, 1], [64, 1, 1])),
         "laminar_rope_kv_append_bf16_batched"
+        | "laminar_rope_partial_kv_append_bf16_batched"
         | "laminar_weighted_qk_norm_rope_kv_append_bf16_batched"
         | "laminar_qk_norm_rope_kv_append_bf16_batched" => {
             Some(([u(1)? + u(2)?, u(0)?, 1], [64, 1, 1]))

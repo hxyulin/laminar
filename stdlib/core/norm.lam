@@ -45,6 +45,28 @@ kernel laminar_post_norm_add_rmsnorm_bf16(
     }
 }
 
+#[doc("Canonical fused residual add + RMSNorm (supports both centered 1+w and standard w modes).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_add_rmsnorm_bf16(
+    state residual: bf16,
+    act sub_out: bf16,
+    weight w_next: bf16,
+    out out_normed: bf16,
+    param eps: f32,
+    param dim: u32,
+    param rows: u32,
+    param plus_one: u32,
+) {
+    reduce_rows r in 0..rows, c in 0..dim {
+        residual[r, c] = residual[r, c] + sub_out[r, c];
+        let rv = residual[r, c];
+        let inv = rsqrt(sum(rv * rv) / dim + eps);
+        let wt = w_next[c];
+        let scale = select(plus_one != 0, 1.0 + wt, wt);
+        out_normed[r, c] = rv * inv * scale;
+    }
+}
+
 #[doc("Canonical classic LayerNorm: y = (x - mean) / sqrt(var + eps) * gamma (+ beta when has_bias != 0).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_layernorm_bf16(
