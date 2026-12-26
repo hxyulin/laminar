@@ -459,8 +459,10 @@ pub enum CanonicalAttentionKind {
     GqaBatched,
     /// Multi-CTA Split-K FlashDecoding + log-sum-exp reduction.
     GqaSplitK,
-    /// Weighted RMSNorm Q/K normalization + RoPE + BF16 KV append (`Qwen 3` / `Gemma 3` 128-dim).
+    /// Weighted RMSNorm Q/K normalization + RoPE + BF16 KV append (`Qwen 3` / `Gemma 3`).
     GqaWeightedQkNorm,
+    /// Plain half-split RoPE without QK-norm + BF16 KV append (`Llama 3` / `Mistral` / `Qwen 2`).
+    GqaPlainRope,
 }
 
 /// Mixture-of-Experts op family requested for a canonical decoder bundle.
@@ -700,6 +702,9 @@ impl CanonicalBundleSpec {
         let want_weighted_qk = self
             .attention_modes
             .contains(&CanonicalAttentionKind::GqaWeightedQkNorm);
+        let want_plain_rope = self
+            .attention_modes
+            .contains(&CanonicalAttentionKind::GqaPlainRope);
 
         if want_bf16_kv {
             if want_single {
@@ -708,6 +713,9 @@ impl CanonicalBundleSpec {
             }
             if want_weighted_qk {
                 selected.insert("laminar_dflash_qk_norm_rope_kv_append");
+            }
+            if want_plain_rope {
+                selected.insert("laminar_rope_kv_append_bf16");
             }
             if want_batched {
                 selected.insert("laminar_qk_norm_rope_kv_append_bf16_batched");
@@ -1228,6 +1236,21 @@ mod tests {
         assert!(moe_names.contains(&"laminar_moe_nvfp4_gate_up_swiglu"));
         assert!(moe_names.contains(&"laminar_moe_nvfp4_w2_combine"));
         assert!(!moe_names.contains(&"laminar_dflash_pack_taps"));
+
+        let mut plain_rope = CanonicalBundleSpec::dense_bf16_decoder();
+        assert!(
+            !plain_rope
+                .selected_kernel_names()
+                .contains(&"laminar_rope_kv_append_bf16")
+        );
+        plain_rope
+            .attention_modes
+            .push(CanonicalAttentionKind::GqaPlainRope);
+        assert!(
+            plain_rope
+                .selected_kernel_names()
+                .contains(&"laminar_rope_kv_append_bf16")
+        );
     }
 
     #[test]

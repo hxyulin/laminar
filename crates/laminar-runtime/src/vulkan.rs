@@ -1025,45 +1025,76 @@ impl VulkanRuntime {
         })
     }
 
-    /// Synchronously copies `byte_len` bytes from `src` to `dst` using the reusable transfer
-    /// command buffer and fence, followed by a `TRANSFER_WRITE -> SHADER_READ | SHADER_WRITE`
-    /// pipeline barrier.
+    /// Synchronously copies `byte_len` bytes from `src` to `dst` at offset 0 using the reusable
+    /// transfer command buffer and fence, followed by a `TRANSFER_WRITE -> SHADER_READ |
+    /// SHADER_WRITE` pipeline barrier.
     pub fn copy_buffer_sync(
         &self,
         src: &VulkanBuffer,
         dst: &VulkanBuffer,
         byte_len: u64,
     ) -> anyhow::Result<()> {
+        self.copy_buffer_range_sync(src, 0, dst, 0, byte_len)
+    }
+
+    /// Synchronously copies `byte_len` bytes from `src[src_offset..]` to `dst[dst_offset..]`
+    /// with full compute/transfer synchronization barriers.
+    pub fn copy_buffer_range_sync(
+        &self,
+        src: &VulkanBuffer,
+        src_offset: u64,
+        dst: &VulkanBuffer,
+        dst_offset: u64,
+        byte_len: u64,
+    ) -> anyhow::Result<()> {
+        let src_end = src_offset
+            .checked_add(byte_len)
+            .context("copy_buffer_range_sync src offset overflow")?;
+        let dst_end = dst_offset
+            .checked_add(byte_len)
+            .context("copy_buffer_range_sync dst offset overflow")?;
         ensure!(
-            byte_len <= src.byte_len as u64,
-            "copy_buffer_sync ({byte_len}B) exceeds src buffer len ({}B)",
+            src_end <= src.byte_len as u64,
+            "copy_buffer_range_sync ({src_offset}..{src_end}) exceeds src buffer len ({}B)",
             src.byte_len
         );
         ensure!(
-            byte_len <= dst.byte_len as u64,
-            "copy_buffer_sync ({byte_len}B) exceeds dst buffer len ({}B)",
+            dst_end <= dst.byte_len as u64,
+            "copy_buffer_range_sync ({dst_offset}..{dst_end}) exceeds dst buffer len ({}B)",
             dst.byte_len
         );
         if byte_len == 0 {
             return Ok(());
         }
         let region = vk::BufferCopy::default()
-            .src_offset(0)
-            .dst_offset(0)
+            .src_offset(src_offset)
+            .dst_offset(dst_offset)
             .size(byte_len);
-        let barrier = vk::MemoryBarrier::default()
+        let pre_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        let post_barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
         self.run_transfer_commands(|dev, cmd| {
             // SAFETY: Both buffers are valid, bounds-checked, and created with TRANSFER_SRC/DST.
             unsafe {
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    slice::from_ref(&pre_barrier),
+                    &[],
+                    &[],
+                );
                 dev.cmd_copy_buffer(cmd, src.buffer, dst.buffer, slice::from_ref(&region));
                 dev.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
-                    slice::from_ref(&barrier),
+                    slice::from_ref(&post_barrier),
                     &[],
                     &[],
                 );
@@ -1087,50 +1118,77 @@ impl VulkanRuntime {
         Ok(buf)
     }
 
-    /// Uploads `data` into `dst` (direct `memcpy` if `dst` is host-visible, staged copy into
-    /// dedicated `DEVICE_LOCAL` VRAM otherwise).
+    /// Uploads `data` into `dst` at offset 0 (direct `memcpy` if `dst` is host-visible, staged
+    /// copy into dedicated `DEVICE_LOCAL` VRAM otherwise).
     pub fn upload_bytes(&self, dst: &mut VulkanBuffer, data: &[u8]) -> anyhow::Result<()> {
+        self.upload_bytes_at(dst, 0, data)
+    }
+
+    /// Uploads `data` into `dst[dst_offset..dst_offset + data.len()]` without touching bytes
+    /// outside that range.
+    pub fn upload_bytes_at(
+        &self,
+        dst: &mut VulkanBuffer,
+        dst_offset: usize,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        let end = dst_offset
+            .checked_add(data.len())
+            .context("upload_bytes_at offset overflow")?;
         ensure!(
-            data.len() <= dst.byte_len,
-            "upload_bytes ({}B) exceeds dst buffer len ({}B)",
-            data.len(),
+            end <= dst.byte_len,
+            "upload_bytes_at ({dst_offset}..{end}) exceeds dst buffer len ({}B)",
             dst.byte_len
         );
         if data.is_empty() {
             return Ok(());
         }
         if dst.is_host_visible() {
-            dst.as_mut_slice()[..data.len()].copy_from_slice(data);
+            dst.as_mut_slice()[dst_offset..end].copy_from_slice(data);
             Ok(())
         } else {
             let staging = self.alloc_bytes(data)?;
-            self.copy_buffer_sync(&staging, dst, data.len() as u64)
+            self.copy_buffer_range_sync(&staging, 0, dst, dst_offset as u64, data.len() as u64)
         }
     }
 
-    /// Downloads `byte_len` bytes from `src` to host memory (direct slice copy if `src` is
-    /// host-visible, or `SHADER_WRITE -> TRANSFER_READ` barrier + staged DMA readback otherwise).
+    /// Downloads `byte_len` bytes from `src` starting at offset 0 to host memory.
     pub fn download_bytes(&self, src: &VulkanBuffer, byte_len: usize) -> anyhow::Result<Vec<u8>> {
+        self.download_bytes_at(src, 0, byte_len)
+    }
+
+    /// Downloads `byte_len` bytes from `src[src_offset..src_offset + byte_len]` to host memory
+    /// (direct slice copy if `src` is host-visible, or staged DMA readback of only the requested
+    /// range otherwise).
+    pub fn download_bytes_at(
+        &self,
+        src: &VulkanBuffer,
+        src_offset: usize,
+        byte_len: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let end = src_offset
+            .checked_add(byte_len)
+            .context("download_bytes_at offset overflow")?;
         ensure!(
-            byte_len <= src.byte_len,
-            "download_bytes ({byte_len}B) exceeds src buffer len ({}B)",
+            end <= src.byte_len,
+            "download_bytes_at ({src_offset}..{end}) exceeds src buffer len ({}B)",
             src.byte_len
         );
         if byte_len == 0 {
             return Ok(Vec::new());
         }
         if src.is_host_visible() {
-            return Ok(src.as_slice()[..byte_len].to_vec());
+            return Ok(src.as_slice()[src_offset..end].to_vec());
         }
         let staging = self.alloc_buffer(byte_len)?;
         let pre_barrier = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         let post_barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::HOST_READ);
         let region = vk::BufferCopy::default()
-            .src_offset(0)
+            .src_offset(src_offset as u64)
             .dst_offset(0)
             .size(byte_len as u64);
         self.run_transfer_commands(|dev, cmd| {
@@ -2505,5 +2563,31 @@ void main() {
                 "run3[{i}]: got={got} want={want}"
             );
         }
+
+        // 4. Verify offset-aware upload, device-to-device range copy, and offset download.
+        let mut buf_a = rt.alloc_device_local_buffer(64).expect("alloc buf_a");
+        let mut buf_b = rt.alloc_device_local_buffer(64).expect("alloc buf_b");
+        let base_pattern: Vec<u8> = (0u8..64u8).collect();
+        rt.upload_bytes(&mut buf_a, &base_pattern).expect("init a");
+        rt.upload_bytes(&mut buf_b, &[0xEEu8; 64]).expect("init b");
+        let patch = [0xA1u8, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18];
+        rt.upload_bytes_at(&mut buf_a, 20, &patch)
+            .expect("upload_bytes_at");
+        rt.copy_buffer_range_sync(&buf_a, 16, &buf_b, 32, 16)
+            .expect("copy_buffer_range_sync");
+        let got_a = rt.download_bytes_at(&buf_a, 16, 16).expect("dl a");
+        let got_b = rt.download_bytes_at(&buf_b, 32, 16).expect("dl b");
+        let mut expected = vec![16u8, 17, 18, 19];
+        expected.extend_from_slice(&patch);
+        expected.extend_from_slice(&[28, 29, 30, 31]);
+        assert_eq!(got_a, expected);
+        assert_eq!(got_b, expected);
+        assert_eq!(
+            rt.download_bytes_at(&buf_b, 0, 4).expect("head b"),
+            [0xEE; 4]
+        );
+        assert!(rt.upload_bytes_at(&mut buf_a, 60, &patch).is_err());
+        assert!(rt.download_bytes_at(&buf_a, 60, 8).is_err());
+        assert!(rt.copy_buffer_range_sync(&buf_a, 60, &buf_b, 0, 8).is_err());
     }
 }
