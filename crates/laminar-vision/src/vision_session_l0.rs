@@ -221,6 +221,7 @@ pub struct KeypointRefinerL0Stats {
     pub patch_size: usize,
     pub frame_width: usize,
     pub frame_height: usize,
+    pub num_keypoints: usize,
     pub sem_dim: usize,
     pub sem_head: KeypointHeadKind,
     pub conv_layers: usize,
@@ -234,11 +235,15 @@ pub struct KeypointRefinerL0Stats {
 /// Output of a single [`KeypointRefinerL0Session`] inference call.
 #[derive(Debug)]
 pub struct KeypointRefinerOutput<'a> {
-    /// Subpixel normalized corner coordinates `[active_k][4][2]` in `[0, 1]`.
+    /// Subpixel normalized corner coordinates `[active_k][4][2]` in `[0, 1]` (first 4 keypoints).
     pub corners: Vec<[[f32; 2]; 4]>,
-    /// Subpixel 2D spatial variance `[active_k][4][2]`.
+    /// Subpixel 2D spatial variance `[active_k][4][2]` (first 4 keypoints).
     pub var: Vec<[[f32; 2]; 4]>,
-    /// Semantic head logits `[active_k][sem_dim]` (15 for v2/v3, up to 17 for extended heads).
+    /// All subpixel normalized keypoint coordinates `[active_k][num_keypoints][2]` in `[0, 1]`.
+    pub keypoints: Vec<Vec<[f32; 2]>>,
+    /// All subpixel 2D spatial variances `[active_k][num_keypoints][2]`.
+    pub keypoint_var: Vec<Vec<[f32; 2]>>,
+    /// Semantic head logits `[active_k][sem_dim]` (14 for Rune, 15 for v2/v3, up to 25 extended).
     pub sem: Vec<Vec<f32>>,
     /// Zero-copy `(y_plane, uv_plane)` slices from USM host memory when `run_nv12 == true`.
     pub nv12: Option<(&'a [u8], &'a [u8])>,
@@ -341,6 +346,8 @@ pub(crate) enum ParsedOp {
         s16_shape: TensorShape,
         f8_shape: TensorShape,
         f4_shape: Option<TensorShape>,
+        num_keypoints: usize,
+        mask_keypoints: usize,
         hidden: usize,
         out_dim: usize,
         w1_name: String,
@@ -448,6 +455,16 @@ impl KeypointRefinerL0Session {
 
         let target = nuc_target()?;
         let (ops, shapes, sem_head) = parse_keypoint_refiner_dag(&onnx, patch_size, config)?;
+        let num_keypoints = ops
+            .iter()
+            .find_map(|op| match op {
+                ParsedOp::Dsnt {
+                    spec: VisionKernelSpec::Dsnt2dSoftArgmax { num_keypoints, .. },
+                    ..
+                } => Some(*num_keypoints),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow!("PatchKeypointNet DAG missing DSNT op"))?;
         let sem_dim = match sem_head {
             KeypointHeadKind::GapGmpMlp { out_dim, .. }
             | KeypointHeadKind::MaskedPoolMlp { out_dim, .. } => out_dim,
@@ -661,6 +678,8 @@ impl KeypointRefinerL0Session {
                     s16_shape,
                     f8_shape,
                     f4_shape,
+                    num_keypoints: mp_num_kp,
+                    mask_keypoints: mp_mask_kp,
                     hidden,
                     out_dim,
                     w1_name,
@@ -678,6 +697,8 @@ impl KeypointRefinerL0Session {
                         f8_shape.h,
                         f8_shape.w,
                         f4_dims,
+                        mp_num_kp,
+                        mp_mask_kp,
                         hidden,
                         out_dim,
                         config.dtype,
@@ -821,8 +842,9 @@ impl KeypointRefinerL0Session {
         let h_inv_buf = rt.alloc_host(max_batch * 18 * 4)?;
         let crops_buf = rt.alloc_host(max_batch * patch_size * patch_size * 16 * eb)?;
         let arena_buf = rt.alloc_host(arena_bytes)?;
-        let corners_buf = rt.alloc_host(max_batch * 8 * 4)?;
-        let var_buf = rt.alloc_host(max_batch * 8 * 4)?;
+        let kp_floats = num_keypoints * 2;
+        let corners_buf = rt.alloc_host(max_batch * kp_floats * 4)?;
+        let var_buf = rt.alloc_host(max_batch * kp_floats * 4)?;
         let sem_buf = rt.alloc_host(max_batch * sem_dim * 4)?;
 
         let (nv12_y_buf, nv12_uv_buf) = if config.enable_nv12 {
@@ -1138,6 +1160,7 @@ impl KeypointRefinerL0Session {
             patch_size,
             frame_width: config.frame_width,
             frame_height: config.frame_height,
+            num_keypoints,
             sem_dim,
             sem_head,
             conv_layers,
@@ -1402,20 +1425,32 @@ impl KeypointRefinerL0Session {
         run_nv12: bool,
         gpu_ns: Option<u64>,
     ) -> anyhow::Result<KeypointRefinerOutput<'_>> {
-        let corners_raw = self.corners_buf.read_f32(active_k * 8)?;
-        let var_raw = self.var_buf.read_f32(active_k * 8)?;
+        let num_kp = self.stats.num_keypoints;
+        let kp_floats = num_kp * 2;
+        let corners_raw = self.corners_buf.read_f32(active_k * kp_floats)?;
+        let var_raw = self.var_buf.read_f32(active_k * kp_floats)?;
         let sem_dim = self.stats.sem_dim;
         let sem_raw = self.sem_buf.read_f32(active_k * sem_dim)?;
 
         let mut corners = Vec::with_capacity(active_k);
         let mut var = Vec::with_capacity(active_k);
+        let mut keypoints = Vec::with_capacity(active_k);
+        let mut keypoint_var = Vec::with_capacity(active_k);
         let mut sem = Vec::with_capacity(active_k);
 
         for k in 0..active_k {
-            let c = &corners_raw[k * 8..(k + 1) * 8];
+            let c = &corners_raw[k * kp_floats..(k + 1) * kp_floats];
             corners.push([[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]]);
-            let v = &var_raw[k * 8..(k + 1) * 8];
+            let v = &var_raw[k * kp_floats..(k + 1) * kp_floats];
             var.push([[v[0], v[1]], [v[2], v[3]], [v[4], v[5]], [v[6], v[7]]]);
+            let mut kps = Vec::with_capacity(num_kp);
+            let mut kvs = Vec::with_capacity(num_kp);
+            for j in 0..num_kp {
+                kps.push([c[j * 2], c[j * 2 + 1]]);
+                kvs.push([v[j * 2], v[j * 2 + 1]]);
+            }
+            keypoints.push(kps);
+            keypoint_var.push(kvs);
             sem.push(sem_raw[k * sem_dim..(k + 1) * sem_dim].to_vec());
         }
 
@@ -1433,6 +1468,8 @@ impl KeypointRefinerL0Session {
         Ok(KeypointRefinerOutput {
             corners,
             var,
+            keypoints,
+            keypoint_var,
             sem,
             nv12,
             gpu_ns,
@@ -1579,7 +1616,7 @@ pub(crate) fn parse_keypoint_refiner_dag(
                 }
 
                 let is_stem = x_name == &onnx.input_name;
-                let is_logits = !relu && residual_name.is_none() && kh == 1 && out_ch <= 8;
+                let is_logits = !relu && residual_name.is_none() && kh == 1 && out_ch <= 16;
                 let layer_acc32 = config.accumulate_f32 || is_stem || is_logits;
 
                 let spec = VisionKernelSpec::Conv2d3x3Fused {
@@ -1827,8 +1864,13 @@ pub(crate) fn parse_keypoint_refiner_dag(
     // Emit DSNT 2D soft-argmax right after the last conv / logits layer.
     let (logits_name, logits_sh) = dsnt_logits_tensor
         .ok_or_else(|| anyhow!("PatchKeypointNet ONNX missing DSNT logits conv"))?;
+    let num_keypoints = logits_sh.ch;
+    ensure!(
+        num_keypoints >= 4,
+        "PatchKeypointNet DSNT requires at least 4 keypoints, got {num_keypoints}"
+    );
     let dsnt_spec = VisionKernelSpec::Dsnt2dSoftArgmax {
-        num_keypoints: logits_sh.ch,
+        num_keypoints,
         height: logits_sh.h,
         width: logits_sh.w,
         dtype: config.dtype,
@@ -1935,34 +1977,97 @@ pub(crate) fn parse_keypoint_refiner_dag(
                 .ok_or_else(|| anyhow!("missing shape for MaskedPool s16 tensor {s16_name}"))?
                 .clone();
 
-            let trace_masked_branch = |rmax_out: &str,
-                                       label: &str|
-             -> anyhow::Result<(String, TensorShape)> {
-                let rmax_i = *producer
-                    .get(rmax_out)
-                    .ok_or_else(|| anyhow!("missing MaskedPool {label} ReduceMax producer"))?;
-                let mul_i = *producer
-                    .get(&onnx.nodes[rmax_i].inputs[0])
-                    .ok_or_else(|| anyhow!("missing MaskedPool {label} Mul producer"))?;
-                let mul_n = &onnx.nodes[mul_i];
-                let feat_name = mul_n
-                    .inputs
-                    .iter()
-                    .find(|inp| shapes.contains_key(*inp))
-                    .ok_or_else(|| anyhow!("could not locate MaskedPool {label} feature tensor"))?
-                    .clone();
-                let feat_sh = shapes[&feat_name].clone();
-                Ok((feat_name, feat_sh))
-            };
+            let trace_masked_branch =
+                |rmax_out: &str,
+                 label: &str|
+                 -> anyhow::Result<(String, TensorShape, Option<String>)> {
+                    let rmax_i = *producer
+                        .get(rmax_out)
+                        .ok_or_else(|| anyhow!("missing MaskedPool {label} ReduceMax producer"))?;
+                    let mul_i = *producer
+                        .get(&onnx.nodes[rmax_i].inputs[0])
+                        .ok_or_else(|| anyhow!("missing MaskedPool {label} Mul producer"))?;
+                    let mul_n = &onnx.nodes[mul_i];
+                    let feat_name = mul_n
+                        .inputs
+                        .iter()
+                        .find(|inp| shapes.contains_key(*inp))
+                        .ok_or_else(|| {
+                            anyhow!("could not locate MaskedPool {label} feature tensor")
+                        })?
+                        .clone();
+                    let mask_name = mul_n.inputs.iter().find(|inp| **inp != feat_name).cloned();
+                    let feat_sh = shapes[&feat_name].clone();
+                    Ok((feat_name, feat_sh, mask_name))
+                };
 
-            let (f8_name, f8_sh) = trace_masked_branch(&concat_n.inputs[3], "f8")?;
+            let (f8_name, f8_sh, f8_mask_name) = trace_masked_branch(&concat_n.inputs[3], "f8")?;
             let (f4_input, f4_shape) = if concat_n.inputs.len() == 6 {
-                let (n4, s4) = trace_masked_branch(&concat_n.inputs[5], "f4")?;
+                let (n4, s4, _) = trace_masked_branch(&concat_n.inputs[5], "f4")?;
                 (Some(n4), Some(s4))
             } else {
                 (None, None)
             };
             let f4_ch = f4_shape.as_ref().map_or(0, |s| s.ch);
+
+            // Detect whether the Gaussian mask pools over a leading slice of keypoints (e.g.
+            // `kpts[:, :5, :]` for 5 blade keypoints in a 6-keypoint Rune model) or all keypoints.
+            let resolve_const_ints = |tensor_name: &str| -> Option<Vec<i64>> {
+                if let Some(t) = onnx.initializers.get(tensor_name)
+                    && !t.ints.is_empty()
+                {
+                    return Some(t.ints.clone());
+                }
+                if let Some(&pi) = producer.get(tensor_name) {
+                    let pn = &onnx.nodes[pi];
+                    if pn.op_type == "Constant" {
+                        if let Some(v) = pn.attr_int_lists.get("value") {
+                            return Some(v.clone());
+                        }
+                        if let Some(&v) = pn.attr_ints.get("value") {
+                            return Some(vec![v]);
+                        }
+                    }
+                }
+                None
+            };
+            let mut mask_keypoints = num_keypoints;
+            if let Some(mask_root) = f8_mask_name {
+                let mut stack = vec![mask_root];
+                let mut visited: HashSet<String> = HashSet::new();
+                while let Some(cur) = stack.pop() {
+                    if visited.len() > 96 || !visited.insert(cur.clone()) {
+                        continue;
+                    }
+                    let Some(&pi) = producer.get(&cur) else {
+                        continue;
+                    };
+                    let pn = &onnx.nodes[pi];
+                    if pn.op_type == "Slice" && pn.inputs.len() >= 4 {
+                        let starts = resolve_const_ints(&pn.inputs[1]);
+                        let ends = resolve_const_ints(&pn.inputs[2]);
+                        let axes = resolve_const_ints(&pn.inputs[3]);
+                        if let (Some(st), Some(en), Some(ax)) = (starts, ends, axes)
+                            && ax.first().copied() == Some(1)
+                            && st.first().copied() == Some(0)
+                            && let Some(&e) = en.first()
+                            && let Ok(e_u) = usize::try_from(e)
+                            && (1..=num_keypoints).contains(&e_u)
+                        {
+                            mask_keypoints = e_u;
+                            break;
+                        }
+                    }
+                    if pn.op_type == "Softmax" || pn.op_type == "Conv" {
+                        continue;
+                    }
+                    for inp in &pn.inputs {
+                        if !inp.is_empty() {
+                            stack.push(inp.clone());
+                        }
+                    }
+                }
+            }
 
             ensure!(
                 s16_sh.ch * 2 + f8_sh.ch * 2 + f4_ch * 2 == feat_dim,
@@ -1978,6 +2083,8 @@ pub(crate) fn parse_keypoint_refiner_dag(
                 s16_shape: s16_sh.clone(),
                 f8_shape: f8_sh.clone(),
                 f4_shape,
+                num_keypoints,
+                mask_keypoints,
                 hidden,
                 out_dim,
                 w1_name,
@@ -2190,6 +2297,8 @@ fn emit_l0_masked_pool_corner_pool_mlp(
     f8_h: usize,
     f8_w: usize,
     f4: Option<(usize, usize, usize)>,
+    num_keypoints: usize,
+    mask_keypoints: usize,
     hidden: usize,
     out_dim: usize,
     dtype: VisionDType,
@@ -2202,6 +2311,9 @@ fn emit_l0_masked_pool_corner_pool_mlp(
     let f4_c16 = f4_ch.div_ceil(16);
     let f4_hw = f4_h * f4_w;
     let has_f4 = f4.is_some();
+    let kp_stride = num_keypoints * 2;
+    let mask_kp = mask_keypoints.clamp(1, num_keypoints);
+    let inv_mask_kp = 1.0_f64 / (mask_kp as f64);
     let feat_dim = s16_ch * 2 + f8_ch * 2 + f4_ch * 2;
     let wg = s16_ch
         .max(f8_ch)
@@ -2214,14 +2326,19 @@ fn emit_l0_masked_pool_corner_pool_mlp(
         .clamp(64, 256) as u32;
     let need_f16 = dtype == VisionDType::F16;
     let s_ty = if need_f16 { "half" } else { "float" };
+    let kp_tag = if num_keypoints == 4 && mask_kp == 4 {
+        String::new()
+    } else {
+        format!("_k{num_keypoints}m{mask_kp}")
+    };
     let entry = if has_f4 {
         format!(
-            "l0_masked_pool_c{s16_ch}x{s16_h}x{s16_w}_f{f8_ch}x{f8_h}x{f8_w}_m{f4_ch}x{f4_h}x{f4_w}_h{hidden}_o{out_dim}_{}",
+            "l0_masked_pool_c{s16_ch}x{s16_h}x{s16_w}_f{f8_ch}x{f8_h}x{f8_w}_m{f4_ch}x{f4_h}x{f4_w}{kp_tag}_h{hidden}_o{out_dim}_{}",
             dtype.label()
         )
     } else {
         format!(
-            "l0_masked_pool_c{s16_ch}x{s16_h}x{s16_w}_f{f8_ch}x{f8_h}x{f8_w}_h{hidden}_o{out_dim}_{}",
+            "l0_masked_pool_c{s16_ch}x{s16_h}x{s16_w}_f{f8_ch}x{f8_h}x{f8_w}{kp_tag}_h{hidden}_o{out_dim}_{}",
             dtype.label()
         )
     };
@@ -2332,18 +2449,26 @@ fn emit_l0_masked_pool_corner_pool_mlp(
              if (b >= batch) return;\n\
              uint tid = get_local_id(0);\n\
              \n\
-             // 1. Compute corner-centered Gaussian spatial mask(s) from DSNT corners [b, 4, 2].\n\
-             uint cb = b * 8u;\n\
-             float x0 = corners_data[cb + 0u]; float y0 = corners_data[cb + 1u];\n\
-             float x1 = corners_data[cb + 2u]; float y1 = corners_data[cb + 3u];\n\
-             float x2 = corners_data[cb + 4u]; float y2 = corners_data[cb + 5u];\n\
-             float x3 = corners_data[cb + 6u]; float y3 = corners_data[cb + 7u];\n\
-             float cx = 0.25f * (x0 + x1 + x2 + x3);\n\
-             float cy = 0.25f * (y0 + y1 + y2 + y3);\n\
-             float min_x = fmin(fmin(x0, x1), fmin(x2, x3));\n\
-             float max_x = fmax(fmax(x0, x1), fmax(x2, x3));\n\
-             float min_y = fmin(fmin(y0, y1), fmin(y2, y3));\n\
-             float max_y = fmax(fmax(y0, y1), fmax(y2, y3));\n\
+             // 1. Compute keypoint-centered Gaussian spatial mask(s) from DSNT keypoints [b, num_keypoints, 2].\n\
+             uint cb = b * {kp_stride}u;\n\
+             float sum_x = 0.0f;\n\
+             float sum_y = 0.0f;\n\
+             float min_x = 3.402823466e+38f;\n\
+             float max_x = -3.402823466e+38f;\n\
+             float min_y = 3.402823466e+38f;\n\
+             float max_y = -3.402823466e+38f;\n\
+             for (uint kp = 0u; kp < {mask_kp}u; ++kp) {{\n\
+                 float kx = corners_data[cb + kp * 2u];\n\
+                 float ky = corners_data[cb + kp * 2u + 1u];\n\
+                 sum_x += kx;\n\
+                 sum_y += ky;\n\
+                 min_x = fmin(min_x, kx);\n\
+                 max_x = fmax(max_x, kx);\n\
+                 min_y = fmin(min_y, ky);\n\
+                 max_y = fmax(max_y, ky);\n\
+             }}\n\
+             float cx = sum_x * {inv_mask_kp:.10e}f;\n\
+             float cy = sum_y * {inv_mask_kp:.10e}f;\n\
              float sx = clamp((max_x - min_x) * 0.5f, 0.14f, 0.5f);\n\
              float sy = clamp((max_y - min_y) * 0.5f, 0.14f, 0.5f);\n\
              for (uint i = tid; i < F8_HW; i += {wg}u) {{\n\
@@ -2528,6 +2653,7 @@ pub(crate) struct FpnParsedGraph {
     pub(crate) model_w: usize,
     pub(crate) p3_shape: [usize; 3],
     pub(crate) p4_shape: [usize; 3],
+    pub(crate) p5_shape: Option<[usize; 3]>,
     pub(crate) shapes: HashMap<String, TensorShape>,
     pub(crate) ops: Vec<FpnOp>,
 }
@@ -2535,7 +2661,7 @@ pub(crate) struct FpnParsedGraph {
 #[expect(
     clippy::too_many_lines,
     clippy::similar_names,
-    reason = "parses multi-scale P3/P4 FPN ONNX graphs with stem conv3x3/conv6x6, PreAct ResBlocks, Resize+Add, and fused obj+box heads"
+    reason = "parses multi-scale P3-P4 or P3-P5 FPN ONNX graphs with stem conv3x3/conv6x6, PreAct ResBlocks, Resize+Add, and fused obj+box heads"
 )]
 pub(crate) fn parse_proposal_fpn_dag(onnx: &OnnxGraph) -> anyhow::Result<FpnParsedGraph> {
     ensure!(
@@ -2548,8 +2674,8 @@ pub(crate) fn parse_proposal_fpn_dag(onnx: &OnnxGraph) -> anyhow::Result<FpnPars
         onnx.input_shape
     );
     ensure!(
-        onnx.outputs.len() == 2,
-        "ProposalFpnNet ONNX expects 2 outputs (p3, p4), got {}",
+        matches!(onnx.outputs.len(), 2 | 3),
+        "ProposalFpnNet ONNX expects 2 or 3 outputs (p3, p4[, p5]), got {}",
         onnx.outputs.len()
     );
     let model_h = onnx.input_shape[2];
@@ -2608,7 +2734,7 @@ pub(crate) fn parse_proposal_fpn_dag(onnx: &OnnxGraph) -> anyhow::Result<FpnPars
 
     let mut consumed: HashSet<usize> = HashSet::new();
     let mut ops: Vec<FpnOp> = Vec::new();
-    let mut head_shapes: [Option<[usize; 3]>; 2] = [None, None];
+    let mut head_shapes: [Option<[usize; 3]>; 3] = [None, None, None];
 
     for idx in 0..onnx.nodes.len() {
         if consumed.contains(&idx) {
@@ -2887,12 +3013,18 @@ pub(crate) fn parse_proposal_fpn_dag(onnx: &OnnxGraph) -> anyhow::Result<FpnPars
 
     let p3_shape = head_shapes[0].ok_or_else(|| anyhow!("ProposalFpnNet missing p3 head"))?;
     let p4_shape = head_shapes[1].ok_or_else(|| anyhow!("ProposalFpnNet missing p4 head"))?;
+    let p5_shape = if onnx.outputs.len() == 3 {
+        Some(head_shapes[2].ok_or_else(|| anyhow!("ProposalFpnNet missing p5 head"))?)
+    } else {
+        None
+    };
 
     Ok(FpnParsedGraph {
         model_h,
         model_w,
         p3_shape,
         p4_shape,
+        p5_shape,
         shapes,
         ops,
     })
@@ -3398,6 +3530,7 @@ pub struct ProposalFpnL0Stats {
     pub letterbox_scale: f32,
     pub p3_shape: [usize; 3],
     pub p4_shape: [usize; 3],
+    pub p5_shape: Option<[usize; 3]>,
     pub precision: ProposalFpnPrecision,
     pub conv_layers: usize,
     pub total_dispatches: usize,
@@ -3415,6 +3548,9 @@ pub struct ProposalFpnOutput<'a> {
     /// Contiguous NCHW FP32 `[C, p4_h, p4_w]` slice.
     pub p4: &'a [f32],
     pub p4_shape: [usize; 3],
+    /// Optional contiguous NCHW FP32 `[C, p5_h, p5_w]` slice (present for 3-output P3-P5 models).
+    pub p5: Option<&'a [f32]>,
+    pub p5_shape: Option<[usize; 3]>,
     /// Letterbox scale mapping source `(frame_width, frame_height)` into `(model_width, model_height)`.
     pub letterbox_scale: f32,
     /// Zero-copy `(y_plane, uv_plane)` slices when `run_nv12 == true`.
@@ -3467,6 +3603,7 @@ pub struct ProposalFpnL0Session {
 
     p3_buf: LevelZeroBuffer,
     p4_buf: LevelZeroBuffer,
+    p5_buf: Option<LevelZeroBuffer>,
     nv12_y_buf: Option<LevelZeroBuffer>,
     nv12_uv_buf: Option<LevelZeroBuffer>,
 
@@ -3637,6 +3774,12 @@ impl ProposalFpnL0Session {
         let p4_len = parsed.p4_shape[0] * parsed.p4_shape[1] * parsed.p4_shape[2];
         let p3_buf = rt.alloc_host(p3_len * 4)?;
         let p4_buf = rt.alloc_host(p4_len * 4)?;
+        let p5_buf = if let Some(p5_sh) = parsed.p5_shape {
+            let p5_len = p5_sh[0] * p5_sh[1] * p5_sh[2];
+            Some(rt.alloc_host(p5_len * 4)?)
+        } else {
+            None
+        };
 
         let (nv12_y_buf, nv12_uv_buf) = if config.enable_nv12 {
             (
@@ -4318,7 +4461,14 @@ impl ProposalFpnL0Session {
                             output_index,
                         } => {
                             let (gc, gs) = level_zero_cnn_dispatch_dims(spec);
-                            let dst_buf = if *output_index == 0 { &p3_buf } else { &p4_buf };
+                            let dst_buf = match *output_index {
+                                0 => &p3_buf,
+                                1 => &p4_buf,
+                                2 => p5_buf
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("missing p5 output buffer"))?,
+                                other => bail!("unexpected FPN output_index {other}"),
+                            };
                             if let Some(as_idx) = act_scale_idx {
                                 gb.add_dispatch(
                                     kern,
@@ -4408,6 +4558,7 @@ impl ProposalFpnL0Session {
             letterbox_scale,
             p3_shape: parsed.p3_shape,
             p4_shape: parsed.p4_shape,
+            p5_shape: parsed.p5_shape,
             precision: config.precision,
             conv_layers,
             total_dispatches,
@@ -4429,6 +4580,7 @@ impl ProposalFpnL0Session {
             dp4a_scales,
             p3_buf,
             p4_buf,
+            p5_buf,
             nv12_y_buf,
             nv12_uv_buf,
             graph_bgr,
@@ -4596,6 +4748,10 @@ impl ProposalFpnL0Session {
     fn view_outputs(&self, run_nv12: bool, gpu_ns: Option<u64>) -> ProposalFpnOutput<'_> {
         let p3_len = self.stats.p3_shape[0] * self.stats.p3_shape[1] * self.stats.p3_shape[2];
         let p4_len = self.stats.p4_shape[0] * self.stats.p4_shape[1] * self.stats.p4_shape[2];
+        let p5 = match (&self.p5_buf, self.stats.p5_shape) {
+            (Some(buf), Some(sh)) => Some(&buf.as_f32_slice()[..sh[0] * sh[1] * sh[2]]),
+            _ => None,
+        };
         let nv12 = if run_nv12 {
             let y_len = self.stats.frame_width * self.stats.frame_height;
             let uv_len = self.stats.frame_width * (self.stats.frame_height / 2);
@@ -4611,6 +4767,8 @@ impl ProposalFpnL0Session {
             p3_shape: self.stats.p3_shape,
             p4: &self.p4_buf.as_f32_slice()[..p4_len],
             p4_shape: self.stats.p4_shape,
+            p5,
+            p5_shape: self.stats.p5_shape,
             letterbox_scale: self.stats.letterbox_scale,
             nv12,
             gpu_ns,
@@ -4968,6 +5126,7 @@ pub struct UnifiedVisionL0Stats {
     pub p4_shape: [usize; 3],
     pub max_batch: usize,
     pub patch_size: usize,
+    pub num_keypoints: usize,
     pub sem_dim: usize,
     pub sem_head: KeypointHeadKind,
     pub router_precision: ProposalFpnPrecision,
@@ -4989,10 +5148,14 @@ pub struct UnifiedVisionOutput<'a> {
     pub inv_transforms: Vec<([f32; 6], f32)>,
     /// Full row-major 3×3 inverse projective homographies (`patch_px -> src_px`) per slot.
     pub inv_homographies: Vec<[f32; 9]>,
-    /// Subpixel normalized corner coordinates `[active_k][4][2]` in `[0, 1]`.
+    /// Subpixel normalized corner coordinates `[active_k][4][2]` in `[0, 1]` (first 4 keypoints).
     pub corners: Vec<[[f32; 2]; 4]>,
-    /// Subpixel 2D spatial variance `[active_k][4][2]`.
+    /// Subpixel 2D spatial variance `[active_k][4][2]` (first 4 keypoints).
     pub var: Vec<[[f32; 2]; 4]>,
+    /// All subpixel normalized keypoint coordinates `[active_k][num_keypoints][2]` in `[0, 1]`.
+    pub keypoints: Vec<Vec<[f32; 2]>>,
+    /// All subpixel 2D spatial variances `[active_k][num_keypoints][2]`.
+    pub keypoint_var: Vec<Vec<[f32; 2]>>,
     /// Semantic head logits `[active_k][sem_dim]`.
     pub sem: Vec<Vec<f32>>,
     /// Zero-copy `(y_plane, uv_plane)` USM slices when `run_nv12 == true`.
@@ -5173,6 +5336,10 @@ impl UnifiedVisionL0Session {
 
         let fpn_onnx = parse_onnx_file(fpn_onnx_path.as_ref())?;
         let parsed_fpn = parse_proposal_fpn_dag(&fpn_onnx)?;
+        ensure!(
+            parsed_fpn.p5_shape.is_none(),
+            "UnifiedVisionL0Session currently expects a 2-output (P3, P4) FPN router; use ProposalFpnL0Session for 3-output P3-P5 models"
+        );
 
         let roi_onnx = parse_onnx_file(refiner_onnx_path.as_ref())?;
         ensure!(
@@ -5651,6 +5818,16 @@ impl UnifiedVisionL0Session {
         };
         let (parsed_s2_ops, s2_shapes, sem_head) =
             parse_keypoint_refiner_dag(&roi_onnx, patch_size, s2_cfg)?;
+        let num_keypoints = parsed_s2_ops
+            .iter()
+            .find_map(|op| match op {
+                ParsedOp::Dsnt {
+                    spec: VisionKernelSpec::Dsnt2dSoftArgmax { num_keypoints, .. },
+                    ..
+                } => Some(*num_keypoints),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow!("Stage 2 PatchKeypointNet DAG missing DSNT op"))?;
         let sem_dim = match sem_head {
             KeypointHeadKind::GapGmpMlp { out_dim, .. }
             | KeypointHeadKind::MaskedPoolMlp { out_dim, .. } => out_dim,
@@ -5830,6 +6007,8 @@ impl UnifiedVisionL0Session {
                     s16_shape,
                     f8_shape,
                     f4_shape,
+                    num_keypoints: mp_num_kp,
+                    mask_keypoints: mp_mask_kp,
                     hidden,
                     out_dim,
                     w1_name,
@@ -5847,6 +6026,8 @@ impl UnifiedVisionL0Session {
                         f8_shape.h,
                         f8_shape.w,
                         f4_dims,
+                        mp_num_kp,
+                        mp_mask_kp,
                         hidden,
                         out_dim,
                         config.roi_dtype,
@@ -6012,8 +6193,9 @@ impl UnifiedVisionL0Session {
 
         let crops_buf = rt.alloc_host(max_batch * patch_size * patch_size * 16 * eb2)?;
         let s2_arena_buf = rt.alloc_host(s2_arena_bytes)?;
-        let corners_buf = rt.alloc_host(max_batch * 8 * 4)?;
-        let var_buf = rt.alloc_host(max_batch * 8 * 4)?;
+        let kp_floats = num_keypoints * 2;
+        let corners_buf = rt.alloc_host(max_batch * kp_floats * 4)?;
+        let var_buf = rt.alloc_host(max_batch * kp_floats * 4)?;
         let sem_buf = rt.alloc_host(max_batch * sem_dim * 4)?;
 
         let (nv12_y_buf, nv12_uv_buf) = if config.enable_nv12 {
@@ -6047,6 +6229,7 @@ impl UnifiedVisionL0Session {
             p4_shape: parsed_fpn.p4_shape,
             max_batch,
             patch_size,
+            num_keypoints,
             sem_dim,
             sem_head,
             router_precision: config.router_precision,
@@ -7041,6 +7224,8 @@ impl UnifiedVisionL0Session {
         let c_raw = self.corners_buf.as_f32_slice();
         let v_raw = self.var_buf.as_f32_slice();
         let s_raw = self.sem_buf.as_f32_slice();
+        let num_kp = self.stats.num_keypoints;
+        let kp_floats = num_kp * 2;
         let sem_dim = self.stats.sem_dim;
 
         let mut boxes = Vec::with_capacity(active_k);
@@ -7049,6 +7234,8 @@ impl UnifiedVisionL0Session {
         let mut inv_homographies = Vec::with_capacity(active_k);
         let mut corners = Vec::with_capacity(active_k);
         let mut var = Vec::with_capacity(active_k);
+        let mut keypoints = Vec::with_capacity(active_k);
+        let mut keypoint_var = Vec::with_capacity(active_k);
         let mut sem = Vec::with_capacity(active_k);
 
         for k in 0..active_k {
@@ -7081,7 +7268,7 @@ impl UnifiedVisionL0Session {
             inv_transforms.push(([h9[0], h9[1], h9[2], h9[3], h9[4], h9[5]], side));
             inv_homographies.push(h9);
 
-            let co = k * 8;
+            let co = k * kp_floats;
             corners.push([
                 [c_raw[co], c_raw[co + 1]],
                 [c_raw[co + 2], c_raw[co + 3]],
@@ -7094,6 +7281,14 @@ impl UnifiedVisionL0Session {
                 [v_raw[co + 4], v_raw[co + 5]],
                 [v_raw[co + 6], v_raw[co + 7]],
             ]);
+            let mut kps = Vec::with_capacity(num_kp);
+            let mut kvs = Vec::with_capacity(num_kp);
+            for j in 0..num_kp {
+                kps.push([c_raw[co + j * 2], c_raw[co + j * 2 + 1]]);
+                kvs.push([v_raw[co + j * 2], v_raw[co + j * 2 + 1]]);
+            }
+            keypoints.push(kps);
+            keypoint_var.push(kvs);
             sem.push(s_raw[k * sem_dim..(k + 1) * sem_dim].to_vec());
         }
 
@@ -7115,6 +7310,8 @@ impl UnifiedVisionL0Session {
             inv_homographies,
             corners,
             var,
+            keypoints,
+            keypoint_var,
             sem,
             nv12,
             gpu_ns,
@@ -7143,6 +7340,8 @@ mod tests {
             8,
             8,
             None,
+            4,
+            4,
             128,
             15,
             VisionDType::F16,
@@ -7153,6 +7352,27 @@ mod tests {
         assert!(src.contains("s_feat[320]"));
         assert_eq!(wg, 128);
 
+        let (src_rune, entry_rune, wg_rune) = emit_l0_masked_pool_corner_pool_mlp(
+            &target,
+            96,
+            4,
+            4,
+            64,
+            8,
+            8,
+            None,
+            6,
+            5,
+            128,
+            14,
+            VisionDType::F16,
+        );
+        assert!(src_rune.contains(&entry_rune));
+        assert!(entry_rune.contains("_k6m5_"));
+        assert!(src_rune.contains("b * 12u"));
+        assert!(src_rune.contains("kp < 5u"));
+        assert_eq!(wg_rune, 128);
+
         let (src_ms, entry_ms, wg_ms) = emit_l0_masked_pool_corner_pool_mlp(
             &target,
             96,
@@ -7162,6 +7382,8 @@ mod tests {
             8,
             8,
             Some((48, 16, 16)),
+            4,
+            4,
             128,
             25,
             VisionDType::F16,

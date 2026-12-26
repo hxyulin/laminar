@@ -62,6 +62,7 @@ pub enum CpuVisionOpKind {
     GapGmpMlp = 13,
     MaskedPoolMlp = 14,
     BgrLetterboxStemVnniU8 = 15,
+    CoordAttnFp32 = 16,
 }
 
 /// C ABI descriptor passed to `laminar_cpu_vision_run_graph` in the compiled C++20 shared library.
@@ -738,6 +739,7 @@ enum CpuVisionOpKind : int32_t {
     OP_GAP_GMP_MLP = 13,
     OP_MASKED_POOL_MLP = 14,
     OP_BGR_LETTERBOX_STEM_VNNI_U8 = 15,
+    OP_COORD_ATTN_FP32 = 16,
 };
 
 static inline int32_t pad_up(int32_t v, int32_t a) {
@@ -773,6 +775,7 @@ static bool is_batch_independent_op(int32_t kind) {
         case OP_DSNT_2D_SOFTMAX:
         case OP_GAP_GMP_MLP:
         case OP_MASKED_POOL_MLP:
+        case OP_COORD_ATTN_FP32:
             return true;
         default:
             return false;
@@ -2354,6 +2357,9 @@ static void run_masked_pool_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx
     const int32_t f8_hw = f8_h * f8_w;
     const int32_t hidden = op.extra0;
     const int32_t out_dim = op.extra1;
+    const int32_t num_kp = (op.out_h > 0) ? op.out_h : 4;
+    const int32_t mask_kp = (op.out_w > 0) ? std::min(op.out_w, num_kp) : num_kp;
+    const float inv_mask_kp = 1.0f / static_cast<float>(mask_kp);
     const int32_t feat_dim = s16_ch * 2 + f8_ch * 2;
 
     const float* s16_in = reinterpret_cast<const float*>(op.in_ptr);
@@ -2373,13 +2379,24 @@ static void run_masked_pool_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx
         float* mask = (f8_hw <= 256) ? mask_stk : (mask_heap.resize(static_cast<size_t>(f8_hw)), mask_heap.data());
         float* feat = (feat_dim <= 256) ? feat_stk : (feat_heap.resize(static_cast<size_t>(feat_dim)), feat_heap.data());
         float* hid  = (hidden <= 256) ? hid_stk : (hid_heap.resize(static_cast<size_t>(hidden)), hid_heap.data());
-        const float* cb = corners + b * 8;
-        float x0 = cb[0], y0 = cb[1], x1 = cb[2], y1 = cb[3];
-        float x2 = cb[4], y2 = cb[5], x3 = cb[6], y3 = cb[7];
-        float cx = 0.25f * (x0 + x1 + x2 + x3);
-        float cy = 0.25f * (y0 + y1 + y2 + y3);
-        float sx = std::clamp((std::max({x0, x1, x2, x3}) - std::min({x0, x1, x2, x3})) * 0.5f, 0.14f, 0.5f);
-        float sy = std::clamp((std::max({y0, y1, y2, y3}) - std::min({y0, y1, y2, y3})) * 0.5f, 0.14f, 0.5f);
+        const float* cb = corners + static_cast<size_t>(b) * static_cast<size_t>(num_kp) * 2;
+        float sum_x = 0.0f, sum_y = 0.0f;
+        float min_x = 3.402823466e+38f, max_x = -3.402823466e+38f;
+        float min_y = 3.402823466e+38f, max_y = -3.402823466e+38f;
+        for (int32_t kp = 0; kp < mask_kp; ++kp) {
+            float kx = cb[kp * 2 + 0];
+            float ky = cb[kp * 2 + 1];
+            sum_x += kx;
+            sum_y += ky;
+            if (kx < min_x) min_x = kx;
+            if (kx > max_x) max_x = kx;
+            if (ky < min_y) min_y = ky;
+            if (ky > max_y) max_y = ky;
+        }
+        float cx = sum_x * inv_mask_kp;
+        float cy = sum_y * inv_mask_kp;
+        float sx = std::clamp((max_x - min_x) * 0.5f, 0.14f, 0.5f);
+        float sy = std::clamp((max_y - min_y) * 0.5f, 0.14f, 0.5f);
         float msum = 0.0f;
         for (int32_t gy = 0; gy < f8_h; ++gy) {
             float dy = ((static_cast<float>(gy) + 0.5f) / static_cast<float>(f8_h) - cy) / sy;
@@ -2404,6 +2421,105 @@ static void run_masked_pool_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx
         laminar_vision_mlp_linear(hid, w2, b2, out_sem + static_cast<size_t>(b) * out_dim, out_dim, hidden);
         tl_active_graph_ctx = saved;
         tl_active_graph_use_ecores = saved_use_e;
+    };
+
+    if (ctx.batch_idx >= 0) { run_b(ctx.batch_idx); return; }
+    parallel_for_hybrid(ctx, batch, 1, ctx.n_pcores, use_ecores, [&](int32_t lo, int32_t hi) {
+        for (int32_t b = lo; b < hi; ++b) run_b(b);
+    });
+}
+
+static void run_coord_attn_fp32(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool use_ecores) {
+    const int32_t batch = op.batch;
+    const int32_t ch = op.in_ch;
+    const int32_t c_pad = pad_up(ch, 8);
+    const int32_t h = op.in_h;
+    const int32_t w = op.in_w;
+    const int32_t hw = h * w;
+    const int32_t mid = op.extra0;
+    const float inv_w = 1.0f / static_cast<float>(w);
+    const float inv_h = 1.0f / static_cast<float>(h);
+
+    const float* in_all = reinterpret_cast<const float*>(op.in_ptr);
+    float* out_all = reinterpret_cast<float*>(op.out_ptr);
+    const float* packed = reinterpret_cast<const float*>(op.w_ptr);
+    const float* ws = packed;
+    const float* bs = ws + static_cast<size_t>(mid) * ch;
+    const float* wh = bs + mid;
+    const float* bh = wh + static_cast<size_t>(ch) * mid;
+    const float* ww = bh + ch;
+    const float* bw = ww + static_cast<size_t>(ch) * mid;
+
+    auto run_b = [&](int32_t b) {
+        thread_local std::vector<float> xh, xw, yh, yw, gh, gw;
+        xh.assign(static_cast<size_t>(ch) * h, 0.0f);
+        xw.assign(static_cast<size_t>(ch) * w, 0.0f);
+        yh.resize(static_cast<size_t>(mid) * h);
+        yw.resize(static_cast<size_t>(mid) * w);
+        gh.resize(static_cast<size_t>(ch) * h);
+        gw.resize(static_cast<size_t>(ch) * w);
+
+        const float* in_b = in_all + static_cast<size_t>(b) * hw * c_pad;
+        float* out_b = out_all + static_cast<size_t>(b) * hw * c_pad;
+
+        for (int32_t y = 0; y < h; ++y) {
+            for (int32_t x = 0; x < w; ++x) {
+                const float* px = in_b + (static_cast<size_t>(y) * w + x) * c_pad;
+                for (int32_t c = 0; c < ch; ++c) {
+                    const float v = px[c];
+                    xh[static_cast<size_t>(c) * h + y] += v;
+                    xw[static_cast<size_t>(c) * w + x] += v;
+                }
+            }
+        }
+        for (float& v : xh) v *= inv_w;
+        for (float& v : xw) v *= inv_h;
+
+        for (int32_t m = 0; m < mid; ++m) {
+            const float* wrow = ws + static_cast<size_t>(m) * ch;
+            const float bval = bs[m];
+            for (int32_t y = 0; y < h; ++y) {
+                float acc = bval;
+                for (int32_t c = 0; c < ch; ++c) acc += wrow[c] * xh[static_cast<size_t>(c) * h + y];
+                yh[static_cast<size_t>(m) * h + y] = (acc > 0.0f) ? acc : 0.0f;
+            }
+            for (int32_t x = 0; x < w; ++x) {
+                float acc = bval;
+                for (int32_t c = 0; c < ch; ++c) acc += wrow[c] * xw[static_cast<size_t>(c) * w + x];
+                yw[static_cast<size_t>(m) * w + x] = (acc > 0.0f) ? acc : 0.0f;
+            }
+        }
+
+        for (int32_t c = 0; c < ch; ++c) {
+            const float* wh_row = wh + static_cast<size_t>(c) * mid;
+            const float* ww_row = ww + static_cast<size_t>(c) * mid;
+            const float bh_val = bh[c];
+            const float bw_val = bw[c];
+            for (int32_t y = 0; y < h; ++y) {
+                float acc = bh_val;
+                for (int32_t m = 0; m < mid; ++m) acc += wh_row[m] * yh[static_cast<size_t>(m) * h + y];
+                gh[static_cast<size_t>(c) * h + y] = acc;
+            }
+            for (int32_t x = 0; x < w; ++x) {
+                float acc = bw_val;
+                for (int32_t m = 0; m < mid; ++m) acc += ww_row[m] * yw[static_cast<size_t>(m) * w + x];
+                gw[static_cast<size_t>(c) * w + x] = acc;
+            }
+        }
+
+        for (int32_t y = 0; y < h; ++y) {
+            for (int32_t x = 0; x < w; ++x) {
+                const float* in_px = in_b + (static_cast<size_t>(y) * w + x) * c_pad;
+                float* out_px = out_b + (static_cast<size_t>(y) * w + x) * c_pad;
+                for (int32_t c = 0; c < ch; ++c) {
+                    const float gate = 1.0f + 0.5f * std::tanh(
+                        gh[static_cast<size_t>(c) * h + y] + gw[static_cast<size_t>(c) * w + x]
+                    );
+                    out_px[c] = in_px[c] * gate;
+                }
+                for (int32_t c = ch; c < c_pad; ++c) out_px[c] = 0.0f;
+            }
+        }
     };
 
     if (ctx.batch_idx >= 0) { run_b(ctx.batch_idx); return; }
@@ -2462,6 +2578,9 @@ static void exec_op_dispatch(const LaminarCpuOp& op, const HybridTaskCtx& ctx, b
             break;
         case OP_MASKED_POOL_MLP:
             run_masked_pool_mlp(op, ctx, use_ecores);
+            break;
+        case OP_COORD_ATTN_FP32:
+            run_coord_attn_fp32(op, ctx, use_ecores);
             break;
         default:
             break;

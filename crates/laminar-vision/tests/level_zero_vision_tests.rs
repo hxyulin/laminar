@@ -1857,3 +1857,78 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         assert!(max_dsnt_err < 1e-5, "L0 .lam dsnt max_err={max_dsnt_err}");
     }
 }
+
+#[test]
+fn vision_level_zero_dsnt_6kp_parity_live_when_available() {
+    let target = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe");
+    let (batch, num_kp, h, w) = (6usize, 6usize, 16usize, 16usize);
+    let logits_nchw = det_vec_f32(batch * num_kp * h * w, 0x600d_6460, 2.0);
+    let (ref_c, ref_v) =
+        reference_dsnt2d_soft_argmax_f64(&logits_nchw, batch, num_kp, h, w).expect("ref dsnt 6kp");
+
+    let spec_f32 = VisionKernelSpec::Dsnt2dSoftArgmax {
+        num_keypoints: num_kp,
+        height: h,
+        width: w,
+        dtype: VisionDType::F32,
+    };
+    let spec_f16 = VisionKernelSpec::Dsnt2dSoftArgmax {
+        num_keypoints: num_kp,
+        height: h,
+        width: w,
+        dtype: VisionDType::F16,
+    };
+    let em32 = emit_level_zero_vision(&spec_f32, &target).expect("emit dsnt 6kp f32");
+    let em16 = emit_level_zero_vision(&spec_f16, &target).expect("emit dsnt 6kp f16");
+    assert!(em32.source.contains(&em32.entry_symbol));
+    assert!(em16.source.contains(&em16.entry_symbol));
+
+    if !LevelZeroRuntime::is_available() || find_opencl_spirv_compiler().is_none() {
+        eprintln!("Skipping live 6-kp DSNT Level Zero test (runtime/compiler unavailable).");
+        return;
+    }
+
+    let rt = LevelZeroRuntime::new().expect("LevelZeroRuntime::new");
+    let mut imm = rt.create_immediate_list().expect("create_immediate_list");
+    let logits_fsv = nchw_to_fsv16(&logits_nchw, batch, num_kp, h, w).expect("fsv16");
+
+    for (spec, em, is_f16, tol) in [
+        (&spec_f32, &em32, false, 1e-5_f32),
+        (&spec_f16, &em16, true, 3e-3_f32),
+    ] {
+        let kern = rt
+            .compile_opencl_module(&em.source)
+            .expect("compile 6-kp DSNT")
+            .create_kernel(&em.entry_symbol)
+            .expect("create_kernel");
+        let b_in = if is_f16 {
+            rt.alloc_host_u16(&to_f16(&logits_fsv)).unwrap()
+        } else {
+            rt.alloc_host_f32(&logits_fsv).unwrap()
+        };
+        let b_c = rt.alloc_host(batch * num_kp * 2 * 4).unwrap();
+        let b_v = rt.alloc_host(batch * num_kp * 2 * 4).unwrap();
+        let (gc, gs) = level_zero_dispatch_dims(spec, batch as u32);
+        imm.dispatch_sync(
+            &kern,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_c),
+                LevelZeroArg::Buffer(&b_v),
+                LevelZeroArg::U32(batch as u32),
+            ],
+            gc,
+            gs,
+        )
+        .expect("dispatch 6-kp DSNT");
+        let got_c = b_c.read_f32(batch * num_kp * 2).unwrap();
+        let got_v = b_v.read_f32(batch * num_kp * 2).unwrap();
+        let err_c = max_abs_err(&got_c, &ref_c);
+        let err_v = max_abs_err(&got_v, &ref_v);
+        eprintln!(
+            "  [L0] Dsnt2dSoftArgmax(B={batch}, K={num_kp}, f16={is_f16}) err_c={err_c:.3e} err_v={err_v:.3e}"
+        );
+        assert!(err_c < tol, "6-kp DSNT coords err {err_c} >= {tol}");
+        assert!(err_v < tol, "6-kp DSNT var err {err_v} >= {tol}");
+    }
+}

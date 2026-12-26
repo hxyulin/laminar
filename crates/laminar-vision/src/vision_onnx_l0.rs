@@ -257,11 +257,18 @@ fn parse_onnx_node(buf: &[u8]) -> anyhow::Result<OnnxNode> {
                 let mut i_val = 0i64;
                 let mut s_val = String::new();
                 let mut ints = Vec::new();
+                let mut t_ints = Vec::new();
                 for (af, av) in parse_pb_fields(attr_buf)? {
                     match (af, av) {
                         (1, PbVal::Bytes(b)) => aname = String::from_utf8_lossy(b).into_owned(),
                         (3, PbVal::Varint(x)) => i_val = x.cast_signed(),
                         (4, PbVal::Bytes(b)) => s_val = String::from_utf8_lossy(b).into_owned(),
+                        (5, PbVal::Bytes(b)) => {
+                            let t = parse_onnx_tensor(b)?;
+                            if !t.ints.is_empty() {
+                                t_ints = t.ints;
+                            }
+                        }
                         (8, PbVal::Varint(x)) => ints.push(x.cast_signed()),
                         (8, PbVal::Bytes(b)) => {
                             let mut p = 0;
@@ -279,6 +286,11 @@ fn parse_onnx_node(buf: &[u8]) -> anyhow::Result<OnnxNode> {
                     }
                     3 => {
                         node.attr_strings.insert(aname, s_val);
+                    }
+                    4 => {
+                        if !t_ints.is_empty() {
+                            node.attr_int_lists.insert(aname, t_ints);
+                        }
                     }
                     7 => {
                         node.attr_int_lists.insert(aname, ints);

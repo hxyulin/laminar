@@ -192,6 +192,7 @@ pub struct ProposalFpnCpuStats {
     pub letterbox_scale: f32,
     pub p3_shape: [usize; 3],
     pub p4_shape: [usize; 3],
+    pub p5_shape: Option<[usize; 3]>,
     pub precision: ProposalFpnPrecision,
     pub conv_layers: usize,
     pub arena_bytes: usize,
@@ -242,6 +243,7 @@ pub struct ProposalFpnCpuSession {
     arena: Vec<u8>,
     p3_out: Vec<f32>,
     p4_out: Vec<f32>,
+    p5_out: Option<Vec<f32>>,
     ops_bgr: Vec<LaminarCpuOp>,
     ops_nchw: Vec<LaminarCpuOp>,
 }
@@ -356,6 +358,9 @@ impl ProposalFpnCpuSession {
         let p4_len = parsed.p4_shape[0] * parsed.p4_shape[1] * parsed.p4_shape[2];
         let mut p3_out = vec![0.0_f32; p3_len];
         let mut p4_out = vec![0.0_f32; p4_len];
+        let mut p5_out = parsed
+            .p5_shape
+            .map(|sh| vec![0.0_f32; sh[0] * sh[1] * sh[2]]);
 
         let init_max = if is_int8 {
             let synth = synthetic_calibration_nchw_144x192();
@@ -797,10 +802,15 @@ impl ProposalFpnCpuSession {
                 ) => {
                     // SAFETY: offset is inside `arena`.
                     let in_ptr = unsafe { arena_base.add(tensor_offsets[input]) }.cast_const();
-                    let out_ptr = if *output_index == 0 {
-                        p3_out.as_mut_ptr().cast::<u8>()
-                    } else {
-                        p4_out.as_mut_ptr().cast::<u8>()
+                    let out_ptr = match *output_index {
+                        0 => p3_out.as_mut_ptr().cast::<u8>(),
+                        1 => p4_out.as_mut_ptr().cast::<u8>(),
+                        2 => p5_out
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("missing p5 output buffer"))?
+                            .as_mut_ptr()
+                            .cast::<u8>(),
+                        other => anyhow::bail!("unexpected FPN output_index {other}"),
                     };
                     let act_s = if is_int8 {
                         int8_heads.push((step, input.clone()));
@@ -855,6 +865,7 @@ impl ProposalFpnCpuSession {
             letterbox_scale,
             p3_shape: parsed.p3_shape,
             p4_shape: parsed.p4_shape,
+            p5_shape: parsed.p5_shape,
             precision: config.precision,
             conv_layers,
             arena_bytes,
@@ -876,6 +887,7 @@ impl ProposalFpnCpuSession {
             arena,
             p3_out,
             p4_out,
+            p5_out,
             ops_bgr,
             ops_nchw,
         })
@@ -1034,6 +1046,8 @@ impl ProposalFpnCpuSession {
             p3_shape: self.stats.p3_shape,
             p4: &self.p4_out,
             p4_shape: self.stats.p4_shape,
+            p5: self.p5_out.as_deref(),
+            p5_shape: self.stats.p5_shape,
             letterbox_scale: self.stats.letterbox_scale,
             nv12: None,
             gpu_ns: None,
@@ -1060,6 +1074,8 @@ impl ProposalFpnCpuSession {
             p3_shape: self.stats.p3_shape,
             p4: &self.p4_out,
             p4_shape: self.stats.p4_shape,
+            p5: self.p5_out.as_deref(),
+            p5_shape: self.stats.p5_shape,
             letterbox_scale: self.stats.letterbox_scale,
             nv12: None,
             gpu_ns: None,
@@ -1103,6 +1119,7 @@ pub struct KeypointRefinerCpuStats {
     pub patch_size: usize,
     pub frame_width: usize,
     pub frame_height: usize,
+    pub num_keypoints: usize,
     pub sem_dim: usize,
     pub sem_head: KeypointHeadKind,
     pub conv_layers: usize,
@@ -1185,6 +1202,16 @@ impl KeypointRefinerCpuSession {
         };
         let (parsed_ops, shapes, sem_head) =
             parse_keypoint_refiner_dag(&onnx, patch_size, parse_cfg)?;
+        let num_keypoints = parsed_ops
+            .iter()
+            .find_map(|op| match op {
+                ParsedOp::Dsnt {
+                    spec: VisionKernelSpec::Dsnt2dSoftArgmax { num_keypoints, .. },
+                    ..
+                } => Some(*num_keypoints),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow!("PatchKeypointNet DAG missing DSNT op"))?;
         let sem_dim = match sem_head {
             KeypointHeadKind::GapGmpMlp { out_dim, .. }
             | KeypointHeadKind::MaskedPoolMlp { out_dim, .. } => out_dim,
@@ -1221,10 +1248,9 @@ impl KeypointRefinerCpuSession {
                 ParsedOp::Dsnt { logits, .. } => {
                     last_use.insert(logits.clone(), step);
                 }
-                ParsedOp::CoordAttn { .. } => {
-                    anyhow::bail!(
-                        "CoordAttn is not yet supported on KeypointRefinerCpuSession; use KeypointRefinerL0Session"
-                    );
+                ParsedOp::CoordAttn { input, output, .. } => {
+                    last_use.insert(input.clone(), step);
+                    produced_at.insert(output.clone(), step);
                 }
                 ParsedOp::GapGmpMlp { input, .. } => {
                     last_use.insert(input.clone(), step);
@@ -1284,8 +1310,9 @@ impl KeypointRefinerCpuSession {
         let mut arena = vec![0u8; arena_bytes];
         let mut crops_buf = vec![0.0_f32; max_batch * patch_size * patch_size * 8];
         let h_inv_flat = vec![0.0_f32; max_batch * 18];
-        let mut corners_out = vec![0.0_f32; max_batch * 8];
-        let mut var_out = vec![0.0_f32; max_batch * 8];
+        let kp_floats = num_keypoints * 2;
+        let mut corners_out = vec![0.0_f32; max_batch * kp_floats];
+        let mut var_out = vec![0.0_f32; max_batch * kp_floats];
         let mut sem_out = vec![0.0_f32; max_batch * sem_dim];
 
         // Pack all weights & biases first so Vec addresses are stable.
@@ -1297,6 +1324,7 @@ impl KeypointRefinerCpuSession {
         enum RoiBacking {
             Conv(usize, usize),
             Upsample,
+            CoordAttn(usize),
             Dsnt,
             Mlp(usize, usize, usize, usize),
         }
@@ -1339,10 +1367,27 @@ impl KeypointRefinerCpuSession {
                 }
                 ParsedOp::UpsampleAdd { .. } => backings.push(RoiBacking::Upsample),
                 ParsedOp::Dsnt { .. } => backings.push(RoiBacking::Dsnt),
-                ParsedOp::CoordAttn { .. } => {
-                    anyhow::bail!(
-                        "CoordAttn is not yet supported on KeypointRefinerCpuSession; use KeypointRefinerL0Session"
-                    );
+                ParsedOp::CoordAttn {
+                    ws_name,
+                    bs_name,
+                    wh_name,
+                    bh_name,
+                    ww_name,
+                    bw_name,
+                    ..
+                } => {
+                    let mut packed = Vec::new();
+                    for name in [ws_name, bs_name, wh_name, bh_name, ww_name, bw_name] {
+                        let t = onnx
+                            .initializers
+                            .get(name)
+                            .ok_or_else(|| anyhow!("missing CoordAttn initializer {name}"))?;
+                        packed.extend_from_slice(&t.floats);
+                    }
+                    weight_bytes += packed.len() * 4;
+                    let wi = weights.len();
+                    weights.push(packed);
+                    backings.push(RoiBacking::CoordAttn(wi));
                 }
                 ParsedOp::GapGmpMlp {
                     w1_name,
@@ -1496,6 +1541,34 @@ impl KeypointRefinerCpuSession {
                         ..LaminarCpuOp::default()
                     });
                 }
+                (
+                    ParsedOp::CoordAttn {
+                        input,
+                        output,
+                        shape,
+                        mid,
+                        ..
+                    },
+                    RoiBacking::CoordAttn(wi),
+                ) => {
+                    // SAFETY: offset is inside `arena`.
+                    let out_ptr = unsafe { arena_base.add(tensor_offsets[output]) };
+                    ops_crops_only.push(LaminarCpuOp {
+                        kind: CpuVisionOpKind::CoordAttnFp32 as i32,
+                        batch: i32::try_from(max_batch)?,
+                        in_ch: i32::try_from(shape.ch)?,
+                        out_ch: i32::try_from(shape.ch)?,
+                        in_h: i32::try_from(shape.h)?,
+                        in_w: i32::try_from(shape.w)?,
+                        out_h: i32::try_from(shape.h)?,
+                        out_w: i32::try_from(shape.w)?,
+                        extra0: i32::try_from(*mid)?,
+                        in_ptr: ptr_for(input),
+                        w_ptr: weights[wi].as_ptr().cast::<u8>(),
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    });
+                }
                 (ParsedOp::Dsnt { spec, logits }, RoiBacking::Dsnt) => {
                     let VisionKernelSpec::Dsnt2dSoftArgmax {
                         num_keypoints,
@@ -1553,6 +1626,8 @@ impl KeypointRefinerCpuSession {
                         f8_input,
                         s16_shape,
                         f8_shape,
+                        num_keypoints: mp_num_kp,
+                        mask_keypoints: mp_mask_kp,
                         hidden,
                         out_dim,
                         ..
@@ -1566,6 +1641,8 @@ impl KeypointRefinerCpuSession {
                         out_ch: i32::try_from(f8_shape.ch)?,
                         in_h: i32::try_from(s16_shape.h)?,
                         in_w: i32::try_from(s16_shape.w)?,
+                        out_h: i32::try_from(*mp_num_kp)?,
+                        out_w: i32::try_from(*mp_mask_kp)?,
                         extra0: i32::try_from(*hidden)?,
                         extra1: i32::try_from(*out_dim)?,
                         extra2: i32::try_from(f8_shape.h)?,
@@ -1606,6 +1683,7 @@ impl KeypointRefinerCpuSession {
             patch_size,
             frame_width: config.frame_width,
             frame_height: config.frame_height,
+            num_keypoints,
             sem_dim,
             sem_head,
             conv_layers,
@@ -1766,20 +1844,34 @@ impl KeypointRefinerCpuSession {
     }
 
     fn pack_outputs(&self, active_k: usize) -> KeypointRefinerOutput<'_> {
+        let num_kp = self.stats.num_keypoints;
+        let kp_floats = num_kp * 2;
         let sem_dim = self.stats.sem_dim;
         let mut corners = Vec::with_capacity(active_k);
         let mut var = Vec::with_capacity(active_k);
+        let mut keypoints = Vec::with_capacity(active_k);
+        let mut keypoint_var = Vec::with_capacity(active_k);
         let mut sem = Vec::with_capacity(active_k);
         for k in 0..active_k {
-            let c = &self.corners_out[k * 8..(k + 1) * 8];
+            let c = &self.corners_out[k * kp_floats..(k + 1) * kp_floats];
             corners.push([[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]]);
-            let v = &self.var_out[k * 8..(k + 1) * 8];
+            let v = &self.var_out[k * kp_floats..(k + 1) * kp_floats];
             var.push([[v[0], v[1]], [v[2], v[3]], [v[4], v[5]], [v[6], v[7]]]);
+            let mut kps = Vec::with_capacity(num_kp);
+            let mut kvs = Vec::with_capacity(num_kp);
+            for j in 0..num_kp {
+                kps.push([c[j * 2], c[j * 2 + 1]]);
+                kvs.push([v[j * 2], v[j * 2 + 1]]);
+            }
+            keypoints.push(kps);
+            keypoint_var.push(kvs);
             sem.push(self.sem_out[k * sem_dim..(k + 1) * sem_dim].to_vec());
         }
         KeypointRefinerOutput {
             corners,
             var,
+            keypoints,
+            keypoint_var,
             sem,
             nv12: None,
             gpu_ns: None,
@@ -3010,5 +3102,349 @@ mod tests {
             normalize_onnx_conv_module_name("/p3_fuse/fused/Conv"),
             "p3_fuse.fused"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        clippy::cast_possible_wrap,
+        reason = "end-to-end FP64 parity test for CoordAttnFp32 and 6-keypoint DSNT + 5-keypoint MaskedPoolMlp"
+    )]
+    fn cpu_coord_attn_and_6kp_dsnt_masked_pool_match_fp64_reference() {
+        let lib = load_cpu_vision_lib().expect("compile cpu vision lib");
+
+        // 1. Verify CoordAttnFp32 (batch=6, C=48, H=16, W=16, mid=16) against FP64 reference.
+        let (batch, ch, h, w, mid) = (6usize, 48usize, 16usize, 16usize, 16usize);
+        let c_pad = ch.div_ceil(8) * 8;
+        let hw = h * w;
+        let inp: Vec<f32> = (0..batch * hw * c_pad)
+            .map(|i| ((i % 37) as f32 - 18.0) * 0.04)
+            .collect();
+        let ws: Vec<f32> = (0..mid * ch)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.03)
+            .collect();
+        let bs: Vec<f32> = (0..mid).map(|i| (i as f32 - 7.0) * 0.02).collect();
+        let wh: Vec<f32> = (0..ch * mid)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let bh: Vec<f32> = (0..ch).map(|i| (i as f32 - 20.0) * 0.01).collect();
+        let ww: Vec<f32> = (0..ch * mid)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.025)
+            .collect();
+        let bw: Vec<f32> = (0..ch).map(|i| (i as f32 - 15.0) * 0.01).collect();
+        let mut packed = Vec::new();
+        for s in [&ws, &bs, &wh, &bh, &ww, &bw] {
+            packed.extend_from_slice(s);
+        }
+        let mut out_ca = vec![0.0_f32; batch * hw * c_pad];
+        let op_ca = LaminarCpuOp {
+            kind: CpuVisionOpKind::CoordAttnFp32 as i32,
+            batch: batch as i32,
+            in_ch: ch as i32,
+            out_ch: ch as i32,
+            in_h: h as i32,
+            in_w: w as i32,
+            out_h: h as i32,
+            out_w: w as i32,
+            extra0: mid as i32,
+            in_ptr: inp.as_ptr().cast::<u8>(),
+            w_ptr: packed.as_ptr().cast::<u8>(),
+            out_ptr: out_ca.as_mut_ptr().cast::<u8>(),
+            ..LaminarCpuOp::default()
+        };
+        for threads in [0i32, 1i32] {
+            out_ca.fill(0.0);
+            // SAFETY: Valid buffers and op descriptor for the synchronous call.
+            unsafe {
+                (lib.run_graph)(&raw const op_ca, 1, threads);
+            }
+            let mut max_err = 0.0_f64;
+            for b in 0..batch {
+                let mut xh = vec![0.0_f64; ch * h];
+                let mut xw = vec![0.0_f64; ch * w];
+                for y in 0..h {
+                    for x in 0..w {
+                        let base = (b * hw + y * w + x) * c_pad;
+                        for c in 0..ch {
+                            let v = f64::from(inp[base + c]);
+                            xh[c * h + y] += v / (w as f64);
+                            xw[c * w + x] += v / (h as f64);
+                        }
+                    }
+                }
+                let mut yh = vec![0.0_f64; mid * h];
+                let mut yw = vec![0.0_f64; mid * w];
+                for m in 0..mid {
+                    for y in 0..h {
+                        let mut acc = f64::from(bs[m]);
+                        for c in 0..ch {
+                            acc += f64::from(ws[m * ch + c]) * xh[c * h + y];
+                        }
+                        yh[m * h + y] = acc.max(0.0);
+                    }
+                    for x in 0..w {
+                        let mut acc = f64::from(bs[m]);
+                        for c in 0..ch {
+                            acc += f64::from(ws[m * ch + c]) * xw[c * w + x];
+                        }
+                        yw[m * w + x] = acc.max(0.0);
+                    }
+                }
+                let mut gh = vec![0.0_f64; ch * h];
+                let mut gw = vec![0.0_f64; ch * w];
+                for c in 0..ch {
+                    for y in 0..h {
+                        let mut acc = f64::from(bh[c]);
+                        for m in 0..mid {
+                            acc += f64::from(wh[c * mid + m]) * yh[m * h + y];
+                        }
+                        gh[c * h + y] = acc;
+                    }
+                    for x in 0..w {
+                        let mut acc = f64::from(bw[c]);
+                        for m in 0..mid {
+                            acc += f64::from(ww[c * mid + m]) * yw[m * w + x];
+                        }
+                        gw[c * w + x] = acc;
+                    }
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let base = (b * hw + y * w + x) * c_pad;
+                        for c in 0..ch {
+                            let gate = 1.0 + 0.5 * (gh[c * h + y] + gw[c * w + x]).tanh();
+                            let expected = f64::from(inp[base + c]) * gate;
+                            max_err = max_err.max((f64::from(out_ca[base + c]) - expected).abs());
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err < 1e-5,
+                "CoordAttnFp32 threads={threads} max_err={max_err}"
+            );
+        }
+
+        // 2. Verify 6-keypoint DSNT + 5-keypoint MaskedPoolMlp (batch=6) against FP64 reference.
+        let (num_kp, mask_kp) = (6usize, 5usize);
+        let (s16_ch, s16_h, s16_w) = (16usize, 4usize, 4usize);
+        let (f8_ch, f8_h, f8_w) = (16usize, 8usize, 8usize);
+        let (hidden, out_dim) = (32usize, 14usize);
+        let feat_dim = s16_ch * 2 + f8_ch * 2;
+
+        let s16: Vec<f32> = (0..batch * s16_h * s16_w * s16_ch)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let f8: Vec<f32> = (0..batch * f8_h * f8_w * f8_ch)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.04)
+            .collect();
+        // Put the 6th keypoint (R-hub) far away at (0.99, 0.99) to prove mask_kp=5 ignores it!
+        let mut corners = vec![0.0_f32; batch * num_kp * 2];
+        for b in 0..batch {
+            for kp in 0..mask_kp {
+                corners[(b * num_kp + kp) * 2] = 0.25 + 0.05 * (kp as f32) + 0.01 * (b as f32);
+                corners[(b * num_kp + kp) * 2 + 1] = 0.30 + 0.04 * (kp as f32);
+            }
+            corners[(b * num_kp + 5) * 2] = 0.99;
+            corners[(b * num_kp + 5) * 2 + 1] = 0.99;
+        }
+        let w1: Vec<f32> = (0..hidden * feat_dim)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+            .collect();
+        let b1: Vec<f32> = (0..hidden).map(|i| (i as f32) * 0.01 - 0.1).collect();
+        let w2: Vec<f32> = (0..out_dim * hidden)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.03)
+            .collect();
+        let b2: Vec<f32> = (0..out_dim).map(|i| (i as f32) * 0.02).collect();
+        let mut out_sem = vec![0.0_f32; batch * out_dim];
+
+        let op_mp = LaminarCpuOp {
+            kind: CpuVisionOpKind::MaskedPoolMlp as i32,
+            batch: batch as i32,
+            in_ch: s16_ch as i32,
+            out_ch: f8_ch as i32,
+            in_h: s16_h as i32,
+            in_w: s16_w as i32,
+            out_h: num_kp as i32,
+            out_w: mask_kp as i32,
+            extra0: hidden as i32,
+            extra1: out_dim as i32,
+            extra2: f8_h as i32,
+            extra3: f8_w as i32,
+            in_ptr: s16.as_ptr().cast::<u8>(),
+            res_ptr: f8.as_ptr().cast::<u8>(),
+            scale_ptr: corners.as_ptr(),
+            w_ptr: w1.as_ptr().cast::<u8>(),
+            b_ptr: b1.as_ptr(),
+            aux0_ptr: w2.as_ptr().cast::<u8>(),
+            aux1_ptr: b2.as_ptr().cast::<u8>(),
+            out_ptr: out_sem.as_mut_ptr().cast::<u8>(),
+            ..LaminarCpuOp::default()
+        };
+        // SAFETY: Valid buffers and op descriptor for the synchronous call.
+        unsafe {
+            (lib.run_graph)(&raw const op_mp, 1, 0);
+        }
+        let mut max_mp_err = 0.0_f64;
+        for b in 0..batch {
+            let mut sx_sum = 0.0_f64;
+            let mut sy_sum = 0.0_f64;
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            for kp in 0..mask_kp {
+                let kx = f64::from(corners[(b * num_kp + kp) * 2]);
+                let ky = f64::from(corners[(b * num_kp + kp) * 2 + 1]);
+                sx_sum += kx;
+                sy_sum += ky;
+                min_x = min_x.min(kx);
+                max_x = max_x.max(kx);
+                min_y = min_y.min(ky);
+                max_y = max_y.max(ky);
+            }
+            let cx = sx_sum / (mask_kp as f64);
+            let cy = sy_sum / (mask_kp as f64);
+            let sx = ((max_x - min_x) * 0.5).clamp(0.14, 0.5);
+            let sy = ((max_y - min_y) * 0.5).clamp(0.14, 0.5);
+            let mut mask = vec![0.0_f64; f8_h * f8_w];
+            let mut msum = 0.0_f64;
+            for gy in 0..f8_h {
+                let dy = ((gy as f64 + 0.5) / (f8_h as f64) - cy) / sy;
+                for gx in 0..f8_w {
+                    let dx = ((gx as f64 + 0.5) / (f8_w as f64) - cx) / sx;
+                    let m = (-0.5 * (dx * dx + dy * dy)).exp();
+                    mask[gy * f8_w + gx] = m;
+                    msum += m;
+                }
+            }
+            let mut feat = vec![0.0_f64; feat_dim];
+            for c in 0..s16_ch {
+                let mut sum = 0.0_f64;
+                let mut mx = f64::NEG_INFINITY;
+                for i in 0..s16_h * s16_w {
+                    let v = f64::from(s16[(b * s16_h * s16_w + i) * s16_ch + c]);
+                    sum += v;
+                    mx = mx.max(v);
+                }
+                feat[c] = sum / ((s16_h * s16_w) as f64);
+                feat[s16_ch + c] = mx;
+            }
+            for c in 0..f8_ch {
+                let mut sum = 0.0_f64;
+                let mut mx = f64::NEG_INFINITY;
+                for i in 0..f8_h * f8_w {
+                    let v = f64::from(f8[(b * f8_h * f8_w + i) * f8_ch + c]) * mask[i];
+                    sum += v;
+                    mx = mx.max(v);
+                }
+                feat[s16_ch * 2 + c] = sum / msum.max(1e-4);
+                feat[s16_ch * 2 + f8_ch + c] = mx;
+            }
+            let mut hid = vec![0.0_f64; hidden];
+            for h_i in 0..hidden {
+                let mut acc = f64::from(b1[h_i]);
+                for f_i in 0..feat_dim {
+                    acc += f64::from(w1[h_i * feat_dim + f_i]) * feat[f_i];
+                }
+                hid[h_i] = acc.max(0.0);
+            }
+            for o_i in 0..out_dim {
+                let mut acc = f64::from(b2[o_i]);
+                for h_i in 0..hidden {
+                    acc += f64::from(w2[o_i * hidden + h_i]) * hid[h_i];
+                }
+                max_mp_err = max_mp_err.max((f64::from(out_sem[b * out_dim + o_i]) - acc).abs());
+            }
+        }
+        assert!(
+            max_mp_err < 1e-5,
+            "6-kp/5-mask MaskedPoolMlp max_err={max_mp_err}"
+        );
+    }
+
+    #[test]
+    fn proposal_fpn_dag_parses_three_output_p3_p4_p5_graph() {
+        use crate::vision_onnx_l0::{OnnxGraph, OnnxNode, OnnxTensor};
+
+        let mut inits: HashMap<String, OnnxTensor> = HashMap::new();
+        let mut add_conv = |name: &str, oc: usize, ic: usize, k: usize| {
+            inits.insert(
+                format!("{name}_w"),
+                OnnxTensor {
+                    name: format!("{name}_w"),
+                    dims: vec![oc, ic, k, k],
+                    data_type: 1,
+                    floats: vec![0.01_f32; oc * ic * k * k],
+                    ints: Vec::new(),
+                },
+            );
+            inits.insert(
+                format!("{name}_b"),
+                OnnxTensor {
+                    name: format!("{name}_b"),
+                    dims: vec![oc],
+                    data_type: 1,
+                    floats: vec![0.0_f32; oc],
+                    ints: Vec::new(),
+                },
+            );
+        };
+        add_conv("stem", 16, 3, 3);
+        add_conv("down4", 32, 16, 3);
+        add_conv("down5", 48, 32, 3);
+        add_conv("h3", 7, 16, 1);
+        add_conv("h4", 7, 32, 1);
+        add_conv("h5", 7, 48, 1);
+
+        let conv_node = |name: &str, inp: &str, out: &str, stride: i64, pad: i64| OnnxNode {
+            op_type: "Conv".to_owned(),
+            name: name.to_owned(),
+            inputs: vec![inp.to_owned(), format!("{name}_w"), format!("{name}_b")],
+            outputs: vec![out.to_owned()],
+            attr_ints: HashMap::from([("group".to_owned(), 1)]),
+            attr_int_lists: HashMap::from([
+                ("strides".to_owned(), vec![stride, stride]),
+                ("pads".to_owned(), vec![pad, pad, pad, pad]),
+            ]),
+            attr_strings: HashMap::new(),
+        };
+        let relu_node = |name: &str, inp: &str, out: &str| OnnxNode {
+            op_type: "Relu".to_owned(),
+            name: name.to_owned(),
+            inputs: vec![inp.to_owned()],
+            outputs: vec![out.to_owned()],
+            attr_ints: HashMap::new(),
+            attr_int_lists: HashMap::new(),
+            attr_strings: HashMap::new(),
+        };
+
+        let graph = OnnxGraph {
+            nodes: vec![
+                conv_node("stem", "images", "s1_c", 2, 1),
+                relu_node("r1", "s1_c", "s1"),
+                conv_node("down4", "s1", "s2_c", 2, 1),
+                relu_node("r2", "s2_c", "s2"),
+                conv_node("down5", "s2", "s3_c", 2, 1),
+                relu_node("r3", "s3_c", "s3"),
+                conv_node("h3", "s1", "p3", 1, 0),
+                conv_node("h4", "s2", "p4", 1, 0),
+                conv_node("h5", "s3", "p5", 1, 0),
+            ],
+            initializers: inits,
+            input_name: "images".to_owned(),
+            input_shape: vec![1, 3, 64, 64],
+            output_name: "p3".to_owned(),
+            output_shape: vec![1, 7, 32, 32],
+            outputs: vec![
+                ("p3".to_owned(), vec![1, 7, 32, 32]),
+                ("p4".to_owned(), vec![1, 7, 16, 16]),
+                ("p5".to_owned(), vec![1, 7, 8, 8]),
+            ],
+        };
+
+        let parsed = parse_proposal_fpn_dag(&graph).expect("parse 3-output FPN");
+        assert_eq!(parsed.p3_shape, [7, 32, 32]);
+        assert_eq!(parsed.p4_shape, [7, 16, 16]);
+        assert_eq!(parsed.p5_shape, Some([7, 8, 8]));
     }
 }
