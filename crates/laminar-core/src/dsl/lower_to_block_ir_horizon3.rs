@@ -1252,3 +1252,113 @@ pub(crate) fn build_gemm_bf16_u32(
     launch.block_dim = [128, 1, 1];
     build_tiled_gemm_bf16_mma(name, abi, launch, 16, 16, 32, false)
 }
+
+/// Builds a 4-pass-verified universal `BlockKernel` for canonical `laminar_gemv_bf16` and
+/// `laminar_lm_head_bf16_f32` (cooperative 2 rows/CTA, 4 warps/row, 32B SMEM).
+///
+/// Launch: `grid = [ceil(n / 2), m, 1]`, `block = [256, 1, 1]`.
+pub(crate) fn build_gemv_bf16_u32(
+    name: &str,
+    abi: KernelAbi,
+    mut launch: LaunchGeometry,
+    is_lm_head: bool,
+) -> BlockKernel {
+    launch.block_dim = [256, 1, 1];
+    let shared = pack_shared_allocs(&[("s_red", ScalarType::F32, 8)]);
+    let row_m = bid_y();
+    let w_id = warp_id();
+    let l_id = lane_id();
+    let sub_row = var("sub_row");
+    let sub_w = var("sub_w");
+    let row = var("row");
+    let acc = var("acc");
+    let x_base = var("x_base");
+    let w_base = var("w_base");
+    let c = var("c");
+    let out_idx = var("out_idx");
+    let tot = var("tot");
+
+    let store_stmts = if is_lm_head {
+        let v = var("v");
+        let sc = var("softcap");
+        let sc_v = select(
+            sc.clone().gt(f32_lit(0.0)),
+            sc.clone() * (v.clone() / sc).tanh(),
+            v.clone(),
+        );
+        vec![
+            l_let_f32("v", tot * var("out_mul")),
+            l_store_f32("y", out_idx, sc_v),
+        ]
+    } else {
+        vec![l_store_bf16("y", out_idx, tot)]
+    };
+
+    let body = vec![
+        early_return_if(row_m.clone().ge(var("m"))),
+        let_u32("sub_row", w_id.clone() >> u32_lit(2)),
+        let_u32("sub_w", w_id.clone() & u32_lit(3)),
+        let_u32("row", bid_x() * u32_lit(2) + sub_row.clone()),
+        let_f32("acc", f32_lit(0.0)),
+        lane_pred(
+            row.clone().lt(var("n")),
+            vec![
+                l_let_u64("x_base", row_m.clone().to_u64() * var("k").to_u64()),
+                l_let_u64("w_base", row.clone().to_u64() * var("k").to_u64()),
+                l_for_u32(
+                    "c",
+                    sub_w.clone() * u32_lit(32) + l_id.clone(),
+                    var("k"),
+                    u32_lit(128),
+                    vec![l_fma_assign(
+                        "acc",
+                        load_bf16("w", w_base + c.clone().to_u64()),
+                        load_bf16("x", x_base + c.to_u64()),
+                    )],
+                ),
+            ],
+        ),
+        assign("acc", warp_reduce_sum(acc.clone())),
+        lane_pred(
+            l_id.clone().eq_val(u32_lit(0)),
+            vec![l_store_shared_f32(
+                "s_red",
+                w_id,
+                acc,
+                AccessScope::DisjointPerLane,
+            )],
+        ),
+        sync_cta(),
+        lane_pred(
+            sub_w
+                .eq_val(u32_lit(0))
+                .and(l_id.eq_val(u32_lit(0)))
+                .and(row.clone().lt(var("n"))),
+            {
+                let base_w = sub_row * u32_lit(4);
+                let mut stmts = vec![
+                    l_let_f32(
+                        "tot",
+                        load_shared_f32("s_red", base_w.clone(), AccessScope::CrossWarp)
+                            + load_shared_f32(
+                                "s_red",
+                                base_w.clone() + u32_lit(1),
+                                AccessScope::CrossWarp,
+                            )
+                            + load_shared_f32(
+                                "s_red",
+                                base_w.clone() + u32_lit(2),
+                                AccessScope::CrossWarp,
+                            )
+                            + load_shared_f32("s_red", base_w + u32_lit(3), AccessScope::CrossWarp),
+                    ),
+                    l_let_u64("out_idx", row_m.to_u64() * var("n").to_u64() + row.to_u64()),
+                ];
+                stmts.extend(store_stmts);
+                stmts
+            },
+        ),
+    ];
+
+    mk_kernel(name, abi, launch, shared, body)
+}

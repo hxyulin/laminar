@@ -344,6 +344,61 @@ fn emit_u32_bf16_gemm_metal(
     sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
     let sig = sig_parts.join(",\n    ");
 
+    if spec.is_u32_bf16_gemv() {
+        let is_lm_head = spec.output_fusion == super::tiled_gemm_ir::OutputFusion::LmHead
+            || matches!(spec.out_enc, QuantEncoding::F32);
+        let store_stmt = if is_lm_head {
+            "float v = tot * p.out_mul;\n\
+                     if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);\n\
+                     y[ulong(row_m) * ulong(p.n) + row] = v;"
+        } else {
+            "y[ulong(row_m) * ulong(p.n) + row] = bfloat(tot);"
+        };
+        let _ = writeln!(
+            out,
+            "// Composable TiledGemm IR (dense BF16 cooperative 2-row/TG 4-SG/row GEMV / LM-head)\n\
+             kernel void {sym}(\n\
+                 {sig}\n\
+             ) {{\n\
+                 threadgroup float s_red[8];\n\
+                 uint sub_row = sg >> 2u;\n\
+                 uint sub_w = sg & 3u;\n\
+                 uint row = tgid.x * 2u + sub_row;\n\
+                 uint row_m = tgid.y;\n\
+                 if (row_m >= p.m) return;\n\
+                 float acc = 0.0f;\n\
+                 if (row < p.n) {{\n\
+                     device const bfloat* xr = x + ulong(row_m) * ulong(p.k);\n\
+                     device const bfloat* wr = w + ulong(row) * ulong(p.k);\n\
+                     if ((p.k & 3u) == 0u) {{\n\
+                         uint n4 = p.k >> 2u;\n\
+                         device const bfloat4* w4 = (device const bfloat4*)wr;\n\
+                         device const bfloat4* x4 = (device const bfloat4*)xr;\n\
+                         for (uint i = sub_w * 32u + lane; i < n4; i += 128u) {{\n\
+                             acc += dot(float4(w4[i]), float4(x4[i]));\n\
+                         }}\n\
+                     }} else {{\n\
+                         for (uint c = sub_w * 32u + lane; c < p.k; c += 128u) {{\n\
+                             acc = fma(float(wr[c]), float(xr[c]), acc);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 acc = simd_sum(acc);\n\
+                 if (lane == 0u) s_red[sg] = acc;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (sub_w == 0u && lane == 0u && row < p.n) {{\n\
+                     float tot = s_red[sub_row * 4u] + s_red[sub_row * 4u + 1u] + s_red[sub_row * 4u + 2u] + s_red[sub_row * 4u + 3u];\n\
+                     {store_stmt}\n\
+                 }}\n\
+             }}"
+        );
+        return [
+            (spec.n as u32).div_ceil(2).max(1),
+            (spec.m as u32).max(1),
+            1,
+        ];
+    }
+
     assert!(
         !(spec.bm <= 4 && spec.bn <= 8 && spec.extra_params.is_empty() && spec.epilogue.is_none()),
         "laminar_gemm_bf16_small_n is lowered by BlockIr Phase 2B"

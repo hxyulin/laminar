@@ -303,14 +303,181 @@ __device__ __forceinline__ void gqa_attn_bf16_impl(
         return;
     }
 
-    // Generic fallback for non-128 head_dim (<= 512) or gqa > 16; reuses 32 KiB s_kv (8192 floats = 4 warps * 2048).
-    float* s_o_fb = reinterpret_cast<float*>(s_kv) + warp * 512u;
+    // Fast register-resident 4-warp-parallel path for head_dim == 64 (SmolLM2 / small GQA):
+    // processes up to 4 query heads per KV load (0 SMEM inside token loop, 4x parallel K/V scan).
+    if (head_dim == 64u && gqa >= 1u && gqa <= 16u) {
+        float* s_o64 = reinterpret_cast<float*>(s_kv); // 4 warps * 4 heads * 64 floats = 4 KiB (fits in 32 KiB s_kv)
+        for (uint32_t r0 = 0u; r0 < gqa; r0 += 4u) {
+            const uint32_t rc = min(4u, gqa - r0);
+            float q0[4], q1[4], o0[4], o1[4], mr[4], lr[4];
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                o0[j] = 0.0f; o1[j] = 0.0f; mr[j] = -1e30f; lr[j] = 0.0f;
+                if (j < rc) {
+                    const uint64_t q_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + (qh0 + r0 + j)) * 64u + lane * 2u;
+                    const uint32_t raw = *reinterpret_cast<const uint32_t*>(q + q_off);
+                    q0[j] = siphon_dsl::bf16_lo(raw) * scale;
+                    q1[j] = siphon_dsl::bf16_hi(raw) * scale;
+                } else {
+                    q0[j] = 0.0f; q1[j] = 0.0f;
+                }
+            }
+            for (uint32_t p_idx = start_pos + warp; p_idx < end_pos; p_idx += 4u) {
+                const uint32_t slot = (is_ring != 0u) ? (p_idx % kv_cap) : p_idx;
+                const uint64_t kv_off = (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * 64u + lane * 2u;
+                const uint32_t kr = *reinterpret_cast<const uint32_t*>(kv_k_b + kv_off);
+                const uint32_t vr = *reinterpret_cast<const uint32_t*>(kv_v_b + kv_off);
+                const float k0 = siphon_dsl::bf16_lo(kr), k1 = siphon_dsl::bf16_hi(kr);
+                const float v0 = siphon_dsl::bf16_lo(vr), v1 = siphon_dsl::bf16_hi(vr);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    if (j < rc) {
+                        const float score = siphon_dsl::warp_sum_f32(fmaf(q0[j], k0, q1[j] * k1));
+                        const float m_new = fmaxf(mr[j], score);
+                        const float alpha = __expf(mr[j] - m_new);
+                        const float pw = __expf(score - m_new);
+                        o0[j] = fmaf(pw, v0, o0[j] * alpha);
+                        o1[j] = fmaf(pw, v1, o1[j] * alpha);
+                        lr[j] = fmaf(lr[j], alpha, pw);
+                        mr[j] = m_new;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (j < rc) {
+                    if (lane == 0u) { s_m[warp][j] = mr[j]; s_l[warp][j] = lr[j]; }
+                    s_o64[(warp * 4u + j) * 64u + lane * 2u] = o0[j];
+                    s_o64[(warp * 4u + j) * 64u + lane * 2u + 1u] = o1[j];
+                }
+            }
+            __syncthreads();
+            if (warp < rc) {
+                const uint32_t j = warp;
+                float m_tot = -1e30f;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 4u; ++w) if (s_l[w][j] > 0.0f) m_tot = fmaxf(m_tot, s_m[w][j]);
+                float a0 = 0.0f, a1 = 0.0f, l_tot = 0.0f;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 4u; ++w) {
+                    const float lw = s_l[w][j];
+                    if (lw > 0.0f) {
+                        const float ws = __expf(s_m[w][j] - m_tot);
+                        a0 = fmaf(s_o64[(w * 4u + j) * 64u + lane * 2u], ws, a0);
+                        a1 = fmaf(s_o64[(w * 4u + j) * 64u + lane * 2u + 1u], ws, a1);
+                        l_tot = fmaf(lw, ws, l_tot);
+                    }
+                }
+                const float inv_l = (l_tot > 0.0f) ? __fdividef(1.0f, l_tot) : 0.0f;
+                float res0 = a0 * inv_l, res1 = a1 * inv_l;
+                const uint64_t q_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + (qh0 + r0 + j)) * 64u + lane * 2u;
+                if (use_gate != 0u) {
+                    const uint32_t gr = *reinterpret_cast<const uint32_t*>(gate + q_off);
+                    res0 *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_lo(gr));
+                    res1 *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_hi(gr));
+                }
+                *reinterpret_cast<uint32_t*>(out_y + q_off) = siphon_dsl::pack_bf16x2(res0, res1);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    // Fast register-resident 4-warp-parallel path for head_dim == 256 (Gemma 3/4, Qwen 4):
+    // 128-bit uint4 K/V loads, 0 SMEM inside token loop, 4x parallel K/V scan.
+    if (head_dim == 256u && gqa >= 1u && gqa <= 16u) {
+        float* s_o256 = reinterpret_cast<float*>(s_kv); // 4 warps * 256 floats = 4 KiB
+        for (uint32_t r = 0u; r < gqa; ++r) {
+            const uint64_t q_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + (qh0 + r)) * 256u + lane * 8u;
+            const uint4 qr = *reinterpret_cast<const uint4*>(q + q_off);
+            const float qv[8] = {
+                siphon_dsl::bf16_lo(qr.x) * scale, siphon_dsl::bf16_hi(qr.x) * scale,
+                siphon_dsl::bf16_lo(qr.y) * scale, siphon_dsl::bf16_hi(qr.y) * scale,
+                siphon_dsl::bf16_lo(qr.z) * scale, siphon_dsl::bf16_hi(qr.z) * scale,
+                siphon_dsl::bf16_lo(qr.w) * scale, siphon_dsl::bf16_hi(qr.w) * scale
+            };
+            float ov[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float m_run = -1e30f, l_run = 0.0f;
+            for (uint32_t p_idx = start_pos + warp; p_idx < end_pos; p_idx += 4u) {
+                const uint32_t slot = (is_ring != 0u) ? (p_idx % kv_cap) : p_idx;
+                const uint64_t kv_off = (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * 256u + lane * 8u;
+                const uint4 kr = *reinterpret_cast<const uint4*>(kv_k_b + kv_off);
+                const uint4 vr = *reinterpret_cast<const uint4*>(kv_v_b + kv_off);
+                float dot = fmaf(qv[0], siphon_dsl::bf16_lo(kr.x), qv[1] * siphon_dsl::bf16_hi(kr.x));
+                dot = fmaf(qv[2], siphon_dsl::bf16_lo(kr.y), fmaf(qv[3], siphon_dsl::bf16_hi(kr.y), dot));
+                dot = fmaf(qv[4], siphon_dsl::bf16_lo(kr.z), fmaf(qv[5], siphon_dsl::bf16_hi(kr.z), dot));
+                dot = fmaf(qv[6], siphon_dsl::bf16_lo(kr.w), fmaf(qv[7], siphon_dsl::bf16_hi(kr.w), dot));
+                const float score = siphon_dsl::warp_sum_f32(dot);
+                const float m_new = fmaxf(m_run, score);
+                const float alpha = __expf(m_run - m_new);
+                const float pw = __expf(score - m_new);
+                ov[0] = fmaf(pw, siphon_dsl::bf16_lo(vr.x), ov[0] * alpha);
+                ov[1] = fmaf(pw, siphon_dsl::bf16_hi(vr.x), ov[1] * alpha);
+                ov[2] = fmaf(pw, siphon_dsl::bf16_lo(vr.y), ov[2] * alpha);
+                ov[3] = fmaf(pw, siphon_dsl::bf16_hi(vr.y), ov[3] * alpha);
+                ov[4] = fmaf(pw, siphon_dsl::bf16_lo(vr.z), ov[4] * alpha);
+                ov[5] = fmaf(pw, siphon_dsl::bf16_hi(vr.z), ov[5] * alpha);
+                ov[6] = fmaf(pw, siphon_dsl::bf16_lo(vr.w), ov[6] * alpha);
+                ov[7] = fmaf(pw, siphon_dsl::bf16_hi(vr.w), ov[7] * alpha);
+                l_run = fmaf(l_run, alpha, pw);
+                m_run = m_new;
+            }
+            if (lane == 0u) { s_m[warp][0] = m_run; s_l[warp][0] = l_run; }
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) s_o256[warp * 256u + lane * 8u + j] = ov[j];
+            __syncthreads();
+            if (warp == 0u) {
+                float m_tot = -1e30f;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 4u; ++w) if (s_l[w][0] > 0.0f) m_tot = fmaxf(m_tot, s_m[w][0]);
+                float ws[4], l_tot = 0.0f;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 4u; ++w) {
+                    ws[w] = (s_l[w][0] > 0.0f) ? __expf(s_m[w][0] - m_tot) : 0.0f;
+                    l_tot = fmaf(s_l[w][0], ws[w], l_tot);
+                }
+                const float inv_l = (l_tot > 0.0f) ? __fdividef(1.0f, l_tot) : 0.0f;
+                float out_r[8];
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    float a = 0.0f;
+                    #pragma unroll
+                    for (uint32_t w = 0u; w < 4u; ++w) a = fmaf(s_o256[w * 256u + lane * 8u + j], ws[w], a);
+                    out_r[j] = a * inv_l;
+                }
+                if (use_gate != 0u) {
+                    const uint4 gr = *reinterpret_cast<const uint4*>(gate + q_off);
+                    out_r[0] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_lo(gr.x));
+                    out_r[1] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_hi(gr.x));
+                    out_r[2] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_lo(gr.y));
+                    out_r[3] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_hi(gr.y));
+                    out_r[4] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_lo(gr.z));
+                    out_r[5] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_hi(gr.z));
+                    out_r[6] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_lo(gr.w));
+                    out_r[7] *= siphon_dsl::fast_sigmoid_f32(siphon_dsl::bf16_hi(gr.w));
+                }
+                uint4 ov4;
+                ov4.x = siphon_dsl::pack_bf16x2(out_r[0], out_r[1]);
+                ov4.y = siphon_dsl::pack_bf16x2(out_r[2], out_r[3]);
+                ov4.z = siphon_dsl::pack_bf16x2(out_r[4], out_r[5]);
+                ov4.w = siphon_dsl::pack_bf16x2(out_r[6], out_r[7]);
+                *reinterpret_cast<uint4*>(out_y + q_off) = ov4;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    // Generic fallback for other head_dims (<= 512) or gqa > 16; caches scaled Q and O in 32 KiB s_kv (4 warps * 2 * 512 floats = 16 KiB).
+    float* s_o_fb = reinterpret_cast<float*>(s_kv) + warp * 1024u;
+    float* s_q_fb = s_o_fb + 512u;
     for (uint32_t r = warp; r < gqa; r += 4u) {
         const uint32_t qh = qh0 + r;
         const uint64_t q_base = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(head_dim);
         float m_run = -1e30f;
         float l_run = 0.0f;
         for (uint32_t d = lane; d < head_dim; d += 32u) {
+            s_q_fb[d] = __bfloat162float(q[q_base + d]) * scale;
             s_o_fb[d] = 0.0f;
         }
         for (uint32_t p_idx = start_pos; p_idx < end_pos; ++p_idx) {
@@ -318,7 +485,7 @@ __device__ __forceinline__ void gqa_attn_bf16_impl(
             const uint64_t kv_base = (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * static_cast<uint64_t>(head_dim);
             float dot = 0.0f;
             for (uint32_t d = lane; d < head_dim; d += 32u) {
-                dot = fmaf(__bfloat162float(q[q_base + d]) * scale, __bfloat162float(kv_k_b[kv_base + d]), dot);
+                dot = fmaf(s_q_fb[d], __bfloat162float(kv_k_b[kv_base + d]), dot);
             }
             const float score = siphon_dsl::warp_sum_f32(dot);
             const float m_new = fmaxf(m_run, score);

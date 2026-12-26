@@ -1192,5 +1192,150 @@ pub(super) fn verify_gemm_suite(
         }
     }
 
+    // 19. laminar_gemv_bf16 (cooperative 2-row/CTA 4-warp/row GEMV, M=1 & M=3, K aligned & tail)
+    if cfg.matches_kernel("laminar_gemv_bf16") {
+        for (case_name, m, n, k, suite_tag) in [
+            (
+                "m1_n35_k256",
+                1usize,
+                35usize,
+                256usize,
+                VerifyInputSuite::NormalRandom,
+            ),
+            (
+                "m3_n17_k131_tail",
+                3usize,
+                17usize,
+                131usize,
+                VerifyInputSuite::PartialTileAndRingWrap,
+            ),
+        ] {
+            if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+                continue;
+            }
+            let x = synth_bf16(m * k, TestInputSuite::NormalRandom, 1031 + k as u64);
+            let w = synth_bf16(n * k, TestInputSuite::NormalRandom, 1032 + n as u64);
+            let ref_y = ref_gemm_bf16(&x, &w, m, n, k);
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&x),
+                GuardedBufArg::input_bf16(&w),
+                GuardedBufArg::output_bf16(m * n),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_gemv_bf16",
+                buf_indices: vec![0, 1, 2],
+                scalars: vec![
+                    ScalarArg::U32(m as u32),
+                    ScalarArg::U32(n as u32),
+                    ScalarArg::U32(k as u32),
+                ],
+                grid: [(n as u32).div_ceil(2), m as u32, 1],
+                block: [256, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            let contract = VerifyContract {
+                max_abs_err: 0.25,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            };
+            results.push(evaluate_output_contract(
+                "laminar_gemv_bf16",
+                case_name,
+                suite_tag,
+                &backend,
+                OutputElemFormat::Bf16,
+                &bf16_vec_to_f64(&ref_y),
+                &out.run1[2],
+                &out.run2[2],
+                out.guard_corrupted,
+                &contract,
+            ));
+        }
+    }
+
+    // 20. laminar_lm_head_bf16_f32 (cooperative 2-row/CTA LM head -> FP32 with out_mul & softcap)
+    if cfg.matches_kernel("laminar_lm_head_bf16_f32") {
+        for (case_name, m, n, k, out_mul, softcap, suite_tag) in [
+            (
+                "m1_n67_k256_plain",
+                1usize,
+                67usize,
+                256usize,
+                1.0_f32,
+                0.0_f32,
+                VerifyInputSuite::NormalRandom,
+            ),
+            (
+                "m3_n33_k131_softcap30",
+                3usize,
+                33usize,
+                131usize,
+                0.5_f32,
+                30.0_f32,
+                VerifyInputSuite::PartialTileAndRingWrap,
+            ),
+        ] {
+            if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+                continue;
+            }
+            let x = synth_bf16(m * k, TestInputSuite::NormalRandom, 1041 + k as u64);
+            let w = synth_bf16(n * k, TestInputSuite::NormalRandom, 1042 + n as u64);
+            let mut ref_y = vec![0.0_f64; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0.0_f64;
+                    for kk in 0..k {
+                        acc += f64::from(f32::from_bits(u32::from(x[r * k + kk]) << 16))
+                            * f64::from(f32::from_bits(u32::from(w[c * k + kk]) << 16));
+                    }
+                    let mut v = acc * f64::from(out_mul);
+                    if softcap > 0.0 {
+                        let sc = f64::from(softcap);
+                        v = sc * (v / sc).tanh();
+                    }
+                    ref_y[r * n + c] = v;
+                }
+            }
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&x),
+                GuardedBufArg::input_bf16(&w),
+                GuardedBufArg::output_f32(m * n),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_lm_head_bf16_f32",
+                buf_indices: vec![0, 1, 2],
+                scalars: vec![
+                    ScalarArg::U32(m as u32),
+                    ScalarArg::U32(n as u32),
+                    ScalarArg::U32(k as u32),
+                    ScalarArg::F32(out_mul),
+                    ScalarArg::F32(softcap),
+                ],
+                grid: [(n as u32).div_ceil(2), m as u32, 1],
+                block: [256, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            let contract = VerifyContract {
+                max_abs_err: 2e-2,
+                max_rel_l2_err: 2e-3,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            };
+            results.push(evaluate_output_contract(
+                "laminar_lm_head_bf16_f32",
+                case_name,
+                suite_tag,
+                &backend,
+                OutputElemFormat::F32,
+                &ref_y,
+                &out.run1[2],
+                &out.run2[2],
+                out.guard_corrupted,
+                &contract,
+            ));
+        }
+    }
+
     Ok(())
 }

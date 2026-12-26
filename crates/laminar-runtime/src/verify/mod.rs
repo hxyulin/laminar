@@ -967,6 +967,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_lm_head_nvfp4_f32",
     "laminar_gemv_int8_rowwise_f32",
     "laminar_gemm_bf16",
+    "laminar_gemv_bf16",
+    "laminar_lm_head_bf16_f32",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_gemm_fp8_b128_bf16",
@@ -1123,6 +1125,8 @@ fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {
         | "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16"
         | "laminar_lm_head_nvfp4_f32"
         | "laminar_gemm_bf16"
+        | "laminar_gemv_bf16"
+        | "laminar_lm_head_bf16_f32"
         | "laminar_gemm_bf16_small_n" => VerifySuiteFilter::Gemm,
 
         "laminar_rope_kv_append_bf16"

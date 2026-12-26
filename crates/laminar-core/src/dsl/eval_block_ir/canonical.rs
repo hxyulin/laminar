@@ -53,6 +53,8 @@ pub fn canonical_block_launch(
         | "laminar_relu2_bf16"
         | "laminar_clipped_swiglu_bf16"
         | "laminar_situ_bf16"
+        | "laminar_gelu_bf16"
+        | "laminar_geglu_bf16"
         | "laminar_add_inplace_bf16"
         | "laminar_attn_sigmoid_gate_bf16"
         | "laminar_conv2d_nchw_f32"
@@ -152,6 +154,9 @@ pub fn canonical_block_launch(
         }
         // GEMMs
         "laminar_gemm_bf16" => Some(([u(1)?.div_ceil(16), u(0)?.div_ceil(16), 1], [128, 1, 1])),
+        "laminar_gemv_bf16" | "laminar_lm_head_bf16_f32" => {
+            Some(([u(1)?.div_ceil(2), u(0)?, 1], [256, 1, 1]))
+        }
         "laminar_gemm_bf16_small_n" => {
             Some(([u(1)?.div_ceil(4), u(0)?.div_ceil(2), 1], [256, 1, 1]))
         }

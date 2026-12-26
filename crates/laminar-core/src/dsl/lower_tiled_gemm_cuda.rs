@@ -899,6 +899,76 @@ fn emit_u32_bf16_gemm_cuda(
     sig: &str,
     attrs: &str,
 ) -> [u32; 3] {
+    if spec.is_u32_bf16_gemv() {
+        let is_lm_head = spec.output_fusion == super::tiled_gemm_ir::OutputFusion::LmHead
+            || matches!(spec.out_enc, QuantEncoding::F32);
+        let store_stmt = if is_lm_head {
+            "float v = tot * out_mul;\n\
+                     if (softcap > 0.0f) v = softcap * siphon_dsl::fast_tanh_f32(v / softcap);\n\
+                     y[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(n) + row] = v;"
+        } else {
+            "y[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(n) + row] = __float2bfloat16_rn(tot);"
+        };
+        let _ = writeln!(
+            out,
+            "\n// Composable TiledGemm IR (dense BF16 cooperative 2-row/CTA 4-warp/row GEMV / LM-head, 32B SMEM, 0 spills)\n\
+             extern \"C\" __global__ {attrs} void {sym}(\n\
+                 {sig}\n\
+             ) {{\n\
+                 __shared__ float s_red[8];\n\
+                 const uint32_t tid = threadIdx.x;\n\
+                 const uint32_t warp = tid >> 5u;\n\
+                 const uint32_t lane = tid & 31u;\n\
+                 const uint32_t sub_row = warp >> 2u;\n\
+                 const uint32_t sub_w = warp & 3u;\n\
+                 const uint32_t row = blockIdx.x * 2u + sub_row;\n\
+                 const uint32_t row_m = blockIdx.y;\n\
+                 if (row_m >= m) return;\n\
+                 float acc = 0.0f;\n\
+                 if (row < n) {{\n\
+                     const __nv_bfloat16* xr = x + static_cast<uint64_t>(row_m) * static_cast<uint64_t>(k);\n\
+                     const __nv_bfloat16* wr = w + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);\n\
+                     if ((k & 7u) == 0u) {{\n\
+                         const uint32_t n_vec = k >> 3u;\n\
+                         const uint4* wv = reinterpret_cast<const uint4*>(wr);\n\
+                         const uint4* xv = reinterpret_cast<const uint4*>(xr);\n\
+                         for (uint32_t i = sub_w * 32u + lane; i < n_vec; i += 128u) {{\n\
+                             uint4 a;\n\
+                             asm volatile(\"ld.global.cs.v4.u32 {{%0,%1,%2,%3}}, [%4];\"\n\
+                                          : \"=r\"(a.x), \"=r\"(a.y), \"=r\"(a.z), \"=r\"(a.w)\n\
+                                          : \"l\"(wv + i));\n\
+                             const uint4 b = xv[i];\n\
+                             acc = fmaf(siphon_dsl::bf16_lo(a.x), siphon_dsl::bf16_lo(b.x), acc);\n\
+                             acc = fmaf(siphon_dsl::bf16_hi(a.x), siphon_dsl::bf16_hi(b.x), acc);\n\
+                             acc = fmaf(siphon_dsl::bf16_lo(a.y), siphon_dsl::bf16_lo(b.y), acc);\n\
+                             acc = fmaf(siphon_dsl::bf16_hi(a.y), siphon_dsl::bf16_hi(b.y), acc);\n\
+                             acc = fmaf(siphon_dsl::bf16_lo(a.z), siphon_dsl::bf16_lo(b.z), acc);\n\
+                             acc = fmaf(siphon_dsl::bf16_hi(a.z), siphon_dsl::bf16_hi(b.z), acc);\n\
+                             acc = fmaf(siphon_dsl::bf16_lo(a.w), siphon_dsl::bf16_lo(b.w), acc);\n\
+                             acc = fmaf(siphon_dsl::bf16_hi(a.w), siphon_dsl::bf16_hi(b.w), acc);\n\
+                         }}\n\
+                     }} else {{\n\
+                         for (uint32_t c = sub_w * 32u + lane; c < k; c += 128u) {{\n\
+                             acc = fmaf(__bfloat162float(wr[c]), __bfloat162float(xr[c]), acc);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 acc = siphon_dsl::warp_sum_f32(acc);\n\
+                 if (lane == 0u) s_red[warp] = acc;\n\
+                 __syncthreads();\n\
+                 if (sub_w == 0u && lane == 0u && row < n) {{\n\
+                     const float tot = s_red[sub_row * 4u] + s_red[sub_row * 4u + 1u] + s_red[sub_row * 4u + 2u] + s_red[sub_row * 4u + 3u];\n\
+                     {store_stmt}\n\
+                 }}\n\
+             }}"
+        );
+        return [
+            (spec.n as u32).div_ceil(2).max(1),
+            (spec.m as u32).max(1),
+            1,
+        ];
+    }
+
     assert!(
         !(spec.bm <= 4 && spec.bn <= 8 && spec.extra_params.is_empty() && spec.epilogue.is_none()),
         "laminar_gemm_bf16_small_n is lowered by BlockIr Phase 2B"

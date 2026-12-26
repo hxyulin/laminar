@@ -181,14 +181,21 @@ impl TiledGemmSpec {
         self.scalar_outer_scale && matches!(self.weight_enc, QuantEncoding::Nvfp4)
     }
 
-    /// Returns `true` when this descriptor uses the compact `u32` dims dense BF16 GEMM ABI
-    /// (`(x, w, y, m, n, k)` with `bf16 x bf16 -> bf16`).
+    /// Returns `true` when this descriptor uses the compact `u32` dims dense BF16 GEMM/GEMV ABI
+    /// (`(x, w, y, m, n, k[, out_mul, softcap])` with `bf16 x bf16 -> bf16|f32`).
     #[must_use]
     pub const fn is_u32_bf16(&self) -> bool {
         self.u32_dims
             && matches!(self.act_enc, QuantEncoding::Bf16)
             && matches!(self.weight_enc, QuantEncoding::Bf16)
-            && matches!(self.out_enc, QuantEncoding::Bf16)
+            && matches!(self.out_enc, QuantEncoding::Bf16 | QuantEncoding::F32)
+    }
+
+    /// Returns `true` when this descriptor is a dedicated cooperative 2-row/CTA dense BF16 GEMV
+    /// or LM-head projection (`bm == 1 && bn == 2`, 256 threads / 4 warps per row).
+    #[must_use]
+    pub const fn is_u32_bf16_gemv(&self) -> bool {
+        self.is_u32_bf16() && self.bm == 1 && self.bn == 2
     }
 
     /// Returns `true` when this descriptor uses the strided-slice `u32` dims ABI
@@ -439,7 +446,7 @@ impl TiledGemmSpec {
                 TileParam::Buffer {
                     name: "y".to_owned(),
                     role: ArgRole::Output,
-                    encoding: QuantEncoding::Bf16,
+                    encoding: self.out_enc,
                     read_only: false,
                     layout: MemLayout::RowMajor,
                     shape: None,
@@ -458,6 +465,16 @@ impl TiledGemmSpec {
                 name: "k".to_owned(),
                 encoding: QuantEncoding::U32,
             });
+            if self.output_fusion == OutputFusion::LmHead {
+                params.push(TileParam::Scalar {
+                    name: "out_mul".to_owned(),
+                    encoding: QuantEncoding::F32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "softcap".to_owned(),
+                    encoding: QuantEncoding::F32,
+                });
+            }
             return params;
         }
 
@@ -704,6 +721,9 @@ impl TiledGemmSpec {
             return 2 * 32 * 36 * 2 + extra;
         }
         if self.is_u32_bf16() {
+            if self.is_u32_bf16_gemv() {
+                return 8 * 4;
+            }
             if self.bm <= 4 && self.bn <= 8 {
                 return 8 * 8 * 4;
             }

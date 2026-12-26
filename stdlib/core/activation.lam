@@ -58,3 +58,33 @@ kernel laminar_situ_bf16(
         y[idx] = fma(xv, sigmoid(beta * xv), linear_beta * xv);
     }
 }
+
+#[doc("Canonical approximate-tanh GELU activation: y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gelu_bf16(
+    act x: bf16,
+    out y: bf16,
+    param n_elems: u32,
+) {
+    map idx in 0..n_elems {
+        let xv = x[idx];
+        let inner = 0.7978845608 * (xv + 0.044715 * xv * xv * xv);
+        y[idx] = 0.5 * xv * (1.0 + tanh(inner));
+    }
+}
+
+#[doc("Canonical GeGLU activation (Gemma 2/3/4): out = gelu_tanh(gate) * up.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_geglu_bf16(
+    act gate: bf16,
+    act up: bf16,
+    out y: bf16,
+    param n_elems: u32,
+) {
+    map idx in 0..n_elems {
+        let g = gate[idx];
+        let u = up[idx];
+        let inner = 0.7978845608 * (g + 0.044715 * g * g * g);
+        y[idx] = 0.5 * g * (1.0 + tanh(inner)) * u;
+    }
+}

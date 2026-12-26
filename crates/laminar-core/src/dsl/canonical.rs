@@ -83,6 +83,8 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_add_bias_bf16",
     "laminar_clipped_swiglu_bf16",
     "laminar_situ_bf16",
+    "laminar_gelu_bf16",
+    "laminar_geglu_bf16",
     "laminar_moe_router_group_topk",
     "laminar_attn_res_mix_bf16",
     "laminar_mhc_mix_bf16",
@@ -217,6 +219,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_relu2_bf16",
     "laminar_clipped_swiglu_bf16",
     "laminar_situ_bf16",
+    "laminar_gelu_bf16",
+    "laminar_geglu_bf16",
     "laminar_add_inplace_bf16",
     "laminar_add_bias_bf16",
     "laminar_attn_res_mix_bf16",
@@ -288,6 +292,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
     // Dense BF16, FP8 Block-32 UE8M0, & INT8 Rowwise GEMM/GEMV (4)
     "laminar_gemm_bf16",
+    "laminar_gemv_bf16",
+    "laminar_lm_head_bf16_f32",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_gemm_fp8_b128_bf16",
@@ -650,6 +656,8 @@ impl CanonicalBundleSpec {
             match wp {
                 CanonicalWeightPrecision::Bf16 => {
                     selected.insert("laminar_gemm_bf16");
+                    selected.insert("laminar_gemv_bf16");
+                    selected.insert("laminar_lm_head_bf16_f32");
                     selected.insert("laminar_gemm_bf16_small_n");
                 }
                 CanonicalWeightPrecision::Nvfp4W4A16 => {
@@ -1574,35 +1582,45 @@ mod tests {
             );
         }
 
-        // Dense BF16 decoder gets BF16/dense-MoE fast paths and must NOT bloat with FP8-B32, NVFP4, T16, or sparse NVFP4 attention fast paths.
+        // Pure dense BF16 decoder gets only the lean 21-kernel dense BF16 fast path (no MoE/FP8/NVFP4/T16 bloat).
         let bf16 = CanonicalBundleSpec::dense_bf16_decoder();
-        assert!(
-            bf16.selected_metal4_kernel_names()
-                .contains(&"laminar_bf16_gemm_f32_scale_m4_64x32x64")
-        );
         assert!(
             bf16.selected_metal4_kernel_names()
                 .contains(&"laminar_gemm_bf16_m4_64x32x64")
         );
         assert!(
             bf16.selected_metal4_aux_kernel_names()
-                .contains(&"laminar_bf16_gemm_f32_scale_fast_t1")
-        );
-        assert!(
-            bf16.selected_metal4_aux_kernel_names()
                 .contains(&"laminar_gemm_bf16_fast_4r_128b")
         );
         let bf16_src = emit_canonical_decoder_metal_source(&bf16).expect("emit dense BF16 Metal");
-        assert!(bf16_src.contains("laminar_bf16_gemm_f32_scale_m4_64x32x64"));
+        assert!(bf16_src.contains("laminar_gemm_bf16_m4_64x32x64"));
         assert!(!bf16_src.contains("laminar_fp8_b32_gemm_m4_64x32x64"));
         assert!(!bf16_src.contains("laminar_nvfp4_gemm_m4_64x32x64"));
         assert!(!bf16_src.contains("laminar_lm_head_nvfp4_f32_fast_m1"));
         assert!(!bf16_src.contains("laminar_lm_head_nvfp4_f32_fast_m2_8"));
-        assert!(bf16_src.contains("laminar_argmax_f32_fast_f4"));
-        assert!(bf16_src.contains("laminar_moe_int4_g128_gu_csr_m4_fast"));
-        assert!(bf16_src.contains("laminar_moe_int4_g128_dn_csr_m4_fast"));
+        assert!(!bf16_src.contains("laminar_moe_int4_g128_gu_csr_m4_fast"));
         assert!(!bf16_src.contains("laminar_t16_k2_gu_prefill_m4_16"));
         assert!(!bf16_src.contains("laminar_sparse_kv_attn_32q_m4_nvfp4_hd512"));
+
+        // Frontier BF16/MoE decoder gets full dense-MoE fast paths (INT4 MoE, F32-scale LM head, fast argmax).
+        let mut frontier_bf16 = bf16;
+        frontier_bf16.include_frontier_ops = true;
+        assert!(
+            frontier_bf16
+                .selected_metal4_kernel_names()
+                .contains(&"laminar_bf16_gemm_f32_scale_m4_64x32x64")
+        );
+        assert!(
+            frontier_bf16
+                .selected_metal4_aux_kernel_names()
+                .contains(&"laminar_bf16_gemm_f32_scale_fast_t1")
+        );
+        let frontier_src =
+            emit_canonical_decoder_metal_source(&frontier_bf16).expect("emit frontier BF16 Metal");
+        assert!(frontier_src.contains("laminar_bf16_gemm_f32_scale_m4_64x32x64"));
+        assert!(frontier_src.contains("laminar_argmax_f32_fast_f4"));
+        assert!(frontier_src.contains("laminar_moe_int4_g128_gu_csr_m4_fast"));
+        assert!(frontier_src.contains("laminar_moe_int4_g128_dn_csr_m4_fast"));
 
         // Raw 8 KiB T16 Pair-LUT must match payload of headered Pair-LUT for both K=2 and K=3.
         let raw_8k = build_t16_metal_pair_lut_8k_raw_bytes();

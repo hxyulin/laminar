@@ -59,6 +59,35 @@ kernel laminar_gemm_bf16 {
     );
 }
 
+#[doc("Canonical M=1 dense BF16 GEMV (2 rows/CTA, 4 warps/row, 32B SMEM, ld.global.cs.v4.u32).")]
+kernel laminar_gemv_bf16 {
+    tiled_gemm(
+        m = 1,
+        n = 1664,
+        k = 6656,
+        tile = (1, 2, 64),
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+        u32_dims = true,
+    );
+}
+
+#[doc("Canonical BF16 LM head producing FP32 logits with optional output multiplier and softcap.")]
+kernel laminar_lm_head_bf16_f32 {
+    tiled_gemm(
+        m = 1,
+        n = 131072,
+        k = 6656,
+        tile = (1, 2, 64),
+        weight = bf16,
+        act = bf16,
+        out = f32,
+        u32_dims = true,
+        fusion = lm_head,
+    );
+}
+
 #[doc("Canonical small-N dense BF16 GEMM (BM=2, BN=4, 8-warp K-reduction).")]
 kernel laminar_gemm_bf16_small_n(
     act x: bf16,

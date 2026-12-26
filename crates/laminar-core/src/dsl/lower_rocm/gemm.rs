@@ -1078,12 +1078,66 @@ fn emit_nvfp4_w4a4_fallback_body(out: &mut String, fusion: OutputFusion) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits ROCm dense BF16 cooperative 2-row GEMV/LM-head and 64x64 WMMA GEMM kernels."
+)]
 fn emit_u32_bf16_gemm_rocm(
     out: &mut String,
     sym: &str,
     spec: &TiledGemmSpec,
     sig: &str,
 ) -> ([u32; 3], [u32; 3]) {
+    if spec.is_u32_bf16_gemv() {
+        let is_lm_head = spec.output_fusion == OutputFusion::LmHead
+            || matches!(spec.out_enc, QuantEncoding::F32);
+        let store_stmt = if is_lm_head {
+            "float v = tot * out_mul;\n\
+                     if (softcap > 0.0f) v = softcap * tanhf(v / softcap);\n\
+                     y[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(n) + row] = v;"
+        } else {
+            "y[static_cast<uint64_t>(row_m) * static_cast<uint64_t>(n) + row] = laminar_rocm::f32_to_bf16(tot);"
+        };
+        let _ = writeln!(
+            out,
+            "\n// ROCm Dense BF16 cooperative 2-row/CTA 4-wave/row GEMV / LM-head (32B LDS, 0 spills)\n\
+             extern \"C\" __global__ __launch_bounds__(256) void {sym}(\n    {sig}\n) {{\n\
+                 __shared__ float s_red[8];\n\
+                 const uint32_t tid = threadIdx.x;\n\
+                 const uint32_t warp = tid >> 5u;\n\
+                 const uint32_t lane = tid & 31u;\n\
+                 const uint32_t sub_row = warp >> 2u;\n\
+                 const uint32_t sub_w = warp & 3u;\n\
+                 const uint32_t row = blockIdx.x * 2u + sub_row;\n\
+                 const uint32_t row_m = blockIdx.y;\n\
+                 if (row_m >= m) return;\n\
+                 float acc = 0.0f;\n\
+                 if (row < n) {{\n\
+                     const uint16_t* xr = x + static_cast<uint64_t>(row_m) * static_cast<uint64_t>(k);\n\
+                     const uint16_t* wr = w + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);\n\
+                     for (uint32_t c = sub_w * 32u + lane; c < k; c += 128u) {{\n\
+                         acc = fmaf(laminar_rocm::bf16_to_f32(wr[c]), laminar_rocm::bf16_to_f32(xr[c]), acc);\n\
+                     }}\n\
+                 }}\n\
+                 acc = laminar_rocm::warp_sum_f32(acc);\n\
+                 if (lane == 0u) s_red[warp] = acc;\n\
+                 __syncthreads();\n\
+                 if (sub_w == 0u && lane == 0u && row < n) {{\n\
+                     const float tot = s_red[sub_row * 4u] + s_red[sub_row * 4u + 1u] + s_red[sub_row * 4u + 2u] + s_red[sub_row * 4u + 3u];\n\
+                     {store_stmt}\n\
+                 }}\n\
+             }}"
+        );
+        return (
+            [
+                (spec.n as u32).div_ceil(2).max(1),
+                (spec.m as u32).max(1),
+                1,
+            ],
+            [256, 1, 1],
+        );
+    }
+
     let store_out = match spec.out_enc {
         QuantEncoding::F32 => "y[static_cast<uint64_t>(r) * n + c] = acc[mi][ni][i];",
         _ => "y[static_cast<uint64_t>(r) * n + c] = laminar_rocm::f32_to_bf16(acc[mi][ni][i]);",

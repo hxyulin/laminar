@@ -48,6 +48,8 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_layernorm_bf16",
     "laminar_swiglu_bf16",
     "laminar_relu2_bf16",
+    "laminar_gelu_bf16",
+    "laminar_geglu_bf16",
     "laminar_clipped_swiglu_bf16",
     "laminar_situ_bf16",
     "laminar_add_inplace_bf16",
@@ -83,6 +85,8 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_lm_head_nvfp4_f32",
     "laminar_gemv_int8_rowwise_f32",
     "laminar_gemm_bf16",
+    "laminar_gemv_bf16",
+    "laminar_lm_head_bf16_f32",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     // Attention & RoPE (19)
