@@ -53,6 +53,8 @@ pub mod lower_attention_metal;
 #[cfg(feature = "backend-vulkan")]
 pub mod lower_canonical_vulkan;
 #[cfg(feature = "backend-cuda")]
+pub mod lower_collective_cuda;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_contract_cuda;
 #[cfg(feature = "backend-metal")]
 pub mod lower_contract_metal;
@@ -390,6 +392,34 @@ pub fn emit_dosa_indexer_metal_source() -> anyhow::Result<String> {
     #[cfg(not(feature = "backend-metal"))]
     {
         anyhow::bail!("laminar-core was built without the `backend-metal` feature")
+    }
+}
+
+/// Canonical symbol names emitted by [`emit_collective_cuda_source`].
+pub const COLLECTIVE_CUDA_KERNEL_NAMES: &[&str] = &[
+    "laminar_tp_allreduce_1shot_bf16",
+    "laminar_tp_allreduce_res_rmsnorm_bf16",
+    "laminar_tp_reduce_slices_bf16",
+    "laminar_pp_quant_fp8_e4m3_rows",
+    "laminar_pp_dequant_fp8_e4m3_rows",
+];
+
+/// Emits the canonical multi-GPU Tensor-Parallel (TP) collective and Pipeline-Parallel (PP)
+/// activation compression CUDA C++ kernel bundle for `arch`.
+///
+/// # Errors
+/// Returns an error if `laminar-core` was built without the `backend-cuda` feature.
+pub fn emit_collective_cuda_source(arch: TargetArch) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-cuda")]
+    {
+        Ok(lower_collective_cuda::emit_collective_cuda_source_inner(
+            arch,
+        ))
+    }
+    #[cfg(not(feature = "backend-cuda"))]
+    {
+        let _ = arch;
+        anyhow::bail!("laminar-core was built without the `backend-cuda` feature")
     }
 }
 

@@ -457,6 +457,8 @@ pub enum CanonicalAttentionKind {
     GqaBatched,
     /// Multi-CTA Split-K FlashDecoding + log-sum-exp reduction.
     GqaSplitK,
+    /// Weighted RMSNorm Q/K normalization + RoPE + BF16 KV append (`Qwen 3` / `Gemma 3` 128-dim).
+    GqaWeightedQkNorm,
 }
 
 /// Mixture-of-Experts op family requested for a canonical decoder bundle.
@@ -693,11 +695,17 @@ impl CanonicalBundleSpec {
         let want_splitk = self
             .attention_modes
             .contains(&CanonicalAttentionKind::GqaSplitK);
+        let want_weighted_qk = self
+            .attention_modes
+            .contains(&CanonicalAttentionKind::GqaWeightedQkNorm);
 
         if want_bf16_kv {
             if want_single {
                 selected.insert("laminar_qk_norm_rope_kv_append_bf16");
                 selected.insert("laminar_gqa_attn_bf16");
+            }
+            if want_weighted_qk {
+                selected.insert("laminar_dflash_qk_norm_rope_kv_append");
             }
             if want_batched {
                 selected.insert("laminar_qk_norm_rope_kv_append_bf16_batched");
