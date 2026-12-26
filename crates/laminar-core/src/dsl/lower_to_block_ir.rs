@@ -249,6 +249,7 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
     "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
     "laminar_rope_interleaved_partial_bf16",
+    "laminar_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",

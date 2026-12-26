@@ -204,7 +204,7 @@ pub fn canonical_block_launch(
         "laminar_gqa_attn_splitk_reduce" => Some(([u(1)?, u(0)?, 1], [u(2)?.max(1), 1, 1])),
         "laminar_indexer_score_bf16" => Some(([u(3)?, u(0)?, 1], [128, 1, 1])),
         "laminar_rope_interleaved_partial_bf16" => Some(([u(1)?, u(0)?, 1], [64, 1, 1])),
-        "laminar_qk_norm_rope_kv_append_bf16" => {
+        "laminar_rope_kv_append_bf16" | "laminar_qk_norm_rope_kv_append_bf16" => {
             Some(([u(2)? + u(3)?, u(1)?, 1], [(u(4)? / 2).max(1), 1, 1]))
         }
         "laminar_qk_norm_rope_kv_append_bf16_batched" => {

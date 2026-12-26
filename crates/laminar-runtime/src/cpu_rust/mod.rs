@@ -85,7 +85,8 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
-    // Attention & RoPE (16)
+    // Attention & RoPE (17)
+    "laminar_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",

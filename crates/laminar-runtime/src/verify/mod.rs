@@ -973,6 +973,7 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gemm_int4_g128_bf16",
     "laminar_bmm_strided_bf16",
     // Attention: QK-Norm / RoPE / KV-Append + GQA / Sparse / Indexer (16)
+    "laminar_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
@@ -1122,7 +1123,8 @@ fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {
         | "laminar_gemm_bf16"
         | "laminar_gemm_bf16_small_n" => VerifySuiteFilter::Gemm,
 
-        "laminar_qk_norm_rope_kv_append_bf16"
+        "laminar_rope_kv_append_bf16"
+        | "laminar_qk_norm_rope_kv_append_bf16"
         | "laminar_qk_norm_rope_kv_append_bf16_batched"
         | "laminar_qk_norm_kv_append_nvfp4"
         | "laminar_qk_norm_kv_append_nvfp4_batched"

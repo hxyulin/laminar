@@ -95,6 +95,7 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_delta_rule_step_bf16",
     "laminar_gqa_attn_sink_bf16",
     "laminar_rope_interleaved_partial_bf16",
+    "laminar_rope_kv_append_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
@@ -293,7 +294,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_int4_g128_bf16",
     "laminar_bmm_strided_bf16",
     "laminar_gemv_int8_rowwise_f32",
-    // Attention & RoPE (16)
+    // Attention & RoPE (17)
+    "laminar_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
