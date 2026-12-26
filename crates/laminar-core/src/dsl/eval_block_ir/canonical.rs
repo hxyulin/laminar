@@ -183,9 +183,9 @@ pub fn canonical_block_launch(
         }
         "laminar_dflash_selector_score" => Some(([u(2)?, u(1)?, 1], [256, 1, 1])),
         "laminar_dflash_qk_norm_rope_kv_append" => {
-            let (n_toks, n_q, n_kv, head_dim, do_q) = (u(1)?, u(2)?, u(3)?, u(4)?, u(8)?);
+            let (n_toks, n_q, n_kv, do_q) = (u(1)?, u(2)?, u(3)?, u(8)?);
             let gx = if do_q != 0 { n_q + n_kv } else { n_kv };
-            Some(([gx, n_toks, 1], [(head_dim / 2).max(1), 1, 1]))
+            Some(([gx, n_toks, 1], [64, 1, 1]))
         }
         // Attention & RoPE
         "laminar_gqa_attn_bf16" | "laminar_gqa_attn_sink_bf16" => {
@@ -205,10 +205,12 @@ pub fn canonical_block_launch(
         "laminar_indexer_score_bf16" => Some(([u(3)?, u(0)?, 1], [128, 1, 1])),
         "laminar_rope_interleaved_partial_bf16" => Some(([u(1)?, u(0)?, 1], [64, 1, 1])),
         "laminar_rope_kv_append_bf16" | "laminar_qk_norm_rope_kv_append_bf16" => {
-            Some(([u(2)? + u(3)?, u(1)?, 1], [(u(4)? / 2).max(1), 1, 1]))
+            Some(([u(2)? + u(3)?, u(1)?, 1], [64, 1, 1]))
         }
-        "laminar_qk_norm_rope_kv_append_bf16_batched" => {
-            Some(([u(1)? + u(2)?, u(0)?, 1], [(u(3)? / 2).max(1), 1, 1]))
+        "laminar_rope_kv_append_bf16_batched"
+        | "laminar_weighted_qk_norm_rope_kv_append_bf16_batched"
+        | "laminar_qk_norm_rope_kv_append_bf16_batched" => {
+            Some(([u(1)? + u(2)?, u(0)?, 1], [64, 1, 1]))
         }
         "laminar_qk_norm_kv_append_nvfp4" => {
             Some(([u(2)? + u(3)?, u(1)?, 1], [u(4)?.max(1), 1, 1]))
@@ -259,6 +261,30 @@ pub fn eval_canonical_block_ir(
                 end <= kv_cap,
                 "laminar_rope_kv_append_bf16: linear end ({end}) exceeds kv_cap ({kv_cap})"
             );
+        }
+    } else if matches!(
+        symbol,
+        "laminar_rope_kv_append_bf16_batched"
+            | "laminar_weighted_qk_norm_rope_kv_append_bf16_batched"
+    ) {
+        let u = |idx: usize| -> anyhow::Result<u32> {
+            match scalars.get(idx) {
+                Some(EvalScalar::U32(v)) => Ok(*v),
+                _ => anyhow::bail!("{symbol}: missing u32 scalar at index {idx}"),
+            }
+        };
+        let is_weighted = symbol == "laminar_weighted_qk_norm_rope_kv_append_bf16_batched";
+        let (head_dim, kv_cap, is_ring) = if is_weighted {
+            (u(3)?, u(6)?, u(7)?)
+        } else {
+            (u(3)?, u(5)?, u(6)?)
+        };
+        anyhow::ensure!(
+            head_dim > 0 && head_dim.is_multiple_of(2),
+            "{symbol}: head_dim ({head_dim}) must be positive and even"
+        );
+        if is_ring != 0 {
+            anyhow::ensure!(kv_cap > 0, "{symbol}: ring mode requires kv_cap > 0");
         }
     }
     let compiled = canonical_compiled_block_kernel(symbol)

@@ -433,6 +433,10 @@ pub struct Metal4FastPathFlags {
     /// Shared-KV NVFP4 MQA FlashAttention (`hd=512`, `32Q` and `64Q` tiles, with optional fused
     /// inverse tail RoPE epilogue).
     pub sparse_kv_attn_nvfp4_hd512: bool,
+    /// Lean dense BF16 GEMV/GEMM (`1r`/`2r`/`4r`/`coop`, `t2..t8`) + Metal 4 `matmul2d`
+    /// (`16x32x64`, `64x32x64`, `128x64x64`) fast paths without MoE/MLA/Hy4.1 kernels.
+    #[serde(default)]
+    pub dense_bf16_fast: bool,
     /// Zero-TGEMEM `M=1..8` GEMV/MoE + Metal 4 `matmul2d` prefill fast paths for Dense BF16,
     /// FP8-B128, Strided BF16 BMM, and INT4-G128 MoE.
     pub dense_moe_fast: bool,
@@ -453,6 +457,7 @@ impl Metal4FastPathFlags {
             t16_verify: true,
             macro_fused: true,
             sparse_kv_attn_nvfp4_hd512: true,
+            dense_bf16_fast: true,
             dense_moe_fast: true,
         }
     }
@@ -470,6 +475,7 @@ impl Metal4FastPathFlags {
             || self.t16_verify
             || self.macro_fused
             || self.sparse_kv_attn_nvfp4_hd512
+            || self.dense_bf16_fast
             || self.dense_moe_fast)
     }
 
@@ -546,11 +552,15 @@ impl Metal4FastPathFlags {
                 "laminar_sparse_kv_attn_64q_m4_nvfp4_hd512",
             ]);
         }
-        if self.dense_moe_fast {
+        if self.dense_bf16_fast || self.dense_moe_fast {
             names.extend_from_slice(&[
                 "laminar_gemm_bf16_m4_16x32x64",
                 "laminar_gemm_bf16_m4_64x32x64",
                 "laminar_gemm_bf16_m4_128x64x64",
+            ]);
+        }
+        if self.dense_moe_fast {
+            names.extend_from_slice(&[
                 "laminar_gemm_fp8_b128_m4_16x32x64",
                 "laminar_gemm_fp8_b128_m4_64x32x64",
                 "laminar_gemm_fp8_b128_m4_128x64x64",
@@ -756,7 +766,7 @@ impl Metal4FastPathFlags {
                 "laminar_wkv_norm_rope_swa_nvfp4_hd512",
             ]);
         }
-        if self.dense_moe_fast {
+        if self.dense_bf16_fast || self.dense_moe_fast {
             names.extend_from_slice(&[
                 "laminar_gemm_bf16_fast_1r_128b",
                 "laminar_gemm_bf16_fast_2r_128b",
@@ -776,6 +786,10 @@ impl Metal4FastPathFlags {
                 "laminar_gemm_bf16_fast_16l2r_t6",
                 "laminar_gemm_bf16_fast_16l2r_t7",
                 "laminar_gemm_bf16_fast_16l2r_t8",
+            ]);
+        }
+        if self.dense_moe_fast {
+            names.extend_from_slice(&[
                 "laminar_gemm_fp8_b128_fast_2r_u4",
                 "laminar_gemm_fp8_b128_fast_4r_u4",
                 "laminar_gemm_fp8_b128_fast_2r_u4_256",

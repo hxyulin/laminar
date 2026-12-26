@@ -54,6 +54,8 @@ pub fn append_canonical_metal4_fast_paths(out: &mut String, flags: Metal4FastPat
         metal4_mla_fast::emit_metal4_mla_fast_kernels(out);
         metal4_relu2_sparse::emit_metal4_relu2_sparse_kernels(out);
         metal4_prefill_indexer_fast::emit_metal4_prefill_indexer_fast_kernels(out);
+    } else if flags.dense_bf16_fast {
+        metal4_dense_moe::emit_metal4_dense_bf16_kernels(out);
     }
     if flags.dense_moe_fast || flags.nvfp4_fast {
         metal4_decode_fast::emit_metal4_decode_fast_kernels(

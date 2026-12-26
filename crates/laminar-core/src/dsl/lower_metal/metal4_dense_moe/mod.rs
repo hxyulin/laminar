@@ -169,6 +169,62 @@ const M4_ENTRY_OPEN_MSL: &str = r"#if defined(__METAL_VERSION__) && __METAL_VERS
 const M4_ENTRY_CLOSE_MSL: &str = r"#endif
 ";
 
+/// Emits lean Dense BF16 GEMV (`1r`/`2r`/`4r`/`coop`, `t2..=t8`) and Apple10 Metal 4
+/// `matmul2d` (`16x32x64`, `64x32x64`, `128x64x64`) fast paths without MoE/FP8/INT4/BMM shaders.
+pub(super) fn emit_metal4_dense_bf16_kernels(out: &mut String) {
+    out.push_str(
+        "\n// --- Laminar Dense BF16 Metal Fast Paths ---\n\
+         namespace laminar_dm {\n\
+         struct GemmDimsParams {\n\
+             uint m;\n\
+             uint n;\n\
+             uint k;\n\
+         };\n",
+    );
+    out.push_str(bf16_bmm::BF16_HELPERS_MSL);
+    out.push_str(M4_HELPER_OPEN_MSL);
+    out.push_str(bf16_bmm::BF16_M4_HELPER_MSL);
+    out.push_str(M4_HELPER_CLOSE_MSL);
+    out.push_str(DENSE_MOE_COMMON_TAIL_MSL);
+
+    out.push_str(bf16_bmm::BF16_ENTRYPOINTS_MSL);
+    out.push_str(M4_ENTRY_OPEN_MSL);
+    out.push_str(bf16_bmm::BF16_M4_ENTRYPOINTS_MSL);
+    out.push_str(M4_ENTRY_CLOSE_MSL);
+
+    for nt in 2u32..=8u32 {
+        let _ = write!(
+            out,
+            r"
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_bf16_fast_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    laminar_dm::bf16_gemm_tn_impl<{nt}u>(x, w, y, p, tgid, sg, lane);
+}}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void laminar_gemm_bf16_fast_16l2r_t{nt}(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant laminar_dm::GemmDimsParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {{
+    laminar_dm::bf16_gemm_16l2r_tn_impl<{nt}u>(x, w, y, p, tgid, tid);
+}}
+"
+        );
+    }
+}
+
 /// Emits all Dense BF16, FP8-B128, Strided BMM, and INT4-G128 MoE Metal 3.1+ & Metal 4 fast paths.
 #[expect(
     clippy::too_many_lines,

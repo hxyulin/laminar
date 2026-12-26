@@ -303,16 +303,16 @@ __device__ __forceinline__ void gqa_attn_bf16_impl(
         return;
     }
 
-    // Generic fallback for non-128 head_dim or gqa > 16
+    // Generic fallback for non-128 head_dim (<= 512) or gqa > 16; reuses 32 KiB s_kv (8192 floats = 4 warps * 2048).
+    float* s_o_fb = reinterpret_cast<float*>(s_kv) + warp * 512u;
     for (uint32_t r = warp; r < gqa; r += 4u) {
         const uint32_t qh = qh0 + r;
         const uint64_t q_base = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(head_dim);
         float m_run = -1e30f;
         float l_run = 0.0f;
-        for (uint32_t d0 = lane; d0 < head_dim; d0 += 32u) {
-            out_y[q_base + d0] = __float2bfloat16_rn(0.0f);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            s_o_fb[d] = 0.0f;
         }
-        float o_val = 0.0f;
         for (uint32_t p_idx = start_pos; p_idx < end_pos; ++p_idx) {
             const uint32_t slot = (is_ring != 0u) ? (p_idx % kv_cap) : p_idx;
             const uint64_t kv_base = (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * static_cast<uint64_t>(head_dim);
@@ -324,16 +324,17 @@ __device__ __forceinline__ void gqa_attn_bf16_impl(
             const float m_new = fmaxf(m_run, score);
             const float alpha = __expf(m_run - m_new);
             const float pw = __expf(score - m_new);
-            if (lane < head_dim) {
-                o_val = fmaf(pw, __bfloat162float(kv_v_b[kv_base + lane]), o_val * alpha);
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                s_o_fb[d] = fmaf(pw, __bfloat162float(kv_v_b[kv_base + d]), s_o_fb[d] * alpha);
             }
             l_run = fmaf(l_run, alpha, pw);
             m_run = m_new;
         }
-        if (lane < head_dim) {
-            float res = (l_run > 0.0f) ? (o_val / l_run) : 0.0f;
-            if (use_gate != 0u) res *= siphon_dsl::fast_sigmoid_f32(__bfloat162float(gate[q_base + lane]));
-            out_y[q_base + lane] = __float2bfloat16_rn(res);
+        const float inv_l = (l_run > 0.0f) ? __fdividef(1.0f, l_run) : 0.0f;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            float res = s_o_fb[d] * inv_l;
+            if (use_gate != 0u) res *= siphon_dsl::fast_sigmoid_f32(__bfloat162float(gate[q_base + d]));
+            out_y[q_base + d] = __float2bfloat16_rn(res);
         }
     }
 }

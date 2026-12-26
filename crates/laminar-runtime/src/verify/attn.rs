@@ -129,6 +129,179 @@ fn verify_rope_kv_append(
     ])
 }
 
+/// Runs `laminar_rope_kv_append_bf16_batched` or `laminar_weighted_qk_norm_rope_kv_append_bf16_batched`
+/// and checks Q, in-place K, the per-slot K cache, and bit-exact V cache.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "verifies batched plain-RoPE and weighted QK-norm + RoPE across linear and wrapped rings"
+)]
+fn verify_rope_kv_append_batched(
+    exec: &mut GpuExecutor,
+    guard: usize,
+    symbol: &'static str,
+    weighted: bool,
+    case: &str,
+    pos_ids: &[u32],
+    head_dim: usize,
+    kv_cap: usize,
+    is_ring: bool,
+) -> anyhow::Result<[VerifyCaseResult; 4]> {
+    let (n_q, n_kv, batch) = (6usize, 2usize, pos_ids.len());
+    let rope_theta = 500_000.0_f32;
+    let eps = 1e-6_f32;
+    let backend = exec.label().to_owned();
+    let row_w = n_kv * head_dim;
+    let slot_kv_stride = kv_cap * row_w;
+
+    let q = synth_bf16(batch * n_q * head_dim, TestInputSuite::NormalRandom, 1031);
+    let k = synth_bf16(batch * n_kv * head_dim, TestInputSuite::NormalRandom, 1032);
+    let v = synth_bf16(batch * n_kv * head_dim, TestInputSuite::NormalRandom, 1033);
+    let q_w = synth_bf16(head_dim, TestInputSuite::NormalRandom, 1034);
+    let k_w = synth_bf16(head_dim, TestInputSuite::NormalRandom, 1035);
+    let kv_k = synth_bf16(batch * slot_kv_stride, TestInputSuite::NormalRandom, 1036);
+    let kv_v = synth_bf16(batch * slot_kv_stride, TestInputSuite::NormalRandom, 1037);
+
+    let half = head_dim / 2;
+    let transform = |x: &[u16], w: &[u16], heads: usize| -> Vec<f64> {
+        let mut out = bf16_vec_to_f64(x);
+        let wf = bf16_vec_to_f64(w);
+        for (i, head) in out.chunks_exact_mut(head_dim).enumerate() {
+            let row = i / heads;
+            let pos = f64::from(pos_ids[row]);
+            let inv = if weighted {
+                let ss: f64 = head.iter().map(|&v| v * v).sum();
+                1.0 / (ss / head_dim as f64 + f64::from(eps)).sqrt()
+            } else {
+                1.0
+            };
+            for d in 0..half {
+                let angle = pos * f64::from(rope_theta).powf(-((2 * d) as f64) / head_dim as f64);
+                let (sin, cos) = angle.sin_cos();
+                let mut x0 = head[d] * inv;
+                let mut x1 = head[d + half] * inv;
+                if weighted {
+                    x0 *= wf[d];
+                    x1 *= wf[d + half];
+                }
+                head[d] = x0 * cos - x1 * sin;
+                head[d + half] = x1 * cos + x0 * sin;
+            }
+        }
+        out
+    };
+    let to_cache = |init: &[u16], rows: &[f64]| -> Vec<f64> {
+        let mut cache = bf16_vec_to_f64(init);
+        for (b, row) in rows.chunks_exact(row_w).enumerate() {
+            let pos = pos_ids[b] as usize;
+            let slot = if is_ring { pos % kv_cap } else { pos };
+            let off = b * slot_kv_stride + slot * row_w;
+            cache[off..off + row_w].copy_from_slice(row);
+        }
+        cache
+    };
+
+    let pos_bytes: Vec<u8> = pos_ids.iter().flat_map(|p| p.to_le_bytes()).collect();
+    let (bufs, buf_indices, scalars, k_cache_idx, v_cache_idx) = if weighted {
+        (
+            vec![
+                GuardedBufArg::inout_bf16(&q),
+                GuardedBufArg::inout_bf16(&k),
+                GuardedBufArg::input_bf16(&v),
+                GuardedBufArg::input_bf16(&q_w),
+                GuardedBufArg::input_bf16(&k_w),
+                GuardedBufArg::inout_bf16(&kv_k),
+                GuardedBufArg::inout_bf16(&kv_v),
+                GuardedBufArg::input_u8(pos_bytes),
+            ],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            vec![
+                ScalarArg::U32(batch as u32),
+                ScalarArg::U32(n_q as u32),
+                ScalarArg::U32(n_kv as u32),
+                ScalarArg::U32(head_dim as u32),
+                ScalarArg::F32(eps),
+                ScalarArg::F32(rope_theta),
+                ScalarArg::U32(kv_cap as u32),
+                ScalarArg::U32(u32::from(is_ring)),
+                ScalarArg::U32(slot_kv_stride as u32),
+            ],
+            5,
+            6,
+        )
+    } else {
+        (
+            vec![
+                GuardedBufArg::inout_bf16(&q),
+                GuardedBufArg::inout_bf16(&k),
+                GuardedBufArg::input_bf16(&v),
+                GuardedBufArg::inout_bf16(&kv_k),
+                GuardedBufArg::inout_bf16(&kv_v),
+                GuardedBufArg::input_u8(pos_bytes),
+            ],
+            vec![0, 1, 2, 3, 4, 5],
+            vec![
+                ScalarArg::U32(batch as u32),
+                ScalarArg::U32(n_q as u32),
+                ScalarArg::U32(n_kv as u32),
+                ScalarArg::U32(head_dim as u32),
+                ScalarArg::F32(rope_theta),
+                ScalarArg::U32(kv_cap as u32),
+                ScalarArg::U32(u32::from(is_ring)),
+                ScalarArg::U32(slot_kv_stride as u32),
+            ],
+            3,
+            4,
+        )
+    };
+    let steps = vec![DispatchStep {
+        symbol,
+        buf_indices,
+        scalars,
+        grid: [(n_q + n_kv) as u32, batch as u32, 1],
+        block: [64, 1, 1],
+    }];
+    let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+    let contract = VerifyContract {
+        max_abs_err: 0.08,
+        max_rel_l2_err: 2.0e-2,
+        guard_canary_bytes: guard,
+        ..VerifyContract::default()
+    };
+    let exact_contract = VerifyContract {
+        max_abs_err: 0.0,
+        max_rel_l2_err: 0.0,
+        guard_canary_bytes: guard,
+        ..VerifyContract::default()
+    };
+    let check = |name: &str, want: &[f64], buf: usize, c: &VerifyContract| {
+        evaluate_output_contract(
+            symbol,
+            &format!("{case}_{name}"),
+            VerifyInputSuite::PartialTileAndRingWrap,
+            &backend,
+            OutputElemFormat::Bf16,
+            want,
+            &out.run1[buf],
+            &out.run2[buf],
+            out.guard_corrupted,
+            c,
+        )
+    };
+    let rot_k = transform(&k, &k_w, n_kv);
+    Ok([
+        check("q", &transform(&q, &q_w, n_q), 0, &contract),
+        check("k", &rot_k, 1, &contract),
+        check("kv_k", &to_cache(&kv_k, &rot_k), k_cache_idx, &contract),
+        check(
+            "kv_v",
+            &to_cache(&kv_v, &bf16_vec_to_f64(&v)),
+            v_cache_idx,
+            &exact_contract,
+        ),
+    ])
+}
+
 type GqaAttnCase<'a> = (
     &'a str,
     usize,
@@ -262,6 +435,46 @@ pub(super) fn verify_attn_suite(
         ] {
             results.extend(verify_rope_kv_append(
                 exec, guard, case, pos0, kv_cap, is_ring,
+            )?);
+        }
+    }
+
+    // 10c. laminar_rope_kv_append_bf16_batched (linear + wrapped ring, hd=64 & hd=128)
+    if cfg.matches_kernel("laminar_rope_kv_append_bf16_batched") {
+        for (case, pos_ids, head_dim, kv_cap, is_ring) in [
+            ("linear_hd128", &[2u32, 7, 13][..], 128usize, 16usize, false),
+            ("ring_wrap_hd64", &[5u32, 67, 131][..], 64, 32, true),
+        ] {
+            results.extend(verify_rope_kv_append_batched(
+                exec,
+                guard,
+                "laminar_rope_kv_append_bf16_batched",
+                false,
+                case,
+                pos_ids,
+                head_dim,
+                kv_cap,
+                is_ring,
+            )?);
+        }
+    }
+
+    // 10d. laminar_weighted_qk_norm_rope_kv_append_bf16_batched (linear + wrapped ring, hd=128 & hd=256)
+    if cfg.matches_kernel("laminar_weighted_qk_norm_rope_kv_append_bf16_batched") {
+        for (case, pos_ids, head_dim, kv_cap, is_ring) in [
+            ("linear_hd128", &[3u32, 9, 14][..], 128usize, 16usize, false),
+            ("ring_wrap_hd256", &[7u32, 71, 139][..], 256, 32, true),
+        ] {
+            results.extend(verify_rope_kv_append_batched(
+                exec,
+                guard,
+                "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
+                true,
+                case,
+                pos_ids,
+                head_dim,
+                kv_cap,
+                is_ring,
             )?);
         }
     }
@@ -555,6 +768,116 @@ pub(super) fn verify_attn_suite(
                 "laminar_gqa_attn_bf16",
                 case_name,
                 suite_tag,
+                &backend,
+                OutputElemFormat::Bf16,
+                &bf16_vec_to_f64(&ref_y),
+                &out.run1[4],
+                &out.run2[4],
+                out.guard_corrupted,
+                &contract,
+            ));
+        }
+
+        // Generalized non-128 head_dim (64, 256) and wide-sharing (gqa=24) verification cases.
+        for (case_name, n_q, n_kv, head_dim, pos0, n_toks, kv_cap, window, is_ring) in [
+            (
+                "hd64_smollm2",
+                6usize,
+                2usize,
+                64usize,
+                12usize,
+                4usize,
+                16usize,
+                0usize,
+                false,
+            ),
+            ("hd256_gemma3_ring", 4, 2, 256, 38, 3, 24, 16, true),
+            ("gqa24_wide_sharing", 24, 1, 128, 10, 2, 16, 0, false),
+        ] {
+            let scale = 1.0_f32 / (head_dim as f32).sqrt();
+            let q = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1251 + head_dim as u64,
+            );
+            let kv_k = synth_bf16(
+                kv_cap * n_kv * head_dim,
+                TestInputSuite::NormalRandom,
+                1252 + head_dim as u64,
+            );
+            let kv_v = synth_bf16(
+                kv_cap * n_kv * head_dim,
+                TestInputSuite::NormalRandom,
+                1253 + head_dim as u64,
+            );
+            let gate = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1254 + head_dim as u64,
+            );
+            let ref_y = ref_gqa_attn_bf16(
+                &q,
+                &kv_k,
+                &kv_v,
+                Some(&gate),
+                pos0,
+                n_toks,
+                n_q,
+                n_kv,
+                head_dim,
+                f64::from(scale),
+                window,
+                kv_cap,
+                is_ring,
+            );
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&q),
+                GuardedBufArg::input_bf16(&kv_k),
+                GuardedBufArg::input_bf16(&kv_v),
+                GuardedBufArg::input_bf16(&gate),
+                GuardedBufArg::output_bf16(n_toks * n_q * head_dim),
+            ];
+            let (grid, block) = match kind {
+                ActiveBackendKind::Metal4 => {
+                    ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [64, 1, 1])
+                }
+                ActiveBackendKind::Metal31 => {
+                    ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [128, 1, 1])
+                }
+                ActiveBackendKind::Cuda => ([n_kv as u32, n_toks as u32, 1], [128, 1, 1]),
+                ActiveBackendKind::Rocm | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+                    ([n_q as u32, n_toks as u32, 1], [128, 1, 1])
+                }
+            };
+            let steps = vec![DispatchStep {
+                symbol: "laminar_gqa_attn_bf16",
+                buf_indices: vec![0, 1, 2, 3, 4],
+                scalars: vec![
+                    ScalarArg::U32(pos0 as u32),
+                    ScalarArg::U32(n_toks as u32),
+                    ScalarArg::U32(n_q as u32),
+                    ScalarArg::U32(n_kv as u32),
+                    ScalarArg::U32(head_dim as u32),
+                    ScalarArg::F32(scale),
+                    ScalarArg::U32(window as u32),
+                    ScalarArg::U32(kv_cap as u32),
+                    ScalarArg::U32(u32::from(is_ring)),
+                    ScalarArg::U32(1),
+                ],
+                grid,
+                block,
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            let contract = VerifyContract {
+                max_abs_err: 0.05,
+                max_rel_l2_err: 2.0e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            };
+            results.push(evaluate_output_contract(
+                "laminar_gqa_attn_bf16",
+                case_name,
+                VerifyInputSuite::PartialTileAndRingWrap,
                 &backend,
                 OutputElemFormat::Bf16,
                 &bf16_vec_to_f64(&ref_y),

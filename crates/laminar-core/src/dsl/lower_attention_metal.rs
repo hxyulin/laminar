@@ -571,7 +571,8 @@ pub fn emit_attention_desc_metal(
 }
 
 const METAL_GQA_ATTN_BF16_SINGLE_BODY: &str = r"#if __METAL_VERSION__ >= 400
-    threadgroup bfloat sTail[2 * 16 * 128];
+    threadgroup uint4 sTailRaw[2 * 16 * 16];
+    threadgroup bfloat* sTail = (threadgroup bfloat*)sTailRaw;
     uint kvh = tgid.x;
     uint t = tgid.y * 2u + sg;
     if (kvh >= p.n_kv || t >= p.n_toks) return;
@@ -780,11 +781,14 @@ const METAL_GQA_ATTN_BF16_SINGLE_BODY: &str = r"#if __METAL_VERSION__ >= 400
         return;
     }
 
+    threadgroup float* s_o_fb = ((threadgroup float*)sTailRaw) + sg * 512u;
     for (uint r = 0u; r < gqa; ++r) {
         uint qh = qh0 + r;
         ulong q_base = (ulong(t) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim);
         float m_run = -1e30f, l_run = 0.0f;
-        float o_val = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            s_o_fb[d] = 0.0f;
+        }
         for (uint p_idx = start_pos; p_idx < end_pos; ++p_idx) {
             uint slot = (p.is_ring != 0u) ? (p_idx % p.kv_cap) : p_idx;
             ulong kv_base = (ulong(slot) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim);
@@ -796,14 +800,17 @@ const METAL_GQA_ATTN_BF16_SINGLE_BODY: &str = r"#if __METAL_VERSION__ >= 400
             float m_new = max(m_run, score);
             float alpha = exp(m_run - m_new);
             float pw = exp(score - m_new);
-            if (lane < p.head_dim) o_val = fma(pw, float(kv_v[kv_base + lane]), o_val * alpha);
+            for (uint d = lane; d < p.head_dim; d += 32u) {
+                s_o_fb[d] = fma(pw, float(kv_v[kv_base + d]), s_o_fb[d] * alpha);
+            }
             l_run = fma(l_run, alpha, pw);
             m_run = m_new;
         }
-        if (lane < p.head_dim) {
-            float res = (l_run > 0.0f) ? (o_val / l_run) : 0.0f;
-            if (p.use_gate != 0u) res *= ::sigmoid_f32(float(gate[q_base + lane]));
-            out_y[q_base + lane] = bfloat(res);
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            float res = s_o_fb[d] * inv_l;
+            if (p.use_gate != 0u) res *= ::sigmoid_f32(float(gate[q_base + d]));
+            out_y[q_base + d] = bfloat(res);
         }
     }
 #else
@@ -815,12 +822,53 @@ const METAL_GQA_ATTN_BF16_SINGLE_BODY: &str = r"#if __METAL_VERSION__ >= 400
     uint qh0 = kvh * gqa;
     uint t_cnt = min(2u, p.n_toks - t0);
 
+    threadgroup half sQ[32 * 128];
+    if (p.head_dim != 128u || gqa > 16u) {
+        threadgroup float* s_o_fb = ((threadgroup float*)sQ) + sg * 512u;
+        for (uint qt = 0u; qt < t_cnt; ++qt) {
+            uint t = t0 + qt;
+            uint q_pos = p.pos0 + t;
+            uint start_pos = (p.window > 0u && q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;
+            uint end_pos = q_pos + 1u;
+            for (uint r = sg; r < gqa; r += 4u) {
+                uint qh = qh0 + r;
+                ulong q_base = (ulong(t) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim);
+                float m_run = -1e30f, l_run = 0.0f;
+                for (uint d = lane; d < p.head_dim; d += 32u) {
+                    s_o_fb[d] = 0.0f;
+                }
+                for (uint p_idx = start_pos; p_idx < end_pos; ++p_idx) {
+                    uint slot = (p.is_ring != 0u) ? (p_idx % p.kv_cap) : p_idx;
+                    ulong kv_base = (ulong(slot) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim);
+                    float dot_acc = 0.0f;
+                    for (uint d = lane; d < p.head_dim; d += 32u) {
+                        dot_acc = fma(float(q[q_base + d]) * p.scale, float(kv_k[kv_base + d]), dot_acc);
+                    }
+                    float score = simd_sum(dot_acc);
+                    float m_new = max(m_run, score);
+                    float alpha = exp(m_run - m_new);
+                    float pw = exp(score - m_new);
+                    for (uint d = lane; d < p.head_dim; d += 32u) {
+                        s_o_fb[d] = fma(pw, float(kv_v[kv_base + d]), s_o_fb[d] * alpha);
+                    }
+                    l_run = fma(l_run, alpha, pw);
+                    m_run = m_new;
+                }
+                float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+                for (uint d = lane; d < p.head_dim; d += 32u) {
+                    float res = s_o_fb[d] * inv_l;
+                    if (p.use_gate != 0u) res *= ::sigmoid_f32(float(gate[q_base + d]));
+                    out_y[q_base + d] = bfloat(res);
+                }
+            }
+        }
+        return;
+    }
+
     uint q_pos_first = p.pos0 + t0;
     uint q_pos_last  = p.pos0 + t0 + t_cnt - 1u;
     uint tile_start = (p.window > 0u && q_pos_first + 1u > p.window) ? (q_pos_first + 1u - p.window) : 0u;
     uint tile_end   = q_pos_last + 1u;
-
-    threadgroup half sQ[32 * 128];
     threadgroup half sKV[32 * 128];
     threadgroup float sS[32 * 32];
     threadgroup half sP[32 * 32];
@@ -1033,6 +1081,43 @@ const METAL_GQA_ATTN_BF16_BATCHED_BODY: &str = r"    uint kvh = tgid.x;
     device const bfloat* kv_k_b = kv_k + slot_base;
     device const bfloat* kv_v_b = kv_v + slot_base;
 
+    threadgroup float sO[4 * 8 * 128];
+    if (p.head_dim != 128u || gqa > 16u) {
+        threadgroup float* s_o_fb = sO + sg * 512u;
+        for (uint r = sg; r < gqa; r += 8u) {
+            uint qh = qh0 + r;
+            ulong q_base = (ulong(b) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim);
+            float m_run = -1e30f, l_run = 0.0f;
+            for (uint d = lane; d < p.head_dim; d += 32u) {
+                s_o_fb[d] = 0.0f;
+            }
+            for (uint p_idx = start_pos; p_idx < end_pos; ++p_idx) {
+                uint slot = (p.is_ring != 0u) ? (p_idx % p.kv_cap) : p_idx;
+                ulong kv_base = (ulong(slot) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim);
+                float dot_acc = 0.0f;
+                for (uint d = lane; d < p.head_dim; d += 32u) {
+                    dot_acc = fma(float(q[q_base + d]) * p.scale, float(kv_k_b[kv_base + d]), dot_acc);
+                }
+                float score = simd_sum(dot_acc);
+                float m_new = max(m_run, score);
+                float alpha = exp(m_run - m_new);
+                float pw = exp(score - m_new);
+                for (uint d = lane; d < p.head_dim; d += 32u) {
+                    s_o_fb[d] = fma(pw, float(kv_v_b[kv_base + d]), s_o_fb[d] * alpha);
+                }
+                l_run = fma(l_run, alpha, pw);
+                m_run = m_new;
+            }
+            float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+            for (uint d = lane; d < p.head_dim; d += 32u) {
+                float res = s_o_fb[d] * inv_l;
+                if (p.use_gate != 0u) res *= ::sigmoid_f32(float(gate[q_base + d]));
+                out_y[q_base + d] = bfloat(res);
+            }
+        }
+        return;
+    }
+
     uint sg_k = sg >> 1u;
     uint sg_q = sg & 1u;
     float scale_log2 = p.scale * 1.4426950408889634f;
@@ -1091,7 +1176,6 @@ const METAL_GQA_ATTN_BF16_BATCHED_BODY: &str = r"    uint kvh = tgid.x;
         }
     }
 
-    threadgroup float sO[4 * 8 * 128];
     threadgroup float sM[4 * 16];
     threadgroup float sL[4 * 16];
     if (lane == 0u) {

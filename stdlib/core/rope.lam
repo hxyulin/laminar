@@ -154,6 +154,155 @@ kernel laminar_rope_kv_append_bf16(
 }
 
 
+#[doc("Canonical batched multi-stream half-split RoPE without QK-norm + BF16 KV cache append. Preconditions: head_dim must be even and > 0; when is_ring != 0, kv_cap > 0; when is_ring == 0, every pos_ids[row] must be < kv_cap and slot storage must cover slot_kv_stride * batch.")]
+kernel laminar_rope_kv_append_bf16_batched(
+    state q: bf16,
+    state k: bf16,
+    act v: bf16,
+    out kv_k: bf16,
+    out kv_v: bf16,
+    meta pos_ids: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param rope_theta: f32,
+    param kv_cap: u32,
+    param is_ring: u32,
+    param slot_kv_stride: u32,
+) {
+    block {
+        let h_idx: u32 = bid_x();
+        let row: u32 = bid_y();
+        if_uniform (row >= batch || h_idx >= n_q + n_kv) { return; }
+        let half_d: u32 = head_dim >> 1u;
+        let pos: u32 = pos_ids[u64(row)];
+        if_uniform (h_idx < n_q) {
+            let q_off: u64 = (u64(row) * u64(n_q) + u64(h_idx)) * u64(head_dim);
+            lane_for dq in tid_x()..half_d step bdim_x() {
+                let x0: f32 = bf16_to_f32(q[q_off + u64(dq)]);
+                let x1: f32 = bf16_to_f32(q[q_off + u64(dq + half_d)]);
+                let freq: f32 = f32(pos) * pow(rope_theta, -f32(dq * 2u) / f32(head_dim));
+                let cs: f32 = cos(freq);
+                let sn: f32 = sin(freq);
+                q[q_off + u64(dq)] = f32_to_bf16(x0 * cs - x1 * sn);
+                q[q_off + u64(dq + half_d)] = f32_to_bf16(x1 * cs + x0 * sn);
+            }
+        } else {
+            let h_kv: u32 = h_idx - n_q;
+            let k_off: u64 = (u64(row) * u64(n_kv) + u64(h_kv)) * u64(head_dim);
+            let slot: u32 = select(is_ring != 0u, pos % kv_cap, pos);
+            let dst_off: u64 = u64(row) * u64(slot_kv_stride) + (u64(slot) * u64(n_kv) + u64(h_kv)) * u64(head_dim);
+            lane_for dk in tid_x()..half_d step bdim_x() {
+                let x0: f32 = bf16_to_f32(k[k_off + u64(dk)]);
+                let x1: f32 = bf16_to_f32(k[k_off + u64(dk + half_d)]);
+                let freq: f32 = f32(pos) * pow(rope_theta, -f32(dk * 2u) / f32(head_dim));
+                let cs: f32 = cos(freq);
+                let sn: f32 = sin(freq);
+                let b0: bf16 = f32_to_bf16(x0 * cs - x1 * sn);
+                let b1: bf16 = f32_to_bf16(x1 * cs + x0 * sn);
+                k[k_off + u64(dk)] = b0;
+                k[k_off + u64(dk + half_d)] = b1;
+                kv_k[dst_off + u64(dk)] = b0;
+                kv_k[dst_off + u64(dk + half_d)] = b1;
+                kv_v[dst_off + u64(dk)] = v[k_off + u64(dk)];
+                kv_v[dst_off + u64(dk + half_d)] = v[k_off + u64(dk + half_d)];
+            }
+        }
+    }
+    schedule {
+        threads: 64,
+        grid: [34, 1, 1],
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical batched multi-stream weighted QK-RMSNorm + half-split RoPE + BF16 KV cache append. Preconditions: head_dim must be even and > 0; q_norm_w and k_norm_w have head_dim elements (pre-offset by +1 for OnePlusW); when is_ring != 0, kv_cap > 0.")]
+kernel laminar_weighted_qk_norm_rope_kv_append_bf16_batched(
+    state q: bf16,
+    state k: bf16,
+    act v: bf16,
+    weight q_norm_w: bf16,
+    weight k_norm_w: bf16,
+    out kv_k: bf16,
+    out kv_v: bf16,
+    meta pos_ids: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param eps: f32,
+    param rope_theta: f32,
+    param kv_cap: u32,
+    param is_ring: u32,
+    param slot_kv_stride: u32,
+) {
+    block {
+        shared s_red: [f32; 64];
+
+        let h_idx: u32 = bid_x();
+        let row: u32 = bid_y();
+        if_uniform (row >= batch || h_idx >= n_q + n_kv) { return; }
+        let half_d: u32 = head_dim >> 1u;
+        let pos: u32 = pos_ids[u64(row)];
+        if_uniform (h_idx < n_q) {
+            let q_off: u64 = (u64(row) * u64(n_q) + u64(h_idx)) * u64(head_dim);
+            let ss_q: f32 = 0.0;
+            lane_for dq in tid_x()..half_d step bdim_x() {
+                let v0: f32 = bf16_to_f32(q[q_off + u64(dq)]);
+                let v1: f32 = bf16_to_f32(q[q_off + u64(dq + half_d)]);
+                ss_q = fma(v0, v0, fma(v1, v1, ss_q));
+            }
+            let tot_ss_q: f32 = block_reduce_sum(ss_q, s_red, 64, true);
+            let inv_q: f32 = rsqrt(tot_ss_q / f32(head_dim) + eps);
+            lane_for dq2 in tid_x()..half_d step bdim_x() {
+                let x0: f32 = bf16_to_f32(q[q_off + u64(dq2)]) * inv_q * bf16_to_f32(q_norm_w[u64(dq2)]);
+                let x1: f32 = bf16_to_f32(q[q_off + u64(dq2 + half_d)]) * inv_q * bf16_to_f32(q_norm_w[u64(dq2 + half_d)]);
+                let freq: f32 = f32(pos) * pow(rope_theta, -f32(dq2 * 2u) / f32(head_dim));
+                let cs: f32 = cos(freq);
+                let sn: f32 = sin(freq);
+                q[q_off + u64(dq2)] = f32_to_bf16(x0 * cs - x1 * sn);
+                q[q_off + u64(dq2 + half_d)] = f32_to_bf16(x1 * cs + x0 * sn);
+            }
+        } else {
+            let h_kv: u32 = h_idx - n_q;
+            let k_off: u64 = (u64(row) * u64(n_kv) + u64(h_kv)) * u64(head_dim);
+            let slot: u32 = select(is_ring != 0u, pos % kv_cap, pos);
+            let dst_off: u64 = u64(row) * u64(slot_kv_stride) + (u64(slot) * u64(n_kv) + u64(h_kv)) * u64(head_dim);
+            let ss_k: f32 = 0.0;
+            lane_for dk in tid_x()..half_d step bdim_x() {
+                let kv0: f32 = bf16_to_f32(k[k_off + u64(dk)]);
+                let kv1: f32 = bf16_to_f32(k[k_off + u64(dk + half_d)]);
+                ss_k = fma(kv0, kv0, fma(kv1, kv1, ss_k));
+            }
+            let tot_ss_k: f32 = block_reduce_sum(ss_k, s_red, 64, true);
+            let inv_k: f32 = rsqrt(tot_ss_k / f32(head_dim) + eps);
+            lane_for dk2 in tid_x()..half_d step bdim_x() {
+                let x0: f32 = bf16_to_f32(k[k_off + u64(dk2)]) * inv_k * bf16_to_f32(k_norm_w[u64(dk2)]);
+                let x1: f32 = bf16_to_f32(k[k_off + u64(dk2 + half_d)]) * inv_k * bf16_to_f32(k_norm_w[u64(dk2 + half_d)]);
+                let freq: f32 = f32(pos) * pow(rope_theta, -f32(dk2 * 2u) / f32(head_dim));
+                let cs: f32 = cos(freq);
+                let sn: f32 = sin(freq);
+                let b0: bf16 = f32_to_bf16(x0 * cs - x1 * sn);
+                let b1: bf16 = f32_to_bf16(x1 * cs + x0 * sn);
+                k[k_off + u64(dk2)] = b0;
+                k[k_off + u64(dk2 + half_d)] = b1;
+                kv_k[dst_off + u64(dk2)] = b0;
+                kv_k[dst_off + u64(dk2 + half_d)] = b1;
+                kv_v[dst_off + u64(dk2)] = v[k_off + u64(dk2)];
+                kv_v[dst_off + u64(dk2 + half_d)] = v[k_off + u64(dk2 + half_d)];
+            }
+        }
+    }
+    schedule {
+        threads: 64,
+        grid: [34, 1, 1],
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical batched multi-stream QK-RMSNorm + half-split RoPE + BF16 KV cache append.")]
 kernel laminar_qk_norm_rope_kv_append_bf16_batched(
     state q: bf16,

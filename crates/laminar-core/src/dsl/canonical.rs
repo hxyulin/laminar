@@ -294,8 +294,10 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_int4_g128_bf16",
     "laminar_bmm_strided_bf16",
     "laminar_gemv_int8_rowwise_f32",
-    // Attention & RoPE (17)
+    // Attention & RoPE (19)
     "laminar_rope_kv_append_bf16",
+    "laminar_rope_kv_append_bf16_batched",
+    "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
@@ -550,6 +552,8 @@ impl CanonicalBundleSpec {
                 CanonicalAttentionKind::GqaSingleSlot,
                 CanonicalAttentionKind::GqaBatched,
                 CanonicalAttentionKind::GqaSplitK,
+                CanonicalAttentionKind::GqaWeightedQkNorm,
+                CanonicalAttentionKind::GqaPlainRope,
             ],
             moe: CanonicalMoeKind::All,
             include_dflash: true,
@@ -713,9 +717,15 @@ impl CanonicalBundleSpec {
             }
             if want_weighted_qk {
                 selected.insert("laminar_dflash_qk_norm_rope_kv_append");
+                if want_batched {
+                    selected.insert("laminar_weighted_qk_norm_rope_kv_append_bf16_batched");
+                }
             }
             if want_plain_rope {
                 selected.insert("laminar_rope_kv_append_bf16");
+                if want_batched {
+                    selected.insert("laminar_rope_kv_append_bf16_batched");
+                }
             }
             if want_batched {
                 selected.insert("laminar_qk_norm_rope_kv_append_bf16_batched");
@@ -970,6 +980,8 @@ impl CanonicalBundleSpec {
             self.moe,
             CanonicalMoeKind::AbsVqSwiGlu | CanonicalMoeKind::All
         ) || self.include_frontier_ops;
+        let has_dense_moe =
+            has_bf16 && (self.moe != CanonicalMoeKind::None || self.include_frontier_ops);
         Metal4FastPathFlags {
             fp8_b32: has_fp8,
             fp8_4r_h4: has_fp8,
@@ -981,7 +993,8 @@ impl CanonicalBundleSpec {
             t16_verify: has_t16,
             macro_fused: self.include_frontier_ops,
             sparse_kv_attn_nvfp4_hd512: self.include_frontier_ops,
-            dense_moe_fast: has_bf16,
+            dense_bf16_fast: has_bf16,
+            dense_moe_fast: has_dense_moe,
         }
     }
 
@@ -1250,6 +1263,22 @@ mod tests {
             plain_rope
                 .selected_kernel_names()
                 .contains(&"laminar_rope_kv_append_bf16")
+        );
+        plain_rope
+            .attention_modes
+            .push(CanonicalAttentionKind::GqaBatched);
+        assert!(
+            plain_rope
+                .selected_kernel_names()
+                .contains(&"laminar_rope_kv_append_bf16_batched")
+        );
+        plain_rope
+            .attention_modes
+            .push(CanonicalAttentionKind::GqaWeightedQkNorm);
+        assert!(
+            plain_rope
+                .selected_kernel_names()
+                .contains(&"laminar_weighted_qk_norm_rope_kv_append_bf16_batched")
         );
     }
 
