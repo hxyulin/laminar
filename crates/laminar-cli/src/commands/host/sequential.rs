@@ -11,8 +11,8 @@ use laminar_core::lang::{
         ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner,
         ExpressionParser, Frontend, GenericParser, GenericPlanner, GraphDefinitionParser,
         GraphParser, InlinePlanner, InlineRenamer, ItemRouter, KernelParser, RewriteParser,
-        ScalarGrammar, ScheduleParser, SignatureChecker, TextPlanner, TileParser, TypeParser,
-        ValueEvaluator,
+        ScalarGrammar, ScheduleParser, SignatureChecker, TextPlanner, TileParser, TypeChecker,
+        TypeParser, ValueEvaluator,
     },
 };
 use laminar_runtime::KernelCache;
@@ -108,11 +108,7 @@ fn frontend_passes(args: &ArgMatches) -> anyhow::Result<(WordExecutable, Option<
     Ok((lexer, parser))
 }
 
-pub(crate) fn with_frontend<T>(
-    args: &ArgMatches,
-    files: &[impl AsRef<Path>],
-    run: impl FnOnce(&Frontend<'_>) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+fn require_files(files: &[impl AsRef<Path>]) -> anyhow::Result<()> {
     for file in files {
         let file = file.as_ref();
         ensure!(
@@ -121,6 +117,15 @@ pub(crate) fn with_frontend<T>(
             file.display()
         );
     }
+    Ok(())
+}
+
+pub(crate) fn with_frontend<T>(
+    args: &ArgMatches,
+    files: &[impl AsRef<Path>],
+    run: impl FnOnce(&Frontend<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    require_files(files)?;
     let (lexer, parser) = frontend_passes(args)?;
     let lex = &|src: &str| lexer.tokenize(src);
     if let Some(parser) = &parser {
@@ -158,6 +163,7 @@ pub(crate) fn with_frontend<T>(
         let value_evaluator: &ValueEvaluator<'_> = &|request| parser.evaluate_value(request);
         let expansion_planner: &ExpansionPlanner<'_> = &|request| parser.plan_expansion(request);
         let assembly_planner: &AssemblyPlanner<'_> = &|request| parser.plan_assembly(request);
+        let type_checker: &TypeChecker<'_> = &|request| parser.check_types(request);
         let text_planner: &TextPlanner<'_> = &|request| parser.plan_text(request);
         let generic_planner: &GenericPlanner<'_> = &|request| parser.plan_generic(request);
         let block_flow: &BlockFlowParser<'_> =
@@ -208,6 +214,7 @@ pub(crate) fn with_frontend<T>(
             text_planner: (version >= 28).then_some(text_planner),
             expansion_planner: (version >= 29).then_some(expansion_planner),
             assembly_planner: (version >= 30).then_some(assembly_planner),
+            type_checker: (version >= 31).then_some(type_checker),
             block_bindings: (version >= 16).then_some(block_bindings),
         })
     } else {

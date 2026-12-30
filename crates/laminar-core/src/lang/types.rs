@@ -308,6 +308,17 @@ pub struct TensorType {
     pub dtype: QuantEncoding,
 }
 
+/// First difference between two tensor types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeMismatch {
+    /// The encodings differ.
+    Dtype,
+    /// The numbers of dimensions differ.
+    Rank,
+    /// The dimensions at this position are not equivalent.
+    Dim(usize),
+}
+
 impl TensorType {
     /// Constructs a new [`TensorType`].
     #[must_use]
@@ -337,26 +348,51 @@ impl TensorType {
         defaults: &BTreeMap<String, u64>,
         context: &str,
     ) -> anyhow::Result<()> {
-        ensure!(
-            self.dtype == expected.dtype,
-            "{context}: dtype mismatch: expected `{}`, found `{}`",
-            expected.dtype,
-            self.dtype
-        );
-        ensure!(
-            self.shape.len() == expected.shape.len(),
-            "{context}: rank mismatch: expected `{expected}` (rank {}), found `{self}` (rank {})",
-            expected.shape.len(),
-            self.shape.len()
-        );
-        for (idx, (actual_d, exp_d)) in self.shape.iter().zip(expected.shape.iter()).enumerate() {
-            if !actual_d.equivalent(exp_d, defaults) {
-                bail!(
-                    "{context}: dimension {idx} mismatch: expected `{exp_d}` in `{expected}`, found `{actual_d}` in `{self}`"
-                );
-            }
+        match self
+            .mismatch(expected, defaults)
+            .and_then(|mismatch| self.describe(expected, mismatch))
+        {
+            Some(problem) => bail!("{context}: {problem}"),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first difference from `expected` that the default sizes cannot resolve.
+    #[must_use]
+    pub fn mismatch(
+        &self,
+        expected: &Self,
+        defaults: &BTreeMap<String, u64>,
+    ) -> Option<TypeMismatch> {
+        if self.dtype != expected.dtype {
+            return Some(TypeMismatch::Dtype);
+        }
+        if self.rank() != expected.rank() {
+            return Some(TypeMismatch::Rank);
+        }
+        let mut dims = self.shape.iter().zip(&expected.shape);
+        dims.position(|(actual, expected)| !actual.equivalent(expected, defaults))
+            .map(TypeMismatch::Dim)
+    }
+
+    /// Diagnostic for a mismatch, or `None` when the dimension does not exist.
+    pub(super) fn describe(&self, expected: &Self, mismatch: TypeMismatch) -> Option<String> {
+        Some(match mismatch {
+            TypeMismatch::Dtype => format!(
+                "dtype mismatch: expected `{}`, found `{}`",
+                expected.dtype, self.dtype
+            ),
+            TypeMismatch::Rank => format!(
+                "rank mismatch: expected `{expected}` (rank {}), found `{self}` (rank {})",
+                expected.rank(),
+                self.rank()
+            ),
+            TypeMismatch::Dim(index) => format!(
+                "dimension {index} mismatch: expected `{}` in `{expected}`, found `{}` in `{self}`",
+                expected.shape.get(index)?,
+                self.shape.get(index)?
+            ),
+        })
     }
 }
 

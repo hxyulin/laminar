@@ -345,7 +345,7 @@ fn concrete_and_expanded_kernels_use_version_eleven() -> anyhow::Result<()> {
     let custom = format!("{PRELUDE}{KERNEL}");
     // Keep the version 10 router active while rejecting both new requests.
     let legacy = PARSER_SOURCE
-        .replacen("out.push(30)?;", "out.push(10)?;", 1)
+        .replacen("out.push(31)?;", "out.push(10)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 22, 945)?;",
@@ -410,7 +410,7 @@ kernel centered(act x: f32, out y: f32, param rows: u32, param cols: u32) {
     let check = ["check", "root.lam"];
     let saved = [check, LEXER, PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(30)?;", "out.push(11)?;", 1)
+        .replacen("out.push(31)?;", "out.push(11)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 24, 947)?;",
@@ -453,7 +453,7 @@ fn expanded_clauses_require_version_thirteen() -> anyhow::Result<()> {
     let expected = cli(path, &check, true);
     assert!(expected.contains("ok: kernel copy_f32"));
     let legacy = PARSER_SOURCE
-        .replacen("out.push(30)?;", "out.push(12)?;", 1)
+        .replacen("out.push(31)?;", "out.push(12)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 28, 949)?;",
@@ -508,7 +508,7 @@ fn expanded_schedules_require_version_fourteen() -> anyhow::Result<()> {
     let expected = cli(path, &args, true);
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(30)?;", "out.push(13)?;", 1)
+        .replacen("out.push(31)?;", "out.push(13)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 30, 951)?;",
@@ -565,7 +565,7 @@ fn imported_descriptors_and_tile_expressions_require_version_fifteen() -> anyhow
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let expected = cli(path, &args, true);
     let legacy = PARSER_SOURCE
-        .replacen("out.push(30)?;", "out.push(14)?;", 1)
+        .replacen("out.push(31)?;", "out.push(14)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 32, 953)?;",
@@ -664,9 +664,10 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
         (28, 82),
         (29, 83),
         (30, 84),
+        (31, 85),
     ] {
         let source = PARSER_SOURCE
-            .replacen("out.push(30)?;", &format!("out.push({version})?;"), 1)
+            .replacen("out.push(31)?;", &format!("out.push({version})?;"), 1)
             .replacen(
                 "request = src[1];",
                 &format!("request = src[1]; ensure(request < {limit}, 955)?;"),
@@ -694,6 +695,46 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
             "{request} {error}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn saved_type_checker_applies_from_version_31() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let graph =
+        "graph g<B: dim = 1, H: dim = 8>(x: Tensor<[B, H], f32>, w: Tensor<[4 * H, H], f32>)
+        -> Tensor<[B, H * 4], f32> { let y = linear(x, w); return y; }";
+    fs::write(path.join("good.lam"), graph)?;
+    fs::write(path.join("bad.lam"), graph.replace("[B, H * 4]", "[B, H]"))?;
+    save(
+        path,
+        "lexer.json",
+        include_str!("../../../host/compiler/lexer.lam"),
+        &[],
+    )?;
+    let good = ["check", "good.lam"];
+    let bad = ["check", "bad.lam"];
+    let saved = |args: &[&'static str]| [args, &LEXER, &PARSER].concat();
+    let checked = cli(path, &good, true);
+    let mismatch = cli(path, &bad, false);
+    assert!(mismatch.contains("expected `H`"), "{mismatch}");
+
+    save(path, "parser.json", PARSER_SOURCE, &[])?;
+    assert_eq!(cli(path, &saved(&good), true), checked);
+    assert_eq!(cli(path, &saved(&bad), false), mismatch);
+
+    let blocked = PARSER_SOURCE.replacen(
+        "request = src[1];",
+        "request = src[1]; ensure(request != 84, 957)?;",
+        1,
+    );
+    save(path, "parser.json", &blocked, &[])?;
+    let error = cli(path, &saved(&good), false);
+    assert!(error.contains("check 957 failed"), "{error}");
+    let older = blocked.replacen("out.push(31)?;", "out.push(30)?;", 1);
+    save(path, "parser.json", &older, &[])?;
+    assert_eq!(cli(path, &saved(&good), true), checked);
     Ok(())
 }
 
@@ -1076,9 +1117,10 @@ fn imported_graphs_use_one_grammar_and_keep_aliases_local() -> anyhow::Result<()
     save(path, "lexer.json", SOURCE, &[])?;
     // Reject all fragment requests. The graph must parse its dimensions,
     // signature, alias, binding, expression and return within request 20.
+    // Request 84 checks the parsed graph.
     let parser = PARSER_SOURCE.replacen(
         "request = src[1];",
-        "request = src[1]; ensure((request == 20) + (request == 21), 943)?;",
+        "request = src[1]; ensure((request == 20) + (request == 21) + (request == 84), 943)?;",
         1,
     );
     save(path, "parser.json", &parser, &[])?;

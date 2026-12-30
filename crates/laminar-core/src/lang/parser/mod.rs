@@ -46,6 +46,11 @@ pub use super::generics::plan::{
 };
 pub use super::generics::text::{TextDecision, TextPart, TextPlanner, TextRequest};
 pub use super::scalar_parser::{ScalarEvent, ScalarGrammar, ScalarRequest, ScalarSyntax};
+pub use super::typecheck::check::{
+    CheckDecision, CheckRequest, GraphIssue, GraphOp, GraphTypes, KernelIssue, MatchSite,
+    OperatorRule, TypeChecker, TypeSite,
+};
+pub use super::types::TypeMismatch;
 pub use super::v2::eval_comptime::{ConstantDecision, ConstantEvaluator, ConstantOp};
 pub use super::v2::inline::{SignatureChecker, SignatureDecision};
 pub use super::v2::plan::{

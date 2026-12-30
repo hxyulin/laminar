@@ -60,6 +60,7 @@ cp "$root/host/compiler/parser/specialize.lam" "$work/specialize.lam"
 cp "$root/host/compiler/parser/text.lam" "$work/text.lam"
 cp "$root/host/compiler/parser/expand.lam" "$work/expand.lam"
 cp "$root/host/compiler/parser/assemble.lam" "$work/assemble.lam"
+cp "$root/host/compiler/parser/typecheck.lam" "$work/typecheck.lam"
 "$cli" host "$work/verify.lam" --compiler-bytecode "$work/first.json" --emit-bytecode > "$work/first-verifier.json"
 if (( native )); then
     cp "$root/host/compiler/keel.lam" "$work/keel.lam"
@@ -83,7 +84,7 @@ run_stage() {
             --module "$work/inline_plan.lam" --module "$work/signatures.lam" \
             --module "$work/constant.lam" --module "$work/values.lam" \
             --module "$work/specialize.lam" --module "$work/text.lam" --module "$work/expand.lam" \
-            --module "$work/assemble.lam" "$@"
+            --module "$work/assemble.lam" --module "$work/typecheck.lam" "$@"
     fi
     if (( native )); then
         set -- --lowerer-bytecode "$work/$stage-lowerer.json" "$@"
@@ -458,6 +459,13 @@ fi
 result=$(run_stage third "$work/parser.lam" --input '[255,83,0,1,5,6,1,100,111,99,0,7,1,107,101,114,110,101,108,0,1,107,0,25,1,84,0,13,1,100,116,121,112,101,0,27,8,9,0]')
 if [[ $result != '[30,0,2,4,11,12,4,1]' ]]; then
     echo "Unexpected template parts $result" >&2
+    exit 1
+fi
+# With N = 8, shapes [ceil_div(N, 3)] and [3] can be added. The result has the
+# first shape, which is dimension 1 of the table.
+result=$(run_stage third "$work/parser.lam" --input '[255,84,0,4,0,0,0,1,0,0,0,2,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,6,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0]')
+if [[ $result != '[31,0,0,0,0,0,0,1,1,1,1]' ]]; then
+    echo "Unexpected graph types $result" >&2
     exit 1
 fi
 

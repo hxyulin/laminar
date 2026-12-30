@@ -37,6 +37,8 @@ mod schedules;
 mod specialize;
 #[path = "host_parser/text.rs"]
 mod text;
+#[path = "host_parser/typecheck.rs"]
+mod typecheck;
 #[path = "host_parser/values.rs"]
 mod values;
 
@@ -87,6 +89,7 @@ fn saved_lexer_and_parser_match_standard_library_tree() -> anyhow::Result<()> {
             text_planner: Some(&|request| parser.plan_text(request)),
             expansion_planner: Some(&|request| parser.plan_expansion(request)),
             assembly_planner: Some(&|request| parser.plan_assembly(request)),
+            type_checker: Some(&|request| parser.check_types(request)),
             block_bindings: Some(&|tokens, request| parser.parse_block_binding(tokens, request)),
             scalars: Some(&|tokens, request, registry| {
                 parser.parse_scalar(tokens, request, registry)
@@ -135,6 +138,7 @@ fn values_and_deferred_errors_match_rust() -> anyhow::Result<()> {
         text_planner: Some(&|request| parser.plan_text(request)),
         expansion_planner: Some(&|request| parser.plan_expansion(request)),
         assembly_planner: Some(&|request| parser.plan_assembly(request)),
+        type_checker: Some(&|request| parser.check_types(request)),
         block_bindings: Some(&|tokens, request| parser.parse_block_binding(tokens, request)),
         scalars: Some(&|tokens, request, registry| parser.parse_scalar(tokens, request, registry)),
         items: Some(&|tokens| parser.parse_module_items(tokens)),
@@ -360,14 +364,14 @@ fn malformed_inputs_and_execution_failures_are_terminal() -> anyhow::Result<()> 
 
 #[test]
 fn parser_version_probe_and_legacy_modules() -> anyhow::Result<()> {
-    for version in 1..=30 {
+    for version in 1..=31 {
         let parser = stub(&[version])?;
         assert_eq!(parser.parser_version()?, version);
         assert_eq!(parser.supports_type_parsing()?, version >= 2);
         assert!(parser.parse_module_items(&tokenize("")?)?.is_empty());
     }
-    assert_eq!(compile(PARSER)?.parser_version()?, 30);
-    for invalid in [&[0][..], &[31], &[2, 0], &[]] {
+    assert_eq!(compile(PARSER)?.parser_version()?, 31);
+    for invalid in [&[0][..], &[32], &[2, 0], &[]] {
         assert!(stub(invalid)?.supports_type_parsing().is_err());
     }
     Ok(())

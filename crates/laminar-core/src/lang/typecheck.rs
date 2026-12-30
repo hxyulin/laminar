@@ -9,10 +9,14 @@
 //!   for backend fusion ([`crate::graph::optimize_graph`]) and static activation arena planning
 //!   ([`crate::graph::plan_memory`]).
 
+pub(super) mod check;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, bail, ensure};
 
+#[cfg(feature = "graph")]
+use crate::dsl::ArgRole;
 #[cfg(feature = "reference-eval")]
 use crate::dsl::{
     NormWeightMode, bf16_to_f64, f16_to_f64, f64_to_bf16, f64_to_f16, ref_add_inplace_bf16,
@@ -21,7 +25,7 @@ use crate::dsl::{
 #[cfg(feature = "graph")]
 use crate::graph::{Dim, ExecTarget, ModelGraph, OpKind, Shape, TensorId};
 use crate::{
-    dsl::{ArgRole, KernelAbi, KernelBody, KernelProgram, QuantEncoding},
+    dsl::{KernelAbi, KernelBody, KernelProgram, QuantEncoding},
     dtype::DType,
 };
 
@@ -29,11 +33,19 @@ use crate::{
 use super::graph_ast::RewriteVerifyReport;
 use super::{
     graph_ast::{
-        GraphAttrValue, GraphDef, GraphStmt, LamModule, PatternExpr, RewriteCmpOp, RewriteDef,
-        RewriteGuard, RewriteParamType,
+        GraphAttrValue, GraphDef, LamModule, PatternExpr, RewriteCmpOp, RewriteDef, RewriteGuard,
+        RewriteParamType,
     },
-    types::{DimExpr, TensorType},
+    types::TensorType,
 };
+
+#[cfg(feature = "graph")]
+use super::graph_ast::GraphStmt;
+#[cfg(any(feature = "graph", feature = "reference-eval"))]
+use super::types::DimExpr;
+use check::TypeChecker;
+#[cfg(feature = "graph")]
+use check::{attr_dim, attr_encoding};
 
 /// Result of statically type-checking a [`GraphDef`].
 #[derive(Clone, Debug)]
@@ -48,6 +60,19 @@ pub struct CheckedGraph {
 
 /// Type-checks every `type` alias, `kernel`, `graph`, and `rewrite` in a [`LamModule`].
 pub fn typecheck_module(module: &LamModule) -> anyhow::Result<Vec<CheckedGraph>> {
+    typecheck_module_with(module, None)
+}
+
+/// Like [`typecheck_module`], but check graphs and intrinsic kernels with the
+/// supplied checker. Rewrites and tuning spaces always use the Rust rules.
+///
+/// # Errors
+///
+/// Returns the first error in the module, or a failure of the checker itself.
+pub fn typecheck_module_with(
+    module: &LamModule,
+    checker: Option<&TypeChecker<'_>>,
+) -> anyhow::Result<Vec<CheckedGraph>> {
     let mut alias_names = BTreeSet::new();
     for ta in &module.type_aliases {
         ensure!(
@@ -64,18 +89,18 @@ pub fn typecheck_module(module: &LamModule) -> anyhow::Result<Vec<CheckedGraph>>
             "duplicate kernel definition `{}` in module",
             k.name
         );
-        typecheck_kernel(k)?;
+        typecheck_kernel_with(k, checker)?;
     }
 
     let mut graph_names = BTreeSet::new();
-    let mut checked = Vec::with_capacity(module.graphs.len());
+    let mut graphs = Vec::with_capacity(module.graphs.len());
     for g in &module.graphs {
         ensure!(
             graph_names.insert(g.name.as_str()),
             "duplicate graph definition `{}` in module",
             g.name
         );
-        checked.push(typecheck_graph(g, &module.kernels)?);
+        graphs.push(check::check_graph(g, module_abi(&module.kernels), checker)?);
     }
 
     let mut rewrite_names = BTreeSet::new();
@@ -87,132 +112,26 @@ pub fn typecheck_module(module: &LamModule) -> anyhow::Result<Vec<CheckedGraph>>
         );
         typecheck_rewrite(rw)?;
     }
-    Ok(checked)
+    Ok(graphs)
 }
 
 /// Statically type-checks a [`KernelProgram`]'s symbolic dimensions, shaped tensor parameters,
 /// and launch grid expressions.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Validates symbolic dims, parameter uniqueness, tensor shapes, quantization divisibility, and grid expressions together."
-)]
 pub fn typecheck_kernel(program: &KernelProgram) -> anyhow::Result<()> {
+    typecheck_kernel_with(program, None)
+}
+
+fn typecheck_kernel_with(
+    program: &KernelProgram,
+    checker: Option<&TypeChecker<'_>>,
+) -> anyhow::Result<()> {
     if let Some(tune) = &program.tune_space {
         tune.validate_definitions(&program.name)?;
     }
-
     let KernelBody::Custom(custom) = &program.body else {
-        program.validate_structural()?;
-        return Ok(());
+        return program.validate_structural();
     };
-
-    let mut declared_dims = BTreeSet::new();
-    let mut defaults = BTreeMap::new();
-    for dp in &custom.dim_params {
-        ensure!(
-            declared_dims.insert(dp.name.clone()),
-            "kernel `{}`: duplicate symbolic dimension parameter `{}`",
-            program.name,
-            dp.name
-        );
-        if let Some(v) = dp.default {
-            ensure!(
-                v > 0,
-                "kernel `{}`: symbolic dimension `{}` default must be > 0",
-                program.name,
-                dp.name
-            );
-            defaults.insert(dp.name.clone(), v);
-        }
-    }
-
-    let mut param_names = BTreeSet::new();
-    for arg in &custom.args {
-        ensure!(
-            param_names.insert(arg.name.clone()),
-            "kernel `{}`: duplicate parameter name `{}`",
-            program.name,
-            arg.name
-        );
-        if let Some(shape) = &arg.shape {
-            ensure!(
-                !shape.is_empty(),
-                "kernel `{}`: tensor argument `{}` has an empty shape `[]`",
-                program.name,
-                arg.name
-            );
-            for (dim_idx, dim) in shape.iter().enumerate() {
-                let mut syms = Vec::new();
-                dim.collect_syms(&mut syms);
-                for sym in syms {
-                    ensure!(
-                        declared_dims.contains(&sym),
-                        "kernel `{}`: undeclared symbolic dimension `{sym}` in argument `{}` dim {dim_idx}",
-                        program.name,
-                        arg.name
-                    );
-                }
-                if let Ok(val) = dim.eval(&defaults) {
-                    ensure!(
-                        val > 0,
-                        "kernel `{}`: argument `{}` dim {dim_idx} (`{dim}`) evaluates to 0",
-                        program.name,
-                        arg.name
-                    );
-                }
-            }
-            // Check inner-dimension divisibility for logical block-quantized weight tensors
-            // when all default dimensions are known and the dimension is not already expressed
-            // as a byte-packed `/ 2` or `/ 16` physical buffer stride.
-            if let Some(last_dim) = shape.last()
-                && !matches!(last_dim, DimExpr::Div(_, _))
-                && let Some(group) = arg.encoding.group_size()
-                && let Ok(val) = last_dim.eval(&defaults)
-            {
-                let g = group as u64;
-                ensure!(
-                    val % g == 0,
-                    "kernel `{}`: argument `{}` has encoding `{}` (group size {group}), but inner dim `{last_dim}` = {val} is not divisible by {group}",
-                    program.name,
-                    arg.name,
-                    arg.encoding
-                );
-            }
-        }
-    }
-
-    let mut scalar_names = BTreeSet::new();
-    for (_, sname) in &custom.scalar_params {
-        ensure!(
-            param_names.insert(sname.clone()),
-            "kernel `{}`: duplicate scalar parameter name `{sname}`",
-            program.name
-        );
-        scalar_names.insert(sname.clone());
-    }
-
-    if let Some(sym_grid) = &custom.grid_sym {
-        for (axis, expr) in sym_grid.iter().enumerate() {
-            let mut syms = Vec::new();
-            expr.collect_syms(&mut syms);
-            for sym in syms {
-                ensure!(
-                    declared_dims.contains(&sym) || scalar_names.contains(&sym),
-                    "kernel `{}`: undeclared symbol `{sym}` in grid axis {axis} (`{expr}`)",
-                    program.name
-                );
-            }
-            if let Ok(val) = expr.eval(&defaults) {
-                ensure!(
-                    val > 0,
-                    "kernel `{}`: grid axis {axis} (`{expr}`) evaluates to 0",
-                    program.name
-                );
-            }
-        }
-    }
-
-    Ok(())
+    check::check_kernel(&program.name, custom, checker)
 }
 
 /// Statically type-checks a [`GraphDef`] against canonical graph operators and optional
@@ -221,384 +140,20 @@ pub fn typecheck_graph(
     graph: &GraphDef,
     kernels: &[KernelProgram],
 ) -> anyhow::Result<CheckedGraph> {
-    typecheck_graph_with(graph, |name| {
-        kernels.iter().find(|k| k.name == name)?.kernel_abi()
-    })
+    typecheck_graph_with(graph, module_abi(kernels))
+}
+
+fn module_abi(kernels: &[KernelProgram]) -> impl FnMut(&str) -> Option<KernelAbi> + '_ {
+    |name| kernels.iter().find(|k| k.name == name)?.kernel_abi()
 }
 
 /// Resolve custom calls against either module kernels or checked host maps.
 /// Builtin graph operators keep precedence over custom names.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Validates dim params, inputs, SSA statement inference, and return signatures in one pass."
-)]
 pub(super) fn typecheck_graph_with(
     graph: &GraphDef,
-    mut lookup: impl FnMut(&str) -> Option<KernelAbi>,
+    lookup: impl FnMut(&str) -> Option<KernelAbi>,
 ) -> anyhow::Result<CheckedGraph> {
-    let mut declared_dims = BTreeSet::new();
-    let mut defaults = BTreeMap::new();
-    for dp in &graph.dim_params {
-        ensure!(
-            declared_dims.insert(dp.name.clone()),
-            "graph `{}`: duplicate symbolic dimension parameter `{}`",
-            graph.name,
-            dp.name
-        );
-        if let Some(v) = dp.default {
-            ensure!(
-                v > 0,
-                "graph `{}`: symbolic dimension `{}` default must be > 0",
-                graph.name,
-                dp.name
-            );
-            defaults.insert(dp.name.clone(), v);
-        }
-    }
-
-    let check_tensor_dims = |tt: &TensorType, ctx: &str| -> anyhow::Result<()> {
-        ensure!(!tt.shape.is_empty(), "{ctx}: empty tensor shape `[]`");
-        for dim in &tt.shape {
-            let mut syms = Vec::new();
-            dim.collect_syms(&mut syms);
-            for sym in syms {
-                ensure!(
-                    declared_dims.contains(&sym),
-                    "{ctx}: undeclared symbolic dimension `{sym}` in `{tt}`"
-                );
-            }
-        }
-        Ok(())
-    };
-
-    let mut env: BTreeMap<String, TensorType> = BTreeMap::new();
-    for inp in &graph.inputs {
-        check_tensor_dims(
-            &inp.ty,
-            &format!("graph `{}` input `{}`", graph.name, inp.name),
-        )?;
-        ensure!(
-            env.insert(inp.name.clone(), inp.ty.clone()).is_none(),
-            "graph `{}`: duplicate input parameter `{}`",
-            graph.name,
-            inp.name
-        );
-    }
-
-    for (idx, out_ty) in graph.outputs.iter().enumerate() {
-        check_tensor_dims(out_ty, &format!("graph `{}` output #{idx}", graph.name))?;
-    }
-
-    for (stmt_idx, stmt) in graph.stmts.iter().enumerate() {
-        let mut arg_types = Vec::with_capacity(stmt.args.len());
-        for arg_name in &stmt.args {
-            let Some(ty) = env.get(arg_name) else {
-                bail!(
-                    "graph `{}` stmt #{stmt_idx} (`{}`): undefined SSA value `{arg_name}`",
-                    graph.name,
-                    stmt.op
-                );
-            };
-            arg_types.push(ty.clone());
-        }
-
-        let inferred = infer_stmt_types(graph, stmt_idx, stmt, &arg_types, &defaults, &mut lookup)?;
-        ensure!(
-            inferred.len() == stmt.bindings.len(),
-            "graph `{}` stmt #{stmt_idx} (`{}`): expected {} binding(s), found {}",
-            graph.name,
-            stmt.op,
-            inferred.len(),
-            stmt.bindings.len()
-        );
-
-        for ((bname, ann), inf_ty) in stmt.bindings.iter().zip(inferred) {
-            if let Some(expected_ty) = ann {
-                check_tensor_dims(
-                    expected_ty,
-                    &format!("graph `{}` binding `{bname}`", graph.name),
-                )?;
-                inf_ty.check_matches(
-                    expected_ty,
-                    &defaults,
-                    &format!("graph `{}` binding `{bname}`", graph.name),
-                )?;
-            }
-            ensure!(
-                env.insert(bname.clone(), inf_ty).is_none(),
-                "graph `{}`: duplicate SSA binding `{bname}` (SSA values are immutable)",
-                graph.name
-            );
-        }
-    }
-
-    ensure!(
-        graph.return_values.len() == graph.outputs.len(),
-        "graph `{}`: return arity mismatch (returns {} value(s), signature expects {})",
-        graph.name,
-        graph.return_values.len(),
-        graph.outputs.len()
-    );
-    for (idx, (ret_name, exp_ty)) in graph
-        .return_values
-        .iter()
-        .zip(graph.outputs.iter())
-        .enumerate()
-    {
-        let Some(actual_ty) = env.get(ret_name) else {
-            bail!(
-                "graph `{}`: return value `{ret_name}` is not defined",
-                graph.name
-            );
-        };
-        actual_ty.check_matches(
-            exp_ty,
-            &defaults,
-            &format!("graph `{}` return value #{idx} (`{ret_name}`)", graph.name),
-        )?;
-    }
-
-    Ok(CheckedGraph {
-        def: graph.clone(),
-        env,
-        defaults,
-    })
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Type inference rules for all canonical Laminar graph operators and kernel calls."
-)]
-fn infer_stmt_types(
-    graph: &GraphDef,
-    stmt_idx: usize,
-    stmt: &GraphStmt,
-    args: &[TensorType],
-    defaults: &BTreeMap<String, u64>,
-    lookup: &mut dyn FnMut(&str) -> Option<KernelAbi>,
-) -> anyhow::Result<Vec<TensorType>> {
-    let ctx = format!("graph `{}` stmt #{stmt_idx} (`{}`)", graph.name, stmt.op);
-    match stmt.op.as_str() {
-        "embed" => {
-            ensure!(
-                args.len() == 2,
-                "{ctx}: `embed` expects 2 args (tokens, weight)"
-            );
-            ensure!(
-                args[1].rank() == 2,
-                "{ctx}: `embed` weight must be rank-2 `[V, H]`, found `{}`",
-                args[1]
-            );
-            let mut out_shape = args[0].shape.clone();
-            out_shape.push(args[1].shape[1].clone());
-            Ok(vec![TensorType::new(out_shape, args[1].dtype)])
-        }
-        "rms_norm" => {
-            ensure!(
-                args.len() == 2,
-                "{ctx}: `rms_norm` expects 2 args (x, weight)"
-            );
-            let x = &args[0];
-            let w = &args[1];
-            ensure!(
-                w.rank() == 1,
-                "{ctx}: `rms_norm` weight must be rank-1 `[H]`"
-            );
-            let x_last = x.shape.last().context("empty x shape")?;
-            ensure!(
-                x_last.equivalent(&w.shape[0], defaults),
-                "{ctx}: `rms_norm` hidden dim mismatch: x has `{x_last}`, weight has `{}`",
-                w.shape[0]
-            );
-            Ok(vec![x.clone()])
-        }
-        "linear" | "lm_head" => {
-            ensure!(
-                args.len() == 2 || args.len() == 3,
-                "{ctx}: `{}` expects 2 or 3 args (x, weight[, bias])",
-                stmt.op
-            );
-            let x = &args[0];
-            let w = &args[1];
-            ensure!(
-                x.rank() >= 2 && w.rank() == 2,
-                "{ctx}: `{}` expects x rank >= 2 and weight `[N, K]`, found `{x}` and `{w}`",
-                stmt.op
-            );
-            let x_k = x.shape.last().context("empty x shape")?;
-            ensure!(
-                x_k.equivalent(&w.shape[1], defaults),
-                "{ctx}: `{}` inner dim K mismatch: x has `{x_k}`, weight has `{}`",
-                stmt.op,
-                w.shape[1]
-            );
-            let mut out_shape = x.shape[..x.shape.len() - 1].to_vec();
-            out_shape.push(w.shape[0].clone());
-            let out_dtype = attr_encoding(stmt, "out_dtype").unwrap_or(x.dtype);
-            Ok(vec![TensorType::new(out_shape, out_dtype)])
-        }
-        "swiglu_linear" => {
-            ensure!(
-                args.len() == 3,
-                "{ctx}: `swiglu_linear` expects 3 args (x, w_gate, w_up)"
-            );
-            let x = &args[0];
-            let wg = &args[1];
-            let wu = &args[2];
-            ensure!(
-                wg.rank() == 2 && wu.rank() == 2,
-                "{ctx}: `swiglu_linear` weights must be rank-2 `[I, H]`"
-            );
-            wg.check_matches(wu, defaults, &format!("{ctx}: gate/up weight mismatch"))?;
-            let x_k = x.shape.last().context("empty x shape")?;
-            ensure!(
-                x_k.equivalent(&wg.shape[1], defaults),
-                "{ctx}: `swiglu_linear` hidden dim mismatch: x has `{x_k}`, weight has `{}`",
-                wg.shape[1]
-            );
-            let mut out_shape = x.shape[..x.shape.len() - 1].to_vec();
-            out_shape.push(wg.shape[0].clone());
-            Ok(vec![TensorType::new(out_shape, x.dtype)])
-        }
-        "silu_mul" | "add" | "mul" => {
-            ensure!(args.len() == 2, "{ctx}: `{}` expects 2 args", stmt.op);
-            args[0].check_matches(&args[1], defaults, &ctx)?;
-            Ok(vec![args[0].clone()])
-        }
-        "gelu" | "all_reduce" => {
-            ensure!(args.len() == 1, "{ctx}: `{}` expects 1 arg", stmt.op);
-            Ok(vec![args[0].clone()])
-        }
-        "cast_quant" => {
-            ensure!(args.len() == 1, "{ctx}: `cast_quant` expects 1 arg");
-            let dst = attr_encoding(stmt, "dtype")
-                .ok_or_else(|| anyhow::anyhow!("{ctx}: `cast_quant` requires `dtype = <enc>`"))?;
-            Ok(vec![TensorType::new(args[0].shape.clone(), dst)])
-        }
-        "rope" => {
-            ensure!(args.len() == 2, "{ctx}: `rope` expects 2 args (q, k)");
-            Ok(vec![args[0].clone(), args[1].clone()])
-        }
-        "sdpa" | "qsa" => {
-            ensure!(
-                args.len() == 4,
-                "{ctx}: `{}` expects 4 args (q, k, v, kv_cache)",
-                stmt.op
-            );
-            Ok(vec![args[0].clone()])
-        }
-        "gdn_recurrent" => {
-            ensure!(
-                args.len() == 2,
-                "{ctx}: `gdn_recurrent` expects 2 args (qkv, state)"
-            );
-            let out_dim = attr_dim(stmt, "out_dim")
-                .unwrap_or_else(|| args[0].shape.last().cloned().unwrap_or(DimExpr::Const(1)));
-            let mut out_shape = args[0].shape[..args[0].shape.len() - 1].to_vec();
-            out_shape.push(out_dim);
-            Ok(vec![TensorType::new(out_shape, args[0].dtype)])
-        }
-        "conv1d" => {
-            ensure!(
-                args.len() == 3,
-                "{ctx}: `conv1d` expects 3 args (x, weight, conv_state)"
-            );
-            Ok(vec![args[0].clone()])
-        }
-        "moe_route" => {
-            ensure!(
-                args.len() == 2,
-                "{ctx}: `moe_route` expects 2 args (x, router_weight)"
-            );
-            let x = &args[0];
-            let rw = &args[1];
-            ensure!(
-                rw.rank() == 2,
-                "{ctx}: `moe_route` router_weight must be rank-2 `[E, H]`"
-            );
-            let x_k = x.shape.last().context("empty x shape")?;
-            ensure!(
-                x_k.equivalent(&rw.shape[1], defaults),
-                "{ctx}: `moe_route` hidden dim mismatch: x has `{x_k}`, router has `{}`",
-                rw.shape[1]
-            );
-            let top_k = attr_dim(stmt, "top_k")
-                .ok_or_else(|| anyhow::anyhow!("{ctx}: `moe_route` requires `top_k = <dim>`"))?;
-            let mut out_shape = x.shape[..x.shape.len() - 1].to_vec();
-            out_shape.push(top_k);
-            Ok(vec![
-                TensorType::new(out_shape.clone(), QuantEncoding::I32),
-                TensorType::new(out_shape, QuantEncoding::F32),
-            ])
-        }
-        "moe_experts" => {
-            ensure!(
-                args.len() == 5,
-                "{ctx}: `moe_experts` expects 5 args (x, topk_ids, topk_w, gate_up_w, down_w)"
-            );
-            let x = &args[0];
-            let ids = &args[1];
-            let tw = &args[2];
-            ensure!(
-                ids.dtype == QuantEncoding::I32 && tw.dtype == QuantEncoding::F32,
-                "{ctx}: `moe_experts` expects `topk_ids: i32` and `topk_w: f32`"
-            );
-            Ok(vec![x.clone()])
-        }
-        "sample" => {
-            ensure!(args.len() == 1, "{ctx}: `sample` expects 1 arg (logits)");
-            let batch_dims = if args[0].shape.len() > 1 {
-                args[0].shape[..args[0].shape.len() - 1].to_vec()
-            } else {
-                vec![DimExpr::Const(1)]
-            };
-            Ok(vec![TensorType::new(batch_dims, QuantEncoding::U32)])
-        }
-        other => {
-            let abi = lookup(other)
-                .with_context(|| format!("{ctx}: unknown graph operator or kernel `{other}`"))?;
-            let (out_args, in_args): (Vec<_>, Vec<_>) =
-                abi.buffers().partition(|arg| arg.role == ArgRole::Output);
-            ensure!(
-                args.len() == in_args.len(),
-                "{ctx}: kernel `{other}` expects {} non-output tensor arg(s), found {}",
-                in_args.len(),
-                args.len()
-            );
-            for (actual, spec) in args.iter().zip(&in_args) {
-                ensure!(
-                    actual.dtype == spec.encoding,
-                    "{ctx}: kernel `{other}` arg `{}` dtype mismatch: expected `{}`, found `{}`",
-                    spec.name,
-                    spec.encoding,
-                    actual.dtype
-                );
-            }
-            let mut outs = Vec::with_capacity(out_args.len());
-            for o in out_args {
-                let shape = o.shape.clone().unwrap_or_else(|| {
-                    args.first()
-                        .map_or_else(|| vec![DimExpr::Const(1)], |a| a.shape.clone())
-                });
-                outs.push(TensorType::new(shape, o.encoding));
-            }
-            Ok(outs)
-        }
-    }
-}
-
-fn attr_dim(stmt: &GraphStmt, key: &str) -> Option<DimExpr> {
-    match stmt.attrs.get(key) {
-        Some(GraphAttrValue::Dim(d)) => Some(d.clone()),
-        _ => None,
-    }
-}
-
-fn attr_encoding(stmt: &GraphStmt, key: &str) -> Option<QuantEncoding> {
-    match stmt.attrs.get(key) {
-        Some(GraphAttrValue::Encoding(e)) => Some(*e),
-        _ => None,
-    }
+    check::check_graph(graph, lookup, None)
 }
 
 #[cfg(feature = "graph")]

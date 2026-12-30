@@ -1,0 +1,830 @@
+mod typecheck {
+    fn less(nodes: &[u32], p: u32, q: u32) -> u32 {
+        let mut i = 4;
+        while i > 0 {
+            i = i - 1;
+            if nodes[p + i] != nodes[q + i] {
+                return nodes[p + i] < nodes[q + i];
+            }
+        }
+        return 0;
+    }
+
+    fn small(nodes: &[u32], p: u32, value: u32) -> u32 {
+        return (nodes[p] == value) * (nodes[p + 1] == 0) * (nodes[p + 2] == 0) * (nodes[p + 3] == 0);
+    }
+
+    fn add(nodes: &mut Vec<u32>, p: u32, q: u32, r: u32) -> u32 {
+        let mut carry = 0;
+        let mut i = 0;
+        while i < 4 {
+            let sum = nodes[p + i] + nodes[q + i] + carry;
+            nodes[r + i] = sum % 65536;
+            carry = sum / 65536;
+            i = i + 1;
+        }
+        return saturate(&mut nodes, r, carry);
+    }
+
+    fn saturate(nodes: &mut Vec<u32>, r: u32, overflow: u32) -> u32 {
+        if overflow {
+            let mut i = 0;
+            while i < 4 {
+                nodes[r + i] = 65535;
+                i = i + 1;
+            }
+        }
+        return 1;
+    }
+
+    fn subtract(nodes: &mut Vec<u32>, p: u32, q: u32, r: u32) -> u32 {
+        let mut borrow = 0;
+        let mut i = 0;
+        while i < 4 {
+            let part = nodes[p + i] + 65536 - nodes[q + i] - borrow;
+            nodes[r + i] = part % 65536;
+            borrow = 1 - part / 65536;
+            i = i + 1;
+        }
+        return borrow;
+    }
+
+    fn multiply(nodes: &mut Vec<u32>, p: u32, q: u32, r: u32) -> u32 {
+        let mut overflow = 0;
+        let mut i = 0;
+        while i < 4 {
+            let mut carry = 0;
+            let mut j = 0;
+            while j < 4 {
+                let part = nodes[p + i] * nodes[q + j];
+                if i + j < 4 {
+                    let sum = nodes[r + i + j] + part + carry;
+                    nodes[r + i + j] = sum % 65536;
+                    carry = sum / 65536;
+                } else {
+                    overflow = overflow + (part != 0);
+                }
+                j = j + 1;
+            }
+            overflow = overflow + (carry != 0);
+            i = i + 1;
+        }
+        return saturate(&mut nodes, r, overflow);
+    }
+
+    fn double(nodes: &mut Vec<u32>, p: u32, count: u32, bit: u32) -> u32 {
+        let mut carry = bit;
+        let mut i = 0;
+        while i < count {
+            let sum = nodes[p + i] * 2 + carry;
+            nodes[p + i] = sum % 65536;
+            carry = sum / 65536;
+            i = i + 1;
+        }
+        return carry;
+    }
+
+    fn divide(nodes: &mut Vec<u32>, p: u32, q: u32, r: u32) -> u32 {
+        let rest = nodes.len();
+        let mut i = 0;
+        while i < 5 {
+            nodes.push(0)?;
+            i = i + 1;
+        }
+        i = 0;
+        while i < 4 {
+            nodes[r + i] = nodes[p + i];
+            i = i + 1;
+        }
+        i = 0;
+        while i < 64 {
+            let bit = double(&mut nodes, r, 4, 0);
+            double(&mut nodes, rest, 5, bit);
+            if nodes[rest + 4] + (less(&nodes, rest, q) == 0) {
+                let borrow = subtract(&mut nodes, rest, q, rest);
+                nodes[rest + 4] = nodes[rest + 4] - borrow;
+                nodes[r] = nodes[r] + 1;
+            }
+            i = i + 1;
+        }
+        let exact = small(&nodes, rest, 0);
+        nodes.truncate(rest)?;
+        return exact;
+    }
+
+    fn value(nodes: &mut Vec<u32>, tag: u32, p: u32, q: u32, r: u32) -> u32 {
+        if tag == DimNode::Add {
+            return add(&mut nodes, p, q, r);
+        }
+        if tag == DimNode::Mul {
+            return multiply(&mut nodes, p, q, r);
+        }
+        if tag == DimNode::Sub {
+            if less(&nodes, p, q) {
+                return 0;
+            }
+            return 1 - subtract(&mut nodes, p, q, r);
+        }
+        if small(&nodes, q, 0) {
+            return 0;
+        }
+        let exact = divide(&mut nodes, p, q, r);
+        if tag == DimNode::Div {
+            return exact;
+        }
+        let mut i = r;
+        let mut carry = exact == 0;
+        while carry {
+            nodes[i] = (nodes[i] + 1) % 65536;
+            carry = nodes[i] == 0;
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn intern(nodes: &mut Vec<u32>) -> u32 {
+        let last = nodes.len() - 8;
+        let mut i = 0;
+        while i < last {
+            let mut j = 0;
+            while j < 8 {
+                if nodes[i + j] != nodes[last + j] {
+                    j = 8;
+                }
+                j = j + 1;
+            }
+            if j == 8 {
+                nodes.truncate(last)?;
+                return i / 8;
+            }
+            i = i + 8;
+        }
+        return last / 8;
+    }
+
+    fn constant(nodes: &mut Vec<u32>, lo: u32, hi: u32) -> u32 {
+        nodes.push(DimNode::Const)?;
+        nodes.push(0)?;
+        nodes.push(0)?;
+        nodes.push(1)?;
+        nodes.push(lo % 65536)?;
+        nodes.push(lo / 65536)?;
+        nodes.push(hi % 65536)?;
+        nodes.push(hi / 65536)?;
+        return intern(&mut nodes);
+    }
+
+    fn symbol(nodes: &mut Vec<u32>, env: &[u32], id: u32) -> u32 {
+        let default = env[3 * id + 2];
+        nodes.push(DimNode::Sym)?;
+        nodes.push(id)?;
+        nodes.push(0)?;
+        nodes.push(default > 0)?;
+        let mut i = 0;
+        while i < 4 {
+            if default {
+                nodes.push(nodes[8 * default - 4 + i])?;
+            } else {
+                nodes.push(0)?;
+            }
+            i = i + 1;
+        }
+        return intern(&mut nodes);
+    }
+
+    fn drop_last(nodes: &mut Vec<u32>, result: u32) -> u32 {
+        nodes.truncate(nodes.len() - 8)?;
+        return result;
+    }
+
+    fn literal(nodes: &[u32], x: u32, value: u32) -> u32 {
+        return (nodes[8 * x] == DimNode::Const) * small(&nodes, 8 * x + 4, value);
+    }
+
+    fn combine(nodes: &mut Vec<u32>, tag: u32, x: u32, y: u32, fold: u32) -> u32 {
+        let n = nodes.len();
+        nodes.push(tag)?;
+        nodes.push(x)?;
+        nodes.push(y)?;
+        let mut i = 0;
+        while i < 5 {
+            nodes.push(0)?;
+            i = i + 1;
+        }
+        if nodes[8 * x + 3] * nodes[8 * y + 3] {
+            nodes[n + 3] = value(&mut nodes, tag, 8 * x + 4, 8 * y + 4, n + 4);
+        }
+        if fold == 0 {
+            return intern(&mut nodes);
+        }
+        let right = nodes[8 * y] == DimNode::Const;
+        if (nodes[8 * x] == DimNode::Const) * right * nodes[n + 3] {
+            nodes[n] = DimNode::Const;
+            nodes[n + 1] = 0;
+            nodes[n + 2] = 0;
+            return intern(&mut nodes);
+        }
+        if tag == DimNode::Mul {
+            if literal(&nodes, x, 0) + literal(&nodes, y, 0) {
+                drop_last(&mut nodes, 0);
+                return constant(&mut nodes, 0, 0);
+            }
+            if literal(&nodes, x, 1) {
+                return drop_last(&mut nodes, y);
+            }
+            if literal(&nodes, y, 1) {
+                return drop_last(&mut nodes, x);
+            }
+            if right {
+                nodes[n + 1] = y;
+                nodes[n + 2] = x;
+            }
+            return intern(&mut nodes);
+        }
+        if tag >= DimNode::Div {
+            if literal(&nodes, y, 1) {
+                return drop_last(&mut nodes, x);
+            }
+            return intern(&mut nodes);
+        }
+        if (tag == DimNode::Add) * literal(&nodes, x, 0) {
+            return drop_last(&mut nodes, y);
+        }
+        if literal(&nodes, y, 0) {
+            return drop_last(&mut nodes, x);
+        }
+        if (tag == DimNode::Sub) * (x == y) {
+            drop_last(&mut nodes, 0);
+            return constant(&mut nodes, 0, 0);
+        }
+        return intern(&mut nodes);
+    }
+
+    fn dimensions(input: &[u32], pos: u32, env: &[u32], fold: u32, nodes: &mut Vec<u32>, types: &mut Vec<u32>) -> u32 {
+        let count = input[pos];
+        let mut at = pos + 1;
+        let mut dim = 0;
+        while dim < count {
+            let end = at + 1 + 3 * input[at];
+            let mut depth = 0;
+            let mut i = at + 1;
+            while i < end {
+                let tag = input[i];
+                ensure(tag <= DimNode::CeilDiv, 416, i)?;
+                if tag >= DimNode::Add {
+                    ensure(depth >= 2, 416, i)?;
+                    let y = types.pop()?;
+                    let x = types.pop()?;
+                    types.push(combine(&mut nodes, tag, x, y, fold))?;
+                    depth = depth - 1;
+                } else {
+                    if tag == DimNode::Const {
+                        types.push(constant(&mut nodes, input[i + 1], input[i + 2]))?;
+                    } else {
+                        types.push(symbol(&mut nodes, &env, input[i + 1]))?;
+                    }
+                    depth = depth + 1;
+                }
+                i = i + 3;
+            }
+            ensure(depth == 1, 416, at)?;
+            types.push(at)?;
+            at = end;
+            dim = dim + 1;
+        }
+        return at;
+    }
+
+    fn fail(out: &mut Vec<u32>, code: u32, site: u32, a: u32, b: u32, detail: u32) -> u32 {
+        out[2] = code;
+        out[3] = site;
+        out[4] = a;
+        out[5] = b;
+        out[6] = detail;
+        return 0;
+    }
+
+    fn declare(input: &[u32], pos: u32, env: &mut Vec<u32>, nodes: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let count = input[pos];
+        let mut at = pos + 1;
+        let mut i = 0;
+        while i < count {
+            let name = 3 * input[at];
+            if env[name + 1] {
+                return fail(&mut out, TypeIssue::DuplicateDim, 0, i, 0, 0);
+            }
+            env[name + 1] = 1;
+            if input[at + 1] {
+                if (input[at + 2] == 0) * (input[at + 3] == 0) {
+                    return fail(&mut out, TypeIssue::ZeroDefault, 0, i, 0, 0);
+                }
+                env[name + 2] = 1 + constant(&mut nodes, input[at + 2], input[at + 3]);
+            }
+            at = at + 4;
+            i = i + 1;
+        }
+        return at;
+    }
+
+    fn undeclared(input: &[u32], env: &[u32], types: &[u32], dim: u32) -> u32 {
+        let at = types[2 * dim + 1];
+        let end = at + 1 + 3 * input[at];
+        let mut i = at + 1;
+        while i < end {
+            if input[i] == DimNode::Sym {
+                if env[3 * input[i + 1] + 1] == 0 {
+                    return input[i + 1] + 1;
+                }
+            }
+            i = i + 3;
+        }
+        return 0;
+    }
+
+    fn declared(input: &[u32], at: u32, env: &[u32], types: &[u32], site: u32, a: u32, b: u32, out: &mut Vec<u32>) -> u32 {
+        let rank = input[at + 1];
+        if rank == 0 {
+            return fail(&mut out, TypeIssue::EmptyShape, site, a, b, 0);
+        }
+        let mut i = 0;
+        while i < rank {
+            let name = undeclared(&input, &env, &types, input[at + 2] + i);
+            if name {
+                return fail(&mut out, TypeIssue::Undeclared, site, a, b, name - 1);
+            }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn load(input: &[u32], at: u32, types: &mut Vec<u32>) -> u32 {
+        let handle = types.len();
+        types.push(input[at])?;
+        types.push(input[at + 1])?;
+        let mut i = 0;
+        while i < input[at + 1] {
+            types.push(input[at + 2] + i)?;
+            i = i + 1;
+        }
+        return handle;
+    }
+
+    fn equivalent(nodes: &[u32], types: &[u32], a: u32, b: u32) -> u32 {
+        let x = 8 * types[2 * a];
+        let y = 8 * types[2 * b];
+        if x == y {
+            return 1;
+        }
+        let mut same = nodes[x + 3] * nodes[y + 3];
+        let mut i = 4;
+        while i < 8 {
+            same = same * (nodes[x + i] == nodes[y + i]);
+            i = i + 1;
+        }
+        return same;
+    }
+
+    fn mismatch(nodes: &[u32], types: &[u32], a: u32, b: u32) -> u32 {
+        if types[a] != types[b] {
+            return 1;
+        }
+        if types[a + 1] != types[b + 1] {
+            return 2;
+        }
+        let mut i = 0;
+        while i < types[a + 1] {
+            if equivalent(&nodes, &types, types[a + 2 + i], types[b + 2 + i]) == 0 {
+                return 3 + i;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn emit(out: &mut Vec<u32>, types: &[u32], x: u32, keep: u32, extra: u32, dtype: u32) -> u32 {
+        out.push(dtype)?;
+        out.push(keep + (extra > 0))?;
+        let mut i = 0;
+        while i < keep {
+            out.push(types[x + 2 + i])?;
+            i = i + 1;
+        }
+        if extra {
+            out.push(extra - 1)?;
+        }
+        return 1;
+    }
+
+    fn copy(out: &mut Vec<u32>, types: &[u32], x: u32) -> u32 {
+        return emit(&mut out, &types, x, types[x + 1], 0, types[x]);
+    }
+
+    fn arity(op: u32) -> u32 {
+        if (op == TypeOp::Gelu) + (op == TypeOp::AllReduce) + (op == TypeOp::CastQuant) + (op == TypeOp::Sample) {
+            return 1;
+        }
+        if (op == TypeOp::SwigluLinear) + (op == TypeOp::Conv) {
+            return 3;
+        }
+        if (op == TypeOp::Sdpa) + (op == TypeOp::Qsa) {
+            return 4;
+        }
+        if op == TypeOp::MoeExperts {
+            return 5;
+        }
+        return 2;
+    }
+
+    fn broken(out: &mut Vec<u32>, stmt: u32, rule: u32, detail: u32) -> u32 {
+        return fail(&mut out, TypeIssue::Rule, rule, stmt, 0, detail);
+    }
+
+    fn argument(input: &[u32], at: u32, env: &[u32], i: u32) -> u32 {
+        return env[3 * input[at + 6 + i]] - 1;
+    }
+
+    fn infer(input: &[u32], at: u32, stmt: u32, env: &[u32], nodes: &[u32], types: &[u32], out: &mut Vec<u32>) -> u32 {
+        let op = input[at];
+        let count = input[at + 5];
+        if (count != arity(op)) * (((op == TypeOp::Linear) + (op == TypeOp::LmHead)) * (count == 3) == 0) {
+            return broken(&mut out, stmt, TypeRule::Args, 0);
+        }
+        let x = argument(&input, at, &env, 0);
+        let rank = types[x + 1];
+        if (op == TypeOp::Gelu) + (op == TypeOp::AllReduce) + (op == TypeOp::Sdpa) + (op == TypeOp::Qsa) + (op == TypeOp::Conv) {
+            return copy(&mut out, &types, x);
+        }
+        if op == TypeOp::CastQuant {
+            if input[at + 2] == 0 {
+                return broken(&mut out, stmt, TypeRule::Attribute, 0);
+            }
+            return emit(&mut out, &types, x, rank, 0, input[at + 2] - 1);
+        }
+        if op == TypeOp::Sample {
+            if rank > 1 {
+                return emit(&mut out, &types, x, rank - 1, 0, TypeEncoding::U32);
+            }
+            return emit(&mut out, &types, x, 0, 1, TypeEncoding::U32);
+        }
+        let w = argument(&input, at, &env, 1);
+        if (op == TypeOp::SiluMul) + (op == TypeOp::Add) + (op == TypeOp::Mul) {
+            let bad = mismatch(&nodes, &types, x, w);
+            if bad {
+                return fail(&mut out, TypeIssue::Mismatch, TypeSite::Operands, stmt, 0, bad);
+            }
+            return copy(&mut out, &types, x);
+        }
+        if op == TypeOp::Rope {
+            copy(&mut out, &types, x);
+            return copy(&mut out, &types, w);
+        }
+        if op == TypeOp::MoeExperts {
+            let ids = types[w];
+            let weights = types[argument(&input, at, &env, 2)];
+            if (ids == TypeEncoding::I32) * (weights == TypeEncoding::F32) {
+                return copy(&mut out, &types, x);
+            }
+            return broken(&mut out, stmt, TypeRule::ExpertTypes, 0);
+        }
+        if op == TypeOp::Gdn {
+            if rank == 0 {
+                return broken(&mut out, stmt, TypeRule::Empty, 0);
+            }
+            if input[at + 3] {
+                return emit(&mut out, &types, x, rank - 1, input[at + 3], types[x]);
+            }
+            return copy(&mut out, &types, x);
+        }
+        let mut weight_rank = 2;
+        if op == TypeOp::RmsNorm {
+            weight_rank = 1;
+        }
+        let mut good = types[w + 1] == weight_rank;
+        if (op == TypeOp::Linear) + (op == TypeOp::LmHead) {
+            good = good * (rank >= 2);
+        }
+        if op == TypeOp::SwigluLinear {
+            good = good * (types[argument(&input, at, &env, 2) + 1] == 2);
+        }
+        if good == 0 {
+            return broken(&mut out, stmt, TypeRule::Rank, 0);
+        }
+        if op == TypeOp::Embed {
+            return emit(&mut out, &types, x, rank, types[w + 3] + 1, types[w]);
+        }
+        if op == TypeOp::SwigluLinear {
+            let bad = mismatch(&nodes, &types, w, argument(&input, at, &env, 2));
+            if bad {
+                return fail(&mut out, TypeIssue::Mismatch, TypeSite::Operands, stmt, 0, bad);
+            }
+        }
+        if rank == 0 {
+            return broken(&mut out, stmt, TypeRule::Empty, 0);
+        }
+        if equivalent(&nodes, &types, types[x + 1 + rank], types[w + 1 + weight_rank]) == 0 {
+            return broken(&mut out, stmt, TypeRule::Hidden, 0);
+        }
+        if op == TypeOp::RmsNorm {
+            return copy(&mut out, &types, x);
+        }
+        if op == TypeOp::MoeRoute {
+            if input[at + 4] == 0 {
+                return broken(&mut out, stmt, TypeRule::Attribute, 0);
+            }
+            emit(&mut out, &types, x, rank - 1, input[at + 4], TypeEncoding::I32);
+            return emit(&mut out, &types, x, rank - 1, input[at + 4], TypeEncoding::F32);
+        }
+        let mut dtype = types[x];
+        if (op != TypeOp::SwigluLinear) * (input[at + 1] > 0) {
+            dtype = input[at + 1] - 1;
+        }
+        return emit(&mut out, &types, x, rank - 1, types[w + 2] + 1, dtype);
+    }
+
+    fn call(input: &[u32], at: u32, abi: u32, stmt: u32, env: &[u32], types: &[u32], out: &mut Vec<u32>) -> u32 {
+        if input[abi] == 0 {
+            return broken(&mut out, stmt, TypeRule::Unknown, 0);
+        }
+        let end = abi + 1 + 5 * (input[abi] - 1);
+        let mut inputs = 0;
+        let mut p = abi + 1;
+        while p < end {
+            inputs = inputs + (input[p] == 0);
+            p = p + 5;
+        }
+        let count = input[at + 5];
+        if count != inputs {
+            return broken(&mut out, stmt, TypeRule::KernelArgs, 0);
+        }
+        let mut i = 0;
+        p = abi + 1;
+        while p < end {
+            if input[p] == 0 {
+                if types[argument(&input, at, &env, i)] != input[p + 1] {
+                    return broken(&mut out, stmt, TypeRule::KernelDtype, i);
+                }
+                i = i + 1;
+            }
+            p = p + 5;
+        }
+        p = abi + 1;
+        while p < end {
+            if input[p] {
+                if input[p + 2] {
+                    out.push(input[p + 1])?;
+                    out.push(input[p + 3])?;
+                    i = 0;
+                    while i < input[p + 3] {
+                        out.push(input[p + 4] + i)?;
+                        i = i + 1;
+                    }
+                } else {
+                    if count {
+                        let x = argument(&input, at, &env, 0);
+                        emit(&mut out, &types, x, types[x + 1], 0, input[p + 1]);
+                    } else {
+                        emit(&mut out, &types, 0, 0, 1, input[p + 1]);
+                    }
+                }
+            }
+            p = p + 5;
+        }
+        return 1;
+    }
+
+    fn statement(input: &[u32], at: u32, stmt: u32, env: &mut Vec<u32>, nodes: &[u32], types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(input[at] <= TypeOp::Custom, 416, at)?;
+        let bindings = at + 6 + input[at + 5];
+        let abi = bindings + 1 + 5 * input[bindings];
+        let mut i = 0;
+        while i < input[at + 5] {
+            if env[3 * input[at + 6 + i]] == 0 {
+                return fail(&mut out, TypeIssue::UndefinedValue, 0, stmt, i, 0);
+            }
+            i = i + 1;
+        }
+        let slot = out.len();
+        out.push(0)?;
+        let mut good = 0;
+        if input[at] == TypeOp::Custom {
+            good = call(&input, at, abi, stmt, &env, &types, &mut out);
+        } else {
+            good = infer(&input, at, stmt, &env, &nodes, &types, &mut out);
+        }
+        if good == 0 {
+            out.truncate(slot)?;
+            return 0;
+        }
+        let mut inferred = slot + 1;
+        while inferred < out.len() {
+            out[slot] = out[slot] + 1;
+            inferred = inferred + 2 + out[inferred + 1];
+        }
+        if out[slot] != input[bindings] {
+            return fail(&mut out, TypeIssue::BindingCount, 0, stmt, 0, 0);
+        }
+        inferred = slot + 1;
+        i = 0;
+        while i < input[bindings] {
+            let handle = types.len();
+            let end = inferred + 2 + out[inferred + 1];
+            while inferred < end {
+                types.push(out[inferred])?;
+                inferred = inferred + 1;
+            }
+            let binding = bindings + 1 + 5 * i;
+            if input[binding + 1] {
+                if declared(&input, binding + 2, &env, &types, TypeSite::Binding, stmt, i, &mut out) == 0 {
+                    return 0;
+                }
+                let annotation = load(&input, binding + 2, &mut types);
+                let bad = mismatch(&nodes, &types, handle, annotation);
+                if bad {
+                    return fail(&mut out, TypeIssue::Mismatch, TypeSite::Binding, stmt, i, bad);
+                }
+            }
+            if env[3 * input[binding]] {
+                return fail(&mut out, TypeIssue::DuplicateBinding, 0, stmt, i, 0);
+            }
+            env[3 * input[binding]] = handle + 1;
+            i = i + 1;
+        }
+        if input[abi] {
+            return abi + 1 + 5 * (input[abi] - 1);
+        }
+        return abi + 1;
+    }
+
+    fn graph(input: &[u32], start: u32, env: &mut Vec<u32>, nodes: &mut Vec<u32>, types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let mut at = dimensions(&input, start, &env, 1, &mut nodes, &mut types);
+        let inputs = input[at];
+        at = at + 1;
+        let mut i = 0;
+        while i < inputs {
+            if declared(&input, at + 1, &env, &types, TypeSite::Input, i, 0, &mut out) == 0 {
+                return 0;
+            }
+            if env[3 * input[at]] {
+                return fail(&mut out, TypeIssue::DuplicateInput, 0, i, 0, 0);
+            }
+            env[3 * input[at]] = 1 + load(&input, at + 1, &mut types);
+            at = at + 4;
+            i = i + 1;
+        }
+        let outputs = at + 1;
+        let count = input[at];
+        i = 0;
+        while i < count {
+            if declared(&input, outputs + 3 * i, &env, &types, TypeSite::Output, i, 0, &mut out) == 0 {
+                return 0;
+            }
+            i = i + 1;
+        }
+        at = outputs + 3 * count;
+        let statements = input[at];
+        at = at + 1;
+        i = 0;
+        while i < statements {
+            at = statement(&input, at, i, &mut env, &nodes, &mut types, &mut out);
+            if at == 0 {
+                return 0;
+            }
+            i = i + 1;
+        }
+        if input[at] != count {
+            return fail(&mut out, TypeIssue::ReturnArity, 0, 0, 0, 0);
+        }
+        at = at + 1;
+        i = 0;
+        while i < count {
+            let actual = env[3 * input[at + i]];
+            if actual == 0 {
+                return fail(&mut out, TypeIssue::UndefinedReturn, 0, i, 0, 0);
+            }
+            let expected = load(&input, outputs + 3 * i, &mut types);
+            let bad = mismatch(&nodes, &types, actual - 1, expected);
+            if bad {
+                return fail(&mut out, TypeIssue::Mismatch, TypeSite::Return, i, 0, bad);
+            }
+            i = i + 1;
+        }
+        ensure(at + count == input.len(), 416, at)?;
+        return 1;
+    }
+
+    fn zero(nodes: &[u32], types: &[u32], dim: u32) -> u32 {
+        let node = 8 * types[2 * dim];
+        return nodes[node + 3] * small(&nodes, node + 4, 0);
+    }
+
+    fn group(dtype: u32) -> u32 {
+        if dtype == TypeEncoding::Nvfp4 {
+            return 16;
+        }
+        if dtype == TypeEncoding::Int4G64 {
+            return 64;
+        }
+        if (dtype == TypeEncoding::Mxfp8) + (dtype == TypeEncoding::Int4G32) {
+            return 32;
+        }
+        return 1;
+    }
+
+    fn kernel(input: &[u32], start: u32, env: &mut Vec<u32>, nodes: &mut Vec<u32>, types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let mut at = dimensions(&input, start, &env, 0, &mut nodes, &mut types);
+        let count = input[at];
+        at = at + 1;
+        let mut i = 0;
+        while i < count {
+            if env[3 * input[at]] {
+                return fail(&mut out, TypeIssue::DuplicateInput, 0, i, 0, 0);
+            }
+            env[3 * input[at]] = 1;
+            let rank = input[at + 3];
+            if input[at + 1] {
+                if rank == 0 {
+                    return fail(&mut out, TypeIssue::EmptyShape, 0, i, 0, 0);
+                }
+                let mut axis = 0;
+                while axis < rank {
+                    let dim = input[at + 4] + axis;
+                    let name = undeclared(&input, &env, &types, dim);
+                    if name {
+                        return fail(&mut out, TypeIssue::Undeclared, 0, i, axis, name - 1);
+                    }
+                    if zero(&nodes, &types, dim) {
+                        return fail(&mut out, TypeIssue::ZeroDim, 0, i, axis, 0);
+                    }
+                    axis = axis + 1;
+                }
+                let last = 8 * types[2 * (input[at + 4] + rank - 1)];
+                if (nodes[last] != DimNode::Div) * nodes[last + 3] * (nodes[last + 4] % group(input[at + 2]) != 0) {
+                    return fail(&mut out, TypeIssue::Indivisible, 0, i, 0, 0);
+                }
+            }
+            at = at + 5;
+            i = i + 1;
+        }
+        let scalars = input[at];
+        at = at + 1;
+        i = 0;
+        while i < scalars {
+            let name = 3 * input[at + i];
+            if env[name] {
+                return fail(&mut out, TypeIssue::DuplicateScalar, 0, i, 0, 0);
+            }
+            env[name] = 1;
+            env[name + 1] = 1;
+            i = i + 1;
+        }
+        at = at + scalars;
+        if input[at] {
+            i = 0;
+            while i < 3 {
+                let dim = input[at] - 1 + i;
+                let name = undeclared(&input, &env, &types, dim);
+                if name {
+                    return fail(&mut out, TypeIssue::UndeclaredGrid, 0, i, 0, name - 1);
+                }
+                if zero(&nodes, &types, dim) {
+                    return fail(&mut out, TypeIssue::ZeroGrid, 0, i, 0, 0);
+                }
+                i = i + 1;
+            }
+        }
+        ensure(at + 1 == input.len(), 416, at)?;
+        return 1;
+    }
+
+    fn check(data: &[u8], input: &mut Vec<u32>, nodes: &mut Vec<u32>, env: &mut Vec<u32>, types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 7, 416, data.len())?;
+        ensure(data[2] <= 1, 416, 2)?;
+        ensure((data.len() - 3) % 4 == 0, 416, data.len())?;
+        let mut i = 3;
+        while i < data.len() {
+            input.push(specialize::word(&data, i))?;
+            i = i + 4;
+        }
+        ensure(input[0] < data.len(), 416, 3)?;
+        i = 0;
+        while i < 3 * input[0] {
+            env.push(0)?;
+            i = i + 1;
+        }
+        out.push(31)?;
+        out.push(data[2])?;
+        i = 0;
+        while i < 5 {
+            out.push(0)?;
+            i = i + 1;
+        }
+        let start = declare(&input, 1, &mut env, &mut nodes, &mut out);
+        if start == 0 {
+            return 0;
+        }
+        if data[2] {
+            return kernel(&input, start, &mut env, &mut nodes, &mut types, &mut out);
+        }
+        return graph(&input, start, &mut env, &mut nodes, &mut types, &mut out);
+    }
+}
