@@ -1,0 +1,343 @@
+mod assemble {
+    fn keywords(op: u32, words: &mut Vec<u32>) -> u32 {
+        if op == AssembleOp::Template {
+            words.push(Kind::Kernel)?;
+            words.push_str("kernel\0")?;
+            words.push(Kind::Doc)?;
+            words.push_str("doc\0")?;
+            words.push(Kind::Comptime)?;
+            words.push_str("comptime\0")?;
+            words.push(Kind::Dtype)?;
+            words.push_str("dtype\0")?;
+            words.push(Kind::CodecParam)?;
+            words.push_str("Codec\0")?;
+        }
+        if op == AssembleOp::Member {
+            words.push(Kind::Storage)?;
+            words.push_str("storage\0")?;
+            words.push(Kind::GroupSize)?;
+            words.push_str("group_size\0")?;
+            words.push(Kind::Elems)?;
+            words.push_str("elems_per_word\0")?;
+            words.push(Kind::Companions)?;
+            words.push_str("num_companions\0")?;
+        }
+        return words.len();
+    }
+
+    fn attributed(tokens: &[u32], i: u32) -> u32 {
+        if tokens[i] != Kind::Hash {
+            return 0;
+        }
+        return tokens[i + 1] == Kind::LBracket;
+    }
+
+    fn attribute(tokens: &[u32], start: u32) -> u32 {
+        let mut i = start + 2;
+        let mut depth = 1;
+        while depth * (tokens[i] != Kind::Eof) {
+            if tokens[i] == Kind::LBracket {
+                depth = depth + 1;
+            }
+            if tokens[i] == Kind::RBracket {
+                depth = depth - 1;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn header(tokens: &[u32], keyword: u32) -> u32 {
+        if tokens[keyword] != Kind::Kernel {
+            return 0;
+        }
+        if items::ident(tokens[keyword + 1]) == 0 {
+            return 0;
+        }
+        if tokens[keyword + 2] != Kind::Lt {
+            return 0;
+        }
+        let mut i = keyword + 3;
+        let mut angle = 1;
+        let mut paren = 0;
+        let mut brace = 0;
+        let mut generic = 0;
+        while angle * (tokens[i] != Kind::Eof) {
+            let tag = tokens[i];
+            paren = nest(paren, tag == Kind::LParen, tag == Kind::RParen);
+            brace = nest(brace, tag == Kind::LBrace, tag == Kind::RBrace);
+            if paren + brace == 0 {
+                angle = nest(angle, tag == Kind::Lt, tag == Kind::Gt);
+                if (angle == 1) * ((tag == Kind::Comptime) + (tag == Kind::Dtype) + (tag == Kind::CodecParam)) {
+                    generic = 1;
+                }
+            }
+            i = i + 1;
+        }
+        return i * generic;
+    }
+
+    fn nest(depth: u32, open: u32, close: u32) -> u32 {
+        if close * (depth > 0) {
+            return depth - 1;
+        }
+        return depth + open;
+    }
+
+    fn matching(tokens: &[u32], open: u32) -> u32 {
+        let mut i = open + 1;
+        let mut depth = 1;
+        while tokens[i] != Kind::Eof {
+            depth = nest(depth, tokens[i] == Kind::LParen, tokens[i] == Kind::RParen);
+            if depth == 0 {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn template(doc: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        out.push(TemplateResult::Invalid)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let mut i = 0;
+        while attributed(&tokens, i) {
+            let end = attribute(&tokens, i);
+            out.push(end)?;
+            out.push(doc * (tokens[i + 2] == Kind::Doc))?;
+            i = end;
+        }
+        out[3] = i;
+        let start = header(&tokens, i);
+        if start == 0 {
+            out.truncate(4)?;
+            return out.len();
+        }
+        out[2] = TemplateResult::Body;
+        out[4] = start;
+        if tokens[start] == Kind::LParen {
+            let close = matching(&tokens, start);
+            out[2] = TemplateResult::Unterminated;
+            if close {
+                out[2] = TemplateResult::Params;
+                out[5] = close;
+            }
+        }
+        return out.len();
+    }
+
+    fn find(data: &[u8], names: &[u32], start: u32, count: u32, stride: u32, at: u32) -> u32 {
+        let mut i = 0;
+        while i < count {
+            if types::same(&data, names[start + i * stride], names[at]) {
+                return i + 1;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn resolve(data: &[u8], names: &[u32], codecs: u32, aliases: u32, at: u32) -> u32 {
+        let alias = find(&data, &names, codecs, aliases, 2, at);
+        if alias {
+            return find(&data, &names, 0, codecs, 1, codecs + 2 * alias - 1);
+        }
+        return find(&data, &names, 0, codecs, 1, at);
+    }
+
+    fn params(data: &[u8], tokens: &[u32], names: &[u32], codecs: u32, aliases: u32, out: &mut Vec<u32>) -> u32 {
+        let base = codecs + 2 * aliases;
+        let mut i = base;
+        let mut start = base;
+        let mut colon = 0;
+        let mut paren = 0;
+        let mut bracket = 0;
+        let mut angle = 0;
+        while i < tokens.len() {
+            let tag = tokens[i];
+            if (tag == Kind::Eof) + (tag == Kind::Comma) * (paren + bracket + angle == 0) {
+                if i > start {
+                    let mut codec = 0;
+                    let mut site = 0;
+                    if (colon > start + 1) * (colon < i) {
+                        if items::ident(tokens[colon - 2]) * items::ident(tokens[colon]) {
+                            codec = resolve(&data, &names, codecs, aliases, colon);
+                        }
+                    }
+                    out.push(start - base)?;
+                    out.push(i - base)?;
+                    if codec {
+                        site = colon - 1 - base;
+                    }
+                    out.push(site)?;
+                    out.push(codec)?;
+                }
+                start = i + 1;
+                colon = 0;
+            } else {
+                paren = nest(paren, tag == Kind::LParen, tag == Kind::RParen);
+                bracket = nest(bracket, tag == Kind::LBracket, tag == Kind::RBracket);
+                angle = nest(angle, tag == Kind::Lt, tag == Kind::Gt);
+                if (tag == Kind::Colon) * (colon == 0) {
+                    colon = i + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return out.len();
+    }
+
+    fn path(tokens: &[u32], i: u32) -> u32 {
+        if items::ident(tokens[i]) == 0 {
+            return 0;
+        }
+        if tokens[i + 1] != Kind::Colon {
+            return 0;
+        }
+        if tokens[i + 2] != Kind::Colon {
+            return 0;
+        }
+        return items::ident(tokens[i + 3]);
+    }
+
+    fn arguments(tokens: &[u32], open: u32, base: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = open + 1;
+        let mut start = i;
+        let mut paren = 1;
+        let mut bracket = 0;
+        let mut brace = 0;
+        while tokens[i] != Kind::Eof {
+            let tag = tokens[i];
+            paren = nest(paren, tag == Kind::LParen, tag == Kind::RParen);
+            if paren == 0 {
+                if i > start {
+                    out.push(start - base)?;
+                    out.push(i - base)?;
+                }
+                return i;
+            }
+            bracket = nest(bracket, tag == Kind::LBracket, tag == Kind::RBracket);
+            brace = nest(brace, tag == Kind::LBrace, tag == Kind::RBrace);
+            if (tag == Kind::Comma) * (paren == 1) * (bracket + brace == 0) {
+                out.push(start - base)?;
+                out.push(i - base)?;
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn member(data: &[u8], names: &[u32], start: u32, count: u32, codec: u32, at: u32) -> u32 {
+        let mut i = 0;
+        while i < count {
+            let name = start + 2 * i;
+            if types::same(&data, names[name], names[codec]) * types::same(&data, names[name + 1], names[at]) {
+                return i + 1;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn paths(data: &[u8], tokens: &[u32], names: &[u32], codecs: u32, aliases: u32, methods: u32, buffers: u32, out: &mut Vec<u32>) -> u32 {
+        let method_names = codecs + 2 * aliases;
+        let buffer_names = method_names + 2 * methods;
+        let base = buffer_names + 2 * buffers;
+        let mut at = base;
+        while tokens[at] != Kind::Eof {
+            let mut codec = 0;
+            if path(&tokens, at) {
+                codec = resolve(&data, &names, codecs, aliases, at);
+            }
+            if codec {
+                let slot = out.len();
+                out.push(at - base)?;
+                out.push(codec)?;
+                out.push(PathForm::Constant)?;
+                out.push(0)?;
+                out.push(0)?;
+                out.push(0)?;
+                if tokens[at + 4] == Kind::LParen {
+                    let method = member(&data, &names, method_names, methods, codec - 1, at + 3);
+                    if method == 0 {
+                        out[slot + 2] = PathForm::Missing;
+                    } else {
+                        let close = arguments(&tokens, at + 4, base, &mut out);
+                        if close {
+                            let count = (out.len() - slot - 6) / 2;
+                            out[slot + 2] = PathForm::Call;
+                            out[slot + 3] = close - base;
+                            out[slot + 5] = count;
+                            if count {
+                                if (out[slot + 7] == out[slot + 6] + 1) * items::ident(tokens[at + 5]) {
+                                    let buffer = find(&data, &names, buffer_names, buffers, 2, at + 5);
+                                    if buffer {
+                                        let companions = specialize::word(&data, 19 + 4 * (methods + buffer - 1));
+                                        let arity = specialize::word(&data, 15 + 4 * method);
+                                        let owner = types::same(&data, names[buffer_names + 2 * buffer - 1], names[codec - 1]);
+                                        out[slot + 4] = owner * (companions > 0) * (count + companions == arity);
+                                    }
+                                }
+                            }
+                        } else {
+                            out.truncate(slot + 6)?;
+                            out[slot + 2] = PathForm::Unterminated;
+                        }
+                    }
+                }
+            }
+            at = at + 1;
+        }
+        return out.len();
+    }
+
+    fn plan(data: &[u8], words: &mut Vec<u32>, tokens: &mut Vec<u32>, names: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 4, 415, data.len())?;
+        let op = data[2];
+        ensure(op <= AssembleOp::Member, 415, 2)?;
+        out.push(30)?;
+        out.push(op)?;
+        keywords(op, &mut words);
+        if op == AssembleOp::Template {
+            ensure(data[3] <= 1, 415, 3)?;
+            ensure(data.len() >= 5, 415, data.len())?;
+            input::decode(&data, &words, 4, &mut tokens, &mut names);
+            return template(data[3], &tokens, &mut out);
+        }
+        if op == AssembleOp::Member {
+            input::decode(&data, &words, 3, &mut tokens, &mut names);
+            ensure(tokens.len() == 2, 415, 3)?;
+            ensure(items::ident(tokens[0]), 415, 3)?;
+            if (tokens[0] >= Kind::Storage) * (tokens[0] <= Kind::Companions) {
+                out.push(1 + tokens[0] - Kind::Storage)?;
+            } else {
+                out.push(0)?;
+            }
+            return out.len();
+        }
+        ensure(data.len() > 19, 415, data.len())?;
+        let codecs = specialize::word(&data, 3);
+        let aliases = specialize::word(&data, 7);
+        let methods = specialize::word(&data, 11);
+        let buffers = specialize::word(&data, 15);
+        ensure((codecs < data.len()) * (aliases < data.len()) * (methods < data.len()) * (buffers < data.len()), 415, 3)?;
+        let start = 19 + 4 * (methods + buffers);
+        ensure(start < data.len(), 415, 11)?;
+        input::decode(&data, &words, start, &mut tokens, &mut names);
+        let base = codecs + 2 * (aliases + methods + buffers);
+        ensure(base < tokens.len(), 415, 3)?;
+        let mut i = 0;
+        while i < base {
+            ensure(items::ident(tokens[i]), 415, i)?;
+            i = i + 1;
+        }
+        if op == AssembleOp::Params {
+            ensure(methods + buffers == 0, 415, 11)?;
+            return params(&data, &tokens, &names, codecs, aliases, &mut out);
+        }
+        return paths(&data, &tokens, &names, codecs, aliases, methods, buffers, &mut out);
+    }
+}

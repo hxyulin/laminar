@@ -6,12 +6,13 @@ use anyhow::Context as _;
 use laminar_core::lang::{
     host::{Cpu, WordProgram},
     parser::{
-        BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser, BlockMemoryParser,
-        BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser, ConstantEvaluator,
-        DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner, ExpressionParser,
-        Frontend, GenericParser, GenericPlanner, GraphDefinitionParser, GraphParser, InlinePlanner,
-        InlineRenamer, ItemRouter, KernelParser, RewriteParser, ScalarGrammar, ScheduleParser,
-        SignatureChecker, TextPlanner, TileParser, TypeParser, ValueEvaluator,
+        AssemblyPlanner, BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser,
+        BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser,
+        ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner,
+        ExpressionParser, Frontend, GenericParser, GenericPlanner, GraphDefinitionParser,
+        GraphParser, InlinePlanner, InlineRenamer, ItemRouter, KernelParser, RewriteParser,
+        ScalarGrammar, ScheduleParser, SignatureChecker, TextPlanner, TileParser, TypeParser,
+        ValueEvaluator,
     },
 };
 use laminar_runtime::KernelCache;
@@ -156,6 +157,7 @@ pub(crate) fn with_frontend<T>(
             &|op, lhs, rhs| parser.evaluate_constant(op, lhs, rhs);
         let value_evaluator: &ValueEvaluator<'_> = &|request| parser.evaluate_value(request);
         let expansion_planner: &ExpansionPlanner<'_> = &|request| parser.plan_expansion(request);
+        let assembly_planner: &AssemblyPlanner<'_> = &|request| parser.plan_assembly(request);
         let text_planner: &TextPlanner<'_> = &|request| parser.plan_text(request);
         let generic_planner: &GenericPlanner<'_> = &|request| parser.plan_generic(request);
         let block_flow: &BlockFlowParser<'_> =
@@ -205,6 +207,7 @@ pub(crate) fn with_frontend<T>(
             generic_planner: (version >= 27).then_some(generic_planner),
             text_planner: (version >= 28).then_some(text_planner),
             expansion_planner: (version >= 29).then_some(expansion_planner),
+            assembly_planner: (version >= 30).then_some(assembly_planner),
             block_bindings: (version >= 16).then_some(block_bindings),
         })
     } else {

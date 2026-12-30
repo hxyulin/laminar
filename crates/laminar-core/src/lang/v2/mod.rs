@@ -20,11 +20,11 @@ use super::{
     ParseError, Span,
     lexer::{Token, TokenKind, Tokenizer, tokenize_using},
     parser::{
-        BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser, BlockMemoryParser,
-        BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser, ConstantEvaluator,
-        DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner, ExpressionParser,
-        GenericParser, GenericPlanner, GraphDefinitionParser, GraphParser, InlinePlanner,
-        InlineRenamer, KernelParser, RewriteParser, ScalarGrammar, ScheduleParser,
+        AssemblyPlanner, BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser,
+        BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser,
+        ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner,
+        ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser, GraphParser,
+        InlinePlanner, InlineRenamer, KernelParser, RewriteParser, ScalarGrammar, ScheduleParser,
         SignatureChecker, TextPlanner, TileParser, TypeParser, ValueEvaluator,
     },
 };
@@ -288,6 +288,8 @@ pub(crate) struct ExpansionRegistry<'a> {
     pub text_planner: Option<&'a TextPlanner<'a>>,
     /// Plan template substitutions and select compile-time branches.
     pub expansion_planner: Option<&'a ExpansionPlanner<'a>>,
+    /// Plan template headers, codec parameters and codec paths.
+    pub assembly_planner: Option<&'a AssemblyPlanner<'a>>,
     /// Parse an entire graph, including local aliases, in one request.
     pub graph_definitions: Option<&'a GraphDefinitionParser<'a>>,
     /// Parse concrete kernel headers and body members, including expanded templates.
@@ -387,6 +389,16 @@ impl V2Registry {
     #[must_use]
     pub fn lookup_codec(&self, name: &str) -> Option<&CodecDef> {
         self.codecs.get(name)
+    }
+
+    /// The codec at a position in name order, as used by assembly plans.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the index is out of range. Plans are checked before use.
+    pub(crate) fn codec_at(&self, index: usize) -> &CodecDef {
+        let codec = self.codecs.values().nth(index);
+        codec.unwrap_or_else(|| panic!("codec index {index} of {}", self.codecs.len()))
     }
 
     /// Returns `true` if no functions or codecs are registered.

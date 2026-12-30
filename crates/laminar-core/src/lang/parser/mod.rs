@@ -33,6 +33,11 @@ pub use super::block_parser::{
 };
 pub use super::cursor::{parse_arg_role, parse_encoding};
 pub use super::generics::MAX_COMPTIME_ITERS;
+pub use super::generics::assemble::{
+    AssemblyDecision, AssemblyPlanner, AssemblyRequest, AttributeAction, CodecBuffer, CodecMember,
+    CodecMethod, CodecParam, CodecPath, CodecPathForm, CodecScope, DocSource, TemplateAttribute,
+    TemplateParams, TemplatePlan,
+};
 pub use super::generics::expand::{
     BranchAction, BranchTest, ExpansionDecision, ExpansionPlanner, ExpansionRequest, ExpansionStep,
 };
@@ -152,6 +157,7 @@ fn expansion_registry<'a>(
         generic_planner: frontend.and_then(|f| f.generic_planner),
         text_planner: frontend.and_then(|f| f.text_planner),
         expansion_planner: frontend.and_then(|f| f.expansion_planner),
+        assembly_planner: frontend.and_then(|f| f.assembly_planner),
         graph_definitions: frontend.and_then(|f| f.graph_definitions),
         kernels: frontend.and_then(|f| f.kernels),
         scalars: frontend.and_then(|f| f.scalars),

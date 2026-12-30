@@ -19,6 +19,7 @@ pub fn check_exports(source: &str, cases: &[UnaryExport<'_>]) -> anyhow::Result<
             generic_planner: Some(&|request| parser.plan_generic(request)),
             text_planner: Some(&|request| parser.plan_text(request)),
             expansion_planner: Some(&|request| parser.plan_expansion(request)),
+            assembly_planner: Some(&|request| parser.plan_assembly(request)),
             value_evaluator: Some(&|request| parser.evaluate_value(request)),
             constant_evaluator: Some(&|op, lhs, rhs| parser.evaluate_constant(op, lhs, rhs)),
             ..Frontend::new(&tokenize)

@@ -85,11 +85,12 @@ pub enum ExpansionDecision {
 pub type ExpansionPlanner<'a> =
     dyn Fn(ExpansionRequest<'_>) -> Result<ExpansionDecision, ParseError> + 'a;
 
+use super::assemble::{CodecPath, codec_path};
 use super::{
     BTreeMap, ComptimeEnv, ComptimeExpr, ExpansionRegistry, Span, TokenCursor, eval_bool,
     eval_comptime_expr, eval_iterable, interpolate_string,
 };
-use crate::lang::v2::inline::{CodecParamBinding, try_expand_codec_path_in_tokens};
+use crate::lang::v2::inline::{CodecParamBinding, expand_codec_path};
 use BranchAction as Action;
 use BranchTest as Test;
 use ComptimeValue as V;
@@ -104,13 +105,6 @@ fn invalid(span: Span) -> ParseError {
 
 fn keyword(token: Option<&Token>, expected: &str) -> bool {
     matches!(token, Some(Token {kind: K::Ident(s), ..}) if s == expected)
-}
-
-fn codec_path(tokens: &[Token]) -> bool {
-    matches!(tokens, [head, left, right, member, ..]
-        if matches!(head.kind, K::Ident(_))
-            && left.kind == K::Colon && right.kind == K::Colon
-            && matches!(member.kind, K::Ident(_)))
 }
 
 fn classify(tokens: &[Token], names: &[&str]) -> Step {
@@ -223,6 +217,7 @@ pub(super) fn expand_token_slice(
     };
     let terminated = cursor_tokens(tokens, &steps);
     let for_cursor = terminated.as_deref().unwrap_or(tokens);
+    let mut paths: Option<Vec<CodecPath>> = None;
     let mut i = 0;
     while let Some(tok) = tokens.get(i) {
         let span = tok.span;
@@ -232,16 +227,20 @@ pub(super) fn expand_token_slice(
                 || fallback.is_some_and(|slot| !matches!(&tok.kind, K::Ident(s) if names.get(slot) == Some(&s.as_str()))) {
                 return Err(invalid(span));
             }
-            if let Some(next_i) = try_expand_codec_path_in_tokens(
-                tokens,
-                i,
-                env,
-                registry,
-                codec_bindings,
-                out,
-                |args, dst| expand_token_slice(args, env, registry, codec_bindings, dst),
-            )? {
-                i = next_i;
+            // One plan covers the slice. Most slices have no codec paths.
+            let paths = match &mut paths {
+                Some(paths) => paths,
+                none => none.insert(registry.codec_paths(tokens, env, codec_bindings, span)?),
+            };
+            if let Ok(index) = paths.binary_search_by_key(&i, |path| path.at) {
+                i = expand_codec_path(
+                    tokens,
+                    &paths[index],
+                    registry,
+                    codec_bindings,
+                    out,
+                    |args, dst| expand_token_slice(args, env, registry, codec_bindings, dst),
+                )?;
                 continue;
             }
             step = fallback.map_or(Step::Copy, Step::Bound);

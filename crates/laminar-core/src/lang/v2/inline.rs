@@ -9,12 +9,15 @@ use crate::dsl::{
 };
 
 use super::{
-    CodecDef, ExpansionRegistry, FnDef, FnKind, FnTypeSig,
+    ExpansionRegistry, FnDef, FnKind, FnTypeSig,
     eval_comptime::{eval_codec_assoc, eval_comptime_fn_call},
 };
 use crate::lang::{
     ParseError, Span,
-    generics::ComptimeValue,
+    generics::{
+        ComptimeValue,
+        assemble::{CodecPath, CodecPathForm},
+    },
     lexer::{Token, TokenKind},
     parser::{InlineRenamer, InlineSource},
 };
@@ -152,265 +155,143 @@ fn role_keyword(role: ArgRole) -> &'static str {
     }
 }
 
-/// Expands codec-typed parameters inside a kernel's `(...)` parameter list token slice
-/// (excluding the outer `(` and `)`).
+/// Expand the codec parameters of a kernel, given the tokens between its parentheses.
 ///
-/// Any parameter `weight w: W` (where `W` resolves in `env` to `ComptimeValue::Codec(cname)` or
-/// directly names a declared `codec` in `registry`) expands into:
-/// - `weight w: <W::storage>`
-/// - `<comp.role> w_<comp.name>: <comp.encoding>` for each companion in `W::companions`.
-///
-/// Returns `(expanded_tokens, codec_param_bindings)`.
+/// `weight w: W` becomes `weight w: <storage>` when `W` resolves to a codec. One
+/// `<role> w_<name>: <encoding>` follows for each companion, in declaration order.
+/// Returns the companions of each codec parameter.
 pub(crate) fn expand_codec_param_list_tokens(
-    param_tokens: &[Token],
-    env: &BTreeMap<String, ComptimeValue>,
-    registry: &ExpansionRegistry<'_>,
-) -> (Vec<Token>, BTreeMap<String, CodecParamBinding>) {
-    let mut out = Vec::with_capacity(param_tokens.len() + 16);
-    let mut bindings = BTreeMap::new();
-
-    // Split param_tokens at top-level commas (outside `(...)`, `[...]`, `<...>`).
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut pdepth = 0usize;
-    let mut bdepth = 0usize;
-    let mut adepth = 0usize;
-    while i <= param_tokens.len() {
-        let at_sep = i == param_tokens.len()
-            || (pdepth == 0
-                && bdepth == 0
-                && adepth == 0
-                && param_tokens[i].kind == TokenKind::Comma);
-        if at_sep {
-            let entry = &param_tokens[start..i];
-            if !entry.is_empty() {
-                if !out.is_empty() {
-                    out.push(Token {
-                        kind: TokenKind::Comma,
-                        span: entry[0].span,
-                    });
-                }
-                expand_single_param_entry(entry, env, registry, &mut out, &mut bindings);
-            }
-            start = i + 1;
-        } else {
-            match param_tokens[i].kind {
-                TokenKind::LParen => pdepth += 1,
-                TokenKind::RParen => pdepth = pdepth.saturating_sub(1),
-                TokenKind::LBracket => bdepth += 1,
-                TokenKind::RBracket => bdepth = bdepth.saturating_sub(1),
-                TokenKind::Lt => adepth += 1,
-                TokenKind::Gt => adepth = adepth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-
-    (out, bindings)
-}
-
-fn resolve_codec<'a>(
-    name: &str,
-    env: &BTreeMap<String, ComptimeValue>,
-    registry: &'a ExpansionRegistry<'a>,
-) -> Option<&'a CodecDef> {
-    if let Some(ComptimeValue::Codec(cname)) = env.get(name) {
-        return registry.items.lookup_codec(cname);
-    }
-    registry.items.lookup_codec(name)
-}
-
-fn expand_single_param_entry(
-    entry: &[Token],
+    tokens: &[Token],
     env: &BTreeMap<String, ComptimeValue>,
     registry: &ExpansionRegistry<'_>,
     out: &mut Vec<Token>,
-    bindings: &mut BTreeMap<String, CodecParamBinding>,
-) {
-    // Pattern: `<role> [(mods)] <pname> : <CodecName> [shape...]`
-    let Some(colon_idx) = entry.iter().position(|t| t.kind == TokenKind::Colon) else {
-        out.extend_from_slice(entry);
-        return;
-    };
-    if colon_idx == 0 || colon_idx + 1 >= entry.len() {
-        out.extend_from_slice(entry);
-        return;
+) -> Result<BTreeMap<String, CodecParamBinding>, ParseError> {
+    let mut bindings = BTreeMap::new();
+    for (index, param) in registry.codec_params(tokens, env)?.into_iter().enumerate() {
+        let entry = &tokens[param.tokens.clone()];
+        if index > 0 {
+            out.push(Token {
+                kind: TokenKind::Comma,
+                span: entry[0].span,
+            });
+        }
+        let Some((colon, codec)) = param.codec else {
+            out.extend_from_slice(entry);
+            continue;
+        };
+        let codec = registry.items.codec_at(codec);
+        let span = tokens[colon + 1].span;
+        let TokenKind::Ident(name) = &tokens[colon - 1].kind else {
+            unreachable!("a codec parameter has a name");
+        };
+        out.extend_from_slice(&tokens[param.tokens.start..=colon]);
+        out.push(Token {
+            kind: TokenKind::Ident(codec.storage.clone()),
+            span,
+        });
+        // The shape after the codec name still applies: `W[N, K]`.
+        out.extend_from_slice(&tokens[colon + 2..param.tokens.end]);
+
+        let mut companion_names = Vec::with_capacity(codec.companions.len());
+        for companion in &codec.companions {
+            let full_name = format!("{name}_{}", companion.name);
+            let kinds = [
+                TokenKind::Comma,
+                TokenKind::Ident(role_keyword(companion.role).to_owned()),
+                TokenKind::Ident(full_name.clone()),
+                TokenKind::Colon,
+                TokenKind::Ident(companion.encoding.clone()),
+            ];
+            out.extend(kinds.map(|kind| Token { kind, span }));
+            companion_names.push(full_name);
+        }
+        bindings.insert(
+            name.clone(),
+            CodecParamBinding {
+                codec_name: codec.name.clone(),
+                companion_names,
+            },
+        );
     }
-    // Check if the first token after `:` is a codec name.
-    let TokenKind::Ident(ref type_ident) = entry[colon_idx + 1].kind else {
-        out.extend_from_slice(entry);
-        return;
-    };
-    let Some(codec) = resolve_codec(type_ident, env, registry) else {
-        out.extend_from_slice(entry);
-        return;
-    };
-    let TokenKind::Ident(ref pname) = entry[colon_idx - 1].kind else {
-        out.extend_from_slice(entry);
-        return;
-    };
-    let span = entry[colon_idx + 1].span;
-
-    // Emit primary parameter with `<codec.storage>` substituted for `<CodecName>`.
-    out.extend_from_slice(&entry[..=colon_idx]);
-    out.push(Token {
-        kind: TokenKind::Ident(codec.storage.clone()),
-        span,
-    });
-    // Preserve any trailing shape tokens after `<CodecName>` (e.g. `[N, K]`).
-    out.extend_from_slice(&entry[colon_idx + 2..]);
-
-    // Synthesize companion parameters in deterministic declaration order.
-    let mut comp_names = Vec::with_capacity(codec.companions.len());
-    for comp in &codec.companions {
-        let full_name = format!("{pname}_{}", comp.name);
-        out.push(Token {
-            kind: TokenKind::Comma,
-            span,
-        });
-        out.push(Token {
-            kind: TokenKind::Ident(role_keyword(comp.role).to_owned()),
-            span,
-        });
-        out.push(Token {
-            kind: TokenKind::Ident(full_name.clone()),
-            span,
-        });
-        out.push(Token {
-            kind: TokenKind::Colon,
-            span,
-        });
-        out.push(Token {
-            kind: TokenKind::Ident(comp.encoding.clone()),
-            span,
-        });
-        comp_names.push(full_name);
-    }
-
-    bindings.insert(
-        pname.clone(),
-        CodecParamBinding {
-            codec_name: codec.name.clone(),
-            companion_names: comp_names,
-        },
-    );
+    Ok(bindings)
 }
 
-/// Checks whether `tokens[i..]` has a `Codec::member` or `Codec::method(...)` sequence where
-/// `Codec` resolves in `env` or `registry`, and expands it into `out`.
+/// Expand one resolved codec path and return the position after it.
 ///
-/// Returns `Ok(Some(new_index))` if consumed, or `Ok(None)` if `tokens[i]` is not a codec path.
-pub(crate) fn try_expand_codec_path_in_tokens<F>(
+/// A method call names the concrete codec and passes the companions of a codec
+/// parameter after it. An associated constant becomes its value.
+pub(crate) fn expand_codec_path<F>(
     tokens: &[Token],
-    i: usize,
-    env: &BTreeMap<String, ComptimeValue>,
+    path: &CodecPath,
     registry: &ExpansionRegistry<'_>,
     codec_bindings: &BTreeMap<String, CodecParamBinding>,
     out: &mut Vec<Token>,
     mut expand_arg_slice: F,
-) -> Result<Option<usize>, ParseError>
+) -> Result<usize, ParseError>
 where
     F: FnMut(&[Token], &mut Vec<Token>) -> Result<(), ParseError>,
 {
-    let TokenKind::Ident(ref head) = tokens[i].kind else {
-        return Ok(None);
+    let codec = registry.items.codec_at(path.codec);
+    let span = tokens[path.at].span;
+    let member = &tokens[path.at + 3];
+    let TokenKind::Ident(name) = &member.kind else {
+        unreachable!("a codec path has a member name");
     };
-    if i + 3 >= tokens.len() {
-        return Ok(None);
-    }
-    if tokens[i + 1].kind != TokenKind::Colon || tokens[i + 2].kind != TokenKind::Colon {
-        return Ok(None);
-    }
-    let TokenKind::Ident(ref member) = tokens[i + 3].kind else {
-        return Ok(None);
-    };
-    let Some(codec) = resolve_codec(head, env, registry) else {
-        return Ok(None);
-    };
-    let span = tokens[i].span;
-
-    // Method call `W::method(...)`
-    if i + 4 < tokens.len() && tokens[i + 4].kind == TokenKind::LParen {
-        let qname = format!("{}::{member}", codec.name);
-        let Some(method_def) = registry.items.lookup_fn(&qname) else {
-            return Err(ParseError::new(
-                tokens[i + 3].span,
-                format!("codec `{}` has no method `{member}`", codec.name),
-            ));
-        };
-
-        // Find matching `)` and split call arguments at top-level commas.
-        let (arg_slices, close_idx) = split_call_args_tokens(tokens, i + 4)?;
-
-        // Check if first argument is a codec-expanded buffer parameter needing auto-companion injection.
-        let mut injected_companions: Option<&[String]> = None;
-        if let Some(first_arg) = arg_slices.first()
-            && first_arg.len() == 1
-            && let TokenKind::Ident(ref buf_name) = first_arg[0].kind
-            && let Some(binding) = codec_bindings.get(buf_name)
-            && binding.codec_name == codec.name
-            && !binding.companion_names.is_empty()
-            && arg_slices.len() + binding.companion_names.len() == method_def.params.len()
-        {
-            injected_companions = Some(&binding.companion_names);
+    let (close, args, companions) = match &path.form {
+        CodecPathForm::Constant => {
+            let value = eval_codec_assoc(&codec.name, name, registry, member.span)?;
+            push_comptime_value_tokens(&value, span, out);
+            return Ok(path.at + 4);
         }
-
-        // Emit `CodecName :: method ( <arg0> [, companions...], <rest...> )`
-        out.push(Token {
-            kind: TokenKind::Ident(codec.name.clone()),
-            span,
-        });
-        out.push(Token {
-            kind: TokenKind::Colon,
-            span,
-        });
-        out.push(Token {
-            kind: TokenKind::Colon,
-            span,
-        });
-        out.push(Token {
-            kind: TokenKind::Ident(member.clone()),
-            span: tokens[i + 3].span,
-        });
-        out.push(Token {
-            kind: TokenKind::LParen,
-            span: tokens[i + 4].span,
-        });
-        for (ai, arg_toks) in arg_slices.iter().enumerate() {
-            if ai > 0 {
+        CodecPathForm::MissingMethod => {
+            return Err(ParseError::new(
+                member.span,
+                format!("codec `{}` has no method `{name}`", codec.name),
+            ));
+        }
+        CodecPathForm::Unterminated => {
+            return Err(ParseError::new(
+                tokens[path.at + 4].span,
+                "unterminated `(` in codec method call",
+            ));
+        }
+        CodecPathForm::Call {
+            close,
+            args,
+            companions,
+        } => (*close, args, *companions),
+    };
+    let comma = Token {
+        kind: TokenKind::Comma,
+        span,
+    };
+    out.push(Token {
+        kind: TokenKind::Ident(codec.name.clone()),
+        span,
+    });
+    out.extend([TokenKind::Colon, TokenKind::Colon].map(|kind| Token { kind, span }));
+    out.extend_from_slice(&tokens[path.at + 3..path.at + 5]);
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            out.push(comma.clone());
+        }
+        expand_arg_slice(&tokens[arg.clone()], out)?;
+        if index == 0
+            && companions
+            && let TokenKind::Ident(buffer) = &tokens[arg.start].kind
+            && let Some(binding) = codec_bindings.get(buffer)
+        {
+            for companion in &binding.companion_names {
+                out.push(comma.clone());
                 out.push(Token {
-                    kind: TokenKind::Comma,
+                    kind: TokenKind::Ident(companion.clone()),
                     span,
                 });
             }
-            expand_arg_slice(arg_toks, out)?;
-            if ai == 0
-                && let Some(comps) = injected_companions
-            {
-                for cname in comps {
-                    out.push(Token {
-                        kind: TokenKind::Comma,
-                        span,
-                    });
-                    out.push(Token {
-                        kind: TokenKind::Ident(cname.clone()),
-                        span,
-                    });
-                }
-            }
         }
-        out.push(Token {
-            kind: TokenKind::RParen,
-            span: tokens[close_idx].span,
-        });
-        return Ok(Some(close_idx + 1));
     }
-
-    // Associated constant/type `W::storage`, `W::group_size`, `W::elems_per_word`, `W::num_companions`
-    let val = eval_codec_assoc(&codec.name, member, registry, tokens[i + 3].span)?;
-    push_comptime_value_tokens(&val, span, out);
-    Ok(Some(i + 4))
+    out.push(tokens[close].clone());
+    Ok(close + 1)
 }
 
 fn push_comptime_value_tokens(val: &ComptimeValue, span: Span, out: &mut Vec<Token>) {
@@ -443,53 +324,6 @@ fn push_comptime_value_tokens(val: &ComptimeValue, span: Span, out: &mut Vec<Tok
             });
         }
     }
-}
-
-fn split_call_args_tokens(
-    tokens: &[Token],
-    lparen_idx: usize,
-) -> Result<(Vec<&[Token]>, usize), ParseError> {
-    let open_span = tokens[lparen_idx].span;
-    let mut i = lparen_idx + 1;
-    let mut paren_depth = 1usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut arg_start = i;
-    let mut args = Vec::new();
-    while i < tokens.len() && paren_depth > 0 {
-        match tokens[i].kind {
-            TokenKind::LParen => paren_depth += 1,
-            TokenKind::RParen => {
-                paren_depth -= 1;
-                if paren_depth == 0 {
-                    if i > arg_start {
-                        args.push(&tokens[arg_start..i]);
-                    }
-                    return Ok((args, i));
-                }
-            }
-            TokenKind::LBracket => bracket_depth += 1,
-            TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
-            TokenKind::LBrace => brace_depth += 1,
-            TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
-            TokenKind::Comma if paren_depth == 1 && bracket_depth == 0 && brace_depth == 0 => {
-                args.push(&tokens[arg_start..i]);
-                arg_start = i + 1;
-            }
-            TokenKind::Eof => {
-                return Err(ParseError::new(
-                    open_span,
-                    "unterminated `(` in codec method call",
-                ));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    Err(ParseError::new(
-        open_span,
-        "unterminated `(` in codec method call",
-    ))
 }
 
 // Check the whole reply against the original spellings. A local declaration

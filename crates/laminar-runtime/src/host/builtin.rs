@@ -63,6 +63,8 @@ pub const PARSER_SOURCE: &str = concat!(
     include_str!("../../../../host/compiler/parser/text.lam"),
     "\n",
     include_str!("../../../../host/compiler/parser/expand.lam"),
+    "\n",
+    include_str!("../../../../host/compiler/parser/assemble.lam"),
 );
 
 impl WordExecutable {

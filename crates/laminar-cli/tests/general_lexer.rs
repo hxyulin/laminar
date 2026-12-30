@@ -345,7 +345,7 @@ fn concrete_and_expanded_kernels_use_version_eleven() -> anyhow::Result<()> {
     let custom = format!("{PRELUDE}{KERNEL}");
     // Keep the version 10 router active while rejecting both new requests.
     let legacy = PARSER_SOURCE
-        .replacen("out.push(29)?;", "out.push(10)?;", 1)
+        .replacen("out.push(30)?;", "out.push(10)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 22, 945)?;",
@@ -410,7 +410,7 @@ kernel centered(act x: f32, out y: f32, param rows: u32, param cols: u32) {
     let check = ["check", "root.lam"];
     let saved = [check, LEXER, PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(29)?;", "out.push(11)?;", 1)
+        .replacen("out.push(30)?;", "out.push(11)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 24, 947)?;",
@@ -453,7 +453,7 @@ fn expanded_clauses_require_version_thirteen() -> anyhow::Result<()> {
     let expected = cli(path, &check, true);
     assert!(expected.contains("ok: kernel copy_f32"));
     let legacy = PARSER_SOURCE
-        .replacen("out.push(29)?;", "out.push(12)?;", 1)
+        .replacen("out.push(30)?;", "out.push(12)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 28, 949)?;",
@@ -508,7 +508,7 @@ fn expanded_schedules_require_version_fourteen() -> anyhow::Result<()> {
     let expected = cli(path, &args, true);
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(29)?;", "out.push(13)?;", 1)
+        .replacen("out.push(30)?;", "out.push(13)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 30, 951)?;",
@@ -565,7 +565,7 @@ fn imported_descriptors_and_tile_expressions_require_version_fifteen() -> anyhow
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let expected = cli(path, &args, true);
     let legacy = PARSER_SOURCE
-        .replacen("out.push(29)?;", "out.push(14)?;", 1)
+        .replacen("out.push(30)?;", "out.push(14)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 32, 953)?;",
@@ -663,9 +663,10 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
         (27, 81),
         (28, 82),
         (29, 83),
+        (30, 84),
     ] {
         let source = PARSER_SOURCE
-            .replacen("out.push(29)?;", &format!("out.push({version})?;"), 1)
+            .replacen("out.push(30)?;", &format!("out.push({version})?;"), 1)
             .replacen(
                 "request = src[1];",
                 &format!("request = src[1]; ensure(request < {limit}, 955)?;"),
@@ -676,6 +677,7 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
     }
     for request in (39..=45).chain([
         48, 49, 54, 55, 57, 61, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+        83,
     ]) {
         let parser = PARSER_SOURCE.replacen(
             "request = src[1];",
@@ -688,7 +690,7 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
             error.contains("check 956 failed")
                 && error.contains("child.lam")
                 // Specialization runs before the concrete kernel is parsed.
-                && error.contains("in exported kernel") != matches!(request, 77 | 80..=82),
+                && error.contains("in exported kernel") != matches!(request, 77 | 80..=83),
             "{request} {error}"
         );
     }
@@ -733,17 +735,20 @@ export unpack<Packed, 32> as unpack32;";
     save(path, "lexer.json", SOURCE, &[])?;
     save(path, "parser.json", PARSER_SOURCE, &[])?;
     assert_eq!(cli(path, &saved, true), expected);
-    for op in 0..=2 {
+    // Every operation of both planners must run in Laminar.
+    for (request, op) in [(82, 0), (82, 1), (82, 2), (83, 0), (83, 1), (83, 2)] {
         let reject = PARSER_SOURCE.replacen(
             "request = src[1];",
-            &format!("request = src[1]; if request == 82 {{ ensure(src[2] != {op}, 976)?; }}"),
+            &format!(
+                "request = src[1]; if request == {request} {{ ensure(src[2] != {op}, 976)?; }}"
+            ),
             1,
         );
         save(path, "parser.json", &reject, &[])?;
         let error = cli(path, &saved, false);
         assert!(
             error.contains("child.lam") && error.contains("check 976 failed"),
-            "{op} {error}"
+            "{request} {op} {error}"
         );
     }
     Ok(())

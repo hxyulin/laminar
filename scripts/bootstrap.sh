@@ -59,6 +59,7 @@ cp "$root/host/compiler/parser/values.lam" "$work/values.lam"
 cp "$root/host/compiler/parser/specialize.lam" "$work/specialize.lam"
 cp "$root/host/compiler/parser/text.lam" "$work/text.lam"
 cp "$root/host/compiler/parser/expand.lam" "$work/expand.lam"
+cp "$root/host/compiler/parser/assemble.lam" "$work/assemble.lam"
 "$cli" host "$work/verify.lam" --compiler-bytecode "$work/first.json" --emit-bytecode > "$work/first-verifier.json"
 if (( native )); then
     cp "$root/host/compiler/keel.lam" "$work/keel.lam"
@@ -81,7 +82,8 @@ run_stage() {
             --module "$work/block_helpers.lam" --module "$work/inline.lam" \
             --module "$work/inline_plan.lam" --module "$work/signatures.lam" \
             --module "$work/constant.lam" --module "$work/values.lam" \
-            --module "$work/specialize.lam" --module "$work/text.lam" --module "$work/expand.lam" "$@"
+            --module "$work/specialize.lam" --module "$work/text.lam" --module "$work/expand.lam" \
+            --module "$work/assemble.lam" "$@"
     fi
     if (( native )); then
         set -- --lowerer-bytecode "$work/$stage-lowerer.json" "$@"
@@ -442,6 +444,20 @@ fi
 result=$(run_stage third "$work/parser.lam" --input '[255,82,2,0,1,1]')
 if [[ $result != '[29,2,2]' ]]; then
     echo "Unexpected template branch $result" >&2
+    exit 1
+fi
+
+# Codec C has method f with two parameters. Parameter w carries one companion,
+# so C::f(w) needs it added after the first argument.
+result=$(run_stage third "$work/parser.lam" --input '[255,83,2,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,2,0,0,0,1,0,0,0,1,67,0,1,67,0,1,102,0,1,119,0,1,67,0,1,67,0,13,13,1,102,0,8,1,119,0,9,0]')
+if [[ $result != '[30,2,0,1,1,6,1,1,5,6]' ]]; then
+    echo "Unexpected codec call $result" >&2
+    exit 1
+fi
+# The documentation of an export replaces the first template attribute.
+result=$(run_stage third "$work/parser.lam" --input '[255,83,0,1,5,6,1,100,111,99,0,7,1,107,101,114,110,101,108,0,1,107,0,25,1,84,0,13,1,100,116,121,112,101,0,27,8,9,0]')
+if [[ $result != '[30,0,2,4,11,12,4,1]' ]]; then
+    echo "Unexpected template parts $result" >&2
     exit 1
 fi
 

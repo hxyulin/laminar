@@ -178,7 +178,7 @@ Each call allows one billion instructions and 16,777,216 live vector words. Use 
 The [module parser](../../../host/compiler/parser.lam) handles `mod name;`, `import "path";` and backend `prelude` definitions. The `--parser-bytecode` option requires `--lexer-bytecode`. Build the [lexer snapshot](#tokenize-kernel-source-in-laminar) first. The parser entry uses twenty-six modules for [definitions](../../../host/compiler/parser/definitions.lam), [generics](../../../host/compiler/parser/generics.lam), [graphs](../../../host/compiler/parser/graphs.lam), [kernels](../../../host/compiler/parser/kernels.lam), [scalar bodies](../../../host/compiler/parser/scalars.lam), [epilogues and tuning](../../../host/compiler/parser/clauses.lam), [schedules](../../../host/compiler/parser/schedules.lam), [descriptors](../../../host/compiler/parser/descriptors.lam), [tile expressions](../../../host/compiler/parser/tiles.lam), [block statements](../../../host/compiler/parser/blocks.lam), [bindings](../../../host/compiler/parser/bindings.lam), [generic reads](../../../host/compiler/parser/block_calls.lam), [block expressions](../../../host/compiler/parser/block_exprs.lam), [block control flow](../../../host/compiler/parser/block_flow.lam), [memory statements](../../../host/compiler/parser/block_memory.lam), [tile and matrix statements](../../../host/compiler/parser/block_tiles.lam), [tile views](../../../host/compiler/parser/block_views.lam), [block helpers](../../../host/compiler/parser/block_helpers.lam), [inline bindings](../../../host/compiler/parser/inline.lam), [call planning](../../../host/compiler/parser/inline_plan.lam), [higher-order arguments](../../../host/compiler/parser/signatures.lam), [binary constants](../../../host/compiler/parser/constant.lam), [compile-time values](../../../host/compiler/parser/values.lam), [generic specialization](../../../host/compiler/parser/specialize.lam), [template text](../../../host/compiler/parser/text.lam) and [token expansion](../../../host/compiler/parser/expand.lam). Compile the twenty-seven files into one snapshot. Then run these commands from the repository root.
 
 ```sh
-laminar host host/compiler/parser.lam --module host/compiler/parser/definitions.lam --module host/compiler/parser/generics.lam --module host/compiler/parser/graphs.lam --module host/compiler/parser/kernels.lam --module host/compiler/parser/scalars.lam --module host/compiler/parser/clauses.lam --module host/compiler/parser/schedules.lam --module host/compiler/parser/descriptors.lam --module host/compiler/parser/tiles.lam --module host/compiler/parser/blocks.lam --module host/compiler/parser/bindings.lam --module host/compiler/parser/block_calls.lam --module host/compiler/parser/block_exprs.lam --module host/compiler/parser/block_flow.lam --module host/compiler/parser/block_memory.lam --module host/compiler/parser/block_tiles.lam --module host/compiler/parser/block_views.lam --module host/compiler/parser/block_helpers.lam --module host/compiler/parser/inline.lam --module host/compiler/parser/inline_plan.lam --module host/compiler/parser/signatures.lam --module host/compiler/parser/constant.lam --module host/compiler/parser/values.lam --module host/compiler/parser/specialize.lam --module host/compiler/parser/text.lam --module host/compiler/parser/expand.lam --compiler-bytecode /tmp/laminar_rebuilt.json --emit-bytecode > /tmp/laminar_parser.json
+laminar host host/compiler/parser.lam --module host/compiler/parser/definitions.lam --module host/compiler/parser/generics.lam --module host/compiler/parser/graphs.lam --module host/compiler/parser/kernels.lam --module host/compiler/parser/scalars.lam --module host/compiler/parser/clauses.lam --module host/compiler/parser/schedules.lam --module host/compiler/parser/descriptors.lam --module host/compiler/parser/tiles.lam --module host/compiler/parser/blocks.lam --module host/compiler/parser/bindings.lam --module host/compiler/parser/block_calls.lam --module host/compiler/parser/block_exprs.lam --module host/compiler/parser/block_flow.lam --module host/compiler/parser/block_memory.lam --module host/compiler/parser/block_tiles.lam --module host/compiler/parser/block_views.lam --module host/compiler/parser/block_helpers.lam --module host/compiler/parser/inline.lam --module host/compiler/parser/inline_plan.lam --module host/compiler/parser/signatures.lam --module host/compiler/parser/constant.lam --module host/compiler/parser/values.lam --module host/compiler/parser/specialize.lam --module host/compiler/parser/text.lam --module host/compiler/parser/expand.lam --module host/compiler/parser/assemble.lam --compiler-bytecode /tmp/laminar_rebuilt.json --emit-bytecode > /tmp/laminar_parser.json
 laminar check --lexer-bytecode /tmp/laminar_lexer.json --parser-bytecode /tmp/laminar_parser.json stdlib/core/mod.lam
 laminar fmt --check --lexer-bytecode /tmp/laminar_lexer.json --parser-bytecode /tmp/laminar_parser.json stdlib/*.lam stdlib/core/*.lam
 ```
@@ -977,7 +977,49 @@ A scan marks copies, bindings, string interpolations, conditionals, loops, `comp
 
 The [expansion driver](../../../crates/laminar-core/src/lang/generics/expand.rs) applies the plan in source order. It enters a new scope for each loop row. Once a branch is selected, the driver still parses later conditions but skips their evaluation. An unresolved target predicate keeps a braced branch for later lowering. The driver supplies an end marker when parsing a slice so a substitution at the end of a codec argument consumes its closing parenthesis exactly once.
 
-Rust still assembles the template header, resolves codecs, supplies scopes and attaches source spans. Earlier snapshots use the Rust expansion planner. The [differential tests](../../../crates/laminar-runtime/tests/host_expansion.rs) compare tokens, target branches, diagnostics and native results. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/expand.rs) cover binding collisions, malformed replies and all conditional states.
+Version 30 also [finds the template parts and resolves codecs](#assemble-templates-and-resolve-codecs-in-laminar). Rust supplies scopes and attaches source spans. Earlier snapshots use the Rust expansion planner. The [differential tests](../../../crates/laminar-runtime/tests/host_expansion.rs) compare tokens, target branches, diagnostics and native results. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/expand.rs) cover binding collisions, malformed replies and all conditional states.
+
+### Assemble templates and resolve codecs in Laminar
+
+Version 30 adds an [assembly planner](../../../host/compiler/parser/assemble.lam). It finds the attributes, header, parameter list and body of a template. It splits the parameter list and resolves each `Codec` parameter. It also resolves `W::method(...)` calls and constants such as `W::group_size`.
+
+```lam
+codec Scaled {
+    storage: f32,
+    group_size: 4,
+    companions: (weight scale: f32,),
+    fn read(w: &global<f32>, scale: &global<f32>, i: u32) -> f32 { w[i] * scale[i] }
+}
+kernel unpack<W: Codec>(weight w: W, out y: f32) {
+    block {
+        let i = tid_x();
+        lane_if i < 32u { y[i] = W::read(w, i); }
+    }
+    schedule { threads: 32; }
+}
+export unpack<Scaled> as unpack_scaled;
+```
+
+The exported kernel takes `weight w: f32` and `weight w_scale: f32`. The call becomes `Scaled::read(w, w_scale, i)`. Laminar adds the companions only when the first argument is a parameter with the same codec and the method expects exactly that many more arguments. Save the example as `/tmp/unpack.lam` and expand it with the built-in frontend.
+
+```sh
+laminar expand /tmp/unpack.lam --frontend laminar
+```
+
+The [runtime](../../../crates/laminar-runtime/src/host/parser/assemble.rs) sends `[255, 83, operation]`. Replies start with `[30, operation]`. Positions count tokens from the start of the slice.
+
+| Operation | Request payload | Reply payload |
+|---|---|---|
+| 0 | A flag for replacement documentation, template tokens and EOF | Result, keyword, opening and closing parenthesis, then the end of each attribute and whether to drop it |
+| 1 | Symbol tables, parameter tokens and EOF | Start, end, colon and codec for each parameter |
+| 2 | Symbol tables, template tokens and EOF | Position, codec, form, closing parenthesis, companion flag and argument count for each path, followed by the argument ranges |
+| 3 | A member name and EOF | Zero for an unknown name, or 1 to 4 for `storage`, `group_size`, `elems_per_word` and `num_companions` |
+
+The symbol tables start with four little-endian words that count codecs, bindings, methods and codec parameters. One word per method gives its arity. One word per codec parameter gives its number of companions. Identifier tokens for all names follow. A binding hides a codec with the same name. Codec indices start at one, and zero copies the parameter unchanged.
+
+Result 0 rejects a definition that is not a generic kernel. Results 1 and 2 describe a template without and with a parameter list. Result 3 marks a list that never closes. Path forms 0 and 1 are constants and calls. Forms 2 and 3 mark an unknown method and an unfinished call. Rust reports these errors only when expansion reaches the path, so an earlier error still comes first.
+
+[Rust](../../../crates/laminar-core/src/lang/generics/assemble.rs) checks that each plan accounts for every token before it builds the kernel. It owns the codec definitions and constructs the companion parameters. Earlier snapshots use the Rust planner. The [differential tests](../../../crates/laminar-runtime/tests/host_assembly.rs) compare 3,000 damaged parameter lists and calls with Rust and execute codec methods through Keel. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/assemble.rs) cover malformed requests and replies.
 
 ### Use the built-in frontend
 

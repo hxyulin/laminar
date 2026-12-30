@@ -7,7 +7,7 @@ use super::{ExpansionRegistry, FnKind, FnParamType};
 use crate::lang::{
     ParseError, Span,
     cursor::TokenCursor,
-    generics::{ComptimeUnaryOp, ComptimeValue, is_valid_lam_dtype},
+    generics::{ComptimeUnaryOp, ComptimeValue, assemble::CodecMember, is_valid_lam_dtype},
     lexer::TokenKind,
     parser::COMPTIME_FUNCTION_BATCH,
 };
@@ -43,17 +43,17 @@ pub(crate) fn eval_codec_assoc(
             format!("unknown codec `{codec_name}` in `{codec_name}::{member}`"),
         ));
     };
-    match member {
-        "storage" => Ok(ComptimeValue::Dtype(codec.storage.clone())),
-        "group_size" => Ok(ComptimeValue::Int(i64::from(codec.group_size))),
-        "elems_per_word" => Ok(ComptimeValue::Int(i64::from(codec.elems_per_word))),
-        "num_companions" => Ok(ComptimeValue::Int(
+    match registry.codec_member(member, span)? {
+        Some(CodecMember::Storage) => Ok(ComptimeValue::Dtype(codec.storage.clone())),
+        Some(CodecMember::GroupSize) => Ok(ComptimeValue::Int(i64::from(codec.group_size))),
+        Some(CodecMember::ElemsPerWord) => Ok(ComptimeValue::Int(i64::from(codec.elems_per_word))),
+        Some(CodecMember::NumCompanions) => Ok(ComptimeValue::Int(
             i64::try_from(codec.companions.len()).unwrap_or(i64::MAX),
         )),
-        other => Err(ParseError::new(
+        None => Err(ParseError::new(
             span,
             format!(
-                "codec `{codec_name}` has no associated constant `{other}` (expected `storage`, `group_size`, `elems_per_word`, or `num_companions`)"
+                "codec `{codec_name}` has no associated constant `{member}` (expected `storage`, `group_size`, `elems_per_word`, or `num_companions`)"
             ),
         )),
     }

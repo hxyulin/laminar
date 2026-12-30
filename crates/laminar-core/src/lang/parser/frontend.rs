@@ -1,13 +1,14 @@
 //! Share a module's tokens and indexed declarations between discovery and parsing.
 
 use super::{
-    BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser, BlockMemoryParser,
-    BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser, ConstantEvaluator,
-    DeclarationParser, DefinitionParser, DescriptorParser, DimExpr, ExpansionPlanner,
-    ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser, GraphParser,
-    InlinePlanner, ItemRouter, KernelParser, ParseError, Parser, PreludeDef, QuantEncoding,
-    RewriteParser, ScalarGrammar, ScheduleParser, SignatureChecker, Span, TextPlanner, TileParser,
-    Token, TokenCursor, TokenKind, Tokenizer, TypeAliasDef, ValueEvaluator, tokenize_using,
+    AssemblyPlanner, BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser,
+    BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser,
+    ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, DimExpr,
+    ExpansionPlanner, ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser,
+    GraphParser, InlinePlanner, ItemRouter, KernelParser, ParseError, Parser, PreludeDef,
+    QuantEncoding, RewriteParser, ScalarGrammar, ScheduleParser, SignatureChecker, Span,
+    TextPlanner, TileParser, Token, TokenCursor, TokenKind, Tokenizer, TypeAliasDef,
+    ValueEvaluator, tokenize_using,
 };
 use crate::lang::GraphTypeRef;
 use std::collections::BTreeMap;
@@ -125,6 +126,8 @@ pub struct Frontend<'a> {
     pub text_planner: Option<&'a TextPlanner<'a>>,
     /// Plan template substitutions and select compile-time branches.
     pub expansion_planner: Option<&'a ExpansionPlanner<'a>>,
+    /// Plan template headers, codec parameters and codec paths.
+    pub assembly_planner: Option<&'a AssemblyPlanner<'a>>,
     /// Parse an entire graph, including local aliases, in one request.
     pub graph_definitions: Option<&'a GraphDefinitionParser<'a>>,
     /// Parse concrete kernel headers and body members, including expanded templates.
@@ -185,6 +188,7 @@ impl<'a> Frontend<'a> {
             generic_planner: None,
             text_planner: None,
             expansion_planner: None,
+            assembly_planner: None,
             graph_definitions: None,
             kernels: None,
             scalars: None,
