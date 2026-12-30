@@ -267,6 +267,7 @@ pub(crate) fn run_check_with_options(
         let checkers = frontend.map_or_else(Checkers::default, |frontend| Checkers {
             types: frontend.type_checker,
             rules: frontend.rule_checker,
+            specs: frontend.spec_checker,
         });
         let checked_graphs = typecheck_module_with(&module, checkers)?;
 

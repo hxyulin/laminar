@@ -26,7 +26,11 @@ use parser_support::{PARSER, compile};
 use random::Random;
 
 fn outcome(module: &LamModule, rules: Option<&RuleChecker<'_>>) -> Result<(), String> {
-    let checkers = Checkers { types: None, rules };
+    let checkers = Checkers {
+        types: None,
+        rules,
+        specs: None,
+    };
     match typecheck_module_with(module, checkers) {
         Ok(_) => Ok(()),
         Err(err) => Err(err.to_string()),

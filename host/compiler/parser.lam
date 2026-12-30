@@ -148,6 +148,26 @@ enum BodyClass { None, Scalar, ReadOnly, Writable }
 
 enum BodyIssue { None, DuplicateParam, SameAxes, GroupAxis, UnknownBound, Undefined, UnknownSource, FlatIndex, ReduceOutside, NestedReduce, Immutable, UnknownTarget, ReadOnly, AtomicEncoding, OnceOutside, NestedOnce }
 
+enum SpecStep { Buffer, Scalar, LoadTile, LoadPointer, LoadScalar, Param, Var, Reduce, Macro, IndexParam, IndexLoop, IndexLoad }
+
+enum SpecName { Empty, Acc, OuterScale, Gate, Up, Routed }
+
+enum SpecIssue { None, EmptyName, DuplicateParam, Undeclared, StateEncoding, HouseholderRank, KernelSize, Dilation, KindRequires, ModeRequires, EmptyBlock, WeightEncoding, ActivationEncoding, OutputEncoding, Size, Padding, Tile, Buffer, ScalarParam, Variable, Reduction, MacroArity, MacroReduction, IndexParam, IndexLoop }
+
+enum SpecMacro { RmsNorm, RmsNorm1p, RmsNormCentered, RmsNormWeightless, RmsNormMode, SiluMul, GatedAdd, UnitNorm, Softcap, Relu, RequantU8, UpsampleAdd, SoftmaxNorm }
+
+enum ScanWord { Names, Kind, Mode, BlockRows, SizeLow, SizeHigh, DilationLow, DilationHigh, Encoding, Rank, Fields }
+
+enum ScanFamily { CausalConv1d, LinearRecurrence, DeltaRule }
+
+enum ScanMode { Sequential, Parallel, UpdateState, VerifyHistory, BatchIndirect, BatchVerifyIndirect, InPlaceSnapshots, VerifyRecord, CommitReplay, CommitReplayBatch, CommitReplayMultiSlot }
+
+enum ScanField { Input, Channels, Weight, Decay, State, Output, Hist, Ptrs, SlotIds, BranchParent, Rows, Batch, Window }
+
+enum ContractWord { Names, Geometry, Weight, Activation, Output, Sizes }
+
+enum ContractGeometry { DenseGemv, GateUp, DownCombine, AbsVqW1, AbsVqW2, TiledGemm, Conv2d }
+
 enum TypeRule { Args, Rank, Hidden, Empty, Attribute, ExpertTypes, Unknown, KernelArgs, KernelDtype }
 
 fn main(src: u8[N]) -> Result<u32[_]> {
@@ -292,7 +312,7 @@ fn main(src: u8[N]) -> Result<u32[_]> {
         input::decode(&src, &keywords, 2 * (request != 0), &mut tokens, &mut names);
     }
     if request == Request::Items {
-        out.push(33)?;
+        out.push(34)?;
         items::scan(&tokens, &mut out);
     }
     if request == Request::Inline {

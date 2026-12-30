@@ -153,7 +153,9 @@ mod bodies {
 
     fn check(data: &[u8], input: &mut Vec<u32>, state: &mut Vec<u32>, log: &mut Vec<u32>, marks: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
         ensure(data.len() >= 3, 418, data.len())?;
-        ensure(data[2] == 0, 418, 2)?;
+        if data[2] {
+            return specs::check(&data, &mut input, &mut state, &mut out);
+        }
         typecheck::words(&data, &mut input);
         ensure(input.len() % 4 == 1, 418, data.len())?;
         let mut i = 0;

@@ -7,8 +7,8 @@ use super::{
     ExpansionPlanner, ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser,
     GraphParser, InlinePlanner, ItemRouter, KernelParser, ParseError, Parser, PreludeDef,
     QuantEncoding, RewriteParser, RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser,
-    SignatureChecker, Span, TextPlanner, TileParser, Token, TokenCursor, TokenKind, Tokenizer,
-    TypeAliasDef, TypeChecker, ValueEvaluator, tokenize_using,
+    SignatureChecker, Span, SpecChecker, TextPlanner, TileParser, Token, TokenCursor, TokenKind,
+    Tokenizer, TypeAliasDef, TypeChecker, ValueEvaluator, tokenize_using,
 };
 use crate::lang::GraphTypeRef;
 use std::collections::BTreeMap;
@@ -175,6 +175,8 @@ pub struct Frontend<'a> {
     pub type_checker: Option<&'a TypeChecker<'a>>,
     /// Check rewrites and tuning spaces after parsing, in the same way.
     pub rule_checker: Option<&'a RuleChecker<'a>>,
+    /// Check `scan` and `contract` bodies after parsing, in the same way.
+    pub spec_checker: Option<&'a SpecChecker<'a>>,
 }
 
 impl<'a> Frontend<'a> {
@@ -219,6 +221,7 @@ impl<'a> Frontend<'a> {
             scalar_checker: None,
             type_checker: None,
             rule_checker: None,
+            spec_checker: None,
         }
     }
 }

@@ -73,7 +73,7 @@ fn malformed_requests_fail_in_the_parser() -> anyhow::Result<()> {
         assert!(run(&input).is_err(), "{input:?}");
     }
     let mut other = good;
-    other[2] = 1;
+    other[2] = 3;
     assert!(run(&other).is_err());
     Ok(())
 }

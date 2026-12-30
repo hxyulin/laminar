@@ -345,7 +345,7 @@ fn concrete_and_expanded_kernels_use_version_eleven() -> anyhow::Result<()> {
     let custom = format!("{PRELUDE}{KERNEL}");
     // Keep the version 10 router active while rejecting both new requests.
     let legacy = PARSER_SOURCE
-        .replacen("out.push(33)?;", "out.push(10)?;", 1)
+        .replacen("out.push(34)?;", "out.push(10)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 22, 945)?;",
@@ -410,7 +410,7 @@ kernel centered(act x: f32, out y: f32, param rows: u32, param cols: u32) {
     let check = ["check", "root.lam"];
     let saved = [check, LEXER, PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(33)?;", "out.push(11)?;", 1)
+        .replacen("out.push(34)?;", "out.push(11)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 24, 947)?;",
@@ -453,7 +453,7 @@ fn expanded_clauses_require_version_thirteen() -> anyhow::Result<()> {
     let expected = cli(path, &check, true);
     assert!(expected.contains("ok: kernel copy_f32"));
     let legacy = PARSER_SOURCE
-        .replacen("out.push(33)?;", "out.push(12)?;", 1)
+        .replacen("out.push(34)?;", "out.push(12)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 28, 949)?;",
@@ -508,7 +508,7 @@ fn expanded_schedules_require_version_fourteen() -> anyhow::Result<()> {
     let expected = cli(path, &args, true);
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(33)?;", "out.push(13)?;", 1)
+        .replacen("out.push(34)?;", "out.push(13)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 30, 951)?;",
@@ -565,7 +565,7 @@ fn imported_descriptors_and_tile_expressions_require_version_fifteen() -> anyhow
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let expected = cli(path, &args, true);
     let legacy = PARSER_SOURCE
-        .replacen("out.push(33)?;", "out.push(14)?;", 1)
+        .replacen("out.push(34)?;", "out.push(14)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 32, 953)?;",
@@ -661,9 +661,11 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
     ]
     .into_iter()
     .chain((25..=33).map(|version| (version, version + 54)))
+    // Version 34 adds operations to the last request.
+    .chain([(34, 87)])
     {
         let source = PARSER_SOURCE
-            .replacen("out.push(33)?;", &format!("out.push({version})?;"), 1)
+            .replacen("out.push(34)?;", &format!("out.push({version})?;"), 1)
             .replacen(
                 "request = src[1];",
                 &format!("request = src[1]; ensure(request < {limit}, 955)?;"),
@@ -728,7 +730,7 @@ fn saved_type_checker_applies_from_version_31() -> anyhow::Result<()> {
     save(path, "parser.json", &blocked, &[])?;
     let error = cli(path, &saved(&good), false);
     assert!(error.contains("check 957 failed"), "{error}");
-    let older = blocked.replacen("out.push(33)?;", "out.push(30)?;", 1);
+    let older = blocked.replacen("out.push(34)?;", "out.push(30)?;", 1);
     save(path, "parser.json", &older, &[])?;
     assert_eq!(cli(path, &saved(&good), true), checked);
     Ok(())
@@ -777,7 +779,7 @@ fn saved_rule_checker_applies_from_version_32() -> anyhow::Result<()> {
         save(path, "parser.json", &blocked, &[])?;
         let stopped = cli(path, &saved("good.lam"), false);
         assert!(stopped.contains("check 958 failed"), "{name} {stopped}");
-        let older = blocked.replacen("out.push(33)?;", "out.push(31)?;", 1);
+        let older = blocked.replacen("out.push(34)?;", "out.push(31)?;", 1);
         save(path, "parser.json", &older, &[])?;
         assert_eq!(cli(path, &saved("good.lam"), true), checked, "{name}");
     }
@@ -827,12 +829,68 @@ fn saved_scalar_checker_applies_from_version_33() -> anyhow::Result<()> {
         let stopped = cli(path, &saved(command, "good.lam"), false);
         assert!(stopped.contains("check 959 failed"), "{stopped}");
     }
-    let older = blocked.replacen("out.push(33)?;", "out.push(32)?;", 1);
+    let older = blocked.replacen("out.push(34)?;", "out.push(32)?;", 1);
     save(path, "parser.json", &older, &[])?;
     assert_eq!(
         commands.map(|command| cli(path, &saved(command, "good.lam"), true)),
         expected
     );
+    Ok(())
+}
+
+#[test]
+fn saved_spec_checker_applies_from_version_34() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let good = "kernel s(act x: f32, act d: f32, state h: f32, out y: f32,
+        param n: i32, param c: i32) {
+        scan linear_recurrence(
+            channels = c, rows = n, input = x, decay = d, state = h, output = y
+        );
+    }
+    kernel c(act bias: f32) {
+        contract dense_gemv(m = 4, k = 8, weight = f32, act = f32, out = f32)
+        { epilogue { acc + load_scalar(bias, row) } }
+    }";
+    fs::write(path.join("good.lam"), good)?;
+    fs::write(
+        path.join("scan.lam"),
+        good.replace("input = x", "input = z"),
+    )?;
+    fs::write(path.join("contract.lam"), good.replace("m = 4", "m = 0"))?;
+    let run = |file, options: &[&'static str], success| {
+        cli(path, &[&["check", file], options].concat(), success)
+    };
+    let saved = [LEXER, PARSER].concat();
+    let checked = run("good.lam", &[], true);
+    let files = [("scan.lam", 1), ("contract.lam", 2)];
+    let errors = files.map(|(file, _)| run(file, &[], false));
+    assert!(errors[0].contains("undeclared buffer `z`"), "{errors:?}");
+    assert!(errors[1].contains("DenseGemv requires"), "{errors:?}");
+    save(
+        path,
+        "lexer.json",
+        include_str!("../../../host/compiler/lexer.lam"),
+        &[],
+    )?;
+    save(path, "parser.json", PARSER_SOURCE, &[])?;
+    assert_eq!(run("good.lam", &saved, true), checked);
+    assert_eq!(files.map(|(file, _)| run(file, &saved, false)), errors);
+
+    for (_, op) in files {
+        let blocked = PARSER_SOURCE.replacen(
+            "request = src[1];",
+            &format!("request = src[1]; if request == 86 {{ ensure(src[2] != {op}, 960)?; }}"),
+            1,
+        );
+        save(path, "parser.json", &blocked, &[])?;
+        let stopped = run("good.lam", &saved, false);
+        assert!(stopped.contains("check 960 failed"), "{op} {stopped}");
+        // Version 33 checks scalar bodies with the same request, but no descriptors.
+        let older = blocked.replacen("out.push(34)?;", "out.push(33)?;", 1);
+        save(path, "parser.json", &older, &[])?;
+        assert_eq!(run("good.lam", &saved, true), checked);
+    }
     Ok(())
 }
 

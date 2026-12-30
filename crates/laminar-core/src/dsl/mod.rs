@@ -187,7 +187,7 @@ pub use codec_proofs::{
     prove_fp4_e2m1_x_e4m3_all_pairs, prove_fp8_e4m3_exhaustive, prove_fp16_exhaustive,
     prove_swa_ring_buffer_exhaustive,
 };
-pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
+pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractIssue, ContractLoad, ContractSpec};
 #[cfg(feature = "backend-cpu-cpp")]
 pub use cpu_microkernels::{
     CpuMmaShape, cpu_mma_shape, pack_weights_oihw_to_cpu_vnni_oc16_ic4, resolve_cpu_mma,
@@ -320,7 +320,7 @@ pub use scalar_ir::{
     ScalarIssue, ScalarKernelSpec, ScalarReduceOp, ScalarStmt, ScalarUnaryOp, ScalarWrite,
     lower_scalar_kernel_to_block_ir, lower_scalar_kernel_to_block_ir_with_schedule,
 };
-pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
+pub use scan_ir::{ScanExecMode, ScanField, ScanIssue, ScanKind, ScanSpec};
 pub use schedule::{
     BindAxis, CUDA_MAX_SMEM_BYTES, KReductionOrder, L2Swizzle, LoadPolicy, METAL_MAX_SMEM_BYTES,
     MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, ScheduleTransform,

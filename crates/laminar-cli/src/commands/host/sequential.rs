@@ -11,8 +11,8 @@ use laminar_core::lang::{
         ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner,
         ExpressionParser, Frontend, GenericParser, GenericPlanner, GraphDefinitionParser,
         GraphParser, InlinePlanner, InlineRenamer, ItemRouter, KernelParser, RewriteParser,
-        RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser, SignatureChecker, TextPlanner,
-        TileParser, TypeChecker, TypeParser, ValueEvaluator,
+        RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser, SignatureChecker, SpecChecker,
+        TextPlanner, TileParser, TypeChecker, TypeParser, ValueEvaluator,
     },
 };
 use laminar_runtime::KernelCache;
@@ -128,102 +128,102 @@ pub(crate) fn with_frontend<T>(
     require_files(files)?;
     let (lexer, parser) = frontend_passes(args)?;
     let lex = &|src: &str| lexer.tokenize(src);
-    if let Some(parser) = &parser {
-        let version = parser.parser_version()?;
-        let route: &ItemRouter<'_> = &|tokens| parser.route_item(tokens);
-        let types: &TypeParser<'_> = &|tokens, request| parser.parse_type(tokens, request);
-        let declarations: &DeclarationParser<'_> =
-            &|tokens, request| parser.parse_declaration(tokens, request);
-        let graph: &GraphParser<'_> =
-            &|tokens, request, aliases| parser.parse_graph(tokens, request, aliases);
-        let expressions: &ExpressionParser<'_> =
-            &|tokens, request| parser.parse_expression(tokens, request);
-        let rewrites: &RewriteParser<'_> = &|tokens| parser.parse_rewrite(tokens);
-        let definitions: &DefinitionParser<'_> =
-            &|input, request| parser.parse_definition(input, request);
-        let generics: &GenericParser<'_> = &|input, request| parser.parse_generic(input, request);
-        let graph_definitions: &GraphDefinitionParser<'_> =
-            &|tokens, aliases| parser.parse_graph_definition(tokens, aliases);
-        let kernels: &KernelParser<'_> = &|tokens, request| parser.parse_kernel(tokens, request);
-        let block_memory: &BlockMemoryParser<'_> =
-            &|tokens, request| parser.parse_block_memory(tokens, request);
-        let block_tiles: &BlockTileParser<'_> =
-            &|tokens, request| parser.parse_block_tiles(tokens, request);
-        let block_views: &BlockViewParser<'_> =
-            &|tokens, request| parser.parse_block_views(tokens, request);
-        let block_helpers: &BlockHelperParser<'_> =
-            &|tokens, request| parser.parse_block_helpers(tokens, request);
-        let inline_renamer: &InlineRenamer<'_> =
-            &|tokens, params| parser.inline_renames(tokens, params);
-        let inline_planner: &InlinePlanner<'_> = &|request| parser.plan_inline(request);
-        let signature_checker: &SignatureChecker<'_> =
-            &|name, sig, def| parser.check_signature(name, sig, def);
-        let constant_evaluator: &ConstantEvaluator<'_> =
-            &|op, lhs, rhs| parser.evaluate_constant(op, lhs, rhs);
-        let value_evaluator: &ValueEvaluator<'_> = &|request| parser.evaluate_value(request);
-        let expansion_planner: &ExpansionPlanner<'_> = &|request| parser.plan_expansion(request);
-        let assembly_planner: &AssemblyPlanner<'_> = &|request| parser.plan_assembly(request);
-        let type_checker: &TypeChecker<'_> = &|request| parser.check_types(request);
-        let rule_checker: &RuleChecker<'_> = &|request| parser.check_rules(request);
-        let scalar_checker: &ScalarChecker<'_> = &|spec| parser.check_scalar(spec);
-        let text_planner: &TextPlanner<'_> = &|request| parser.plan_text(request);
-        let generic_planner: &GenericPlanner<'_> = &|request| parser.plan_generic(request);
-        let block_flow: &BlockFlowParser<'_> =
-            &|tokens, request| parser.parse_block_flow(tokens, request);
-        let block_exprs: &BlockExprParser<'_> = &|tokens| parser.parse_block_expr(tokens);
-        let blocks: &BlockParserFn<'_> = &|tokens, context| parser.parse_block(tokens, context);
-        let block_bindings: &BlockBindingParser<'_> =
-            &|tokens, request| parser.parse_block_binding(tokens, request);
-        let descriptors: &DescriptorParser<'_> =
-            &|tokens, request| parser.parse_descriptor(tokens, request);
-        let tiles: &TileParser<'_> = &|tokens, container| parser.parse_tile(tokens, container);
-        let schedules: &ScheduleParser<'_> =
-            &|tokens, request| parser.parse_schedule(tokens, request);
-        let clauses: &ClauseParser<'_> = &|tokens, request| parser.parse_clause(tokens, request);
-        let scalars: &ScalarGrammar<'_> =
-            &|tokens, request, registry| parser.parse_scalar(tokens, request, registry);
-        run(&Frontend {
-            lex,
-            items: Some(&|tokens| parser.parse_module_items(tokens)),
-            route: (version >= 10).then_some(route),
-            types: (version >= 2).then_some(types),
-            declarations: (version >= 3).then_some(declarations),
-            graph: (version >= 4).then_some(graph),
-            expressions: (version >= 5).then_some(expressions),
-            rewrites: (version >= 6).then_some(rewrites),
-            definitions: (version >= 7).then_some(definitions),
-            generics: (version >= 8).then_some(generics),
-            graph_definitions: (version >= 9).then_some(graph_definitions),
-            kernels: (version >= 11).then_some(kernels),
-            scalars: (version >= 12).then_some(scalars),
-            clauses: (version >= 13).then_some(clauses),
-            schedules: (version >= 14).then_some(schedules),
-            descriptors: (version >= 15).then_some(descriptors),
-            tiles: (version >= 15).then_some(tiles),
-            blocks: (version >= 16).then_some(blocks),
-            block_exprs: (version >= 17).then_some(block_exprs),
-            block_flow: (version >= 18).then_some(block_flow),
-            block_memory: (version >= 19).then_some(block_memory),
-            block_tiles: (version >= 20).then_some(block_tiles),
-            block_views: (version >= 21).then_some(block_views),
-            block_helpers: (version >= 22).then_some(block_helpers),
-            inline_renamer: (version >= 23).then_some(inline_renamer),
-            inline_planner: (version >= 24).then_some(inline_planner),
-            signature_checker: (version >= 25).then_some(signature_checker),
-            constant_evaluator: (version >= 25).then_some(constant_evaluator),
-            value_evaluator: (version >= 26).then_some(value_evaluator),
-            generic_planner: (version >= 27).then_some(generic_planner),
-            text_planner: (version >= 28).then_some(text_planner),
-            expansion_planner: (version >= 29).then_some(expansion_planner),
-            assembly_planner: (version >= 30).then_some(assembly_planner),
-            type_checker: (version >= 31).then_some(type_checker),
-            rule_checker: (version >= 32).then_some(rule_checker),
-            scalar_checker: (version >= 33).then_some(scalar_checker),
-            block_bindings: (version >= 16).then_some(block_bindings),
-        })
-    } else {
-        run(&Frontend::new(lex))
-    }
+    let Some(parser) = &parser else {
+        return run(&Frontend::new(lex));
+    };
+    let version = parser.parser_version()?;
+    let route: &ItemRouter<'_> = &|tokens| parser.route_item(tokens);
+    let types: &TypeParser<'_> = &|tokens, request| parser.parse_type(tokens, request);
+    let declarations: &DeclarationParser<'_> =
+        &|tokens, request| parser.parse_declaration(tokens, request);
+    let graph: &GraphParser<'_> =
+        &|tokens, request, aliases| parser.parse_graph(tokens, request, aliases);
+    let expressions: &ExpressionParser<'_> =
+        &|tokens, request| parser.parse_expression(tokens, request);
+    let rewrites: &RewriteParser<'_> = &|tokens| parser.parse_rewrite(tokens);
+    let definitions: &DefinitionParser<'_> =
+        &|input, request| parser.parse_definition(input, request);
+    let generics: &GenericParser<'_> = &|input, request| parser.parse_generic(input, request);
+    let graph_definitions: &GraphDefinitionParser<'_> =
+        &|tokens, aliases| parser.parse_graph_definition(tokens, aliases);
+    let kernels: &KernelParser<'_> = &|tokens, request| parser.parse_kernel(tokens, request);
+    let block_memory: &BlockMemoryParser<'_> =
+        &|tokens, request| parser.parse_block_memory(tokens, request);
+    let block_tiles: &BlockTileParser<'_> =
+        &|tokens, request| parser.parse_block_tiles(tokens, request);
+    let block_views: &BlockViewParser<'_> =
+        &|tokens, request| parser.parse_block_views(tokens, request);
+    let block_helpers: &BlockHelperParser<'_> =
+        &|tokens, request| parser.parse_block_helpers(tokens, request);
+    let inline_renamer: &InlineRenamer<'_> =
+        &|tokens, params| parser.inline_renames(tokens, params);
+    let inline_planner: &InlinePlanner<'_> = &|request| parser.plan_inline(request);
+    let signature_checker: &SignatureChecker<'_> =
+        &|name, sig, def| parser.check_signature(name, sig, def);
+    let constant_evaluator: &ConstantEvaluator<'_> =
+        &|op, lhs, rhs| parser.evaluate_constant(op, lhs, rhs);
+    let value_evaluator: &ValueEvaluator<'_> = &|request| parser.evaluate_value(request);
+    let expansion_planner: &ExpansionPlanner<'_> = &|request| parser.plan_expansion(request);
+    let assembly_planner: &AssemblyPlanner<'_> = &|request| parser.plan_assembly(request);
+    let type_checker: &TypeChecker<'_> = &|request| parser.check_types(request);
+    let rule_checker: &RuleChecker<'_> = &|request| parser.check_rules(request);
+    let scalar_checker: &ScalarChecker<'_> = &|spec| parser.check_scalar(spec);
+    let spec_checker: &SpecChecker<'_> = &|request| parser.check_spec(request);
+    let text_planner: &TextPlanner<'_> = &|request| parser.plan_text(request);
+    let generic_planner: &GenericPlanner<'_> = &|request| parser.plan_generic(request);
+    let block_flow: &BlockFlowParser<'_> =
+        &|tokens, request| parser.parse_block_flow(tokens, request);
+    let block_exprs: &BlockExprParser<'_> = &|tokens| parser.parse_block_expr(tokens);
+    let blocks: &BlockParserFn<'_> = &|tokens, context| parser.parse_block(tokens, context);
+    let block_bindings: &BlockBindingParser<'_> =
+        &|tokens, request| parser.parse_block_binding(tokens, request);
+    let descriptors: &DescriptorParser<'_> =
+        &|tokens, request| parser.parse_descriptor(tokens, request);
+    let tiles: &TileParser<'_> = &|tokens, container| parser.parse_tile(tokens, container);
+    let schedules: &ScheduleParser<'_> = &|tokens, request| parser.parse_schedule(tokens, request);
+    let clauses: &ClauseParser<'_> = &|tokens, request| parser.parse_clause(tokens, request);
+    let scalars: &ScalarGrammar<'_> =
+        &|tokens, request, registry| parser.parse_scalar(tokens, request, registry);
+    run(&Frontend {
+        lex,
+        items: Some(&|tokens| parser.parse_module_items(tokens)),
+        route: (version >= 10).then_some(route),
+        types: (version >= 2).then_some(types),
+        declarations: (version >= 3).then_some(declarations),
+        graph: (version >= 4).then_some(graph),
+        expressions: (version >= 5).then_some(expressions),
+        rewrites: (version >= 6).then_some(rewrites),
+        definitions: (version >= 7).then_some(definitions),
+        generics: (version >= 8).then_some(generics),
+        graph_definitions: (version >= 9).then_some(graph_definitions),
+        kernels: (version >= 11).then_some(kernels),
+        scalars: (version >= 12).then_some(scalars),
+        clauses: (version >= 13).then_some(clauses),
+        schedules: (version >= 14).then_some(schedules),
+        descriptors: (version >= 15).then_some(descriptors),
+        tiles: (version >= 15).then_some(tiles),
+        blocks: (version >= 16).then_some(blocks),
+        block_exprs: (version >= 17).then_some(block_exprs),
+        block_flow: (version >= 18).then_some(block_flow),
+        block_memory: (version >= 19).then_some(block_memory),
+        block_tiles: (version >= 20).then_some(block_tiles),
+        block_views: (version >= 21).then_some(block_views),
+        block_helpers: (version >= 22).then_some(block_helpers),
+        inline_renamer: (version >= 23).then_some(inline_renamer),
+        inline_planner: (version >= 24).then_some(inline_planner),
+        signature_checker: (version >= 25).then_some(signature_checker),
+        constant_evaluator: (version >= 25).then_some(constant_evaluator),
+        value_evaluator: (version >= 26).then_some(value_evaluator),
+        generic_planner: (version >= 27).then_some(generic_planner),
+        text_planner: (version >= 28).then_some(text_planner),
+        expansion_planner: (version >= 29).then_some(expansion_planner),
+        assembly_planner: (version >= 30).then_some(assembly_planner),
+        type_checker: (version >= 31).then_some(type_checker),
+        rule_checker: (version >= 32).then_some(rule_checker),
+        scalar_checker: (version >= 33).then_some(scalar_checker),
+        spec_checker: (version >= 34).then_some(spec_checker),
+        block_bindings: (version >= 16).then_some(block_bindings),
+    })
 }
 
 /// Keep the same verifier and lowerer across all stages and probe programs.

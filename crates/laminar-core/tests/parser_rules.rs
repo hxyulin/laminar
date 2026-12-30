@@ -27,6 +27,7 @@ fn check_with(module: &LamModule, checker: &RuleChecker<'_>) -> Option<String> {
     let checkers = Checkers {
         types: None,
         rules: Some(checker),
+        specs: None,
     };
     let result = typecheck_module_with(module, checkers);
     result.err().map(|err| err.to_string())

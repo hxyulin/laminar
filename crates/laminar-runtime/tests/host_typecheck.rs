@@ -31,6 +31,7 @@ fn outcome(module: &LamModule, checker: Option<&TypeChecker<'_>>) -> Outcome {
     let checkers = Checkers {
         types: checker,
         rules: None,
+        specs: None,
     };
     match typecheck_module_with(module, checkers) {
         Ok(graphs) => Ok(graphs

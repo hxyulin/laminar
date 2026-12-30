@@ -1,0 +1,360 @@
+mod specs {
+    fn stop(out: &mut Vec<u32>, issue: u32, site: u32) -> u32 {
+        out[2] = issue;
+        out[3] = site;
+        return 0;
+    }
+
+    fn parameters(input: &[u32], start: u32, separate: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let count = input[start];
+        ensure(count < input.len(), 419, start)?;
+        let mut at = start + 1;
+        let mut i = 0;
+        while i < count {
+            let tag = input[at];
+            let name = input[at + 1];
+            ensure(tag <= SpecStep::Scalar, 419, at)?;
+            if (separate == 0) * (name == SpecName::Empty) {
+                return stop(&mut out, SpecIssue::EmptyName, i);
+            }
+            let held = state[name];
+            let bit = 1 + tag;
+            if held == 3 {
+                return stop(&mut out, SpecIssue::DuplicateParam, i);
+            }
+            if (held == bit) + (held > 0) * (separate == 0) {
+                return stop(&mut out, SpecIssue::DuplicateParam, i);
+            }
+            state[name] = held + bit;
+            at = at + 4;
+            i = i + 1;
+        }
+        return at;
+    }
+
+    fn need(input: &[u32], field: u32, issue: u32, out: &mut Vec<u32>) -> u32 {
+        if (out[2] == 0) * (input[ScanWord::Fields + field] == 0) {
+            return stop(&mut out, issue, field);
+        }
+        return 1;
+    }
+
+    fn bindings(input: &[u32], state: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut field = 0;
+        while field <= ScanField::Window {
+            let name = input[ScanWord::Fields + field];
+            if name {
+                let scalar = (field == ScanField::Channels) + (field >= ScanField::Rows);
+                let held = state[name - 1];
+                let mut declared = held % 2;
+                if scalar {
+                    declared = held / 2;
+                }
+                if declared == 0 {
+                    return stop(&mut out, SpecIssue::Undeclared, field);
+                }
+            }
+            field = field + 1;
+        }
+        return 1;
+    }
+
+    fn family(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        let family = input[ScanWord::Kind];
+        let mode = input[ScanWord::Mode];
+        let missing = SpecIssue::KindRequires;
+        if family == ScanFamily::CausalConv1d {
+            let size = input[ScanWord::SizeLow];
+            if (input[ScanWord::SizeHigh] > 0) + (size < 2) + (size > 16) {
+                return stop(&mut out, SpecIssue::KernelSize, 0);
+            }
+            let dilation = input[ScanWord::DilationLow];
+            if (input[ScanWord::DilationHigh] > 0) + (dilation < 1) + (dilation > 16) {
+                return stop(&mut out, SpecIssue::Dilation, 0);
+            }
+            if mode != ScanMode::UpdateState {
+                need(&input, ScanField::Weight, missing, &mut out);
+                if mode != ScanMode::InPlaceSnapshots {
+                    need(&input, ScanField::Output, missing, &mut out);
+                }
+            }
+            return out[2] == 0;
+        }
+        if (family == ScanFamily::DeltaRule) * (mode >= ScanMode::CommitReplay) {
+            return 1;
+        }
+        need(&input, ScanField::Decay, missing, &mut out);
+        need(&input, ScanField::Output, missing, &mut out);
+        return out[2] == 0;
+    }
+
+    fn execution(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mode = input[ScanWord::Mode];
+        let missing = SpecIssue::ModeRequires;
+        if mode >= ScanMode::CommitReplay {
+            return 1;
+        }
+        let verify = mode == ScanMode::BatchVerifyIndirect;
+        if verify + (mode == ScanMode::BatchIndirect) {
+            need(&input, ScanField::Ptrs, missing, &mut out);
+            need(&input, ScanField::SlotIds, missing, &mut out);
+            if verify {
+                need(&input, ScanField::Hist, missing, &mut out);
+            }
+            need(&input, ScanField::Batch, missing, &mut out);
+            if verify {
+                need(&input, ScanField::Window, missing, &mut out);
+            }
+            return out[2] == 0;
+        }
+        need(&input, ScanField::State, missing, &mut out);
+        if (mode == ScanMode::VerifyHistory) + (mode == ScanMode::InPlaceSnapshots) {
+            need(&input, ScanField::Hist, missing, &mut out);
+        }
+        need(&input, ScanField::Rows, missing, &mut out);
+        if (out[2] == 0) * (mode == ScanMode::Parallel) * (input[ScanWord::BlockRows] == 0) {
+            return stop(&mut out, SpecIssue::EmptyBlock, 0);
+        }
+        return out[2] == 0;
+    }
+
+    fn recurrence(input: &[u32], at: u32, state: &[u32]) -> u32 {
+        let tag = input[at];
+        let name = input[at + 1];
+        if tag <= SpecStep::LoadPointer {
+            return SpecIssue::Tile;
+        }
+        if tag == SpecStep::LoadScalar {
+            return SpecIssue::Buffer * (state[name] % 2 == 0);
+        }
+        if tag == SpecStep::Param {
+            return SpecIssue::ScalarParam * (state[name] < 2);
+        }
+        if tag == SpecStep::Var {
+            return SpecIssue::Variable * (name != SpecName::Acc);
+        }
+        return SpecIssue::Reduction * (tag == SpecStep::Reduce);
+    }
+
+    fn scan(input: &[u32], state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(input[ScanWord::Kind] <= ScanFamily::DeltaRule, 419, ScanWord::Kind)?;
+        ensure(input[ScanWord::Mode] <= ScanMode::CommitReplayMultiSlot, 419, ScanWord::Mode)?;
+        ensure((input[ScanWord::Fields] > 0) * (input[ScanWord::Fields + 1] > 0), 419, ScanWord::Fields)?;
+        let start = ScanWord::Fields + ScanField::Window + 1;
+        let mut at = parameters(&input, start, 1, &mut state, &mut out);
+        if at == 0 {
+            return 0;
+        }
+        if bindings(&input, &state, &mut out) == 0 {
+            return 0;
+        }
+        let encoding = input[ScanWord::Encoding];
+        ensure(encoding <= TypeEncoding::U64, 419, ScanWord::Encoding)?;
+        if (encoding == TypeEncoding::F64) + (encoding > TypeEncoding::Fp8E4m3) {
+            return stop(&mut out, SpecIssue::StateEncoding, 0);
+        }
+        if (input[ScanWord::Rank] < 1) + (input[ScanWord::Rank] > 4) {
+            return stop(&mut out, SpecIssue::HouseholderRank, 0);
+        }
+        if family(&input, &mut out) == 0 {
+            return 0;
+        }
+        if execution(&input, &mut out) == 0 {
+            return 0;
+        }
+        let first = at;
+        while at < input.len() {
+            ensure((input[at] > SpecStep::Scalar) * (input[at] <= SpecStep::IndexLoad), 419, at)?;
+            let issue = recurrence(&input, at, &state);
+            if issue {
+                return stop(&mut out, issue, (at - first) / 4);
+            }
+            at = at + 4;
+        }
+        ensure(at == input.len(), 419, at)?;
+        return 1;
+    }
+
+    fn codec(encoding: u32) -> u32 {
+        return (encoding >= TypeEncoding::F32) * (encoding <= TypeEncoding::Nvfp4) + (encoding == TypeEncoding::Int4G64);
+    }
+
+    fn formats(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        let geometry = input[ContractWord::Geometry];
+        let vector = (geometry == ContractGeometry::AbsVqW1) + (geometry == ContractGeometry::AbsVqW2);
+        if codec(input[ContractWord::Weight]) + vector == 0 {
+            return stop(&mut out, SpecIssue::WeightEncoding, 0);
+        }
+        let image = geometry == ContractGeometry::Conv2d;
+        let activation = input[ContractWord::Activation];
+        if codec(activation) + image * (activation == TypeEncoding::U8) == 0 {
+            return stop(&mut out, SpecIssue::ActivationEncoding, 0);
+        }
+        let output = input[ContractWord::Output];
+        if codec(output) + image * (output == TypeEncoding::U8) == 0 {
+            return stop(&mut out, SpecIssue::OutputEncoding, 0);
+        }
+        return 1;
+    }
+
+    fn larger(low: u32, high: u32, other_low: u32, other_high: u32) -> u32 {
+        return (high > other_high) + (high == other_high) * (low > other_low);
+    }
+
+    fn uncovered(input: &[u32], size: u32, kernel: u32, pad: u32) -> u32 {
+        if larger(input[kernel], input[kernel + 1], input[size], input[size + 1]) == 0 {
+            return 0;
+        }
+        if input[pad + 1] >= 2147483648 {
+            return 0;
+        }
+        let borrow = input[kernel] < input[size];
+        let mut low = 0;
+        if borrow {
+            low = 4294967295 - input[size] + input[kernel] + 1;
+        } else {
+            low = input[kernel] - input[size];
+        }
+        let high = input[kernel + 1] - input[size + 1] - borrow;
+        let carry = input[pad] >= 2147483648;
+        return larger(low, high, input[pad] % 2147483648 * 2, input[pad + 1] * 2 + carry);
+    }
+
+    fn sizes(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        let geometry = input[ContractWord::Geometry];
+        let first = ContractWord::Sizes;
+        let mut required = 3;
+        if geometry == ContractGeometry::DenseGemv {
+            required = 2;
+        }
+        if geometry == ContractGeometry::Conv2d {
+            required = 7;
+        }
+        let mut i = 0;
+        while i < required {
+            if (input[first + 2 * i] == 0) * (input[first + 2 * i + 1] == 0) {
+                return stop(&mut out, SpecIssue::Size, 0);
+            }
+            i = i + 1;
+        }
+        if (geometry == ContractGeometry::AbsVqW1) * (input[first] % 256 > 0) + (geometry == ContractGeometry::AbsVqW2) * (input[first + 2] % 256 > 0) {
+            return stop(&mut out, SpecIssue::Size, 0);
+        }
+        if geometry == ContractGeometry::Conv2d {
+            let pad = first + 14;
+            if uncovered(&input, first + 4, first + 8, pad) + uncovered(&input, first + 6, first + 10, pad) {
+                return stop(&mut out, SpecIssue::Padding, 0);
+            }
+        }
+        return 1;
+    }
+
+    fn symbol(geometry: u32, weight: u32, name: u32) -> u32 {
+        let dense = (geometry == ContractGeometry::DenseGemv) + (geometry >= ContractGeometry::TiledGemm);
+        if name == SpecName::Acc {
+            return dense + (geometry == ContractGeometry::AbsVqW1);
+        }
+        if name == SpecName::OuterScale {
+            return dense * (weight == TypeEncoding::Nvfp4);
+        }
+        if (name == SpecName::Gate) + (name == SpecName::Up) {
+            return geometry == ContractGeometry::GateUp;
+        }
+        return (name == SpecName::Routed) * ((geometry == ContractGeometry::DownCombine) + (geometry == ContractGeometry::AbsVqW2));
+    }
+
+    fn arguments(op: u32) -> u32 {
+        if (op == SpecMacro::UpsampleAdd) + (op == SpecMacro::RmsNormMode) {
+            return 4;
+        }
+        if (op <= SpecMacro::RmsNormCentered) + (op == SpecMacro::GatedAdd) {
+            return 3;
+        }
+        return 2 - (op == SpecMacro::Relu) - (op == SpecMacro::SoftmaxNorm);
+    }
+
+    fn contraction(input: &[u32], at: u32, state: &[u32]) -> u32 {
+        let tag = input[at];
+        let name = input[at + 1];
+        if (tag == SpecStep::LoadTile) + (tag == SpecStep::LoadScalar) + (tag == SpecStep::IndexLoad) {
+            return SpecIssue::Buffer * (state[name] != 1);
+        }
+        if tag == SpecStep::LoadPointer {
+            return SpecIssue::Tile;
+        }
+        if tag == SpecStep::Reduce {
+            return SpecIssue::Reduction;
+        }
+        if tag == SpecStep::Macro {
+            ensure(name <= SpecMacro::SoftmaxNorm, 419, at)?;
+            if input[at + 2] != arguments(name) {
+                return SpecIssue::MacroArity;
+            }
+            return SpecIssue::MacroReduction * ((name <= SpecMacro::RmsNormMode) + (name == SpecMacro::UnitNorm) + (name == SpecMacro::SoftmaxNorm));
+        }
+        if tag == SpecStep::IndexParam {
+            return SpecIssue::IndexParam * (state[name] != 2);
+        }
+        if tag == SpecStep::IndexLoop {
+            return SpecIssue::IndexLoop;
+        }
+        if (state[name] == 2) + symbol(input[ContractWord::Geometry], input[ContractWord::Weight], name) {
+            return SpecIssue::None;
+        }
+        if tag == SpecStep::Param {
+            return SpecIssue::ScalarParam;
+        }
+        return SpecIssue::Variable;
+    }
+
+    fn contract(input: &[u32], state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(input[ContractWord::Geometry] <= ContractGeometry::Conv2d, 419, ContractWord::Geometry)?;
+        let mut word = ContractWord::Weight;
+        while word <= ContractWord::Output {
+            ensure(input[word] <= TypeEncoding::U64, 419, word)?;
+            word = word + 1;
+        }
+        let start = ContractWord::Sizes + 16;
+        ensure(start < input.len(), 419, start)?;
+        if formats(&input, &mut out) == 0 {
+            return 0;
+        }
+        if sizes(&input, &mut out) == 0 {
+            return 0;
+        }
+        let mut at = parameters(&input, start, 0, &mut state, &mut out);
+        if at == 0 {
+            return 0;
+        }
+        let first = at;
+        while at < input.len() {
+            ensure((input[at] > SpecStep::Scalar) * (input[at] <= SpecStep::IndexLoad), 419, at)?;
+            let issue = contraction(&input, at, &state);
+            if issue {
+                return stop(&mut out, issue, (at - first) / 4);
+            }
+            at = at + 4;
+        }
+        ensure(at == input.len(), 419, at)?;
+        return 1;
+    }
+
+    fn check(data: &[u8], input: &mut Vec<u32>, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure((data[2] >= 1) * (data[2] <= 2), 419, 2)?;
+        typecheck::words(&data, &mut input);
+        ensure(input[0] > SpecName::Routed, 419, 3)?;
+        let mut i = 0;
+        while i < input[0] {
+            state.push(0)?;
+            i = i + 1;
+        }
+        out.push(34)?;
+        out.push(data[2])?;
+        out.push(0)?;
+        out.push(0)?;
+        if data[2] == 1 {
+            return scan(&input, &mut state, &mut out);
+        }
+        return contract(&input, &mut state, &mut out);
+    }
+}

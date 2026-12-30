@@ -27,6 +27,7 @@ fn check_with(module: &LamModule, checker: &TypeChecker<'_>) -> anyhow::Result<V
     let checkers = Checkers {
         types: Some(checker),
         rules: None,
+        specs: None,
     };
     typecheck_module_with(module, checkers)
 }

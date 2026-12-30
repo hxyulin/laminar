@@ -11,6 +11,7 @@
 
 pub(super) mod check;
 pub(super) mod rewrite;
+pub(super) mod spec;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,6 +46,7 @@ use check::TypeChecker;
 #[cfg(feature = "graph")]
 use check::{attr_dim, attr_encoding};
 use rewrite::RuleChecker;
+use spec::SpecChecker;
 
 /// Result of statically type-checking a [`GraphDef`].
 #[derive(Clone, Debug)]
@@ -69,10 +71,12 @@ pub struct Checkers<'a> {
     pub types: Option<&'a TypeChecker<'a>>,
     /// Check rewrites and tuning spaces.
     pub rules: Option<&'a RuleChecker<'a>>,
+    /// Check `scan` and `contract` bodies.
+    pub specs: Option<&'a SpecChecker<'a>>,
 }
 
-/// Like [`typecheck_module`], but with the supplied checkers. Kernels without an
-/// intrinsic body always use the Rust rules.
+/// Like [`typecheck_module`], but with the supplied checkers. Kernel bodies that no
+/// checker covers use the Rust rules.
 ///
 /// # Errors
 ///
@@ -138,6 +142,7 @@ fn typecheck_kernel_with(program: &KernelProgram, checkers: Checkers<'_>) -> any
         rewrite::check_tune(&program.name, tune, checkers.rules)?;
     }
     let KernelBody::Custom(custom) = &program.body else {
+        spec::check_spec(program, checkers.specs)?;
         return program.validate_structural();
     };
     check::check_kernel(&program.name, custom, checkers.types)
