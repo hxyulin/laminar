@@ -941,6 +941,7 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_ssmax_q_scale_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched_indexed",
     "laminar_gqa_attn_bf16_batched_indexed",
+    "laminar_gqa_attn_bf16_group64_batched",
     "laminar_attn_res_pack_bf16",
     "laminar_moe_gather_bf16",
     "laminar_moe_scatter_combine_bf16",

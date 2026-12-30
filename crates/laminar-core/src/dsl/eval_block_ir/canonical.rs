@@ -218,6 +218,7 @@ pub fn canonical_block_launch(
         | "laminar_compressed_indexer_group_score_f32"
         | "laminar_compressed_indexer_q_rope_f32"
         | "laminar_mla_sparse_kv_share_attn_sink_bf16" => Some(([u(1)?, u(0)?, 1], [128, 1, 1])),
+        "laminar_gqa_attn_bf16_group64_batched" => Some(([u(2)?, u(0)?, 1], [256, 1, 1])),
         "laminar_gqa_attn_bf16_splitk" => Some(([u(2)?, u(1)?, u(9)?], [128, 1, 1])),
         "laminar_gqa_attn_bf16_batched_splitk" => Some(([u(1)?, u(0)?, u(8)?], [128, 1, 1])),
         "laminar_gqa_attn_nvfp4_splitk" => Some(([u(2)?, u(1)?, u(6)?], [128, 1, 1])),

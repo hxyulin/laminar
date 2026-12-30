@@ -542,3 +542,341 @@ kernel laminar_gqa_attn_bf16_batched_indexed(
     }
 }
 
+
+#[doc("Canonical 8-warp head-group-shared BF16 GQA attention for head_dim == 64 and gqa_ratio <= 8 over global or SWA ring KV cache indexed by per-slot token base offsets, using coalesced bf16x4 loads and zero inner-loop CTA syncs.")]
+kernel laminar_gqa_attn_bf16_group64_batched(
+    act q: bf16,
+    state(const) kv_k: bf16,
+    state(const) kv_v: bf16,
+    act gate: bf16,
+    out out_y: bf16,
+    meta pos_ids: u32,
+    meta slot_offsets: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param scale: f32,
+    param window: u32,
+    param kv_cap: u32,
+    param is_ring: u32,
+    param use_gate: u32,
+) {
+    block {
+        shared s_q: [f32; 512];
+        shared s_o: [f32; 4096];
+        shared s_m: [f32; 64];
+        shared s_l: [f32; 64];
+
+        let kvh: u32 = bid_x();
+        let tok: u32 = bid_y();
+        if_uniform (kvh >= n_kv || tok >= batch) { return; }
+        let gqa: u32 = n_q / n_kv;
+        if_uniform (gqa == 0u || gqa > 8u) { return; }
+        let qh0: u32 = kvh * gqa;
+        let q_pos: u32 = pos_ids[u64(tok)];
+        let end_t: u32 = q_pos + 1u;
+        let start_t: u32 = select(window > 0u && end_t > window, end_t - window, 0u);
+        let slot_base_tok: u64 = u64(slot_offsets[u64(tok)]);
+        let q_group_base: u64 = (u64(tok) * u64(n_q) + u64(qh0)) * 64u64;
+        let warp_id: u32 = tid_x() >> 5u;
+        let lane_id: u32 = tid_x() & 31u;
+        let d0: u32 = lane_id * 4u;
+        let q_elems: u32 = gqa * 64u;
+
+        lane_for qi in tid_x()..q_elems step 256u {
+            store<f32>(shared, s_q, qi, bf16_to_f32(q[q_group_base + u64(qi)]), scope = disjoint);
+        }
+        lane_if (lane_id < 16u) {
+            lane_for gz in 0u..gqa {
+                let ob: u32 = (warp_id * 8u + gz) * 64u + d0;
+                store<f32>(shared, s_o, ob, 0.0, scope = disjoint);
+                store<f32>(shared, s_o, ob + 1u, 0.0, scope = disjoint);
+                store<f32>(shared, s_o, ob + 2u, 0.0, scope = disjoint);
+                store<f32>(shared, s_o, ob + 3u, 0.0, scope = disjoint);
+            }
+        }
+        sync(cta, shared);
+
+        let m0: f32 = -1.0000000150474662e30;
+        let l0: f32 = 0.0;
+        let m1: f32 = -1.0000000150474662e30;
+        let l1: f32 = 0.0;
+        let m2: f32 = -1.0000000150474662e30;
+        let l2: f32 = 0.0;
+        let m3: f32 = -1.0000000150474662e30;
+        let l3: f32 = 0.0;
+        let m4: f32 = -1.0000000150474662e30;
+        let l4: f32 = 0.0;
+        let m5: f32 = -1.0000000150474662e30;
+        let l5: f32 = 0.0;
+        let m6: f32 = -1.0000000150474662e30;
+        let l6: f32 = 0.0;
+        let m7: f32 = -1.0000000150474662e30;
+        let l7: f32 = 0.0;
+
+        for_uniform base_t in start_t..end_t step 8u {
+            let t_idx: u32 = base_t + warp_id;
+            let t_ok: bool = t_idx < end_t;
+            let kv_pos: u32 = select(is_ring != 0u && kv_cap > 0u, t_idx % kv_cap, t_idx);
+            let kv_base: u64 = ((slot_base_tok + u64(kv_pos)) * u64(n_kv) + u64(kvh)) * 64u64;
+            let k0: f32 = 0.0;
+            let k1: f32 = 0.0;
+            let k2: f32 = 0.0;
+            let k3: f32 = 0.0;
+            let v0: f32 = 0.0;
+            let v1: f32 = 0.0;
+            let v2: f32 = 0.0;
+            let v3: f32 = 0.0;
+            lane_if (t_ok && lane_id < 16u) {
+                let kv: bf16x4 = vec_load<bf16x4>(kv_k, kv_base + u64(d0), align = static(8));
+                k0 = bf16_to_f32(kv.0);
+                k1 = bf16_to_f32(kv.1);
+                k2 = bf16_to_f32(kv.2);
+                k3 = bf16_to_f32(kv.3);
+                let vv: bf16x4 = vec_load<bf16x4>(kv_v, kv_base + u64(d0), align = static(8));
+                v0 = bf16_to_f32(vv.0);
+                v1 = bf16_to_f32(vv.1);
+                v2 = bf16_to_f32(vv.2);
+                v3 = bf16_to_f32(vv.3);
+            }
+
+            if_uniform (0u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m0, logit);
+                    let alpha: f32 = select(l0 > 0.0, fast_exp2((m0 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l0 = fma(l0, alpha, pw);
+                    m0 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 0u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+            if_uniform (1u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = 64u + d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m1, logit);
+                    let alpha: f32 = select(l1 > 0.0, fast_exp2((m1 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l1 = fma(l1, alpha, pw);
+                    m1 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 1u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+            if_uniform (2u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = 128u + d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m2, logit);
+                    let alpha: f32 = select(l2 > 0.0, fast_exp2((m2 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l2 = fma(l2, alpha, pw);
+                    m2 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 2u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+            if_uniform (3u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = 192u + d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m3, logit);
+                    let alpha: f32 = select(l3 > 0.0, fast_exp2((m3 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l3 = fma(l3, alpha, pw);
+                    m3 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 3u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+            if_uniform (4u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = 256u + d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m4, logit);
+                    let alpha: f32 = select(l4 > 0.0, fast_exp2((m4 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l4 = fma(l4, alpha, pw);
+                    m4 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 4u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+            if_uniform (5u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = 320u + d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m5, logit);
+                    let alpha: f32 = select(l5 > 0.0, fast_exp2((m5 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l5 = fma(l5, alpha, pw);
+                    m5 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 5u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+            if_uniform (6u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = 384u + d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m6, logit);
+                    let alpha: f32 = select(l6 > 0.0, fast_exp2((m6 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l6 = fma(l6, alpha, pw);
+                    m6 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 6u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+            if_uniform (7u < gqa) {
+                let pd: f32 = 0.0;
+                lane_if (t_ok && lane_id < 16u) {
+                    let qb: u32 = 448u + d0;
+                    pd = fma(load<f32>(shared, s_q, qb, scope = cross_warp), k0, fma(load<f32>(shared, s_q, qb + 1u, scope = cross_warp), k1, fma(load<f32>(shared, s_q, qb + 2u, scope = cross_warp), k2, load<f32>(shared, s_q, qb + 3u, scope = cross_warp) * k3)));
+                }
+                let dot: f32 = warp_reduce_sum(pd);
+                lane_if (t_ok) {
+                    let logit: f32 = dot * scale;
+                    let m_new: f32 = max(m7, logit);
+                    let alpha: f32 = select(l7 > 0.0, fast_exp2((m7 - m_new) * 1.4426950216293335), 0.0);
+                    let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                    l7 = fma(l7, alpha, pw);
+                    m7 = m_new;
+                    lane_if (lane_id < 16u) {
+                        let ob: u32 = (warp_id * 8u + 7u) * 64u + d0;
+                        store<f32>(shared, s_o, ob, fma(pw, v0, load<f32>(shared, s_o, ob, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 1u, fma(pw, v1, load<f32>(shared, s_o, ob + 1u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 2u, fma(pw, v2, load<f32>(shared, s_o, ob + 2u, scope = disjoint) * alpha), scope = disjoint);
+                        store<f32>(shared, s_o, ob + 3u, fma(pw, v3, load<f32>(shared, s_o, ob + 3u, scope = disjoint) * alpha), scope = disjoint);
+                    }
+                }
+            }
+        }
+
+        lane_if (lane_id == 0u) {
+            let wb: u32 = warp_id * 8u;
+            store<f32>(shared, s_m, wb + 0u, m0, scope = disjoint);
+            store<f32>(shared, s_l, wb + 0u, l0, scope = disjoint);
+            store<f32>(shared, s_m, wb + 1u, m1, scope = disjoint);
+            store<f32>(shared, s_l, wb + 1u, l1, scope = disjoint);
+            store<f32>(shared, s_m, wb + 2u, m2, scope = disjoint);
+            store<f32>(shared, s_l, wb + 2u, l2, scope = disjoint);
+            store<f32>(shared, s_m, wb + 3u, m3, scope = disjoint);
+            store<f32>(shared, s_l, wb + 3u, l3, scope = disjoint);
+            store<f32>(shared, s_m, wb + 4u, m4, scope = disjoint);
+            store<f32>(shared, s_l, wb + 4u, l4, scope = disjoint);
+            store<f32>(shared, s_m, wb + 5u, m5, scope = disjoint);
+            store<f32>(shared, s_l, wb + 5u, l5, scope = disjoint);
+            store<f32>(shared, s_m, wb + 6u, m6, scope = disjoint);
+            store<f32>(shared, s_l, wb + 6u, l6, scope = disjoint);
+            store<f32>(shared, s_m, wb + 7u, m7, scope = disjoint);
+            store<f32>(shared, s_l, wb + 7u, l7, scope = disjoint);
+        }
+        sync(cta, shared);
+
+        lane_for oi in tid_x()..q_elems step 256u {
+            let g: u32 = oi >> 6u;
+            let d: u32 = oi & 63u;
+            let m_max: f32 = -1.0000000150474662e30;
+            lane_for wm in 0u..8u {
+                let lw: f32 = load<f32>(shared, s_l, wm * 8u + g, scope = cross_warp);
+                let mw: f32 = load<f32>(shared, s_m, wm * 8u + g, scope = cross_warp);
+                m_max = select(lw > 0.0, max(m_max, mw), m_max);
+            }
+            let l_tot: f32 = 0.0;
+            let o_tot: f32 = 0.0;
+            lane_for wo in 0u..8u {
+                let lw: f32 = load<f32>(shared, s_l, wo * 8u + g, scope = cross_warp);
+                let mw: f32 = load<f32>(shared, s_m, wo * 8u + g, scope = cross_warp);
+                let ww: f32 = select(lw > 0.0, fast_exp2((mw - m_max) * 1.4426950216293335), 0.0);
+                l_tot = fma(lw, ww, l_tot);
+                o_tot = fma(load<f32>(shared, s_o, (wo * 8u + g) * 64u + d, scope = cross_warp), ww, o_tot);
+            }
+            let inv_l: f32 = select(l_tot > 0.0, 1.0 / l_tot, 0.0);
+            let res: f32 = o_tot * inv_l;
+            lane_if (use_gate != 0u) {
+                res = res * sigmoid(bf16_to_f32(gate[q_group_base + u64(oi)]));
+            }
+            out_y[q_group_base + u64(oi)] = f32_to_bf16(res);
+        }
+    }
+    schedule {
+        threads: 256,
+        grid: [8, 1, 1],
+        min_blocks: 2,
+    }
+}
+
