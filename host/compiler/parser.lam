@@ -154,7 +154,7 @@ enum SpecName { Empty, Acc, OuterScale, Gate, Up, Routed }
 
 enum SpecIssue { None, EmptyName, DuplicateParam, Undeclared, StateEncoding, HouseholderRank, KernelSize, Dilation, KindRequires, ModeRequires, EmptyBlock, WeightEncoding, ActivationEncoding, OutputEncoding, Size, Padding, Tile, Buffer, ScalarParam, Variable, Reduction, MacroArity, MacroReduction, IndexParam, IndexLoop, GemmSize, GemvInput, GemvWidth, StridedTile, SmallTile, TileSize, Stages, OutputFormat, MissingScales, Formats, EmptyOperator, EmptyGrid, NoTargets, EmptyArg, EmptyScalar, CacheEncoding, HeadSize, Heads, HeadRatio, Splits, UnsplitCache, MoeSize, TopK, Experts, BlockSize, BlockMultiple, RowsPerWarp, EmptyTile, SplitK, Unroll, VectorWidth, NoStages, PreloadStages, MinBlocks, Spills, Carveout, RowGroup, ColumnGroup, WarpRoles, WarpCount, InlineMissing, InlineFamily, InlineVersion, VectorLoad, Load, Mma, Pdl, Cluster, ClusterSize, SharedMemory }
 
-enum SpecKind { Scalar, Scan, Contract, TiledGemm, Utility, Intrinsic, Attention, Moe, Schedule }
+enum SpecKind { Scalar, Scan, Contract, TiledGemm, Utility, Intrinsic, Attention, Moe, Schedule, Uniform }
 
 enum SpecMacro { RmsNorm, RmsNorm1p, RmsNormCentered, RmsNormWeightless, RmsNormMode, SiluMul, GatedAdd, UnitNorm, Softcap, Relu, RequantU8, UpsampleAdd, SoftmaxNorm }
 
@@ -195,6 +195,16 @@ enum LoadKind { CachedCa, StreamingCs, EvictFirstL2, CpAsync, TmaBulk }
 enum MmaKind { None, M16n8k8F16, M16n8k8F16Accum, M8n8k16Int8, M16n8k16Bf16, M16n8k16F16, M16n8k16F16Accum, M16n8k32Int8, M16n8k32Fp8, Wgmma, Mxf4, Mxf8, Metal, Vulkan, Avx2Fma, Avx2Vnni16x6, Avx2Vnni8x12, Avx512Fma, Neon }
 
 enum BackendKind { None, Missing, Cuda, Metal, Vulkan, Cpu }
+
+enum UniformStep { Value, Read, Builtin, Join, Load, Quant, Vote, Let, Assign, Vary, Reduce, Return, Field, If, For, LaneIf, LaneFor, Else, End }
+
+enum UniformIssue { None, Return, Field, If, For }
+
+enum UniformLevel { Block, Warp, Lane }
+
+enum UniformCoord { BlockX, BlockY, BlockZ, ThreadX, ThreadY, ThreadZ, BlockWidth, GridX, GridY, Warp, Lane }
+
+enum UniformSpace { Global, Shared, Register, Constant }
 
 enum TypeRule { Args, Rank, Hidden, Empty, Attribute, ExpertTypes, Unknown, KernelArgs, KernelDtype }
 
@@ -340,7 +350,7 @@ fn main(src: u8[N]) -> Result<u32[_]> {
         input::decode(&src, &keywords, 2 * (request != 0), &mut tokens, &mut names);
     }
     if request == Request::Items {
-        out.push(36)?;
+        out.push(37)?;
         items::scan(&tokens, &mut out);
     }
     if request == Request::Inline {

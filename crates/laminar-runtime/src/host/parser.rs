@@ -30,6 +30,7 @@ mod text;
 mod tiles;
 mod typecheck;
 mod types;
+mod uniform;
 mod values;
 
 use laminar_core::lang::{
@@ -41,7 +42,7 @@ use laminar_core::lang::{
 
 use super::WordExecutable;
 
-const PARSER_VERSION: u32 = 36;
+const PARSER_VERSION: u32 = 37;
 const START: Span = Span { line: 1, col: 1 };
 const INITIAL_WINDOW: usize = 16;
 const PARSER_LIMITS: WordLimits = WordLimits {

@@ -4,9 +4,10 @@ use std::fmt;
 
 use super::{super::ParseError, Checkers};
 use crate::dsl::{
-    AttentionIssue, AttentionSpec, ContractIssue, ContractSpec, CustomKernelOp, IntrinsicIssue,
-    KernelBody, KernelProgram, MoeIssue, MoeSpec, ScanIssue, ScanSpec, ScheduleIssue, TargetArch,
-    TileSchedule, TiledGemmIssue, TiledGemmSpec, UtilityIssue, UtilitySpec,
+    AttentionIssue, AttentionSpec, BlockKernel, BlockPassError, ContractIssue, ContractSpec,
+    CustomKernelOp, IntrinsicIssue, KernelBody, KernelProgram, MoeIssue, MoeSpec, ScanIssue,
+    ScanSpec, ScheduleIssue, TargetArch, TileSchedule, TiledGemmIssue, TiledGemmSpec, UtilityIssue,
+    UtilitySpec, block_passes::prepare_block_kernel, lower_to_block_ir::build_block_kernel,
     schedule::validate_body_structural,
 };
 
@@ -36,6 +37,8 @@ pub enum SpecRequest<'a> {
         /// The target whose limits apply, if any.
         arch: Option<TargetArch>,
     },
+    /// A lowered block kernel that the passes over `BlockIr` have not checked yet.
+    Block(&'a BlockKernel),
 }
 
 /// The reason a kernel body or schedule is invalid.
@@ -57,6 +60,8 @@ pub enum SpecIssue {
     Moe(MoeIssue),
     /// A schedule is invalid.
     Schedule(ScheduleIssue),
+    /// A lowered block kernel is invalid.
+    Block(BlockPassError),
 }
 
 impl fmt::Display for SpecIssue {
@@ -70,6 +75,7 @@ impl fmt::Display for SpecIssue {
             Self::Attention(issue) => issue.fmt(f),
             Self::Moe(issue) => issue.fmt(f),
             Self::Schedule(issue) => issue.fmt(f),
+            Self::Block(issue) => issue.fmt(f),
         }
     }
 }
@@ -99,7 +105,21 @@ pub(super) fn check_spec(
     if let Some(request) = request {
         run(request, checker)?;
     }
-    check_schedule(program, None, checker)
+    check_schedule(program, None, checker)?;
+    check_block(program, checker)
+}
+
+/// Lower a block or scalar kernel and check the result.
+fn check_block(program: &KernelProgram, checker: Option<&SpecChecker<'_>>) -> anyhow::Result<()> {
+    if checker.is_none() || !matches!(program.body, KernelBody::BlockKernel(_)) {
+        return Ok(());
+    }
+    let Some(kernel) = build_block_kernel(program) else {
+        return Ok(());
+    };
+    let mut kernel = kernel?;
+    prepare_block_kernel(&mut kernel)?;
+    run(SpecRequest::Block(&kernel), checker)
 }
 
 /// Check what type checking leaves out: the structure and schedule of an

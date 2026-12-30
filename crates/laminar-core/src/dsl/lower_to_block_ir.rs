@@ -321,14 +321,26 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: &[&str] = &[
 /// # Errors
 /// Returns `Some(Err(..))` if a Phase 1 kernel fails any of the four `BlockIr` verification
 /// passes.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches all Phase 1, Phase 2A, Wave L1, and Phase 2B declarative kernels onto BlockIr."
-)]
 #[must_use]
 pub fn try_lower_to_block_ir(
     program: &KernelProgram,
 ) -> Option<anyhow::Result<(BlockKernel, BlockPassReport)>> {
+    let mut kernel = match build_block_kernel(program)? {
+        Ok(kernel) => kernel,
+        Err(err) => return Some(Err(err)),
+    };
+    match run_block_passes(&mut kernel) {
+        Ok(report) => Some(Ok((kernel, report))),
+        Err(err) => Some(Err(anyhow::Error::new(err))),
+    }
+}
+
+/// Lowers `program` to a [`BlockKernel`] that Passes 1–4 have not checked yet.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches all Phase 1, Phase 2A, Wave L1, and Phase 2B declarative kernels onto BlockIr."
+)]
+pub(crate) fn build_block_kernel(program: &KernelProgram) -> Option<anyhow::Result<BlockKernel>> {
     let sym = program_entry_symbol(program);
     let abi = program.kernel_abi()?;
     let launch = launch_from_program(program);
@@ -634,15 +646,8 @@ pub fn try_lower_to_block_ir(
     };
 
     kernel.populate_pdl_readonly_from_abi();
-    let res = if program.schedule.transforms.is_empty() {
-        run_block_passes(&mut kernel)
-    } else {
-        apply_schedule_transforms(&mut kernel, &program.schedule.transforms)
-    };
-    match res {
-        Ok(report) => Some(Ok((kernel, report))),
-        Err(err) => Some(Err(anyhow::Error::new(err))),
-    }
+    transform_block_kernel(&mut kernel, &program.schedule.transforms);
+    Some(Ok(kernel))
 }
 
 /// Applies composable Exo-style [`ScheduleTransform`] directives directly to `kernel` and
@@ -652,14 +657,19 @@ pub fn try_lower_to_block_ir(
 ///
 /// # Errors
 /// Returns [`BlockPassError`] if any of Passes 1–4 rejects the transformed [`BlockKernel`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "Applies all 6 Exo-style schedule transforms to BlockKernel before verifying with Passes 1-4."
-)]
 pub fn apply_schedule_transforms(
     kernel: &mut BlockKernel,
     transforms: &[ScheduleTransform],
 ) -> Result<BlockPassReport, BlockPassError> {
+    transform_block_kernel(kernel, transforms);
+    run_block_passes(kernel)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Applies all 6 Exo-style schedule transforms to BlockKernel."
+)]
+fn transform_block_kernel(kernel: &mut BlockKernel, transforms: &[ScheduleTransform]) {
     let mut current_tile: Option<(u32, u32, u32)> = None;
 
     for tr in transforms {
@@ -838,8 +848,6 @@ pub fn apply_schedule_transforms(
             }
         }
     }
-
-    run_block_passes(kernel)
 }
 
 fn lookup_buf_scalar_type(abi: &KernelAbi, buf: &str) -> Option<ScalarType> {

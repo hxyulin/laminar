@@ -153,6 +153,9 @@ mod bodies {
 
     fn check(data: &[u8], input: &mut Vec<u32>, state: &mut Vec<u32>, log: &mut Vec<u32>, marks: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
         ensure(data.len() >= 3, 418, data.len())?;
+        if data[2] == SpecKind::Uniform {
+            return uniform::check(&data, &mut input, &mut state, &mut log, &mut marks, &mut out);
+        }
         if data[2] {
             return specs::check(&data, &mut input, &mut state, &mut out);
         }

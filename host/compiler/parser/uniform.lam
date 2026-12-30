@@ -1,0 +1,263 @@
+mod uniform {
+    fn stop(out: &mut Vec<u32>, issue: u32, at: u32) -> u32 {
+        out[2] = issue;
+        out[3] = at / 2;
+        return 0;
+    }
+
+    fn take(values: &mut Vec<u32>, count: u32) -> u32 {
+        ensure(values.len() >= count, 420, count)?;
+        let first = values.len() - count;
+        let mut widest = UniformLevel::Block;
+        let mut i = first;
+        while i < values.len() {
+            if values[i] > widest {
+                widest = values[i];
+            }
+            i = i + 1;
+        }
+        values.truncate(first)?;
+        return widest;
+    }
+
+    fn wider(p: u32, q: u32) -> u32 {
+        if p > q {
+            return p;
+        }
+        return q;
+    }
+
+    fn builtin(coordinate: u32) -> u32 {
+        ensure(coordinate <= UniformCoord::Lane, 420, coordinate)?;
+        if coordinate == UniformCoord::Warp {
+            return UniformLevel::Warp;
+        }
+        let thread = (coordinate >= UniformCoord::ThreadX) * (coordinate <= UniformCoord::ThreadZ);
+        return UniformLevel::Lane * (thread + (coordinate == UniformCoord::Lane));
+    }
+
+    fn expression(tag: u32, word: u32, level: u32, values: &mut Vec<u32>) -> u32 {
+        if tag <= UniformStep::Builtin {
+            values.push(level)?;
+            return 1;
+        }
+        if tag == UniformStep::Quant {
+            ensure(word <= 1, 420, word)?;
+            let mut found = take(&mut values, 1 + word);
+            take(&mut values, 1);
+            found = wider(found, take(&mut values, 3));
+            values.push(found)?;
+            return 1;
+        }
+        if tag == UniformStep::Join {
+            ensure((word >= 1) * (word <= 3), 420, word)?;
+            let found = take(&mut values, word);
+            values.push(found)?;
+            return 1;
+        }
+        let mut found = take(&mut values, 1);
+        if tag == UniformStep::Load {
+            ensure(word <= UniformSpace::Constant, 420, word)?;
+            if word == UniformSpace::Register {
+                found = UniformLevel::Lane;
+            }
+        } else {
+            found = found > UniformLevel::Block;
+        }
+        values.push(found)?;
+        return 1;
+    }
+
+    fn frame(env: &mut Vec<u32>, from: u32, names: u32) -> u32 {
+        let mut i = 0;
+        while i < names {
+            let level = env[from + i];
+            env.push(level)?;
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn merge(env: &mut Vec<u32>, names: u32) -> u32 {
+        let base = env.len() - 3 * names;
+        let mut i = 0;
+        while i < names {
+            let branches = wider(env[base + names + i], env[base + 2 * names + i]);
+            env[base + i] = wider(env[base + i], branches);
+            i = i + 1;
+        }
+        env.truncate(base + names)?;
+        return 1;
+    }
+
+    fn open(tag: u32, start: u32, control: u32, scopes: &mut Vec<u32>) -> u32 {
+        scopes.push(tag)?;
+        scopes.push(start)?;
+        scopes.push(control)?;
+        scopes.push(0)?;
+        return 1;
+    }
+
+    fn branch(input: &[u32], at: u32, env: &mut Vec<u32>, scopes: &mut Vec<u32>) -> u32 {
+        ensure(scopes.len() > 0, 420, at)?;
+        let top = scopes.len() - 4;
+        let kind = scopes[top];
+        ensure((kind == UniformStep::If) + (kind == UniformStep::LaneIf), 420, at)?;
+        ensure(scopes[top + 3] == 0, 420, at)?;
+        scopes[top + 3] = 1;
+        if kind == UniformStep::If {
+            let before = env.len() - 2 * input[0];
+            frame(&mut env, before, input[0]);
+        }
+        return 1;
+    }
+
+    fn close(input: &[u32], at: u32, env: &mut Vec<u32>, scopes: &mut Vec<u32>) -> u32 {
+        ensure(scopes.len() > 0, 420, at)?;
+        let top = scopes.len() - 4;
+        let kind = scopes[top];
+        if scopes[top + 3] == 0 {
+            ensure((kind == UniformStep::For) + (kind == UniformStep::LaneFor), 420, at)?;
+            scopes[top + 3] = 1;
+            return scopes[top + 1];
+        }
+        if kind == UniformStep::If {
+            merge(&mut env, input[0]);
+        }
+        scopes.truncate(top)?;
+        return at + 2;
+    }
+
+    fn bind(tag: u32, slot: u32, control: u32, env: &mut Vec<u32>, values: &mut Vec<u32>) -> u32 {
+        if tag == UniformStep::Vary {
+            env[slot] = UniformLevel::Lane;
+            return 1;
+        }
+        if tag == UniformStep::Reduce {
+            env[slot] = UniformLevel::Block;
+            return 1;
+        }
+        let mut found = wider(take(&mut values, 1), control);
+        if tag == UniformStep::Assign {
+            found = wider(found, env[slot]);
+        }
+        env[slot] = found;
+        return 1;
+    }
+
+    fn bounds(at: u32, values: &[u32], out: &mut Vec<u32>) -> u32 {
+        let first = values.len() - 3;
+        if values[first] + values[first + 1] + values[first + 2] == 0 {
+            return 1;
+        }
+        let mut i = 0;
+        while i < 3 {
+            out[4 + i] = values[first + i];
+            i = i + 1;
+        }
+        return stop(&mut out, UniformIssue::For, at);
+    }
+
+    fn required(tag: u32, at: u32, values: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let found = take(&mut values, 1);
+        if found == UniformLevel::Block {
+            return 1;
+        }
+        out[4] = found;
+        return stop(&mut out, UniformIssue::Return + tag - UniformStep::Return, at);
+    }
+
+    fn walk(input: &[u32], env: &mut Vec<u32>, values: &mut Vec<u32>, scopes: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let names = input[0];
+        let mut control = UniformLevel::Block;
+        let mut at = 1;
+        while at < input.len() {
+            let tag = input[at];
+            let word = input[at + 1];
+            let mut next = at + 2;
+            ensure(tag <= UniformStep::End, 420, at)?;
+            if tag <= UniformStep::Vote {
+                let mut level = UniformLevel::Block;
+                if tag == UniformStep::Read {
+                    ensure(word < names, 420, at)?;
+                    level = env[env.len() - names + word];
+                }
+                if tag == UniformStep::Builtin {
+                    level = builtin(word);
+                }
+                expression(tag, word, level, &mut values);
+            } else {
+                let needed = (tag == UniformStep::Let) + (tag == UniformStep::Assign) + (tag >= UniformStep::Return) * (tag <= UniformStep::LaneIf) * (tag != UniformStep::For);
+                let looped = (tag == UniformStep::For) + (tag == UniformStep::LaneFor);
+                ensure(values.len() == needed + 3 * looped, 420, at)?;
+                if (tag >= UniformStep::Reduce) * (tag <= UniformStep::For) * (scopes.len() > 0) {
+                    ensure(scopes[scopes.len() - 4] <= UniformStep::For, 420, at)?;
+                }
+                if (tag <= UniformStep::Reduce) + looped {
+                    ensure(word < names, 420, at)?;
+                }
+                let current = env.len() - names;
+                let slot = current + word;
+                if tag <= UniformStep::Reduce {
+                    bind(tag, slot, control, &mut env, &mut values);
+                }
+                if (tag >= UniformStep::Return) * (tag <= UniformStep::If) {
+                    if required(tag, at, &mut values, &mut out) == 0 {
+                        return 0;
+                    }
+                }
+                if tag == UniformStep::For {
+                    if bounds(at, &values, &mut out) == 0 {
+                        return 0;
+                    }
+                }
+                if (tag >= UniformStep::If) * (tag <= UniformStep::LaneFor) {
+                    open(tag, next, control, &mut scopes);
+                }
+                if tag == UniformStep::If {
+                    frame(&mut env, current, names);
+                }
+                if tag == UniformStep::LaneIf {
+                    control = wider(control, take(&mut values, 1));
+                }
+                if looped {
+                    env[slot] = wider(control, take(&mut values, 3));
+                    control = env[slot];
+                }
+                if tag == UniformStep::Else {
+                    branch(&input, at, &mut env, &mut scopes);
+                }
+                if tag == UniformStep::End {
+                    ensure(scopes.len() > 0, 420, at)?;
+                    let outer = scopes[scopes.len() - 2];
+                    next = close(&input, at, &mut env, &mut scopes);
+                    if next > at {
+                        control = outer;
+                    }
+                }
+            }
+            at = next;
+        }
+        ensure((values.len() == 0) * (scopes.len() == 0), 420, at)?;
+        return 1;
+    }
+
+    fn check(data: &[u8], input: &mut Vec<u32>, env: &mut Vec<u32>, values: &mut Vec<u32>, scopes: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        typecheck::decode(&data, &mut input);
+        ensure(input.len() % 2, 420, data.len())?;
+        ensure(input[0] <= data.len(), 420, 3)?;
+        let mut i = 0;
+        while i < input[0] {
+            env.push(UniformLevel::Block)?;
+            i = i + 1;
+        }
+        out.push(37)?;
+        out.push(SpecKind::Uniform)?;
+        i = 0;
+        while i < 5 {
+            out.push(0)?;
+            i = i + 1;
+        }
+        return walk(&input, &mut env, &mut values, &mut scopes, &mut out);
+    }
+}

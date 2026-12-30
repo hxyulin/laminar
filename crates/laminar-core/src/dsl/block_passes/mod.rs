@@ -22,7 +22,7 @@ use crate::dsl::{
     memory_model::{BackendMemoryModel, BackendMemoryViolation},
 };
 
-pub use pass1::verify_uniformity;
+pub use pass1::{GuardedOp, UniformityIssue, verify_uniformity};
 pub use pass2::synthesize_memory_barriers;
 pub use pass3::verify_alignment_bounds_and_codecs;
 pub use pass4::{required_reduce_slots, verify_shared_memory_epochs};
@@ -350,11 +350,8 @@ impl fmt::Display for BlockPassError {
 
 impl std::error::Error for BlockPassError {}
 
-/// Executes all four deterministic verification and synthesis passes on `kernel`.
-///
-/// # Errors
-/// Returns the first [`BlockPassError`] detected across Passes 1–4.
-pub fn run_block_passes(kernel: &mut BlockKernel) -> Result<BlockPassReport, BlockPassError> {
+/// Specializes and optimizes `kernel` for the four passes.
+pub(crate) fn prepare_block_kernel(kernel: &mut BlockKernel) -> Result<(), BlockPassError> {
     if crate::dsl::block_comptime::has_unspecialized_comptime(kernel) {
         let specialized =
             crate::dsl::block_comptime::specialize_block_kernel(kernel, &BTreeMap::new()).map_err(
@@ -365,6 +362,15 @@ pub fn run_block_passes(kernel: &mut BlockKernel) -> Result<BlockPassReport, Blo
         *kernel = specialized;
     }
     let _ = crate::dsl::block_opt::optimize_block_kernel(kernel);
+    Ok(())
+}
+
+/// Executes all four deterministic verification and synthesis passes on `kernel`.
+///
+/// # Errors
+/// Returns the first [`BlockPassError`] detected across Passes 1–4.
+pub fn run_block_passes(kernel: &mut BlockKernel) -> Result<BlockPassReport, BlockPassError> {
+    prepare_block_kernel(kernel)?;
     let uniformity_vars = verify_uniformity(kernel)?;
     let (barriers_synthesized, trailing_barriers_inserted) = synthesize_memory_barriers(kernel)?;
     let (checked_vec_accesses, checked_quant_accesses, checked_mma_ops) =

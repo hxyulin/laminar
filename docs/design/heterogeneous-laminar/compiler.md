@@ -175,10 +175,10 @@ Each call allows one billion instructions and 16,777,216 live vector words. Use 
 
 ### Parse module declarations in Laminar
 
-The [module parser](../../../host/compiler/parser.lam) handles `mod name;`, `import "path";` and backend `prelude` definitions. The `--parser-bytecode` option requires `--lexer-bytecode`. Build the [lexer snapshot](#tokenize-kernel-source-in-laminar) first. The parser entry uses thirty-two modules for [definitions](../../../host/compiler/parser/definitions.lam), [generics](../../../host/compiler/parser/generics.lam), [graphs](../../../host/compiler/parser/graphs.lam), [kernels](../../../host/compiler/parser/kernels.lam), [scalar bodies](../../../host/compiler/parser/scalars.lam), [epilogues and tuning](../../../host/compiler/parser/clauses.lam), [schedules](../../../host/compiler/parser/schedules.lam), [descriptors](../../../host/compiler/parser/descriptors.lam), [tile expressions](../../../host/compiler/parser/tiles.lam), [block statements](../../../host/compiler/parser/blocks.lam), [bindings](../../../host/compiler/parser/bindings.lam), [generic reads](../../../host/compiler/parser/block_calls.lam), [block expressions](../../../host/compiler/parser/block_exprs.lam), [block control flow](../../../host/compiler/parser/block_flow.lam), [memory statements](../../../host/compiler/parser/block_memory.lam), [tile and matrix statements](../../../host/compiler/parser/block_tiles.lam), [tile views](../../../host/compiler/parser/block_views.lam), [block helpers](../../../host/compiler/parser/block_helpers.lam), [inline bindings](../../../host/compiler/parser/inline.lam), [call planning](../../../host/compiler/parser/inline_plan.lam), [higher-order arguments](../../../host/compiler/parser/signatures.lam), [binary constants](../../../host/compiler/parser/constant.lam), [compile-time values](../../../host/compiler/parser/values.lam), [generic specialization](../../../host/compiler/parser/specialize.lam), [template text](../../../host/compiler/parser/text.lam), [token expansion](../../../host/compiler/parser/expand.lam), [template assembly](../../../host/compiler/parser/assemble.lam), [type checks](../../../host/compiler/parser/typecheck.lam), [rewrite and tuning rules](../../../host/compiler/parser/rules.lam), [scalar body checks](../../../host/compiler/parser/bodies.lam), [descriptor checks](../../../host/compiler/parser/specs.lam) and [schedule checks](../../../host/compiler/parser/limits.lam). Compile the thirty-three files into one snapshot. Then run these commands from the repository root.
+The [module parser](../../../host/compiler/parser.lam) handles `mod name;`, `import "path";` and backend `prelude` definitions. The `--parser-bytecode` option requires `--lexer-bytecode`. Build the [lexer snapshot](#tokenize-kernel-source-in-laminar) first. The parser entry uses thirty-three modules for [definitions](../../../host/compiler/parser/definitions.lam), [generics](../../../host/compiler/parser/generics.lam), [graphs](../../../host/compiler/parser/graphs.lam), [kernels](../../../host/compiler/parser/kernels.lam), [scalar bodies](../../../host/compiler/parser/scalars.lam), [epilogues and tuning](../../../host/compiler/parser/clauses.lam), [schedules](../../../host/compiler/parser/schedules.lam), [descriptors](../../../host/compiler/parser/descriptors.lam), [tile expressions](../../../host/compiler/parser/tiles.lam), [block statements](../../../host/compiler/parser/blocks.lam), [bindings](../../../host/compiler/parser/bindings.lam), [generic reads](../../../host/compiler/parser/block_calls.lam), [block expressions](../../../host/compiler/parser/block_exprs.lam), [block control flow](../../../host/compiler/parser/block_flow.lam), [memory statements](../../../host/compiler/parser/block_memory.lam), [tile and matrix statements](../../../host/compiler/parser/block_tiles.lam), [tile views](../../../host/compiler/parser/block_views.lam), [block helpers](../../../host/compiler/parser/block_helpers.lam), [inline bindings](../../../host/compiler/parser/inline.lam), [call planning](../../../host/compiler/parser/inline_plan.lam), [higher-order arguments](../../../host/compiler/parser/signatures.lam), [binary constants](../../../host/compiler/parser/constant.lam), [compile-time values](../../../host/compiler/parser/values.lam), [generic specialization](../../../host/compiler/parser/specialize.lam), [template text](../../../host/compiler/parser/text.lam), [token expansion](../../../host/compiler/parser/expand.lam), [template assembly](../../../host/compiler/parser/assemble.lam), [type checks](../../../host/compiler/parser/typecheck.lam), [rewrite and tuning rules](../../../host/compiler/parser/rules.lam), [scalar body checks](../../../host/compiler/parser/bodies.lam), [descriptor checks](../../../host/compiler/parser/specs.lam), [schedule checks](../../../host/compiler/parser/limits.lam) and [uniformity checks](../../../host/compiler/parser/uniform.lam). Compile the thirty-four files into one snapshot. Then run these commands from the repository root.
 
 ```sh
-laminar host host/compiler/parser.lam --module host/compiler/parser/definitions.lam --module host/compiler/parser/generics.lam --module host/compiler/parser/graphs.lam --module host/compiler/parser/kernels.lam --module host/compiler/parser/scalars.lam --module host/compiler/parser/clauses.lam --module host/compiler/parser/schedules.lam --module host/compiler/parser/descriptors.lam --module host/compiler/parser/tiles.lam --module host/compiler/parser/blocks.lam --module host/compiler/parser/bindings.lam --module host/compiler/parser/block_calls.lam --module host/compiler/parser/block_exprs.lam --module host/compiler/parser/block_flow.lam --module host/compiler/parser/block_memory.lam --module host/compiler/parser/block_tiles.lam --module host/compiler/parser/block_views.lam --module host/compiler/parser/block_helpers.lam --module host/compiler/parser/inline.lam --module host/compiler/parser/inline_plan.lam --module host/compiler/parser/signatures.lam --module host/compiler/parser/constant.lam --module host/compiler/parser/values.lam --module host/compiler/parser/specialize.lam --module host/compiler/parser/text.lam --module host/compiler/parser/expand.lam --module host/compiler/parser/assemble.lam --module host/compiler/parser/typecheck.lam --module host/compiler/parser/rules.lam --module host/compiler/parser/bodies.lam --module host/compiler/parser/specs.lam --module host/compiler/parser/limits.lam --compiler-bytecode /tmp/laminar_rebuilt.json --emit-bytecode > /tmp/laminar_parser.json
+laminar host host/compiler/parser.lam --module host/compiler/parser/definitions.lam --module host/compiler/parser/generics.lam --module host/compiler/parser/graphs.lam --module host/compiler/parser/kernels.lam --module host/compiler/parser/scalars.lam --module host/compiler/parser/clauses.lam --module host/compiler/parser/schedules.lam --module host/compiler/parser/descriptors.lam --module host/compiler/parser/tiles.lam --module host/compiler/parser/blocks.lam --module host/compiler/parser/bindings.lam --module host/compiler/parser/block_calls.lam --module host/compiler/parser/block_exprs.lam --module host/compiler/parser/block_flow.lam --module host/compiler/parser/block_memory.lam --module host/compiler/parser/block_tiles.lam --module host/compiler/parser/block_views.lam --module host/compiler/parser/block_helpers.lam --module host/compiler/parser/inline.lam --module host/compiler/parser/inline_plan.lam --module host/compiler/parser/signatures.lam --module host/compiler/parser/constant.lam --module host/compiler/parser/values.lam --module host/compiler/parser/specialize.lam --module host/compiler/parser/text.lam --module host/compiler/parser/expand.lam --module host/compiler/parser/assemble.lam --module host/compiler/parser/typecheck.lam --module host/compiler/parser/rules.lam --module host/compiler/parser/bodies.lam --module host/compiler/parser/specs.lam --module host/compiler/parser/limits.lam --module host/compiler/parser/uniform.lam --compiler-bytecode /tmp/laminar_rebuilt.json --emit-bytecode > /tmp/laminar_parser.json
 laminar check --lexer-bytecode /tmp/laminar_lexer.json --parser-bytecode /tmp/laminar_parser.json stdlib/core/mod.lam
 laminar fmt --check --lexer-bytecode /tmp/laminar_lexer.json --parser-bytecode /tmp/laminar_parser.json stdlib/*.lam stdlib/core/*.lam
 ```
@@ -1136,7 +1136,7 @@ The [runtime](../../../crates/laminar-runtime/src/host/parser/bodies.rs) sends `
 
 The reply is `[33, 0, issue, step]`. The checker keeps a log of the bindings in each scope and restores the outer ones when the scope ends.
 
-[Rust](../../../crates/laminar-core/src/dsl/scalar_ir/check.rs) keeps its own checker, writes the diagnostics and repeats the check when it lowers the body. A [test](../../../crates/laminar-runtime/tests/host_bodies.rs) compares both checkers on 6,000 generated bodies. Earlier snapshots use only the Rust checker. Version 35 also [checks descriptors](#check-descriptors-in-laminar). Version 36 [checks schedules](#check-schedules-in-laminar). Rust still checks the lowered block kernel. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/bodies.rs) cover malformed requests and replies.
+[Rust](../../../crates/laminar-core/src/dsl/scalar_ir/check.rs) keeps its own checker, writes the diagnostics and repeats the check when it lowers the body. A [test](../../../crates/laminar-runtime/tests/host_bodies.rs) compares both checkers on 6,000 generated bodies. Earlier snapshots use only the Rust checker. Version 35 also [checks descriptors](#check-descriptors-in-laminar). Version 36 [checks schedules](#check-schedules-in-laminar). Version 37 [checks the lowered block kernel](#check-uniformity-in-laminar). The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/bodies.rs) cover malformed requests and replies.
 
 ### Check descriptors in Laminar
 
@@ -1227,6 +1227,55 @@ The [runtime](../../../crates/laminar-runtime/src/host/parser/limits.rs) sends `
 Laminar owns the limits of each target. Rust still estimates the shared memory that a kernel needs and finds the intrinsic implementation for the target. The reply is `[36, 8, issue, 0]`.
 
 Rust keeps [its own checker](../../../crates/laminar-core/src/dsl/schedule/check.rs), writes the diagnostics and repeats the check. A [test](../../../crates/laminar-runtime/tests/host_limits.rs) compares both checkers for every target with every matrix instruction and load policy, on 8,000 generated schedules and on 8,000 generated attention and expert descriptors. `check` is the only command that uses the Laminar checker. Earlier snapshots use only the Rust checker. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/limits.rs) cover malformed requests and replies.
+
+### Check uniformity in Laminar
+
+Every block kernel goes through four passes after lowering. Version 37 has the [first pass](../../../host/compiler/parser/uniform.lam) in Laminar. All threads of a block must agree on collective control flow, because a thread that takes another path never reaches the next barrier. The pass therefore finds the values that differ between threads. It rejects them in early returns, uniform branches and loops, tail guards and the operands of tile operations.
+
+```lam
+kernel copy(act x: f32, out y: f32, param n: u32) {
+    schedule { threads: 32 }
+    block {
+        if_uniform (bid_x() >= n) { return; }
+        for_uniform i in 0u..n {
+            y[i] = x[i];
+        }
+    }
+}
+```
+
+Save the example as `/tmp/copy_block.lam` and check it with the built-in frontend.
+
+```sh
+laminar check /tmp/copy_block.lam --frontend laminar
+```
+
+The check fails if the condition reads `tid_x()`. The pass also covers `map` and `reduce_rows` kernels, because they become block kernels.
+
+A value has one of three levels. It is the same in the whole block, the same in a warp, or different in each lane. An expression takes the widest level of its operands. An assignment under a lane condition takes the level of the condition too.
+
+The [runtime](../../../crates/laminar-runtime/src/host/parser/uniform.rs) sends `[255, 86, 9]`, the number of names and a list of steps with two words each. Expressions are in postfix order.
+
+| Tag | Step | Word |
+|---|---|---|
+| 0 | Constant | |
+| 1, 2 | Read of a variable, thread or block coordinate | name, coordinate |
+| 3 | Combination of the last operands | number of operands |
+| 4 | Load at an index | memory space |
+| 5 | Quantized read of two bases, a block, a block count and an element | whether an outer scale follows |
+| 6 | Warp reduction | |
+| 7, 8 | Declaration, assignment | name |
+| 9, 10 | Value that differs between lanes, result of a block reduction | name |
+| 11, 12 | Early return, operand or guard of a collective operation | |
+| 13, 14 | Uniform branch, uniform loop | name of the index |
+| 15, 16 | Lane branch, lane loop | name of the index |
+| 17, 18 | Else, end of a scope | |
+
+The checker runs each loop body twice, so a condition sees values that a later statement of the same loop assigns. After a uniform branch, a variable keeps the widest level from before the branch and from both arms.
+
+The reply is `[37, 9, issue, step, a, b, c]`. The last three words are the levels of the bounds and step of a loop. Other issues use only the first.
+
+[Rust](../../../crates/laminar-core/src/dsl/block_passes/pass1.rs) keeps its own pass, writes the diagnostics and repeats the check. It still specializes and optimizes the kernel first, and runs the three passes for barriers, alignment and shared memory. A [test](../../../crates/laminar-runtime/tests/host_uniform.rs) compares both passes on 12,000 generated kernels and on the standard kernels. `check` is the only command that uses the Laminar pass. Earlier snapshots use only the Rust pass. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/uniform.rs) cover malformed requests and replies.
 
 ### Use the built-in frontend
 

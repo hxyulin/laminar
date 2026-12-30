@@ -1465,6 +1465,7 @@ The [language tests](../../../crates/laminar-core/tests/host_postfix.rs) cover e
 | [13I. Scans and contractions](compiler.md#check-descriptors-in-laminar) | Check bindings, formats, sizes and epilogues of `scan` and `contract` with version 34 | Compare generated descriptors, every format and macro and 64-bit padding with the Rust checkers |
 | [13J. Products, utilities and intrinsic kernels](compiler.md#check-descriptors-in-laminar) | Check `tiled_gemm`, `utility_desc` and the structure of intrinsic kernels, and names in scan indices and `select_idx` conditions, with version 35 | Compare generated descriptors, every utility format and invalid intrinsic kernels with the Rust checkers |
 | [13K. Attention, experts and schedules](compiler.md#check-schedules-in-laminar) | Check `attention_desc`, `moe_desc`, every schedule and its target limits, and all names in epilogue indices, with version 36 | Compare every target, matrix instruction and load policy, and generated schedules and descriptors, with the Rust checkers |
+| [14A. Uniformity of block kernels](compiler.md#check-uniformity-in-laminar) | Find values that differ between threads and reject them in collective control flow and operands with version 37 | Compare generated kernels and the standard kernels, and the first diagnostic, with the Rust pass |
 
 Treat extensions beyond these examples as separate proposals. Mutable subviews require the [additional coherence checks](review.md#can-two-disjoint-writes-lose-data) even after whole-buffer jobs work.
 

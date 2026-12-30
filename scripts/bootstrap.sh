@@ -65,6 +65,7 @@ cp "$root/host/compiler/parser/rules.lam" "$work/rules.lam"
 cp "$root/host/compiler/parser/bodies.lam" "$work/bodies.lam"
 cp "$root/host/compiler/parser/specs.lam" "$work/specs.lam"
 cp "$root/host/compiler/parser/limits.lam" "$work/limits.lam"
+cp "$root/host/compiler/parser/uniform.lam" "$work/uniform.lam"
 "$cli" host "$work/verify.lam" --compiler-bytecode "$work/first.json" --emit-bytecode > "$work/first-verifier.json"
 if (( native )); then
     cp "$root/host/compiler/keel.lam" "$work/keel.lam"
@@ -90,7 +91,8 @@ run_stage() {
             --module "$work/specialize.lam" --module "$work/text.lam" --module "$work/expand.lam" \
             --module "$work/assemble.lam" --module "$work/typecheck.lam" \
             --module "$work/rules.lam" --module "$work/bodies.lam" \
-            --module "$work/specs.lam" --module "$work/limits.lam" "$@"
+            --module "$work/specs.lam" --module "$work/limits.lam" \
+            --module "$work/uniform.lam" "$@"
     fi
     if (( native )); then
         set -- --lowerer-bytecode "$work/$stage-lowerer.json" "$@"
@@ -592,6 +594,18 @@ fi
 result=$(run_stage third "$work/parser.lam" --input '[255,86,8,10,0,0,0,0,1,0,0,1,0,0,0,1,0,0,0,1,0,0,0,64,0,0,0,1,0,0,0,1,0,0,0,16,0,0,0,1,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,9,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0]')
 if [[ $result != '[36,8,70,0]' ]]; then
     echo "Unexpected schedule issue $result" >&2
+    exit 1
+fi
+# Check a block kernel with a uniform branch, a uniform loop and a lane branch.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,9,2,0,0,0,2,0,0,0,10,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,6,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,17,0,0,0,0,0,0,0,18,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,14,0,0,0,1,0,0,0,18,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,15,0,0,0,0,0,0,0,9,0,0,0,1,0,0,0,17,0,0,0,0,0,0,0,18,0,0,0,0,0,0,0]')
+if [[ $result != '[37,9,0,0,0,0,0]' ]]; then
+    echo "Unexpected uniformity check $result" >&2
+    exit 1
+fi
+# An early return in a loop that depends on a value assigned later in its body.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,9,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,14,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,11,0,0,0,0,0,0,0,2,0,0,0,10,0,0,0,8,0,0,0,1,0,0,0,18,0,0,0,0,0,0,0]')
+if [[ $result != '[37,9,1,5,2,0,0]' ]]; then
+    echo "Unexpected uniformity issue $result" >&2
     exit 1
 fi
 

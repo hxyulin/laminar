@@ -62,12 +62,13 @@ fn checker_receives_every_descriptor_and_schedule() {
                     assert_eq!(arch, None);
                     body.kind_name().to_owned()
                 }
+                SpecRequest::Block(kernel) => kernel.name.clone(),
             });
             Ok(Ok(()))
         }),
     );
     assert_eq!(result, None);
-    let expected = "x scan block_kernel dense_gemv contract 16 tiled_gemm_desc argmax utility_desc \
+    let expected = "x scan block_kernel plain dense_gemv contract 16 tiled_gemm_desc argmax utility_desc \
          16 attention_desc ExpertW1Act moe_desc";
     assert_eq!(requests.borrow().join(" "), expected);
 }

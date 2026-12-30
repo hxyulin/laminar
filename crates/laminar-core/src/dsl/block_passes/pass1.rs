@@ -12,6 +12,118 @@ use crate::dsl::{
 
 use super::BlockPassError;
 
+/// The operation whose tail guard is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardedOp {
+    /// `mma_tile`
+    MmaTile,
+    /// `frag_store`
+    FragStore,
+}
+
+/// The reason a block kernel breaks the uniformity rules of Pass 1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UniformityIssue {
+    /// The condition of an early return varies between threads.
+    EarlyReturn(Uniformity),
+    /// The condition of a uniform branch varies between threads.
+    If(Uniformity),
+    /// A bound or the step of a uniform loop varies between threads.
+    For {
+        /// Induction variable.
+        var: String,
+        /// Uniformity of the start, the end and the step.
+        bounds: [Uniformity; 3],
+    },
+    /// An operand of a collective operation varies between threads.
+    Field {
+        /// The operation, such as `CopyTile`.
+        construct: &'static str,
+        /// Label of the operation.
+        label: String,
+        /// The operand, such as `src_stride`.
+        field: &'static str,
+        /// Uniformity of the operand.
+        found: Uniformity,
+    },
+    /// The condition of a tail guard varies between threads.
+    Guard {
+        /// The guarded operation.
+        op: GuardedOp,
+        /// Label of the operation.
+        label: String,
+        /// Uniformity of the condition.
+        found: Uniformity,
+    },
+    /// A tile fragment is declared where threads can diverge.
+    FragZero {
+        /// Name of the fragment.
+        name: String,
+        /// Uniformity of the surrounding control flow.
+        control: Uniformity,
+    },
+}
+
+impl From<UniformityIssue> for BlockPassError {
+    fn from(issue: UniformityIssue) -> Self {
+        let (construct, detail) = match issue {
+            UniformityIssue::EarlyReturn(found) => {
+                return Self::DivergentEarlyReturn {
+                    detail: format!(
+                        "UniformEarlyReturn predicate has uniformity {found:?} (expected CtaUniform); \
+                         a thread-divergent early return deadlocks subsequent CTA barriers"
+                    ),
+                };
+            }
+            UniformityIssue::If(found) => (
+                "UniformIf".to_owned(),
+                format!(
+                    "UniformIf condition has uniformity {found:?} (expected CtaUniform); \
+                     use LanePredicated or LaneIf for lane-varying conditions"
+                ),
+            ),
+            UniformityIssue::For {
+                var,
+                bounds: [start, end, step],
+            } => (
+                "UniformFor".to_owned(),
+                format!(
+                    "UniformFor `{var}` bounds/step uniformity ({start:?}, {end:?}, {step:?}) \
+                     must all be CtaUniform; use LaneFor for lane-varying loops"
+                ),
+            ),
+            UniformityIssue::Field {
+                construct,
+                label,
+                field,
+                found,
+            } => (
+                format!("{construct}::{field}"),
+                format!(
+                    "{construct} `{label}` field `{field}` has uniformity {found:?} (expected CtaUniform)"
+                ),
+            ),
+            UniformityIssue::Guard { op, label, found } => {
+                let (construct, guard) = match op {
+                    GuardedOp::MmaTile => ("MmaTile", "MMA"),
+                    GuardedOp::FragStore => ("FragStore", "FragStore"),
+                };
+                (
+                    format!("{construct}::UniformGuarded"),
+                    format!(
+                        "{guard} tail guard `{label}` has uniformity {found:?} (expected CtaUniform)"
+                    ),
+                )
+            }
+            UniformityIssue::FragZero { name, control } => (
+                "FragZero".to_owned(),
+                format!("FragZero `{name}` executed under non-CtaUniform control ({control:?})"),
+            ),
+        };
+        Self::NonUniformControlFlow { construct, detail }
+    }
+}
+
 /// Runs Pass 1 (`CtaUniform < WarpUniform < LaneVarying` lattice analysis) over `kernel`.
 ///
 /// # Errors
@@ -118,22 +230,24 @@ fn check_common_leaf_uniformity(
 }
 
 fn require_cta_uniform_fields(
-    construct_prefix: &str,
-    op_label: &str,
-    fields: &[(&str, Option<&BlockExpr>)],
+    construct: &'static str,
+    label: &str,
+    fields: &[(&'static str, Option<&BlockExpr>)],
     ctrl: Uniformity,
     env: &BTreeMap<String, Uniformity>,
 ) -> Result<(), BlockPassError> {
     for &(field, maybe_expr) in fields {
         if let Some(expr) = maybe_expr {
-            let u = expr_uniformity(expr, env).join(ctrl);
-            if u != Uniformity::CtaUniform {
-                return Err(BlockPassError::NonUniformControlFlow {
-                    construct: format!("{construct_prefix}::{field}"),
-                    detail: format!(
-                        "{construct_prefix} `{op_label}` field `{field}` has uniformity {u:?} (expected CtaUniform)"
-                    ),
-                });
+            let found = expr_uniformity(expr, env).join(ctrl);
+            if found != Uniformity::CtaUniform {
+                let label = label.to_owned();
+                return Err(UniformityIssue::Field {
+                    construct,
+                    label,
+                    field,
+                    found,
+                }
+                .into());
             }
         }
     }
@@ -162,12 +276,7 @@ fn check_block_stmts_uniformity(
             BlockStmt::UniformEarlyReturn { cond } => {
                 let u = expr_uniformity(cond, env).join(ctrl);
                 if u != Uniformity::CtaUniform {
-                    return Err(BlockPassError::DivergentEarlyReturn {
-                        detail: format!(
-                            "UniformEarlyReturn predicate has uniformity {u:?} (expected CtaUniform); \
-                             a thread-divergent early return deadlocks subsequent CTA barriers"
-                        ),
-                    });
+                    return Err(UniformityIssue::EarlyReturn(u).into());
                 }
             }
             BlockStmt::UniformIf {
@@ -177,13 +286,7 @@ fn check_block_stmts_uniformity(
             } => {
                 let u = expr_uniformity(cond, env).join(ctrl);
                 if u != Uniformity::CtaUniform {
-                    return Err(BlockPassError::NonUniformControlFlow {
-                        construct: "UniformIf".to_owned(),
-                        detail: format!(
-                            "UniformIf condition has uniformity {u:?} (expected CtaUniform); \
-                             use LanePredicated or LaneIf for lane-varying conditions"
-                        ),
-                    });
+                    return Err(UniformityIssue::If(u).into());
                 }
                 let mut then_env = env.clone();
                 check_block_stmts_uniformity(then_body, ctrl, &mut then_env)?;
@@ -206,17 +309,10 @@ fn check_block_stmts_uniformity(
                     ForStep::Add(s) => expr_uniformity(s, env).join(ctrl),
                     ForStep::Shr(_) => ctrl,
                 };
-                if su != Uniformity::CtaUniform
-                    || eu != Uniformity::CtaUniform
-                    || step_u != Uniformity::CtaUniform
-                {
-                    return Err(BlockPassError::NonUniformControlFlow {
-                        construct: "UniformFor".to_owned(),
-                        detail: format!(
-                            "UniformFor `{var}` bounds/step uniformity ({su:?}, {eu:?}, {step_u:?}) \
-                             must all be CtaUniform; use LaneFor for lane-varying loops"
-                        ),
-                    });
+                let bounds = [su, eu, step_u];
+                if bounds != [Uniformity::CtaUniform; 3] {
+                    let var = var.clone();
+                    return Err(UniformityIssue::For { var, bounds }.into());
                 }
                 env.insert(var.clone(), Uniformity::CtaUniform);
                 for _ in 0..2 {
@@ -289,15 +385,14 @@ fn check_block_stmts_uniformity(
                     tail_fallback,
                 } = &mma.tail_guard
                 {
-                    let u = expr_uniformity(guard_cond, env).join(ctrl);
-                    if u != Uniformity::CtaUniform {
-                        return Err(BlockPassError::NonUniformControlFlow {
-                            construct: "MmaTile::UniformGuarded".to_owned(),
-                            detail: format!(
-                                "MMA tail guard `{}` has uniformity {u:?} (expected CtaUniform)",
-                                mma.label
-                            ),
-                        });
+                    let found = expr_uniformity(guard_cond, env).join(ctrl);
+                    if found != Uniformity::CtaUniform {
+                        return Err(UniformityIssue::Guard {
+                            op: GuardedOp::MmaTile,
+                            label: mma.label.clone(),
+                            found,
+                        }
+                        .into());
                     }
                     check_block_stmts_uniformity(tail_fallback, ctrl, env)?;
                 }
@@ -320,12 +415,11 @@ fn check_block_stmts_uniformity(
             }
             BlockStmt::FragZero { name, .. } => {
                 if ctrl != Uniformity::CtaUniform {
-                    return Err(BlockPassError::NonUniformControlFlow {
-                        construct: "FragZero".to_owned(),
-                        detail: format!(
-                            "FragZero `{name}` executed under non-CtaUniform control ({ctrl:?})"
-                        ),
-                    });
+                    return Err(UniformityIssue::FragZero {
+                        name: name.clone(),
+                        control: ctrl,
+                    }
+                    .into());
                 }
                 env.insert(name.clone(), Uniformity::LaneVarying);
             }
@@ -361,15 +455,14 @@ fn check_block_stmts_uniformity(
                     tail_fallback,
                 }) = &fs.guard
                 {
-                    let u = expr_uniformity(guard_cond, env).join(ctrl);
-                    if u != Uniformity::CtaUniform {
-                        return Err(BlockPassError::NonUniformControlFlow {
-                            construct: "FragStore::UniformGuarded".to_owned(),
-                            detail: format!(
-                                "FragStore tail guard `{}` has uniformity {u:?} (expected CtaUniform)",
-                                fs.label
-                            ),
-                        });
+                    let found = expr_uniformity(guard_cond, env).join(ctrl);
+                    if found != Uniformity::CtaUniform {
+                        return Err(UniformityIssue::Guard {
+                            op: GuardedOp::FragStore,
+                            label: fs.label.clone(),
+                            found,
+                        }
+                        .into());
                     }
                     check_block_stmts_uniformity(tail_fallback, ctrl, env)?;
                 }

@@ -42,7 +42,8 @@ enum Step<'a> {
 }
 
 impl WordExecutable {
-    /// Check a descriptor, the structure of an intrinsic kernel or a schedule.
+    /// Check a descriptor, the structure of an intrinsic kernel, a schedule or a
+    /// lowered block kernel.
     pub fn check_spec(
         &self,
         request: SpecRequest<'_>,
@@ -106,6 +107,10 @@ impl WordExecutable {
                     let issue = limits::issue(code, schedule, body, arch);
                     issue.filter(|_| site == 0).map(SpecIssue::Schedule)
                 })
+            }
+            SpecRequest::Block(kernel) => {
+                let result = self.check_uniformity(kernel)?;
+                Ok(result.map_err(|issue| SpecIssue::Block(issue.into())))
             }
         }
     }

@@ -121,7 +121,7 @@ fn require_files(files: &[impl AsRef<Path>]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Check a body or schedule, or accept one that the parser is too old to check.
+/// Check a kernel body or schedule, or accept one that the parser is too old to check.
 /// Rust repeats every check.
 fn check_spec(
     parser: &WordExecutable,
@@ -134,6 +134,7 @@ fn check_spec(
         {
             Ok(Ok(()))
         }
+        SpecRequest::Block(_) if version < 37 => Ok(Ok(())),
         _ => parser.check_spec(request),
     }
 }
