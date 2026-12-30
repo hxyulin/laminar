@@ -62,6 +62,7 @@ cp "$root/host/compiler/parser/expand.lam" "$work/expand.lam"
 cp "$root/host/compiler/parser/assemble.lam" "$work/assemble.lam"
 cp "$root/host/compiler/parser/typecheck.lam" "$work/typecheck.lam"
 cp "$root/host/compiler/parser/rules.lam" "$work/rules.lam"
+cp "$root/host/compiler/parser/bodies.lam" "$work/bodies.lam"
 "$cli" host "$work/verify.lam" --compiler-bytecode "$work/first.json" --emit-bytecode > "$work/first-verifier.json"
 if (( native )); then
     cp "$root/host/compiler/keel.lam" "$work/keel.lam"
@@ -86,7 +87,7 @@ run_stage() {
             --module "$work/constant.lam" --module "$work/values.lam" \
             --module "$work/specialize.lam" --module "$work/text.lam" --module "$work/expand.lam" \
             --module "$work/assemble.lam" --module "$work/typecheck.lam" \
-            --module "$work/rules.lam" "$@"
+            --module "$work/rules.lam" --module "$work/bodies.lam" "$@"
     fi
     if (( native )); then
         set -- --lowerer-bytecode "$work/$stage-lowerer.json" "$@"
@@ -480,6 +481,18 @@ fi
 result=$(run_stage third "$work/parser.lam" --input '[255,85,1,1,107,110,111,98,0,2,105,51,50,0,2,105,54,52,0,3,105,54,52,0,4,5,110,107,110,111,98,0,6,116,109,97,115,0,0]')
 if [[ $result != '[32,1,6,0,0,0,0]' ]]; then
     echo "Unexpected tuning space check $result" >&2
+    exit 1
+fi
+# Check map i in 0..n { y[i] = x[i]; }.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,0,6,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,7,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,15,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,8,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,9,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,8,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0]')
+if [[ $result != '[33,0,0,0]' ]]; then
+    echo "Unexpected scalar body check $result" >&2
+    exit 1
+fi
+# The same body with x[grid_rows], which only a bound can read.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,0,6,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,7,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,15,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,8,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,9,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]')
+if [[ $result != '[33,0,5,9]' ]]; then
+    echo "Unexpected scalar body issue $result" >&2
     exit 1
 fi
 

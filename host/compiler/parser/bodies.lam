@@ -1,0 +1,170 @@
+mod bodies {
+    fn stop(out: &mut Vec<u32>, issue: u32, step: u32) -> u32 {
+        out[2] = issue;
+        out[3] = step;
+        return 0;
+    }
+
+    fn write(input: &[u32], at: u32, state: &[u32]) -> u32 {
+        let class = state[3 * input[at + 1]];
+        if class < BodyClass::ReadOnly {
+            return BodyIssue::UnknownTarget;
+        }
+        if class == BodyClass::ReadOnly {
+            return BodyIssue::ReadOnly;
+        }
+        if input[at] == BodyStep::Atomic {
+            let encoding = state[3 * input[at + 1] + 1];
+            if (encoding == TypeEncoding::F32) + (encoding == TypeEncoding::U32) + (encoding == TypeEncoding::I32) == 0 {
+                return BodyIssue::AtomicEncoding;
+            }
+        }
+        return BodyIssue::None;
+    }
+
+    fn axes(row: u32, col: u32, group: u32) -> u32 {
+        if row == col {
+            return BodyIssue::SameAxes;
+        }
+        if (group == row + 1) + (group == col + 1) {
+            return BodyIssue::GroupAxis;
+        }
+        return BodyIssue::None;
+    }
+
+    fn verify(input: &[u32], at: u32, rows: u32, bound: u32, depth: u32, state: &[u32]) -> u32 {
+        let tag = input[at];
+        let name = input[at + 1];
+        if tag <= BodyStep::Scalar {
+            return BodyIssue::DuplicateParam * (state[3 * name] > 0);
+        }
+        if tag == BodyStep::Rows {
+            return axes(name, input[at + 2], input[at + 3]);
+        }
+        if tag == BodyStep::Bound {
+            return BodyIssue::UnknownBound * (state[3 * name + 2] == 0);
+        }
+        if tag == BodyStep::Read {
+            return BodyIssue::Undefined * (state[3 * name + 2] + bound * (name < 2) == 0);
+        }
+        if tag == BodyStep::Load {
+            return BodyIssue::UnknownSource * (state[3 * name] < BodyClass::ReadOnly);
+        }
+        if tag == BodyStep::Pair {
+            return BodyIssue::FlatIndex * (rows * (bound == 0) == 0);
+        }
+        if tag == BodyStep::Reduce {
+            if rows * (bound == 0) == 0 {
+                return BodyIssue::ReduceOutside;
+            }
+            return BodyIssue::NestedReduce * (depth > 0);
+        }
+        if tag == BodyStep::Assign {
+            return BodyIssue::Immutable * (state[3 * name + 2] < 2);
+        }
+        if (tag == BodyStep::Store) + (tag == BodyStep::Atomic) {
+            return write(&input, at, &state);
+        }
+        if tag == BodyStep::Once {
+            if rows == 0 {
+                return BodyIssue::OnceOutside;
+            }
+            return BodyIssue::NestedOnce * (depth > 0);
+        }
+        return BodyIssue::None;
+    }
+
+    fn bind(name: u32, visible: u32, state: &mut Vec<u32>, log: &mut Vec<u32>) -> u32 {
+        log.push(name)?;
+        log.push(state[3 * name + 2])?;
+        state[3 * name + 2] = visible;
+        return visible;
+    }
+
+    fn close(mark: u32, state: &mut Vec<u32>, log: &mut Vec<u32>) -> u32 {
+        let mut end = log.len();
+        while end > mark {
+            end = end - 2;
+            state[3 * log[end] + 2] = log[end + 1];
+        }
+        log.truncate(mark)?;
+        return end;
+    }
+
+    fn scalar(input: &[u32], state: &mut Vec<u32>, log: &mut Vec<u32>, marks: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let mut body = 0;
+        let mut rows = 0;
+        let mut bound = 0;
+        let mut at = 1;
+        while at < input.len() {
+            let tag = input[at];
+            let name = input[at + 1];
+            let step = at / 4;
+            ensure(tag <= BodyStep::Close, 418, at)?;
+            ensure(body == (tag > BodyStep::Rows), 418, at)?;
+            if (tag <= BodyStep::Bound) + (tag >= BodyStep::Let) + (tag == BodyStep::OpenBound) + (tag == BodyStep::Axis) {
+                ensure(bound == 0, 418, at)?;
+            }
+            let issue = verify(&input, at, rows, bound, marks.len(), &state);
+            if issue {
+                return stop(&mut out, issue, step);
+            }
+            if tag == BodyStep::Buffer {
+                ensure(input[at + 2] <= 1, 418, at)?;
+                ensure(input[at + 3] <= TypeEncoding::U64, 418, at)?;
+                state[3 * name] = BodyClass::ReadOnly + input[at + 2];
+                state[3 * name + 1] = input[at + 3];
+            }
+            if tag == BodyStep::Scalar {
+                state[3 * name] = BodyClass::Scalar;
+                state[3 * name + 2] = 1;
+            }
+            if (tag == BodyStep::Map) + (tag == BodyStep::Rows) {
+                body = 1;
+                rows = tag == BodyStep::Rows;
+            }
+            if tag == BodyStep::OpenBound {
+                bound = 1;
+            }
+            if tag == BodyStep::CloseBound {
+                ensure(bound, 418, at)?;
+                bound = 0;
+            }
+            if (tag == BodyStep::Once) + (tag == BodyStep::Open) + (tag == BodyStep::Loop) {
+                marks.push(log.len())?;
+            }
+            if (tag == BodyStep::Axis) + (tag == BodyStep::Let) + (tag == BodyStep::Loop) {
+                bind(name, 1, &mut state, &mut log);
+            }
+            if tag == BodyStep::LetMut {
+                bind(name, 2, &mut state, &mut log);
+            }
+            if tag == BodyStep::Close {
+                ensure(marks.len() > 0, 418, at)?;
+                let last = marks.len() - 1;
+                close(marks[last], &mut state, &mut log);
+                marks.truncate(last)?;
+            }
+            at = at + 4;
+        }
+        ensure(body * (bound == 0) * (marks.len() == 0), 418, at)?;
+        return 1;
+    }
+
+    fn check(data: &[u8], input: &mut Vec<u32>, state: &mut Vec<u32>, log: &mut Vec<u32>, marks: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 3, 418, data.len())?;
+        ensure(data[2] == 0, 418, 2)?;
+        typecheck::words(&data, &mut input);
+        ensure(input.len() % 4 == 1, 418, data.len())?;
+        let mut i = 0;
+        while i < 3 * input[0] {
+            state.push(0)?;
+            i = i + 1;
+        }
+        out.push(33)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        return scalar(&input, &mut state, &mut log, &mut marks, &mut out);
+    }
+}

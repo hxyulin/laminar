@@ -9,6 +9,7 @@ mod block_memory;
 mod block_tiles;
 mod block_views;
 mod blocks;
+mod bodies;
 mod clauses;
 mod declarations;
 mod definitions;
@@ -38,7 +39,7 @@ use laminar_core::lang::{
 
 use super::WordExecutable;
 
-const PARSER_VERSION: u32 = 32;
+const PARSER_VERSION: u32 = 33;
 const START: Span = Span { line: 1, col: 1 };
 const INITIAL_WINDOW: usize = 16;
 const PARSER_LIMITS: WordLimits = WordLimits {

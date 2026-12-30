@@ -80,7 +80,7 @@ pub use graph::{
     GraphBindings, GraphDefinitionParser, GraphParser, GraphRequest, GraphSignature, ParsedGraph,
     validate_graph_alias,
 };
-pub use kernel::{KernelMember, KernelParser, KernelRequest, ParsedKernel};
+pub use kernel::{KernelMember, KernelParser, KernelRequest, ParsedKernel, ScalarChecker};
 pub use rewrites::RewriteParser;
 pub use routing::{ItemKind, ItemRouter};
 pub use schedule::{ClauseParser, ClauseRequest, ParsedClause};
@@ -187,6 +187,7 @@ fn expansion_registry<'a>(
         signature_checker: frontend.and_then(|f| f.signature_checker),
         constant_evaluator: frontend.and_then(|f| f.constant_evaluator),
         value_evaluator: frontend.and_then(|f| f.value_evaluator),
+        scalar_checker: frontend.and_then(|f| f.scalar_checker),
     }
 }
 

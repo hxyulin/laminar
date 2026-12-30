@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::dsl::{
     AttentionSpec, BlockKernel, BlockStmt, ContractSpec, CustomKernelOp, EpilogueOp, InlineTarget,
     KernelAbi, KernelBody, KernelProgram, LaunchGeometry, MoeSpec, PdlMode, PdlPolicy, ReduceScope,
-    ScalarDomain, ScalarKernelSpec, ScalarStmt, ScanSpec, SharedAlloc, SourceLoc, TileSchedule,
-    TiledGemmSpec, TuneSpace, UtilitySpec,
+    ScalarDomain, ScalarIssue, ScalarKernelSpec, ScalarStmt, ScanSpec, SharedAlloc, SourceLoc,
+    TileSchedule, TiledGemmSpec, TuneSpace, UtilitySpec,
 };
 
 use super::{
@@ -23,6 +23,12 @@ use super::{
     },
     KernelAttrs, ParsedParams, Parser, collect_tile_params,
 };
+
+/// Injectable checker for the bodies of scalar kernels.
+///
+/// The outer error reports a failure of the checker itself.
+pub type ScalarChecker<'a> =
+    dyn Fn(&ScalarKernelSpec) -> Result<Result<(), ScalarIssue>, ParseError> + 'a;
 
 #[expect(
     clippy::large_enum_variant,
@@ -325,12 +331,19 @@ impl Parser<'_> {
                             attrs.occupancy.unwrap_or_default(),
                         )
                     });
-                    let body = KernelBody::from_scalar_spec(&name, spec, &sched).map_err(|e| {
+                    let rejected = |message: String| {
                         ParseError::new(
                             kernel_span,
-                            format!("failed to desugar scalar kernel `{name}` to BlockIr: {e}"),
+                            format!(
+                                "failed to desugar scalar kernel `{name}` to BlockIr: {message}"
+                            ),
                         )
-                    })?;
+                    };
+                    if let Some(check) = self.v2_registry.scalar_checker {
+                        check(&spec)?.map_err(|issue| rejected(issue.to_string()))?;
+                    }
+                    let body = KernelBody::from_scalar_spec(&name, spec, &sched)
+                        .map_err(|err| rejected(err.to_string()))?;
                     (body, sched)
                 }
                 StructuredBody::Block(abi, shared_allocs, body) => {

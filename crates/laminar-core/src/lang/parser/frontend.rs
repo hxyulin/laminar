@@ -6,9 +6,9 @@ use super::{
     ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, DimExpr,
     ExpansionPlanner, ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser,
     GraphParser, InlinePlanner, ItemRouter, KernelParser, ParseError, Parser, PreludeDef,
-    QuantEncoding, RewriteParser, RuleChecker, ScalarGrammar, ScheduleParser, SignatureChecker,
-    Span, TextPlanner, TileParser, Token, TokenCursor, TokenKind, Tokenizer, TypeAliasDef,
-    TypeChecker, ValueEvaluator, tokenize_using,
+    QuantEncoding, RewriteParser, RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser,
+    SignatureChecker, Span, TextPlanner, TileParser, Token, TokenCursor, TokenKind, Tokenizer,
+    TypeAliasDef, TypeChecker, ValueEvaluator, tokenize_using,
 };
 use crate::lang::GraphTypeRef;
 use std::collections::BTreeMap;
@@ -168,6 +168,8 @@ pub struct Frontend<'a> {
     pub constant_evaluator: Option<&'a ConstantEvaluator<'a>>,
     /// Evaluate template operations, unary expressions, builtin calls and scalar conversions.
     pub value_evaluator: Option<&'a ValueEvaluator<'a>>,
+    /// Check scalar kernel bodies before lowering them.
+    pub scalar_checker: Option<&'a ScalarChecker<'a>>,
     /// Check graphs and intrinsic kernels after parsing. Pass it to
     /// [`typecheck_module_with`](crate::lang::typecheck_module_with).
     pub type_checker: Option<&'a TypeChecker<'a>>,
@@ -214,6 +216,7 @@ impl<'a> Frontend<'a> {
             signature_checker: None,
             constant_evaluator: None,
             value_evaluator: None,
+            scalar_checker: None,
             type_checker: None,
             rule_checker: None,
         }

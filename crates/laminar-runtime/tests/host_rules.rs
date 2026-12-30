@@ -20,6 +20,8 @@ use laminar_core::{
 mod parser_support;
 #[path = "parser_support/random.rs"]
 mod random;
+#[path = "parser_support/random_types.rs"]
+mod random_types;
 use parser_support::{PARSER, compile};
 use random::Random;
 

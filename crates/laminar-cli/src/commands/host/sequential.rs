@@ -11,8 +11,8 @@ use laminar_core::lang::{
         ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner,
         ExpressionParser, Frontend, GenericParser, GenericPlanner, GraphDefinitionParser,
         GraphParser, InlinePlanner, InlineRenamer, ItemRouter, KernelParser, RewriteParser,
-        RuleChecker, ScalarGrammar, ScheduleParser, SignatureChecker, TextPlanner, TileParser,
-        TypeChecker, TypeParser, ValueEvaluator,
+        RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser, SignatureChecker, TextPlanner,
+        TileParser, TypeChecker, TypeParser, ValueEvaluator,
     },
 };
 use laminar_runtime::KernelCache;
@@ -165,6 +165,7 @@ pub(crate) fn with_frontend<T>(
         let assembly_planner: &AssemblyPlanner<'_> = &|request| parser.plan_assembly(request);
         let type_checker: &TypeChecker<'_> = &|request| parser.check_types(request);
         let rule_checker: &RuleChecker<'_> = &|request| parser.check_rules(request);
+        let scalar_checker: &ScalarChecker<'_> = &|spec| parser.check_scalar(spec);
         let text_planner: &TextPlanner<'_> = &|request| parser.plan_text(request);
         let generic_planner: &GenericPlanner<'_> = &|request| parser.plan_generic(request);
         let block_flow: &BlockFlowParser<'_> =
@@ -217,6 +218,7 @@ pub(crate) fn with_frontend<T>(
             assembly_planner: (version >= 30).then_some(assembly_planner),
             type_checker: (version >= 31).then_some(type_checker),
             rule_checker: (version >= 32).then_some(rule_checker),
+            scalar_checker: (version >= 33).then_some(scalar_checker),
             block_bindings: (version >= 16).then_some(block_bindings),
         })
     } else {

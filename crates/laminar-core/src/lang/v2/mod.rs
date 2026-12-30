@@ -24,8 +24,8 @@ use super::{
         BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser,
         ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner,
         ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser, GraphParser,
-        InlinePlanner, InlineRenamer, KernelParser, RewriteParser, ScalarGrammar, ScheduleParser,
-        SignatureChecker, TextPlanner, TileParser, TypeParser, ValueEvaluator,
+        InlinePlanner, InlineRenamer, KernelParser, RewriteParser, ScalarChecker, ScalarGrammar,
+        ScheduleParser, SignatureChecker, TextPlanner, TileParser, TypeParser, ValueEvaluator,
     },
 };
 
@@ -330,6 +330,8 @@ pub(crate) struct ExpansionRegistry<'a> {
     pub constant_evaluator: Option<&'a ConstantEvaluator<'a>>,
     /// Evaluate template operations, unary expressions, builtin calls and scalar conversions.
     pub value_evaluator: Option<&'a ValueEvaluator<'a>>,
+    /// Check scalar kernel bodies before lowering them.
+    pub scalar_checker: Option<&'a ScalarChecker<'a>>,
 }
 
 impl ExpansionRegistry<'_> {

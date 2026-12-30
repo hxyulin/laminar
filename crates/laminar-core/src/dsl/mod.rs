@@ -316,9 +316,9 @@ pub use scalar_codec::{
     f64_to_ue8m0, fp4_e2m1_to_f64, fp8_e4m3_to_f64, ue8m0_to_f64,
 };
 pub use scalar_ir::{
-    ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex, ScalarKernelSpec,
-    ScalarReduceOp, ScalarStmt, ScalarUnaryOp, lower_scalar_kernel_to_block_ir,
-    lower_scalar_kernel_to_block_ir_with_schedule,
+    ScalarBinaryOp, ScalarBound, ScalarBoundRole, ScalarDomain, ScalarExpr, ScalarIndex,
+    ScalarIssue, ScalarKernelSpec, ScalarReduceOp, ScalarStmt, ScalarUnaryOp, ScalarWrite,
+    lower_scalar_kernel_to_block_ir, lower_scalar_kernel_to_block_ir_with_schedule,
 };
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{
