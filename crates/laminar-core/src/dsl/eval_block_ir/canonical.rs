@@ -58,6 +58,7 @@ pub fn canonical_block_launch(
         | "laminar_gelu_bf16"
         | "laminar_geglu_bf16"
         | "laminar_add_inplace_bf16"
+        | "laminar_scale_add_bf16"
         | "laminar_attn_sigmoid_gate_bf16"
         | "laminar_conv2d_nchw_f32"
         | "laminar_dwconv2d_nchw_f32"
@@ -66,11 +67,14 @@ pub fn canonical_block_launch(
             Some(([u(0)?.div_ceil(256), 1, 1], [256, 1, 1]))
         }
         // Row/head-per-CTA (scalars[1] = rows / n_heads)
-        "laminar_add_bias_bf16" | "laminar_delta_rule_step_bf16" => {
-            Some(([u(1)?, 1, 1], [256, 1, 1]))
-        }
+        "laminar_add_bias_bf16"
+        | "laminar_row_mean_center_bf16"
+        | "laminar_delta_rule_step_bf16" => Some(([u(1)?, 1, 1], [256, 1, 1])),
         // Row/token-per-CTA 256-thread (scalars[0] = n_tokens / rows / m / n_rows / blk_size)
         "laminar_attn_res_mix_bf16"
+        | "laminar_v_residual_lerp_bf16"
+        | "laminar_gated_ple_mix_bf16"
+        | "laminar_ssmax_q_scale_bf16"
         | "laminar_argmax_f32"
         | "laminar_topk_f32_i32"
         | "laminar_sample_topkp_dflash_f32"

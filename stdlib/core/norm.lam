@@ -92,3 +92,18 @@ kernel laminar_layernorm_bf16(
         }
     }
 }
+
+#[doc("Canonical row-wise mean centering: y[r, c] = x[r, c] - mean_c(x[r, :]).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_row_mean_center_bf16(
+    act x: bf16,
+    out y: bf16,
+    param dim: u32,
+    param rows: u32,
+) {
+    reduce_rows r in 0..rows, c in 0..dim {
+        let xv = x[r, c];
+        let mu = sum(xv) / dim;
+        y[r, c] = xv - mu;
+    }
+}

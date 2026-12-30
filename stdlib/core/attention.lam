@@ -385,3 +385,37 @@ kernel laminar_attn_sigmoid_gate_bf16(
         y[idx] = attn[idx] * sigmoid(gate[idx]);
     }
 }
+
+#[doc("Canonical SSMax per-head query position log-scaling: q[t, h, :] *= 1 + max(alpha[h], 0) * ln(max(min(pos[t]+1, swa_cap), floor) / floor).")]
+kernel laminar_ssmax_q_scale_bf16(
+    state q: bf16,
+    meta pos_ids: u32,
+    weight alpha: f32,
+    param n_tokens: u32,
+    param n_q_heads: u32,
+    param head_dim: u32,
+    param floor: f32,
+    param swa_cap: f32,
+) {
+    block {
+        let tok: u32 = bid_x();
+        if_uniform (tok >= n_tokens) { return; }
+        let p: f32 = f32(pos_ids[u64(tok)] + 1u);
+        let p_cap: f32 = select(swa_cap > 0.0, min(p, swa_cap), p);
+        let log_ratio: f32 = log(max(p_cap, floor) / floor);
+        let q_width: u32 = n_q_heads * head_dim;
+        let base: u64 = u64(tok) * u64(q_width);
+        lane_for d in tid_x()..q_width step 256u {
+            let h: u32 = d / head_dim;
+            let a: f32 = max(alpha[u64(h)], 0.0);
+            let scale: f32 = 1.0 + a * log_ratio;
+            let v: f32 = bf16_to_f32(q[base + u64(d)]);
+            q[base + u64(d)] = f32_to_bf16(v * scale);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+

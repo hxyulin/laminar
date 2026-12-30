@@ -10,6 +10,96 @@ kernel laminar_add_inplace_bf16(
     }
 }
 
+#[doc("Canonical per-KV-head Value-Residual linear interpolation: v[t, h, d] = (1 - lam[h]) * v[t, h, d] + lam[h] * v0[t, h, d].")]
+kernel laminar_v_residual_lerp_bf16(
+    state v: bf16,
+    act v0: bf16,
+    weight lam: f32,
+    param n_tokens: u32,
+    param n_kv_heads: u32,
+    param head_dim: u32,
+) {
+    block {
+        let tok: u32 = bid_x();
+        if_uniform (tok >= n_tokens) { return; }
+        let kv_width: u32 = n_kv_heads * head_dim;
+        let base: u64 = u64(tok) * u64(kv_width);
+        lane_for d in tid_x()..kv_width step 256u {
+            let h: u32 = d / head_dim;
+            let l: f32 = lam[u64(h)];
+            let vv: f32 = bf16_to_f32(v[base + u64(d)]);
+            let v0v: f32 = bf16_to_f32(v0[base + u64(d)]);
+            v[base + u64(d)] = f32_to_bf16(fma(l, v0v, (1.0 - l) * vv));
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical BF16 scaled residual add: dst += scale * src.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_scale_add_bf16(
+    state dst: bf16,
+    act src: bf16,
+    param n_elems: u32,
+    param scale: f32,
+) {
+    map idx in 0..n_elems {
+        dst[idx] = dst[idx] + scale * src[idx];
+    }
+}
+
+#[doc("Canonical context-gated PLE/Engram mix: v_out[t] = sigmoid(dot(rms(x[t]), rms(wk[t])) / sqrt(dim)) * wv[t].")]
+kernel laminar_gated_ple_mix_bf16(
+    act x: bf16,
+    act wk: bf16,
+    act wv: bf16,
+    out v_out: bf16,
+    param n_tokens: u32,
+    param dim: u32,
+    param eps: f32,
+) {
+    block {
+        shared s_red: [f32; 256];
+
+        let tok: u32 = bid_x();
+        if_uniform (tok >= n_tokens) { return; }
+        let base: u64 = u64(tok) * u64(dim);
+        let sx: f32 = 0.0;
+        let sk: f32 = 0.0;
+        lane_for h in tid_x()..dim step 256u {
+            let xv: f32 = bf16_to_f32(x[base + u64(h)]);
+            let kv: f32 = bf16_to_f32(wk[base + u64(h)]);
+            sx = fma(xv, xv, sx);
+            sk = fma(kv, kv, sk);
+        }
+        let tot_x: f32 = block_reduce_sum(sx, s_red, 256, true);
+        let tot_k: f32 = block_reduce_sum(sk, s_red, 256, true);
+        let inv_x: f32 = rsqrt(tot_x / f32(dim) + eps);
+        let inv_k: f32 = rsqrt(tot_k / f32(dim) + eps);
+        let dot_acc: f32 = 0.0;
+        lane_for h in tid_x()..dim step 256u {
+            let xn: f32 = bf16_to_f32(x[base + u64(h)]) * inv_x;
+            let kn: f32 = bf16_to_f32(wk[base + u64(h)]) * inv_k;
+            dot_acc = fma(xn, kn, dot_acc);
+        }
+        let tot_dot: f32 = block_reduce_sum(dot_acc, s_red, 256, true);
+        let gate: f32 = sigmoid(tot_dot * rsqrt(f32(dim)));
+        lane_for h in tid_x()..dim step 256u {
+            let vv: f32 = bf16_to_f32(wv[base + u64(h)]);
+            v_out[base + u64(h)] = f32_to_bf16(gate * vv);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical broadcast row bias add: y[row, c] = x[row, c] + bias[c] (in-place or out-of-place).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_add_bias_bf16(

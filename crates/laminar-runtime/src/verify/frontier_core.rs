@@ -1564,5 +1564,271 @@ pub(super) fn verify_frontier_core_suite(
         }
     }
 
+    // 18. laminar_v_residual_lerp_bf16 (per-KV-head Value-Residual v = (1 - lam[h]) * v + lam[h] * v0)
+    if cfg.matches_kernel("laminar_v_residual_lerp_bf16") {
+        let (rows, n_kv, head_dim) = (4usize, 4usize, 64usize);
+        let kv_width = n_kv * head_dim;
+        let v = synth_bf16(rows * kv_width, TestInputSuite::NormalRandom, 5901);
+        let v0 = synth_bf16(rows * kv_width, TestInputSuite::NormalRandom, 5902);
+        let lam: Vec<f32> = vec![0.15, 0.35, 0.60, 0.85];
+        let mut expected = vec![0.0_f64; rows * kv_width];
+        for r in 0..rows {
+            for (h, &lam_h) in lam.iter().enumerate() {
+                let l = f64::from(lam_h);
+                for d in 0..head_dim {
+                    let idx = r * kv_width + h * head_dim + d;
+                    expected[idx] = (1.0 - l) * bf16_to_f64(v[idx]) + l * bf16_to_f64(v0[idx]);
+                }
+            }
+        }
+        let lam_bytes: Vec<u8> = lam.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&v),
+            GuardedBufArg::input_bf16(&v0),
+            GuardedBufArg::input_u8(lam_bytes),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_v_residual_lerp_bf16",
+            buf_indices: vec![0, 1, 2],
+            scalars: vec![
+                ScalarArg::U32(rows as u32),
+                ScalarArg::U32(n_kv as u32),
+                ScalarArg::U32(head_dim as u32),
+            ],
+            grid: [rows as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_v_residual_lerp_bf16",
+            "r4_kv4_hd64",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[0],
+            &out.run2[0],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.02,
+                max_rel_l2_err: 1e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 19. laminar_scale_add_bf16 (dst += scale * src)
+    if cfg.matches_kernel("laminar_scale_add_bf16") {
+        let n = 517usize;
+        let scale = 0.25_f32;
+        let dst = synth_bf16(n, TestInputSuite::NormalRandom, 5911);
+        let src = synth_bf16(n, TestInputSuite::NormalRandom, 5912);
+        let expected: Vec<f64> = dst
+            .iter()
+            .zip(&src)
+            .map(|(&d, &s)| bf16_to_f64(d) + f64::from(scale) * bf16_to_f64(s))
+            .collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&dst),
+            GuardedBufArg::input_bf16(&src),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_scale_add_bf16",
+            buf_indices: vec![0, 1],
+            scalars: vec![ScalarArg::U32(n as u32), ScalarArg::F32(scale)],
+            grid: [(n as u32).div_ceil(256), 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_scale_add_bf16",
+            "n517_scale025",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[0],
+            &out.run2[0],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.02,
+                max_rel_l2_err: 1e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 20. laminar_row_mean_center_bf16 (moe_center_first_router)
+    if cfg.matches_kernel("laminar_row_mean_center_bf16") {
+        let (rows, dim) = (5usize, 131usize);
+        let x = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 5921);
+        let mut expected = vec![0.0_f64; rows * dim];
+        for r in 0..rows {
+            let mu: f64 = (0..dim).map(|c| bf16_to_f64(x[r * dim + c])).sum::<f64>() / (dim as f64);
+            for c in 0..dim {
+                expected[r * dim + c] = bf16_to_f64(x[r * dim + c]) - mu;
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::output_bf16(rows * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_row_mean_center_bf16",
+            buf_indices: vec![0, 1],
+            scalars: vec![ScalarArg::U32(dim as u32), ScalarArg::U32(rows as u32)],
+            grid: [rows as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_row_mean_center_bf16",
+            "r5_d131",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[1],
+            &out.run2[1],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.02,
+                max_rel_l2_err: 1e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 21. laminar_gated_ple_mix_bf16 (Mini-Engram GatedPLELayer)
+    if cfg.matches_kernel("laminar_gated_ple_mix_bf16") {
+        let (rows, dim, eps) = (4usize, 128usize, 1e-6_f32);
+        let x = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 5931);
+        let wk = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 5932);
+        let wv = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 5933);
+        let mut expected = vec![0.0_f64; rows * dim];
+        for r in 0..rows {
+            let sx: f64 = (0..dim)
+                .map(|c| {
+                    let v = bf16_to_f64(x[r * dim + c]);
+                    v * v
+                })
+                .sum();
+            let sk: f64 = (0..dim)
+                .map(|c| {
+                    let v = bf16_to_f64(wk[r * dim + c]);
+                    v * v
+                })
+                .sum();
+            let inv_x = 1.0 / (sx / (dim as f64) + f64::from(eps)).sqrt();
+            let inv_k = 1.0 / (sk / (dim as f64) + f64::from(eps)).sqrt();
+            let dot: f64 = (0..dim)
+                .map(|c| bf16_to_f64(x[r * dim + c]) * inv_x * bf16_to_f64(wk[r * dim + c]) * inv_k)
+                .sum();
+            let gate = 1.0 / (1.0 + (-(dot / (dim as f64).sqrt())).exp());
+            for c in 0..dim {
+                expected[r * dim + c] = gate * bf16_to_f64(wv[r * dim + c]);
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::input_bf16(&wk),
+            GuardedBufArg::input_bf16(&wv),
+            GuardedBufArg::output_bf16(rows * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_gated_ple_mix_bf16",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::U32(rows as u32),
+                ScalarArg::U32(dim as u32),
+                ScalarArg::F32(eps),
+            ],
+            grid: [rows as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_gated_ple_mix_bf16",
+            "r4_d128",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.03,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 22. laminar_ssmax_q_scale_bf16 (SSMax per-head query position log-scaling)
+    if cfg.matches_kernel("laminar_ssmax_q_scale_bf16") {
+        let (rows, n_q, head_dim) = (4usize, 4usize, 64usize);
+        let q_width = n_q * head_dim;
+        let (floor, swa_cap) = (16.0_f32, 512.0_f32);
+        let q = synth_bf16(rows * q_width, TestInputSuite::NormalRandom, 5941);
+        let pos_ids: Vec<u32> = vec![0, 15, 255, 1024];
+        let alpha: Vec<f32> = vec![-0.1, 0.0, 0.25, 0.45];
+        let mut expected = vec![0.0_f64; rows * q_width];
+        for (r, &pos) in pos_ids.iter().enumerate() {
+            let p = f64::from(pos + 1).min(f64::from(swa_cap));
+            let lr = (p.max(f64::from(floor)) / f64::from(floor)).ln();
+            for (h, &alpha_h) in alpha.iter().enumerate() {
+                let a = f64::from(alpha_h.max(0.0));
+                let scale = 1.0 + a * lr;
+                for d in 0..head_dim {
+                    let idx = r * q_width + h * head_dim + d;
+                    expected[idx] = bf16_to_f64(q[idx]) * scale;
+                }
+            }
+        }
+        let pos_bytes: Vec<u8> = pos_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let alpha_bytes: Vec<u8> = alpha.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&q),
+            GuardedBufArg::input_u8(pos_bytes),
+            GuardedBufArg::input_u8(alpha_bytes),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_ssmax_q_scale_bf16",
+            buf_indices: vec![0, 1, 2],
+            scalars: vec![
+                ScalarArg::U32(rows as u32),
+                ScalarArg::U32(n_q as u32),
+                ScalarArg::U32(head_dim as u32),
+                ScalarArg::F32(floor),
+                ScalarArg::F32(swa_cap),
+            ],
+            grid: [rows as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_ssmax_q_scale_bf16",
+            "r4_nq4_hd64_swa512",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[0],
+            &out.run2[0],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.03,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
     Ok(())
 }
