@@ -813,6 +813,15 @@ mod tests {
         target::TargetSpec,
     };
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-cpu-cpp"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-cpu-cpp"
+    )]
     #[test]
     fn scan_descriptors_roundtrip_and_emit_all_backends() {
         let src = include_str!("../../../../stdlib/scan_descriptors.lam");
@@ -848,6 +857,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "backend-metal")),
+        ignore = "requires backend-cuda, backend-metal"
+    )]
     #[test]
     #[expect(
         clippy::too_many_lines,

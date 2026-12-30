@@ -509,7 +509,8 @@ pub(super) fn require_field<T>(
     })
 }
 
-pub(super) fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> {
+/// Maps a simple element encoding name to its ABI value.
+pub fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> {
     match ident {
         "f64" => Ok(QuantEncoding::F64),
         "f32" => Ok(QuantEncoding::F32),
@@ -554,7 +555,8 @@ pub(super) const fn arg_role_keyword(role: ArgRole) -> &'static str {
     }
 }
 
-pub(super) fn parse_arg_role(ident: &str, span: Span) -> Result<ArgRole, ParseError> {
+/// Maps a buffer role name to its ABI value.
+pub fn parse_arg_role(ident: &str, span: Span) -> Result<ArgRole, ParseError> {
     match ident {
         "weight" => Ok(ArgRole::ReadOnlyWeight),
         "act" => Ok(ArgRole::ActivationIn),

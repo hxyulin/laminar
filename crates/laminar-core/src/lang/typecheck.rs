@@ -21,7 +21,7 @@ use crate::dsl::{
 #[cfg(feature = "graph")]
 use crate::graph::{Dim, ExecTarget, ModelGraph, OpKind, Shape, TensorId};
 use crate::{
-    dsl::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+    dsl::{ArgRole, KernelAbi, KernelBody, KernelProgram, QuantEncoding},
     dtype::DType,
 };
 
@@ -217,13 +217,24 @@ pub fn typecheck_kernel(program: &KernelProgram) -> anyhow::Result<()> {
 
 /// Statically type-checks a [`GraphDef`] against canonical graph operators and optional
 /// user/stdlib [`KernelProgram`] definitions.
+pub fn typecheck_graph(
+    graph: &GraphDef,
+    kernels: &[KernelProgram],
+) -> anyhow::Result<CheckedGraph> {
+    typecheck_graph_with(graph, |name| {
+        kernels.iter().find(|k| k.name == name)?.kernel_abi()
+    })
+}
+
+/// Resolve custom calls against either module kernels or checked host maps.
+/// Builtin graph operators keep precedence over custom names.
 #[expect(
     clippy::too_many_lines,
     reason = "Validates dim params, inputs, SSA statement inference, and return signatures in one pass."
 )]
-pub fn typecheck_graph(
+pub(super) fn typecheck_graph_with(
     graph: &GraphDef,
-    kernels: &[KernelProgram],
+    mut lookup: impl FnMut(&str) -> Option<KernelAbi>,
 ) -> anyhow::Result<CheckedGraph> {
     let mut declared_dims = BTreeSet::new();
     let mut defaults = BTreeMap::new();
@@ -291,7 +302,7 @@ pub fn typecheck_graph(
             arg_types.push(ty.clone());
         }
 
-        let inferred = infer_stmt_types(graph, stmt_idx, stmt, &arg_types, &defaults, kernels)?;
+        let inferred = infer_stmt_types(graph, stmt_idx, stmt, &arg_types, &defaults, &mut lookup)?;
         ensure!(
             inferred.len() == stmt.bindings.len(),
             "graph `{}` stmt #{stmt_idx} (`{}`): expected {} binding(s), found {}",
@@ -364,7 +375,7 @@ fn infer_stmt_types(
     stmt: &GraphStmt,
     args: &[TensorType],
     defaults: &BTreeMap<String, u64>,
-    kernels: &[KernelProgram],
+    lookup: &mut dyn FnMut(&str) -> Option<KernelAbi>,
 ) -> anyhow::Result<Vec<TensorType>> {
     let ctx = format!("graph `{}` stmt #{stmt_idx} (`{}`)", graph.name, stmt.op);
     match stmt.op.as_str() {
@@ -544,43 +555,34 @@ fn infer_stmt_types(
             Ok(vec![TensorType::new(batch_dims, QuantEncoding::U32)])
         }
         other => {
-            // Look up a custom or declarative kernel in the same module so graphs can invoke `.lam` kernels directly!
-            if let Some(kernel) = kernels.iter().find(|k| k.name == other) {
-                let kernel_args: Option<Vec<crate::dsl::KernelArgSpec>> = kernel
-                    .kernel_abi()
-                    .map(|abi| abi.buffers().cloned().collect());
-                if let Some(kargs) = kernel_args {
-                    let in_args: Vec<_> =
-                        kargs.iter().filter(|a| a.role != ArgRole::Output).collect();
-                    let out_args: Vec<_> =
-                        kargs.iter().filter(|a| a.role == ArgRole::Output).collect();
-                    ensure!(
-                        args.len() == in_args.len(),
-                        "{ctx}: kernel `{other}` expects {} non-output tensor arg(s), found {}",
-                        in_args.len(),
-                        args.len()
-                    );
-                    for (actual, spec) in args.iter().zip(&in_args) {
-                        ensure!(
-                            actual.dtype == spec.encoding,
-                            "{ctx}: kernel `{other}` arg `{}` dtype mismatch: expected `{}`, found `{}`",
-                            spec.name,
-                            spec.encoding,
-                            actual.dtype
-                        );
-                    }
-                    let mut outs = Vec::with_capacity(out_args.len());
-                    for o in out_args {
-                        let shape = o.shape.clone().unwrap_or_else(|| {
-                            args.first()
-                                .map_or_else(|| vec![DimExpr::Const(1)], |a| a.shape.clone())
-                        });
-                        outs.push(TensorType::new(shape, o.encoding));
-                    }
-                    return Ok(outs);
-                }
+            let abi = lookup(other)
+                .with_context(|| format!("{ctx}: unknown graph operator or kernel `{other}`"))?;
+            let (out_args, in_args): (Vec<_>, Vec<_>) =
+                abi.buffers().partition(|arg| arg.role == ArgRole::Output);
+            ensure!(
+                args.len() == in_args.len(),
+                "{ctx}: kernel `{other}` expects {} non-output tensor arg(s), found {}",
+                in_args.len(),
+                args.len()
+            );
+            for (actual, spec) in args.iter().zip(&in_args) {
+                ensure!(
+                    actual.dtype == spec.encoding,
+                    "{ctx}: kernel `{other}` arg `{}` dtype mismatch: expected `{}`, found `{}`",
+                    spec.name,
+                    spec.encoding,
+                    actual.dtype
+                );
             }
-            bail!("{ctx}: unknown graph operator or kernel `{other}`");
+            let mut outs = Vec::with_capacity(out_args.len());
+            for o in out_args {
+                let shape = o.shape.clone().unwrap_or_else(|| {
+                    args.first()
+                        .map_or_else(|| vec![DimExpr::Const(1)], |a| a.shape.clone())
+                });
+                outs.push(TensorType::new(shape, o.encoding));
+            }
+            Ok(outs)
         }
     }
 }

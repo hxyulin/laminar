@@ -44,5 +44,5 @@ cargo test --workspace
 PYTHONPATH=python python3 -m unittest python/laminar/test_laminar_sdk.py
 ```
 
-- **Keel JIT isolation**: The optional live Keel JIT runtime lives in the excluded standalone crate [crates/laminar-keel/Cargo.toml](crates/laminar-keel/Cargo.toml) (`cargo test --manifest-path crates/laminar-keel/Cargo.toml`) so default workspace and `laminar-cli` builds carry zero git dependencies and build cleanly offline on ROCm/air-gapped hosts.
+- The host runtime and CLI default to [Keel JIT](crates/laminar-keel/Cargo.toml) on Apple Silicon macOS and x86-64 Linux. Cache its pinned Git revision for offline builds. Use `cargo build --locked -p laminar-cli --no-default-features` for the interpreter. The adapter is outside the workspace test set. Run `cargo test --manifest-path crates/laminar-keel/Cargo.toml` when changing native CPU execution.
 - **Commit style**: Use Conventional Commits (`feat`, `fix`, `perf`, `chore`, `docs`, `refactor`, `test`). Prefer `#[expect(clippy::..., reason = "...")]` over `#[allow(...)]`.

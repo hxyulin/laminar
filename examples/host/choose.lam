@@ -1,0 +1,14 @@
+kernel twice(x: f32[N]) -> f32[N] {
+    map i in 0..N { x[i] + x[i] }
+}
+
+fn main(x: f32[N]) -> Result<f32[N]> {
+    let adapters = Gpu::list()?;
+    if adapters.len() == 0 {
+        let cpu = Cpu::new()?;
+        cpu.run(twice, &x)
+    } else {
+        let gpu = adapters[0].open()?;
+        gpu.run(twice, &x)
+    }
+}

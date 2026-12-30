@@ -1,0 +1,25 @@
+mod bytes {
+    fn find(text: &[u8], start: u32, byte: u32) -> u32 {
+        ensure(start <= text.len(), 301, start)?;
+        ensure(byte <= 255, 302)?;
+        let mut i = start;
+        while i < text.len() {
+            if text[i] == byte {
+                return i;
+            }
+            i = i + 1;
+        }
+        return text.len();
+    }
+
+    fn line_starts(text: &[u8], starts: &mut Vec<u32>) -> u32 {
+        starts.truncate(0)?;
+        starts.push(0)?;
+        let mut newline = find(&text, 0, 10);
+        while newline < text.len() {
+            starts.push(newline + 1)?;
+            newline = find(&text, newline + 1, 10);
+        }
+        return starts.len();
+    }
+}

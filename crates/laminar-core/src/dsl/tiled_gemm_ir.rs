@@ -1001,6 +1001,15 @@ mod tests {
         target::TargetSpec,
     };
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-cpu-cpp"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-cpu-cpp"
+    )]
     #[test]
     fn tiled_gemm_descriptors_roundtrip_and_emit_all_backends() {
         let src = include_str!("../../../../stdlib/tiled_gemm_descriptors.lam");
@@ -1036,6 +1045,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "backend-metal")),
+        ignore = "requires backend-cuda, backend-metal"
+    )]
     #[test]
     fn modelopt_nvfp4_fusions_and_quant_tiers_roundtrip_and_emit() {
         use super::OutputFusion;

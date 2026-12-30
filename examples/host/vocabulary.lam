@@ -1,0 +1,12 @@
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut keys = Vec::new();
+    let mut i = 0;
+    let cpu = Cpu::new()?;
+    while i < src.len() {
+        keys.push(src[i])?;
+        i = i + 1;
+    }
+    keys = cpu.unique(&keys)?;
+    keys = cpu.radix_sort(&keys)?;
+    Ok(keys)
+}

@@ -32,8 +32,40 @@ backend-webgl = []
 graph = []
 reference-eval = []
 
+[[example]]
+name = "gpt2"
+required-features = ["graph"]
+
+# These suites import backend-specific emitters directly. Keep the frontend
+# and host tests available when building the compiler without those emitters.
+[[test]]
+name = "codegen_upgrades_tests"
+required-features = ["graph", "backend-cuda", "backend-rocm", "backend-metal"]
+
+[[test]]
+name = "horizon3_descriptor_tests"
+required-features = [
+    "backend-cpu-cpp", "backend-cuda", "backend-keel", "backend-level-zero",
+    "backend-metal", "backend-rocm", "backend-vulkan",
+]
+
+[[test]]
+name = "phase_c1_tests"
+required-features = [
+    "backend-cpu-cpp", "backend-cuda", "backend-keel", "backend-level-zero",
+    "backend-metal", "backend-vulkan", "reference-eval",
+]
+
+[[test]]
+name = "tile_fragment_tests"
+required-features = [
+    "backend-cpu-cpp", "backend-cuda", "backend-keel", "backend-level-zero",
+    "backend-metal", "backend-rocm", "backend-vulkan", "backend-wgsl",
+]
+
 [dependencies]
 anyhow.workspace = true
+rayon-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

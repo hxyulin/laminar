@@ -1,0 +1,11 @@
+fn main(x: f32[N], gain: f32) -> Result<f32[N]> {
+    let cpu = Cpu::new()?;
+    let gpu = Gpu::new(0)?;
+
+    let clean = cpu.map(&x, |v| clamp(v, -10.0, 10.0))?;
+    enhance(&gpu, &clean, gain)
+}
+
+fn enhance(dev: &Device, x: &f32[N], gain: f32) -> Result<f32[N]> {
+    dev.map(x, |v| silu(v * gain))
+}

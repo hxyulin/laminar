@@ -1,0 +1,122 @@
+mod inline {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Let)?;
+        words.push_str("let\0")?;
+        words.push(Kind::Mut)?;
+        words.push_str("mut\0")?;
+        words.push(Kind::Local)?;
+        words.push_str("local\0")?;
+        words.push(Kind::For)?;
+        words.push_str("for\0")?;
+        words.push(Kind::LaneFor)?;
+        words.push_str("lane_for\0")?;
+        words.push(Kind::UniformFor)?;
+        words.push_str("for_uniform\0")?;
+        words.push(Kind::ComptimeFor)?;
+        words.push_str("comptime_for\0")?;
+        words.push(Kind::FragZero)?;
+        words.push_str("frag_zero\0")?;
+        return words.len();
+    }
+
+    fn slot(data: &[u8], names: &[u32], table: &[u32], at: u32) -> u32 {
+        let mut i = names[at];
+        let mut hash = 0;
+        while data[i] {
+            hash = (hash * 251 + data[i]) % 16777213;
+            i = i + 1;
+        }
+        let mut key = hash % table.len();
+        while table[key] {
+            if types::same(&data, names[table[key] - 1], names[at]) {
+                return key;
+            }
+            key = (key + 1) % table.len();
+        }
+        return key;
+    }
+
+    fn bind(data: &[u8], names: &[u32], table: &mut Vec<u32>, at: u32) -> u32 {
+        let key = slot(&data, &names, &table, at);
+        if table[key] == 0 {
+            table[key] = at + 1;
+        }
+        return table[key];
+    }
+
+    fn declaration(tokens: &[u32], i: u32) -> u32 {
+        let tag = tokens[i];
+        if tag == Kind::Let {
+            return i + 1 + (tokens[i + 1] == Kind::Mut);
+        }
+        if (tag == Kind::Local) + (tag == Kind::For) + (tag == Kind::LaneFor) + (tag == Kind::UniformFor) + (tag == Kind::ComptimeFor) + (tag == Kind::FragZero) {
+            return i + 1;
+        }
+        return 0;
+    }
+
+    fn substitute(tokens: &[u32], i: u32, depth: u32) -> u32 {
+        if items::ident(tokens[i]) == 0 {
+            return 0;
+        }
+        if tokens[i - 1] == Kind::Dot {
+            if tokens[i - 2] != Kind::Dot {
+                return 0;
+            }
+        }
+        if tokens[i - 1] == Kind::Colon {
+            if tokens[i - 2] == Kind::Colon {
+                return 0;
+            }
+        }
+        if depth * (tokens[i + 1] == Kind::Eq) {
+            return 0;
+        }
+        return 1;
+    }
+
+    fn expand(data: &[u8], tokens: &[u32], names: &[u32], table: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let end = tokens.len() - 1;
+        let mut start = 0;
+        while items::ident(tokens[start]) {
+            start = start + 1;
+        }
+        ensure(tokens[start] == Kind::LBrace, 407, start)?;
+        ensure(tokens[end - 1] == Kind::RBrace, 407, end)?;
+        out.push(23)?;
+        out.push(start)?;
+        out.push(end - start)?;
+        while table.len() < tokens.len() * 2 {
+            table.push(0)?;
+        }
+        let mut i = 0;
+        while i < start {
+            bind(&data, &names, &mut table, i);
+            i = i + 1;
+        }
+        while i < end {
+            let local = declaration(&tokens, i);
+            if local {
+                if items::ident(tokens[local]) {
+                    bind(&data, &names, &mut table, local);
+                }
+            }
+            i = i + 1;
+        }
+        i = start + 1;
+        let mut depth = 0;
+        while i < end {
+            let tag = tokens[i];
+            depth = depth + (tag == Kind::LParen) - ((tag == Kind::RParen) * (depth > 0));
+            if substitute(&tokens, i, depth) {
+                let key = slot(&data, &names, &table, i);
+                if table[key] {
+                    out.push(i)?;
+                    out.push(table[key] - 1)?;
+                }
+            }
+            i = i + 1;
+        }
+        return out.len();
+    }
+}

@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead},
     path::{Path, PathBuf},
 };
 
@@ -19,6 +19,7 @@ use laminar_core::{
     dsl::try_lower_to_block_ir,
     lang::{
         format_lam_module,
+        host::HostProgram,
         lexer::{TokenKind, tokenize},
         parse_lam_module_unresolved, typecheck_module,
     },
@@ -49,7 +50,7 @@ pub(crate) fn lsp_command() -> Command {
 pub(crate) fn run_lsp() -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     let mut server = LspServer::new();
     server.run_loop(&mut reader, &mut writer)
@@ -449,10 +450,17 @@ impl LspServer {
             return Value::Array(Vec::new());
         };
         let label = uri_label(uri);
-        let Ok(module) = parse_lam_module_unresolved(&text, Some(&label)) else {
-            return Value::Array(Vec::new());
+        let formatted = match parse_lam_module_unresolved(&text, Some(&label)) {
+            Ok(module) => format_lam_module(&module),
+            // The experimental printer cannot yet preserve comments.
+            Err(_) if !text.contains("//") && !text.contains("/*") => {
+                let Ok(program) = HostProgram::parse(&text, "main") else {
+                    return Value::Array(Vec::new());
+                };
+                program.to_string()
+            }
+            Err(_) => return Value::Array(Vec::new()),
         };
-        let formatted = format_lam_module(&module);
         if formatted == text {
             return Value::Array(Vec::new());
         }
@@ -548,6 +556,7 @@ fn classify_semantic_token(
             Some((6, len))
         }
         TokenKind::Plus
+        | TokenKind::Question
         | TokenKind::Minus
         | TokenKind::Star
         | TokenKind::Slash
@@ -604,11 +613,27 @@ fn publish_diagnostics(uri: &str, text: &str) -> Value {
             }
         }
         Err(err) => {
-            diagnostics.push(diagnostic_json(
-                err.span.line.saturating_sub(1),
-                err.span.col.saturating_sub(1),
-                &err.message,
-            ));
+            // Legacy syntax always gets first refusal. A Result signature
+            // distinguishes an experimental entry from a broken inline fn.
+            let host_signature = tokenize(text).is_ok_and(|tokens| {
+                tokens.windows(3).any(|t| {
+                    t[0].kind == TokenKind::Arrow
+                        && matches!(&t[1].kind, TokenKind::Ident(s) if s == "Result")
+                        && t[2].kind == TokenKind::Lt
+                })
+            });
+            let err = if host_signature {
+                HostProgram::parse(text, "main").err()
+            } else {
+                Some(err)
+            };
+            if let Some(err) = err {
+                diagnostics.push(diagnostic_json(
+                    err.span.line.saturating_sub(1),
+                    err.span.col.saturating_sub(1),
+                    &err.message,
+                ));
+            }
         }
     }
     json!({
@@ -792,6 +817,287 @@ fn write_lsp_message<W: io::Write>(writer: &mut W, payload: &Value) -> Result<()
 mod tests {
     use super::*;
 
+    #[test]
+    fn host_example_uses_value_map_diagnostics_and_formatting() {
+        let source = include_str!("../../../../examples/host/twice.lam");
+        let uri = "file:///twice.lam";
+        assert_eq!(
+            publish_diagnostics(uri, source)["params"]["diagnostics"],
+            json!([])
+        );
+        let broken = source.replace("x[i]", "x[i+1]");
+        let result = publish_diagnostics(uri, &broken);
+        assert!(
+            result["params"]["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("bounds")
+        );
+        let mut server = LspServer::new();
+        let params = json!({"textDocument": {"uri": uri}});
+        server
+            .open_docs
+            .insert(uri.into(), source.replace(" + ", "+"));
+        assert_eq!(server.handle_formatting(&params)[0]["newText"], source);
+    }
+
+    #[test]
+    fn scalar_helper_diagnostics_and_formatting_retain_source_calls() {
+        let source = include_str!("../../../../examples/host/squares.lam");
+        let uri = "file:///squares.lam";
+        assert_eq!(
+            publish_diagnostics(uri, source)["params"]["diagnostics"],
+            json!([])
+        );
+        let broken = source.replace("square_value(x[i])", "square_value(x[i], x[i])");
+        let diagnostics = publish_diagnostics(uri, &broken);
+        let error = &diagnostics["params"]["diagnostics"][0];
+        assert_eq!(error["range"]["start"]["line"], 5);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("declared at 1:4")
+        );
+
+        let mut server = LspServer::new();
+        let params = json!({"textDocument": {"uri": uri}});
+        server
+            .open_docs
+            .insert(uri.into(), source.replace(" * ", "*"));
+        assert_eq!(server.handle_formatting(&params)[0]["newText"], source);
+    }
+
+    #[test]
+    fn mixed_device_closures_check_and_format_offline() {
+        let source = include_str!("../../../../examples/host/enhance.lam");
+        let uri = "file:///enhance.lam";
+        assert_eq!(
+            publish_diagnostics(uri, source)["params"]["diagnostics"],
+            json!([])
+        );
+        let broken = source.replace("v * gain", "v * dev");
+        let diag = publish_diagnostics(uri, &broken);
+        let message = diag["params"]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap();
+        assert!(message.contains("dev"), "{message}");
+        let mut server = LspServer::new();
+        server
+            .open_docs
+            .insert(uri.into(), source.replace("v * gain", "v*gain"));
+        let params = json!({"textDocument":{"uri":uri}});
+        assert_eq!(server.handle_formatting(&params)[0]["newText"], source);
+    }
+
+    #[test]
+    fn host_control_checks_both_branches_offline() {
+        let source = include_str!("../../../../examples/host/choose.lam");
+        let uri = "file:///choose.lam";
+        assert_eq!(
+            publish_diagnostics(uri, source)["params"]["diagnostics"],
+            json!([])
+        );
+        for receiver in ["gpu", "cpu"] {
+            let broken = source.replace(&format!("{receiver}.run"), "unknown_device.run");
+            let diag = publish_diagnostics(uri, &broken);
+            assert!(
+                diag["params"]["diagnostics"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown_device")
+            );
+        }
+        let mut server = LspServer::new();
+        server
+            .open_docs
+            .insert(uri.into(), source.replace(" == ", "=="));
+        let params = json!({"textDocument":{"uri":uri}});
+        assert_eq!(server.handle_formatting(&params)[0]["newText"], source);
+    }
+
+    #[test]
+    fn host_views_format_and_report_escaping_borrows() {
+        let source = include_str!("../../../../examples/host/window.lam");
+        let uri = "file:///window.lam";
+        assert_eq!(
+            publish_diagnostics(uri, source)["params"]["diagnostics"],
+            json!([])
+        );
+        let invalid = source.replace("cpu.run(twice, &window)", "Ok(window)");
+        let diag = publish_diagnostics(uri, &invalid);
+        let error = &diag["params"]["diagnostics"][0];
+        assert!(error["message"].as_str().unwrap().contains("borrowed view"));
+        assert_eq!(error["range"]["start"]["line"], 7);
+        let mut server = LspServer::new();
+        server
+            .open_docs
+            .insert(uri.into(), source.replace("start..end", "start .. end"));
+        let params = json!({"textDocument":{"uri":uri}});
+        assert_eq!(server.handle_formatting(&params)[0]["newText"], source);
+    }
+
+    #[test]
+    fn matrix_maps_format_and_diagnose_reordered_indices() {
+        let source = include_str!("../../../../examples/host/matrix.lam");
+        let uri = "file:///matrix.lam";
+        assert_eq!(
+            publish_diagnostics(uri, source)["params"]["diagnostics"],
+            json!([])
+        );
+        let invalid = source.replace("x[r, c]", "x[c, r]");
+        let diagnostics = publish_diagnostics(uri, &invalid);
+        let error = &diagnostics["params"]["diagnostics"][0];
+        assert!(error["message"].as_str().unwrap().contains("x[r, c]"));
+        assert_eq!(error["range"]["start"]["line"], 1);
+        let mut server = LspServer::new();
+        server
+            .open_docs
+            .insert(uri.into(), source.replace(", ", ",").replace(" -> ", "->"));
+        let params = json!({"textDocument":{"uri":uri}});
+        assert_eq!(server.handle_formatting(&params)[0]["newText"], source);
+    }
+
+    #[test]
+    fn host_results_and_buffer_calls_format_and_report_invalid_uses() {
+        let uri = "file:///results.lam";
+        for (source, from, to) in [
+            (
+                include_str!("../../../../examples/host/normalize.lam"),
+                "v * inv, inv",
+                "v * inv, v",
+            ),
+            (
+                include_str!("../../../../examples/host/split_sign.lam"),
+                "Ok((positive, negative))",
+                "Ok((positive, positive))",
+            ),
+            (
+                include_str!("../../../../examples/host/postfix.lam"),
+                "depth >= 2",
+                "unknown >= 2",
+            ),
+            (
+                include_str!("../../../../examples/host/compact.lam"),
+                "Result<u8[_]>",
+                "Result<u8[N]>",
+            ),
+            (
+                include_str!("../../../../examples/host/mark.lam"),
+                "32u, 0u",
+                "256u, 0u",
+            ),
+            (
+                include_str!("../../../../examples/host/resident.lam"),
+                "gpu.download(&result)",
+                "gpu.download(&x)",
+            ),
+            (
+                include_str!("../../../../examples/host/queues.lam"),
+                "right = gpu.queue()",
+                "right = left.queue()",
+            ),
+            (
+                include_str!("../../../../examples/host/jobs.lam"),
+                "b.join()",
+                "a.join()",
+            ),
+            (
+                include_str!("../../../../examples/host/partition.lam"),
+                "left.map(",
+                "cpu.map(",
+            ),
+            (
+                include_str!("../../../../examples/host/residual_graph.lam"),
+                "relu(x)",
+                "gelu(x)",
+            ),
+            (
+                include_str!("../../../../examples/host/matmul.lam"),
+                "kb < inner",
+                "kb <= inner",
+            ),
+            (
+                include_str!("../../../../examples/host/transpose.lam"),
+                "sync(cta, shared);",
+                "sync(warp, shared);",
+            ),
+            (
+                include_str!("../../../../examples/host/tile_relu.lam"),
+                "row < rows && col < cols",
+                "row < rows",
+            ),
+            (
+                include_str!("../../../../examples/host/block_relu.lam"),
+                "threads: 128",
+                "threads: 64",
+            ),
+            (
+                include_str!("../../../../examples/host/accumulate.lam"),
+                "&x, &y, &mut acc",
+                "&x, &acc, &mut acc",
+            ),
+            (
+                include_str!("../../../../examples/host/add_bias_inplace.lam"),
+                "&mut y",
+                "&mut x",
+            ),
+            (
+                include_str!("../../../../examples/host/rectify_into.lam"),
+                "&x, &mut y",
+                "&y, &mut y",
+            ),
+        ] {
+            check_host_example(uri, source, from, to);
+        }
+    }
+
+    #[test]
+    fn sequential_host_examples_are_checked_and_formatted() {
+        for (source, from, to) in [
+            (
+                include_str!("../../../../examples/host/bootstrap.lam"),
+                "lexer::lex(",
+                "lexer::missing(",
+            ),
+            (
+                include_str!("../../../../examples/host/bootstrap.lam"),
+                "kw_fn = 13166",
+                "src = 13166",
+            ),
+            (
+                include_str!("../../../../examples/host/token_spans.lam"),
+                "Kind::Number",
+                "Kind::Missing",
+            ),
+            (
+                include_str!("../../../../examples/host/vocabulary.lam"),
+                "cpu.unique",
+                "cpu.unknown",
+            ),
+        ] {
+            check_host_example("file:///sequential.lam", source, from, to);
+        }
+    }
+
+    fn check_host_example(uri: &str, source: &str, from: &str, to: &str) {
+        assert_eq!(
+            publish_diagnostics(uri, source)["params"]["diagnostics"],
+            json!([])
+        );
+        let invalid = source.replace(from, to);
+        assert_ne!(
+            publish_diagnostics(uri, &invalid)["params"]["diagnostics"],
+            json!([])
+        );
+        let mut server = LspServer::new();
+        server
+            .open_docs
+            .insert(uri.into(), source.replace(", ", ",").replace(" -> ", "->"));
+        let params = json!({"textDocument":{"uri":uri}});
+        assert_eq!(server.handle_formatting(&params)[0]["newText"], source);
+    }
+
     fn encode_msg(v: &Value) -> Vec<u8> {
         let mut out = Vec::new();
         write_lsp_message(&mut out, v).expect("encode");
@@ -866,12 +1172,12 @@ for comptime T in [bf16, f16] {
             "method": "exit"
         })));
 
-        let mut reader = BufReader::new(input.as_slice());
+        let mut reader = io::BufReader::new(input.as_slice());
         let mut output = Vec::new();
         let mut server = LspServer::new();
         server.run_loop(&mut reader, &mut output).expect("lsp loop");
 
-        let mut out_reader = BufReader::new(output.as_slice());
+        let mut out_reader = io::BufReader::new(output.as_slice());
         let mut msgs = Vec::new();
         while let Some(m) = read_lsp_message(&mut out_reader).expect("read out") {
             msgs.push(m);

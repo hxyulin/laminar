@@ -3,6 +3,8 @@
 //! Emits standalone C++20 kernels with target-specific SIMD attributes/intrinsics, block-quant
 //! unpackers (NVFP4 E2M1, MXFP8/FP8 E4M3, Int4G32, BF16/F16), and fused inline epilogues.
 
+mod grid;
+
 use std::fmt::Write as _;
 
 use crate::dsl::{
@@ -293,6 +295,11 @@ pub fn emit_cpu_program_body(
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
         KernelBody::BlockKernel(bk) => {
+            anyhow::ensure!(
+                super::emit_block_cpu::block_thread_count(bk.launch.block_dim).is_some(),
+                "invalid CPU block dimensions {:?} for `{entry_symbol}`: expected 1..=1024 threads",
+                bk.launch.block_dim
+            );
             let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
                 .ok_or_else(|| {
                 anyhow::anyhow!("BlockKernel `{entry_symbol}` failed to lower to BlockIr")
@@ -301,9 +308,12 @@ pub fn emit_cpu_program_body(
                 super::emit_scalar_cpu::emit_scalar_kernel_cpu(src, entry_symbol, spec, program)
             } else {
                 entry_symbol.clone_into(&mut kernel.name);
-                let gx = format!("{}u", kernel.launch.default_grid[0].max(1));
-                let gy = format!("{}u", kernel.launch.default_grid[1].max(1));
-                let gz = format!("{}u", kernel.launch.default_grid[2].max(1));
+                // Generic scheduling rounds small blocks up to a warp. An explicit
+                // block has an exact lane count, even on a CPU with no warp minimum.
+                if bk.launch.block_dim[0] < 32 && program.schedule.block_threads == 32 {
+                    kernel.launch.block_dim = bk.launch.block_dim;
+                }
+                let [gx, gy, gz] = grid::expressions(&mut kernel)?;
                 super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, [&gx, &gy, &gz])
             }
         }
@@ -440,6 +450,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
          // Description: {}\n\
          \n\
          #include <algorithm>\n\
+         #include <array>\n\
          #include <atomic>\n\
          #include <cmath>\n\
          #include <cstddef>\n\
@@ -783,28 +794,28 @@ fn emit_contract_cpu(
             QuantEncoding::Nvfp4 => {
                 let sb = s_buf.unwrap_or("nullptr");
                 format!(
-                    "(siphon_cpu::e2m1_decode(({w_buf}[({row_expr}) * (static_cast<size_t>({k_len}) >> 1) + (({k_expr}) >> 1)] >> ((({k_expr}) & 1) * 4)) & 0xfu) * siphon_cpu::e4m3_to_f32({sb}[({row_expr}) * (static_cast<size_t>({k_len}) >> 4) + (({k_expr}) >> 4)]))"
+                    "(kE2m1Lut[({w_buf}[({row_expr}) * (static_cast<size_t>({k_len}) >> 1) + (({k_expr}) >> 1)] >> ((({k_expr}) & 1) * 4)) & 0xfu] * e4m3_to_f32({sb}[({row_expr}) * (static_cast<size_t>({k_len}) >> 4) + (({k_expr}) >> 4)]))"
                 )
             }
             QuantEncoding::Fp8E4m3 => {
                 format!(
-                    "siphon_cpu::e4m3_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
+                    "e4m3_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
                 )
             }
             QuantEncoding::Mxfp8 => {
                 let sb = s_buf.unwrap_or("nullptr");
                 format!(
-                    "(siphon_cpu::e4m3_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})]) * siphon_cpu::ue8m0_to_f32({sb}[({row_expr}) * (static_cast<size_t>({k_len}) >> 5) + (({k_expr}) >> 5)]))"
+                    "(e4m3_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})]) * ue8m0_to_f32({sb}[({row_expr}) * (static_cast<size_t>({k_len}) >> 5) + (({k_expr}) >> 5)]))"
                 )
             }
             QuantEncoding::Bf16 => {
                 format!(
-                    "siphon_cpu::bf16_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
+                    "bf16_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
                 )
             }
             QuantEncoding::F16 => {
                 format!(
-                    "siphon_cpu::f16_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
+                    "f16_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
                 )
             }
             _ => {
@@ -816,18 +827,18 @@ fn emit_contract_cpu(
     };
     let cpu_load_act = |buf: &str, idx: &str| -> String {
         match spec.act_enc {
-            QuantEncoding::Bf16 => format!("siphon_cpu::bf16_to_f32({buf}[{idx}])"),
-            QuantEncoding::F16 => format!("siphon_cpu::f16_to_f32({buf}[{idx}])"),
+            QuantEncoding::Bf16 => format!("bf16_to_f32({buf}[{idx}])"),
+            QuantEncoding::F16 => format!("f16_to_f32({buf}[{idx}])"),
             QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
-                format!("siphon_cpu::e4m3_to_f32({buf}[{idx}])")
+                format!("e4m3_to_f32({buf}[{idx}])")
             }
             _ => format!("static_cast<float>({buf}[{idx}])"),
         }
     };
     let cpu_store_out = |val: &str| -> String {
         match spec.out_enc {
-            QuantEncoding::Bf16 => format!("siphon_cpu::f32_to_bf16({val})"),
-            QuantEncoding::F16 => format!("siphon_cpu::f32_to_f16({val})"),
+            QuantEncoding::Bf16 => format!("f32_to_bf16_bits({val})"),
+            QuantEncoding::F16 => format!("f32_to_f16_bits({val})"),
             QuantEncoding::F32 => val.to_owned(),
             QuantEncoding::U8 => {
                 format!(
@@ -918,7 +929,7 @@ fn emit_contract_cpu(
             acc_map.insert("gate", "g_acc");
             acc_map.insert("up", "u_acc");
             let epi = spec.epilogue.as_ref().map_or_else(
-                || "(siphon_cpu::silu(g_acc) * u_acc)".to_owned(),
+                || "(silu_f32(g_acc) * u_acc)".to_owned(),
                 |e| emit_cpu_contract_expr(e, &acc_map, &buf_encs, "n", "slot", "0"),
             );
             let st = cpu_store_out(&epi);
@@ -965,10 +976,8 @@ fn emit_contract_cpu(
             );
             let st = cpu_store_out(&epi);
             let round_exp = match spec.round_expert {
-                Some(QuantEncoding::Bf16) => {
-                    "siphon_cpu::bf16_to_f32(siphon_cpu::f32_to_bf16(acc))"
-                }
-                Some(QuantEncoding::F16) => "siphon_cpu::f16_to_f32(siphon_cpu::f32_to_f16(acc))",
+                Some(QuantEncoding::Bf16) => "bf16_to_f32(f32_to_bf16_bits(acc))",
+                Some(QuantEncoding::F16) => "f16_to_f32(f32_to_f16_bits(acc))",
                 _ => "acc",
             };
             let _ = writeln!(
@@ -3290,10 +3299,10 @@ fn emit_cpu_contract_expr(
                 .copied()
                 .unwrap_or(QuantEncoding::F32);
             match enc {
-                QuantEncoding::Bf16 => format!("siphon_cpu::bf16_to_f32({buf}[{idx}])"),
-                QuantEncoding::F16 => format!("siphon_cpu::f16_to_f32({buf}[{idx}])"),
+                QuantEncoding::Bf16 => format!("bf16_to_f32({buf}[{idx}])"),
+                QuantEncoding::F16 => format!("f16_to_f32({buf}[{idx}])"),
                 QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
-                    format!("siphon_cpu::e4m3_to_f32({buf}[{idx}])")
+                    format!("e4m3_to_f32({buf}[{idx}])")
                 }
                 _ => format!("static_cast<float>({buf}[{idx}])"),
             }
@@ -3309,10 +3318,10 @@ fn emit_cpu_contract_expr(
                 .copied()
                 .unwrap_or(QuantEncoding::F32);
             let loaded = match enc {
-                QuantEncoding::Bf16 => format!("siphon_cpu::bf16_to_f32({buf}[{idx}])"),
-                QuantEncoding::F16 => format!("siphon_cpu::f16_to_f32({buf}[{idx}])"),
+                QuantEncoding::Bf16 => format!("bf16_to_f32({buf}[{idx}])"),
+                QuantEncoding::F16 => format!("f16_to_f32({buf}[{idx}])"),
                 QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
-                    format!("siphon_cpu::e4m3_to_f32({buf}[{idx}])")
+                    format!("e4m3_to_f32({buf}[{idx}])")
                 }
                 _ => format!("static_cast<float>({buf}[{idx}])"),
             };
@@ -3344,7 +3353,7 @@ fn emit_cpu_contract_expr(
                 TileUnaryOp::Rsqrt => format!("(1.0f / std::sqrt({a}))"),
                 TileUnaryOp::Exp => format!("std::exp({a})"),
                 TileUnaryOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-({a}))))"),
-                TileUnaryOp::Silu => format!("siphon_cpu::silu({a})"),
+                TileUnaryOp::Silu => format!("silu_f32({a})"),
                 TileUnaryOp::Tanh => format!("std::tanh({a})"),
                 TileUnaryOp::GeluTanh => format!(
                     "([](float _g) {{ return 0.5f * _g * (1.0f + std::tanh(0.7978845608028654f * (_g + 0.044715f * _g * _g * _g))); }}({a}))"
@@ -3360,10 +3369,10 @@ fn emit_cpu_contract_expr(
                     "([](float _s) {{ return (_s > 0.0f) ? 1.0f : ((_s < 0.0f) ? -1.0f : 0.0f); }}({a}))"
                 ),
                 TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
-                    format!("siphon_cpu::bf16_to_f32(siphon_cpu::f32_to_bf16({a}))")
+                    format!("bf16_to_f32(f32_to_bf16_bits({a}))")
                 }
                 TileUnaryOp::RoundTo(QuantEncoding::F16) => {
-                    format!("siphon_cpu::f16_to_f32(siphon_cpu::f32_to_f16({a}))")
+                    format!("f16_to_f32(f32_to_f16_bits({a}))")
                 }
                 TileUnaryOp::RoundTo(_) => a,
             }
@@ -3517,10 +3526,10 @@ fn emit_tiled_gemm_desc_cpu(
     );
     let dec_b = match spec.weight_enc {
         QuantEncoding::Nvfp4 => format!(
-            "(siphon_cpu::e2m1_decode(({b_name}[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 1) + static_cast<size_t>(kk >> 1)] >> ((kk & 1) * 4)) & 0xfu) * siphon_cpu::e4m3_to_f32(b_scales[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 4) + static_cast<size_t>(kk >> 4)]))"
+            "(kE2m1Lut[({b_name}[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 1) + static_cast<size_t>(kk >> 1)] >> ((kk & 1) * 4)) & 0xfu] * e4m3_to_f32(b_scales[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 4) + static_cast<size_t>(kk >> 4)]))"
         ),
         QuantEncoding::Mxfp8 => format!(
-            "(siphon_cpu::e4m3_to_f32({b_name}[static_cast<size_t>(c_col) * static_cast<size_t>({k_name}) + static_cast<size_t>(kk)]) * siphon_cpu::ue8m0_to_f32(b_scales[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 5) + static_cast<size_t>(kk >> 5)]))"
+            "(e4m3_to_f32({b_name}[static_cast<size_t>(c_col) * static_cast<size_t>({k_name}) + static_cast<size_t>(kk)]) * ue8m0_to_f32(b_scales[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 5) + static_cast<size_t>(kk >> 5)]))"
         ),
         _ => cpu_decode_elem(
             spec.weight_enc,
@@ -3882,17 +3891,17 @@ fn emit_scan_cpu(
 
 fn cpu_decode_elem(enc: QuantEncoding, raw: &str) -> String {
     match enc {
-        QuantEncoding::Bf16 => format!("siphon_cpu::bf16_to_f32({raw})"),
-        QuantEncoding::F16 => format!("siphon_cpu::f16_to_f32({raw})"),
-        QuantEncoding::Fp8E4m3 => format!("siphon_cpu::e4m3_to_f32({raw})"),
+        QuantEncoding::Bf16 => format!("bf16_to_f32({raw})"),
+        QuantEncoding::F16 => format!("f16_to_f32({raw})"),
+        QuantEncoding::Fp8E4m3 => format!("e4m3_to_f32({raw})"),
         _ => format!("static_cast<float>({raw})"),
     }
 }
 
 fn cpu_encode_elem(enc: QuantEncoding, val: &str) -> String {
     match enc {
-        QuantEncoding::Bf16 => format!("siphon_cpu::f32_to_bf16({val})"),
-        QuantEncoding::F16 => format!("siphon_cpu::f32_to_f16({val})"),
+        QuantEncoding::Bf16 => format!("f32_to_bf16_bits({val})"),
+        QuantEncoding::F16 => format!("f32_to_f16_bits({val})"),
         _ => format!("static_cast<{}>({val})", enc.cpp_storage_type()),
     }
 }

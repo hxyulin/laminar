@@ -1,0 +1,239 @@
+mod blocks {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Shared)?;
+        words.push_str("shared\0")?;
+        words.push(Kind::TileView)?;
+        words.push_str("TileView\0")?;
+        words.push(Kind::Let)?;
+        words.push_str("let\0")?;
+        words.push(Kind::UniformIf)?;
+        words.push_str("if_uniform\0")?;
+        words.push(Kind::UniformFor)?;
+        words.push_str("for_uniform\0")?;
+        words.push(Kind::LaneIf)?;
+        words.push_str("lane_if\0")?;
+        words.push(Kind::LaneFor)?;
+        words.push_str("lane_for\0")?;
+        words.push(Kind::Sync)?;
+        words.push_str("sync\0")?;
+        words.push(Kind::PdlWait)?;
+        words.push_str("pdl_wait\0")?;
+        words.push(Kind::PdlTrigger)?;
+        words.push_str("pdl_trigger\0")?;
+        words.push(Kind::AsyncCopy)?;
+        words.push_str("async_copy\0")?;
+        words.push(Kind::AsyncCommit)?;
+        words.push_str("async_commit\0")?;
+        words.push(Kind::AsyncWait)?;
+        words.push_str("async_wait\0")?;
+        words.push(Kind::MmaTile)?;
+        words.push_str("mma_tile\0")?;
+        words.push(Kind::CopyTile)?;
+        words.push_str("copy_tile\0")?;
+        words.push(Kind::FragZero)?;
+        words.push_str("frag_zero\0")?;
+        words.push(Kind::MmaAccum)?;
+        words.push_str("mma_accum\0")?;
+        words.push(Kind::FragStore)?;
+        words.push_str("frag_store\0")?;
+        words.push(Kind::Local)?;
+        words.push_str("local\0")?;
+        words.push(Kind::ComptimeIf)?;
+        words.push_str("comptime_if\0")?;
+        words.push(Kind::ComptimeFor)?;
+        words.push_str("comptime_for\0")?;
+        words.push(Kind::AtomicAdd)?;
+        words.push_str("atomic_add\0")?;
+        words.push(Kind::VecStore)?;
+        words.push_str("vec_store\0")?;
+        words.push(Kind::Store)?;
+        words.push_str("store\0")?;
+        words.push(Kind::Comment)?;
+        words.push_str("comment\0")?;
+        words.push(Kind::If)?;
+        words.push_str("if\0")?;
+        words.push(Kind::For)?;
+        words.push_str("for\0")?;
+        words.push(Kind::Return)?;
+        words.push_str("return\0")?;
+        words.push(Kind::Comptime)?;
+        words.push_str("comptime\0")?;
+        return words.len();
+    }
+
+    fn collective(tokens: &[u32]) -> u32 {
+        let tag = tokens[0];
+        if tag == Kind::UniformIf {
+            return BlockEvent::UniformIf;
+        }
+        if tag == Kind::UniformFor {
+            return BlockEvent::UniformFor;
+        }
+        if tag == Kind::Sync {
+            return BlockEvent::Sync;
+        }
+        if tag == Kind::PdlWait {
+            return BlockEvent::PdlWait;
+        }
+        if tag == Kind::PdlTrigger {
+            return BlockEvent::PdlTrigger;
+        }
+        if tag == Kind::AsyncCopy {
+            return BlockEvent::AsyncCopy;
+        }
+        if tag == Kind::AsyncCommit {
+            return BlockEvent::AsyncCommit;
+        }
+        if tag == Kind::AsyncWait {
+            return BlockEvent::AsyncWait;
+        }
+        if tag == Kind::MmaTile {
+            return BlockEvent::MmaTile;
+        }
+        if tag == Kind::CopyTile {
+            if tokens[1] == Kind::LParen {
+                return BlockEvent::CopyTileSugar;
+            }
+            return BlockEvent::CopyTile;
+        }
+        if tag == Kind::FragZero {
+            return BlockEvent::FragZero;
+        }
+        if tag == Kind::MmaAccum {
+            if tokens[1] == Kind::LParen {
+                return BlockEvent::MmaAccumSugar;
+            }
+            return BlockEvent::MmaAccum;
+        }
+        if tag == Kind::FragStore {
+            if tokens[1] == Kind::LParen {
+                return BlockEvent::FragStoreSugar;
+            }
+            return BlockEvent::FragStore;
+        }
+        return BlockEvent::None;
+    }
+
+    fn head(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[0];
+        if items::ident(tag) == 0 {
+            return syntax::fail(0, BlockIssue::Statement, &mut out);
+        }
+        let lane = request == Request::LaneStmt;
+        let op = collective(&tokens);
+        if lane * (op + (tag == Kind::Return) + (tag == Kind::Shared)) {
+            return syntax::fail(0, BlockIssue::Collective, &mut out);
+        }
+        if op {
+            return op;
+        }
+        if (request == Request::TopStmt) * (tag == Kind::Shared) {
+            return BlockEvent::Shared;
+        }
+        if tag == Kind::Let {
+            if (lane == 0) * (tokens.len() >= 4) {
+                if items::ident(tokens[1]) * (tokens[2] == Kind::Eq) * (tokens[3] == Kind::TileView) {
+                    return BlockEvent::TileView;
+                }
+            }
+            return BlockEvent::Let;
+        }
+        if (tag == Kind::LaneIf) + lane * (tag == Kind::If) {
+            return BlockEvent::LaneIf;
+        }
+        if (tag == Kind::LaneFor) + lane * (tag == Kind::For) {
+            return BlockEvent::LaneFor;
+        }
+        if tag == Kind::Local {
+            return BlockEvent::Local;
+        }
+        if (tag == Kind::ComptimeIf) + (tag == Kind::Comptime) * (tokens[1] == Kind::If) {
+            return BlockEvent::ComptimeIf;
+        }
+        if (tag == Kind::ComptimeFor) + (tag == Kind::Comptime) * (tokens[1] == Kind::For) {
+            return BlockEvent::ComptimeFor;
+        }
+        if tag == Kind::AtomicAdd {
+            return BlockEvent::AtomicAdd;
+        }
+        if tag == Kind::VecStore {
+            return BlockEvent::VecStore;
+        }
+        if (tag == Kind::Store) * (tokens[1] == Kind::Lt) {
+            return BlockEvent::Store;
+        }
+        if (tag == Kind::Comment) * (tokens[1] == Kind::LParen) {
+            return BlockEvent::Comment;
+        }
+        if tokens[1] == Kind::Eq {
+            return BlockEvent::Assign;
+        }
+        if tokens[1] == Kind::LBracket {
+            return BlockEvent::IndexedStore;
+        }
+        return syntax::fail(0, BlockIssue::Unexpected, &mut out);
+    }
+
+    fn sync_args(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if items::ident(tokens[2]) == 0 {
+            return syntax::fail(2, BlockIssue::Scope, &mut out);
+        }
+        syntax::emit(BlockEvent::Scope, 2, &mut out);
+        if tokens[3] != Kind::Comma {
+            return syntax::fail(3, BlockIssue::Comma, &mut out);
+        }
+        if items::ident(tokens[4]) == 0 {
+            return syntax::fail(4, BlockIssue::Space, &mut out);
+        }
+        syntax::emit(BlockEvent::Space, 4, &mut out);
+        if tokens[5] != Kind::Comma {
+            return 5;
+        }
+        if tokens[6] == Kind::RParen {
+            return 6;
+        }
+        if items::ident(tokens[6]) == 0 {
+            return syntax::fail(6, BlockIssue::SyncKind, &mut out);
+        }
+        return syntax::emit(BlockEvent::SyncKind, 6, &mut out);
+    }
+
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let op = head(request, &tokens, &mut out);
+        if out[2] {
+            return 0;
+        }
+        syntax::emit(op, 0, &mut out);
+        let empty = (op == BlockEvent::PdlWait) + (op == BlockEvent::PdlTrigger) + (op == BlockEvent::AsyncCommit);
+        if empty + (op == BlockEvent::Sync) + (op == BlockEvent::Comment) + (op == BlockEvent::AsyncWait) == 0 {
+            return 1;
+        }
+        if tokens[1] != Kind::LParen {
+            return syntax::fail(1, BlockIssue::LParen, &mut out);
+        }
+        let mut i = 2;
+        if op == BlockEvent::Sync {
+            i = sync_args(&tokens, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        if op == BlockEvent::Comment {
+            if tokens[i] != Kind::String {
+                return syntax::fail(i, BlockIssue::Text, &mut out);
+            }
+            i = syntax::emit(BlockEvent::Text, i, &mut out);
+        }
+        if op == BlockEvent::AsyncWait {
+            syntax::emit(BlockEvent::Pending, i, &mut out);
+            i = bindings::constant(&tokens, i);
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, BlockIssue::RParen, &mut out);
+        }
+        if tokens[i + 1] != Kind::Semi {
+            return syntax::fail(i + 1, BlockIssue::Semi, &mut out);
+        }
+        return i + 2;
+    }
+}

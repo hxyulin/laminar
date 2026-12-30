@@ -2,11 +2,15 @@
 //! and target-arch / backend `comptime_if` / `comptime if` specialization
 //! (`lang/block_parser.rs`, `lang/block_printer.rs`, `dsl/block_comptime.rs`).
 
+mod support;
+
 use std::collections::BTreeMap;
+
+use support::emit_enabled_backends;
 
 use laminar_core::{
     dsl::{
-        BlockKernel, EvalPrecision, EvalScalar, KernelBody, ScalarType, TargetArch,
+        EvalPrecision, EvalScalar, KernelBody, ScalarType, TargetArch,
         block_comptime::{
             BlockComptimeValue, ComptimePredicate, TargetBackend, has_unspecialized_comptime,
             specialize_block_kernel, specialize_block_kernel_for_target, target_comptime_env,
@@ -20,72 +24,6 @@ use laminar_core::{
         parse_lam_module_unresolved, parse_lam_single, print_block_kernel_source,
     },
 };
-
-fn emit_all_five_backends(kernel: &BlockKernel) -> BTreeMap<&'static str, String> {
-    let mut out = BTreeMap::new();
-
-    #[cfg(feature = "backend-cuda")]
-    {
-        let mut cuda = String::new();
-        laminar_core::dsl::emit_block_kernel_cuda(&mut cuda, kernel, false, kernel.pdl.enabled);
-        assert!(
-            cuda.contains(&kernel.name),
-            "CUDA source missing kernel name `{}`",
-            kernel.name
-        );
-        out.insert("cuda", cuda);
-    }
-
-    #[cfg(feature = "backend-rocm")]
-    {
-        let mut rocm = String::new();
-        laminar_core::dsl::emit_block_rocm::emit_block_kernel_rocm(&mut rocm, kernel);
-        assert!(
-            rocm.contains(&kernel.name),
-            "ROCm source missing kernel name `{}`",
-            kernel.name
-        );
-        out.insert("rocm", rocm);
-    }
-
-    #[cfg(feature = "backend-metal")]
-    {
-        let mut metal = String::new();
-        laminar_core::dsl::emit_block_kernel_metal(&mut metal, kernel);
-        assert!(
-            metal.contains(&kernel.name),
-            "Metal source missing kernel name `{}`",
-            kernel.name
-        );
-        out.insert("metal", metal);
-    }
-
-    #[cfg(feature = "backend-vulkan")]
-    {
-        let mut vk = String::new();
-        laminar_core::dsl::emit_block_kernel_vulkan(&mut vk, kernel);
-        assert!(
-            vk.contains("layout(local_size_x"),
-            "Vulkan source missing workgroup size for `{}`",
-            kernel.name
-        );
-        out.insert("vulkan", vk);
-    }
-
-    #[cfg(feature = "backend-cpu-cpp")]
-    {
-        let mut cpu = String::new();
-        laminar_core::dsl::emit_block_kernel_cpu(&mut cpu, kernel, ["1u", "1u", "1u"]);
-        assert!(
-            cpu.contains(&kernel.name),
-            "CPU source missing kernel name `{}`",
-            kernel.name
-        );
-        out.insert("cpu", cpu);
-    }
-
-    out
-}
 
 fn encode_values(values: &[f64], ty: ScalarType) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -280,8 +218,7 @@ for comptime T in [bf16, f16, f32] {
         }
 
         // Emit across CUDA, ROCm, Metal, Vulkan, CPU.
-        let emitted = emit_all_five_backends(&verified);
-        assert!(emitted.len() >= 4, "expected multi-backend emission");
+        let emitted = emit_enabled_backends(&verified);
         for (backend, code) in &emitted {
             assert!(
                 !code.contains("comptime"),
@@ -520,7 +457,7 @@ export target_spec_op<bf16, 4, false> as target_spec_bf16_k4_nob;
         }
 
         // Emit across all 5 backends and verify target-specialized code markers!
-        let emitted = emit_all_five_backends(&specialized);
+        let emitted = emit_enabled_backends(&specialized);
         let (want_const, want_cpu_const) = match arch {
             TargetArch::CudaSm120a => ("10.0", "1.000000000e1f"),
             TargetArch::RocmGfx1201 => ("20.0", "2.000000000e1f"),
@@ -695,7 +632,7 @@ export reduce_act<bf16, 32, abs, 2> as reduce_abs_bf16;
         (got_silu - want_silu).abs() < 1e-3,
         "silu reduce mismatch: got={got_silu} want={want_silu}"
     );
-    emit_all_five_backends(&k_silu);
+    emit_enabled_backends(&k_silu);
 
     // 2. reduce_abs_bf16
     let KernelBody::BlockKernel(bk_abs) = &module.kernels[1].body else {
@@ -723,7 +660,7 @@ export reduce_act<bf16, 32, abs, 2> as reduce_abs_bf16;
         (got_abs - want_abs).abs() < 1e-3,
         "abs reduce mismatch: got={got_abs} want={want_abs}"
     );
-    emit_all_five_backends(&k_abs);
+    emit_enabled_backends(&k_abs);
 }
 
 #[test]
@@ -950,6 +887,6 @@ export tiled_mma_gen<f16, false> as tiled_mma_f16_linear;
         let mut verified = (**bk).clone();
         run_block_passes(&mut verified)
             .unwrap_or_else(|e| panic!("run_block_passes failed for `{}`: {e}", prog.name));
-        emit_all_five_backends(&verified);
+        emit_enabled_backends(&verified);
     }
 }

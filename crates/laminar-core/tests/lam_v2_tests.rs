@@ -7,11 +7,15 @@
 //! 4. Typed `SharedTile<T, M, N, swizzle = ...>` + `TileView` + `copy_tile` / `Frag` / `mma_accum` sugar.
 //! 5. Full Pass 0–4 verification, 5-backend emission, lossless `laminar fmt`, and FP64 oracle parity.
 
+mod support;
+
 use std::collections::BTreeMap;
+
+use support::emit_enabled_backends;
 
 use laminar_core::{
     dsl::{
-        BlockKernel, EvalPrecision, EvalScalar, KernelBody, ScalarType, SwizzleMode,
+        EvalPrecision, EvalScalar, KernelBody, ScalarType, SwizzleMode,
         block_comptime::specialize_block_kernel,
         block_passes::run_block_passes,
         eval_block_ir,
@@ -23,57 +27,6 @@ use laminar_core::{
         parse_lam_module_with_imports_vfs,
     },
 };
-
-fn emit_five_backends(kernel: &BlockKernel) -> BTreeMap<&'static str, String> {
-    let mut out = BTreeMap::new();
-
-    #[cfg(feature = "backend-cuda")]
-    {
-        let mut cuda = String::new();
-        laminar_core::dsl::emit_block_kernel_cuda(&mut cuda, kernel, false, kernel.pdl.enabled);
-        assert!(cuda.contains(&kernel.name), "CUDA missing {}", kernel.name);
-        out.insert("cuda", cuda);
-    }
-    #[cfg(feature = "backend-rocm")]
-    {
-        let mut rocm = String::new();
-        laminar_core::dsl::emit_block_rocm::emit_block_kernel_rocm(&mut rocm, kernel);
-        assert!(rocm.contains(&kernel.name), "ROCm missing {}", kernel.name);
-        out.insert("rocm", rocm);
-    }
-    #[cfg(feature = "backend-metal")]
-    {
-        let mut metal = String::new();
-        laminar_core::dsl::emit_block_kernel_metal(&mut metal, kernel);
-        assert!(
-            metal.contains(&kernel.name),
-            "Metal missing {}",
-            kernel.name
-        );
-        out.insert("metal", metal);
-    }
-    #[cfg(feature = "backend-vulkan")]
-    {
-        let mut vk = String::new();
-        laminar_core::dsl::emit_block_kernel_vulkan(&mut vk, kernel);
-        assert!(
-            vk.contains("layout(local_size_x"),
-            "Vulkan missing local_size_x for {}",
-            kernel.name
-        );
-        out.insert("vulkan", vk);
-    }
-    #[cfg(feature = "backend-cpu-cpp")]
-    {
-        let mut cpu = String::new();
-        laminar_core::dsl::emit_block_kernel_cpu(&mut cpu, kernel, ["1u", "1u", "1u"]);
-        assert!(cpu.contains(&kernel.name), "CPU missing {}", kernel.name);
-        out.insert("cpu", cpu);
-    }
-
-    assert!(out.len() >= 4, "expected multi-backend emission");
-    out
-}
 
 fn encode_bf16(vals: &[f64]) -> (Vec<u8>, Vec<f64>) {
     let mut bytes = Vec::with_capacity(vals.len() * 2);
@@ -188,7 +141,7 @@ export ct_demo<64> as ct_demo_64;
 
     let mut verified = specialize_block_kernel(bk, &BTreeMap::new()).expect("Pass 0");
     run_block_passes(&mut verified).expect("Passes 1-4");
-    emit_five_backends(&verified);
+    emit_enabled_backends(&verified);
 
     // Evaluate with n = 48 (chunks = cdiv(48, 32) = 2): lane i sums x[i] + (x[i+32] if i+32 < 48).
     let x_vals: Vec<f64> = (0..48).map(|i| f64::from(i + 1) * 0.5).collect();
@@ -307,7 +260,7 @@ kernel block_with_fns(
     };
     let mut bk_map = (**bk_map_src).clone();
     run_block_passes(&mut bk_map).expect("Passes 1-4 map_with_fns");
-    emit_five_backends(&bk_map);
+    emit_enabled_backends(&bk_map);
 
     let g_vals: Vec<f64> = (0..32).map(|i| (f64::from(i) - 16.0) * 0.3).collect();
     let u_vals: Vec<f64> = (0..32).map(|i| (f64::from(i % 7) - 3.0) * 1.1).collect();
@@ -339,7 +292,7 @@ kernel block_with_fns(
     };
     let mut bk_red = (**bk_red_src).clone();
     run_block_passes(&mut bk_red).expect("Passes 1-4 reduce_with_fns");
-    emit_five_backends(&bk_red);
+    emit_enabled_backends(&bk_red);
 
     // 3. `block { ... }` kernel with hygienic inline calls.
     let KernelBody::BlockKernel(bk_blk) = &module.kernels[2].body else {
@@ -347,7 +300,7 @@ kernel block_with_fns(
     };
     let mut verified_blk = (**bk_blk).clone();
     run_block_passes(&mut verified_blk).expect("Passes 1-4 block_with_fns");
-    emit_five_backends(&verified_blk);
+    emit_enabled_backends(&verified_blk);
 
     let mut y_blk = vec![0u8; 32 * 4];
     eval_block_ir(
@@ -423,7 +376,7 @@ kernel uniform_helper_ok(
     };
     let mut verified = (**bk).clone();
     run_block_passes(&mut verified).expect("Passes 1-4 uniform_helper_ok");
-    emit_five_backends(&verified);
+    emit_enabled_backends(&verified);
 
     let x_vals: Vec<f64> = (1..=32).map(f64::from).collect();
     let mut x_bytes = encode_f32(&x_vals);
@@ -607,7 +560,7 @@ export gemm_v2<Int4G128Codec, ep_relu2> as gemm_v2_int4_relu2;
 
         let mut verified = (**bk).clone();
         run_block_passes(&mut verified).expect("Passes 1-4 gemm_v2_bf16_id");
-        emit_five_backends(&verified);
+        emit_enabled_backends(&verified);
 
         let w_raw: Vec<f64> = (0..n * k)
             .map(|i| (((i * 7 + 3) % 17) as f64 - 8.0) * 0.0625)
@@ -655,7 +608,7 @@ export gemm_v2<Int4G128Codec, ep_relu2> as gemm_v2_int4_relu2;
 
         let mut verified = (**bk).clone();
         run_block_passes(&mut verified).expect("Passes 1-4 gemm_v2_fp8_silu");
-        emit_five_backends(&verified);
+        emit_enabled_backends(&verified);
 
         let mut w_u8 = Vec::with_capacity(n * k);
         let mut w_deq = Vec::with_capacity(n * k);
@@ -712,7 +665,7 @@ export gemm_v2<Int4G128Codec, ep_relu2> as gemm_v2_int4_relu2;
 
         let mut verified = (**bk).clone();
         run_block_passes(&mut verified).expect("Passes 1-4 gemm_v2_int4_relu2");
-        emit_five_backends(&verified);
+        emit_enabled_backends(&verified);
 
         let k_words = k / 8;
         let scales_raw: Vec<f64> = (0..n).map(|r| 0.125 * f64::from((r + 1) as u32)).collect();
@@ -851,7 +804,7 @@ export tiled_bf16_sugar<16, 16, 16> as tiled_bf16_16x16x16;
 
     let mut verified = (**bk).clone();
     run_block_passes(&mut verified).expect("Passes 1-4 tiled_bf16_16x16x16");
-    emit_five_backends(&verified);
+    emit_enabled_backends(&verified);
 
     // Evaluate with non-multiple-of-16 K tail (K = 24) to verify TileView auto row_limit/col_limit!
     let (m, n, k) = (12usize, 14usize, 24usize);
@@ -1007,7 +960,7 @@ kernel tiled_via_uniform_fn(
     };
     let mut verified = (**bk).clone();
     run_block_passes(&mut verified).expect("Passes 1-4 tiled_via_uniform_fn");
-    emit_five_backends(&verified);
+    emit_enabled_backends(&verified);
 
     let (m, n, k) = (16usize, 16usize, 32usize);
     let a_raw: Vec<f64> = (0..m * k)

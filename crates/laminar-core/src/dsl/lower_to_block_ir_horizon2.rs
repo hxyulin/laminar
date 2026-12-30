@@ -48,7 +48,17 @@ use crate::dsl::{
     spec::QuantEncoding,
 };
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "backend-cuda",
+    feature = "backend-keel",
+    feature = "backend-metal",
+    feature = "backend-vulkan",
+    feature = "backend-rocm",
+    feature = "backend-cpu-cpp",
+    feature = "backend-level-zero",
+    feature = "backend-wgsl"
+))]
 #[path = "lower_to_block_ir_horizon2_tests.rs"]
 mod tests;
 

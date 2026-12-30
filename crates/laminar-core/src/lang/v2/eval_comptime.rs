@@ -3,12 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use super::{FnDef, FnKind, FnParamType, V2Registry};
+use super::{ExpansionRegistry, FnKind, FnParamType};
 use crate::lang::{
     ParseError, Span,
     cursor::TokenCursor,
-    generics::{ComptimeValue, is_valid_lam_dtype},
-    lexer::{TokenKind, tokenize},
+    generics::{ComptimeUnaryOp, ComptimeValue, is_valid_lam_dtype},
+    lexer::TokenKind,
+    parser::COMPTIME_FUNCTION_BATCH,
 };
 
 /// Maximum evaluation steps per top-level `comptime fn` invocation to prevent non-termination.
@@ -21,7 +22,7 @@ const MAX_CALL_DEPTH: usize = 64;
 pub(crate) fn eval_comptime_fn_call(
     fn_name: &str,
     args: &[ComptimeValue],
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
 ) -> Result<ComptimeValue, ParseError> {
     let mut fuel = MAX_COMPTIME_FUEL;
@@ -33,10 +34,10 @@ pub(crate) fn eval_comptime_fn_call(
 pub(crate) fn eval_codec_assoc(
     codec_name: &str,
     member: &str,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
 ) -> Result<ComptimeValue, ParseError> {
-    let Some(codec) = registry.lookup_codec(codec_name) else {
+    let Some(codec) = registry.items.lookup_codec(codec_name) else {
         return Err(ParseError::new(
             span,
             format!("unknown codec `{codec_name}` in `{codec_name}::{member}`"),
@@ -62,7 +63,7 @@ pub(crate) fn eval_codec_assoc(
 /// and `Codec::const`) directly from a [`TokenCursor`], returning `u64`.
 pub(in crate::lang) fn eval_const_u64_tokens(
     cur: &mut TokenCursor<'_>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     what: &str,
 ) -> Result<u64, ParseError> {
     let span = cur.peek().span;
@@ -91,7 +92,7 @@ pub(in crate::lang) fn eval_const_u64_tokens(
 /// Evaluates a constant `u32` expression from `cur`.
 pub(in crate::lang) fn eval_const_u32_tokens(
     cur: &mut TokenCursor<'_>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     what: &str,
 ) -> Result<u32, ParseError> {
     let span = cur.peek().span;
@@ -102,7 +103,7 @@ pub(in crate::lang) fn eval_const_u32_tokens(
 /// Evaluates a constant `usize` expression from `cur`.
 pub(in crate::lang) fn eval_const_usize_tokens(
     cur: &mut TokenCursor<'_>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     what: &str,
 ) -> Result<usize, ParseError> {
     let span = cur.peek().span;
@@ -114,7 +115,7 @@ pub(in crate::lang) fn eval_const_usize_tokens(
 fn eval_comptime_fn_inner(
     fn_name: &str,
     args: &[ComptimeValue],
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
     fuel: &mut usize,
     depth: usize,
@@ -127,7 +128,7 @@ fn eval_comptime_fn_inner(
             ),
         ));
     }
-    let Some(def) = registry.lookup_fn(fn_name) else {
+    let Some(def) = registry.items.lookup_fn(fn_name) else {
         return Err(ParseError::new(
             span,
             format!("unknown `comptime fn` `{fn_name}`"),
@@ -155,11 +156,11 @@ fn eval_comptime_fn_inner(
 
     let mut env = BTreeMap::new();
     for (param, arg) in def.params.iter().zip(args.iter()) {
-        let coerced = coerce_ct_value(def, &param.ty, arg.clone(), span)?;
+        let coerced = registry.coerce_ct_value(def, &param.ty, arg, span)?;
         env.insert(param.name.clone(), coerced);
     }
 
-    let mut tokens = tokenize(&def.body_source)?;
+    let mut tokens = registry.tokenize(&def.body_source)?;
     let line_offset = def.body_start_line.saturating_sub(1);
     for t in &mut tokens {
         t.span.line += line_offset;
@@ -182,68 +183,9 @@ fn eval_comptime_fn_inner(
         }
     };
     if let Some(ret_ty) = &def.ret_type {
-        coerce_ct_value(def, &FnParamType::Scalar(ret_ty.clone()), result, span)
+        registry.coerce_ct_value(def, &FnParamType::Scalar(ret_ty.clone()), &result, span)
     } else {
         Ok(result)
-    }
-}
-
-fn coerce_ct_value(
-    def: &FnDef,
-    ty: &FnParamType,
-    val: ComptimeValue,
-    span: Span,
-) -> Result<ComptimeValue, ParseError> {
-    let FnParamType::Scalar(tname) = ty else {
-        return Err(ParseError::new(
-            span,
-            format!(
-                "`comptime fn {}` does not support reference types",
-                def.name
-            ),
-        ));
-    };
-    match (tname.as_str(), val) {
-        ("u32", ComptimeValue::Int(n)) => {
-            if u32::try_from(n).is_err() {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "`comptime fn {}` value `{n}` out of range for `u32`",
-                        def.name
-                    ),
-                ));
-            }
-            Ok(ComptimeValue::Int(n))
-        }
-        ("i32", ComptimeValue::Int(n)) => {
-            if i32::try_from(n).is_err() {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "`comptime fn {}` value `{n}` out of range for `i32`",
-                        def.name
-                    ),
-                ));
-            }
-            Ok(ComptimeValue::Int(n))
-        }
-        ("u64" | "i64" | "u16" | "i16" | "u8" | "i8", ComptimeValue::Int(n)) => {
-            Ok(ComptimeValue::Int(n))
-        }
-        ("bool", ComptimeValue::Bool(b)) => Ok(ComptimeValue::Bool(b)),
-        ("str", ComptimeValue::Str(s)) => Ok(ComptimeValue::Str(s)),
-        ("dtype", ComptimeValue::Dtype(d)) => Ok(ComptimeValue::Dtype(d)),
-        ("dtype", ComptimeValue::Ident(d)) if is_valid_lam_dtype(&d) => Ok(ComptimeValue::Dtype(d)),
-        ("ident", ComptimeValue::Ident(s) | ComptimeValue::Dtype(s)) => Ok(ComptimeValue::Ident(s)),
-        (expected, other) => Err(ParseError::new(
-            span,
-            format!(
-                "`comptime fn {}` expected `{expected}`, found `{}`",
-                def.name,
-                other.display_text()
-            ),
-        )),
     }
 }
 
@@ -254,7 +196,7 @@ enum BlockFlow {
 }
 
 struct CtEval<'a> {
-    registry: &'a V2Registry,
+    registry: &'a ExpansionRegistry<'a>,
     env: BTreeMap<String, ComptimeValue>,
     fuel: &'a mut usize,
     depth: usize,
@@ -524,38 +466,44 @@ impl CtEval<'_> {
         };
         let end = self.eval_int(cur, false)?;
         let body_pos = *cur.pos;
-        let end_val = if inclusive {
-            end.saturating_add(1)
-        } else {
-            end
-        };
-        if start >= end_val {
-            Self::skip_balanced_block(cur)?;
-            return Ok(None);
-        }
         let saved = self.env.get(&var).cloned();
-        let mut after_pos = body_pos;
-        for idx in start..end_val {
-            self.tick(fspan)?;
-            self.env.insert(var.clone(), ComptimeValue::Int(idx));
-            *cur.pos = body_pos;
-            if let BlockFlow::Return(v) = self.eval_block(cur)? {
-                if let Some(prev) = saved {
-                    self.env.insert(var, prev);
-                } else {
-                    self.env.remove(&var);
+        let mut first = start;
+        let result = 'batches: loop {
+            let values = self
+                .registry
+                .range_values(first, end, inclusive, true, fspan)?;
+            if values.is_empty() {
+                if *cur.pos == body_pos {
+                    Self::skip_balanced_block(cur)?;
                 }
-                return Ok(Some(v));
+                break None;
             }
-            after_pos = *cur.pos;
-        }
-        *cur.pos = after_pos;
+            for &idx in &values {
+                self.tick(fspan)?;
+                self.env.insert(var.clone(), ComptimeValue::Int(idx));
+                *cur.pos = body_pos;
+                if let BlockFlow::Return(v) = self.eval_block(cur)? {
+                    break 'batches Some(v);
+                }
+            }
+            if values.len() < COMPTIME_FUNCTION_BATCH {
+                break None;
+            }
+            // Inclusive ranges may reach i64::MAX. Do not form end + 1.
+            let Some(next) = values.last().and_then(|n| n.checked_add(1)) else {
+                break None;
+            };
+            if next <= first {
+                return Err(ParseError::new(fspan, "invalid generic expansion decision"));
+            }
+            first = next;
+        };
         if let Some(prev) = saved {
             self.env.insert(var, prev);
         } else {
             self.env.remove(&var);
         }
-        Ok(None)
+        Ok(result)
     }
 
     fn eval_int(&mut self, cur: &mut TokenCursor<'_>, stop_at_gt: bool) -> Result<i64, ParseError> {
@@ -600,26 +548,26 @@ impl CtEval<'_> {
         loop {
             let span = cur.peek().span;
             let (op, prec, width) = match cur.peek().kind {
-                TokenKind::OrOr => (CtBinOp::Or, 1, 1),
-                TokenKind::AndAnd => (CtBinOp::And, 2, 1),
-                TokenKind::EqEq => (CtBinOp::Eq, 3, 1),
-                TokenKind::BangEq => (CtBinOp::Ne, 3, 1),
-                TokenKind::Le => (CtBinOp::Le, 3, 1),
-                TokenKind::Ge => (CtBinOp::Ge, 3, 1),
-                TokenKind::Lt if cur.at_adjacent_shift(&TokenKind::Lt) => (CtBinOp::Shl, 7, 2),
+                TokenKind::OrOr => (ConstantOp::Or, 1, 1),
+                TokenKind::AndAnd => (ConstantOp::And, 2, 1),
+                TokenKind::EqEq => (ConstantOp::Eq, 3, 1),
+                TokenKind::BangEq => (ConstantOp::Ne, 3, 1),
+                TokenKind::Le => (ConstantOp::Le, 3, 1),
+                TokenKind::Ge => (ConstantOp::Ge, 3, 1),
+                TokenKind::Lt if cur.at_adjacent_shift(&TokenKind::Lt) => (ConstantOp::Shl, 7, 2),
                 TokenKind::Gt if !stop_at_gt && cur.at_adjacent_shift(&TokenKind::Gt) => {
-                    (CtBinOp::Shr, 7, 2)
+                    (ConstantOp::Shr, 7, 2)
                 }
-                TokenKind::Lt => (CtBinOp::Lt, 3, 1),
-                TokenKind::Gt if !stop_at_gt => (CtBinOp::Gt, 3, 1),
-                TokenKind::Pipe => (CtBinOp::BitOr, 4, 1),
-                TokenKind::Caret => (CtBinOp::BitXor, 5, 1),
-                TokenKind::Amp => (CtBinOp::BitAnd, 6, 1),
-                TokenKind::Plus => (CtBinOp::Add, 8, 1),
-                TokenKind::Minus => (CtBinOp::Sub, 8, 1),
-                TokenKind::Star => (CtBinOp::Mul, 9, 1),
-                TokenKind::Slash => (CtBinOp::Div, 9, 1),
-                TokenKind::Percent => (CtBinOp::Rem, 9, 1),
+                TokenKind::Lt => (ConstantOp::Lt, 3, 1),
+                TokenKind::Gt if !stop_at_gt => (ConstantOp::Gt, 3, 1),
+                TokenKind::Pipe => (ConstantOp::BitOr, 4, 1),
+                TokenKind::Caret => (ConstantOp::BitXor, 5, 1),
+                TokenKind::Amp => (ConstantOp::BitAnd, 6, 1),
+                TokenKind::Plus => (ConstantOp::Add, 8, 1),
+                TokenKind::Minus => (ConstantOp::Sub, 8, 1),
+                TokenKind::Star => (ConstantOp::Mul, 9, 1),
+                TokenKind::Slash => (ConstantOp::Div, 9, 1),
+                TokenKind::Percent => (ConstantOp::Rem, 9, 1),
                 _ => break,
             };
             if prec < min_prec {
@@ -629,39 +577,20 @@ impl CtEval<'_> {
                 cur.bump();
             }
             let rhs = self.eval_binary(cur, prec + 1, stop_at_gt)?;
-            lhs = apply_bin(op, lhs, rhs, span)?;
+            lhs = apply_bin(self.registry.constant_evaluator, op, &lhs, &rhs, span)?;
         }
         Ok(lhs)
     }
 
     fn eval_unary(&mut self, cur: &mut TokenCursor<'_>) -> Result<ComptimeValue, ParseError> {
-        if cur.at(&TokenKind::Minus) {
-            let sp = cur.bump().span;
-            match self.eval_unary(cur)? {
-                ComptimeValue::Int(n) => Ok(ComptimeValue::Int(n.wrapping_neg())),
-                other => Err(ParseError::new(
-                    sp,
-                    format!(
-                        "unary `-` requires integer operand, found `{}`",
-                        other.display_text()
-                    ),
-                )),
-            }
-        } else if cur.at(&TokenKind::Bang) {
-            let sp = cur.bump().span;
-            match self.eval_unary(cur)? {
-                ComptimeValue::Bool(b) => Ok(ComptimeValue::Bool(!b)),
-                other => Err(ParseError::new(
-                    sp,
-                    format!(
-                        "unary `!` requires bool operand, found `{}`",
-                        other.display_text()
-                    ),
-                )),
-            }
-        } else {
-            self.eval_primary(cur)
-        }
+        let op = match cur.peek().kind {
+            TokenKind::Minus => ComptimeUnaryOp::Neg,
+            TokenKind::Bang => ComptimeUnaryOp::Not,
+            _ => return self.eval_primary(cur),
+        };
+        let span = cur.bump().span;
+        let operand = self.eval_unary(cur)?;
+        self.registry.eval_unary_value(op, &operand, span)
     }
 
     #[expect(
@@ -748,7 +677,7 @@ impl CtEval<'_> {
                 if cur.at(&TokenKind::LParen) {
                     let args = self.parse_call_args(cur)?;
                     // Built-in comptime helper intrinsics
-                    if let Some(val) = eval_builtin_comptime_call(&name, &args, tok.span)? {
+                    if let Some(val) = self.registry.eval_builtin(&name, &args, tok.span)? {
                         return Ok(val);
                     }
                     return eval_comptime_fn_inner(
@@ -797,154 +726,126 @@ impl CtEval<'_> {
     }
 }
 
-fn eval_builtin_comptime_call(
-    name: &str,
-    args: &[ComptimeValue],
-    span: Span,
-) -> Result<Option<ComptimeValue>, ParseError> {
-    match name {
-        "u32" | "i32" | "i64" | "u64" => {
-            if args.len() != 1 {
-                return Err(ParseError::new(
-                    span,
-                    format!("`{name}(...)` expects 1 argument, got {}", args.len()),
-                ));
-            }
-            match &args[0] {
-                ComptimeValue::Int(n) => Ok(Some(ComptimeValue::Int(*n))),
-                ComptimeValue::Bool(b) => Ok(Some(ComptimeValue::Int(i64::from(*b)))),
-                other => Err(ParseError::new(
-                    span,
-                    format!("cannot cast `{}` to `{name}`", other.display_text()),
-                )),
-            }
-        }
-        "min" | "max" => {
-            if args.len() != 2 {
-                return Err(ParseError::new(
-                    span,
-                    format!("`{name}(a, b)` expects 2 arguments, got {}", args.len()),
-                ));
-            }
-            if let (ComptimeValue::Int(a), ComptimeValue::Int(b)) = (&args[0], &args[1]) {
-                let res = if name == "min" {
-                    (*a).min(*b)
-                } else {
-                    (*a).max(*b)
-                };
-                Ok(Some(ComptimeValue::Int(res)))
-            } else {
-                Err(ParseError::new(
-                    span,
-                    format!("`{name}` requires integer arguments"),
-                ))
-            }
-        }
-        _ => Ok(None),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CtBinOp {
+/// Binary operation in a compile-time function or constant token expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstantOp {
+    /// Integer addition or string concatenation.
     Add,
+    /// Integer subtraction.
     Sub,
+    /// Integer multiplication.
     Mul,
+    /// Signed integer division.
     Div,
+    /// Signed integer remainder.
     Rem,
+    /// Bitwise AND.
     BitAnd,
+    /// Bitwise OR.
     BitOr,
+    /// Bitwise exclusive OR.
     BitXor,
+    /// Left shift.
     Shl,
+    /// Arithmetic right shift.
     Shr,
+    /// Equality of tagged values.
     Eq,
+    /// Inequality of tagged values.
     Ne,
+    /// Less than.
     Lt,
+    /// Less than or equal.
     Le,
+    /// Greater than.
     Gt,
+    /// Greater than or equal.
     Ge,
+    /// Logical AND.
     And,
+    /// Logical OR.
     Or,
 }
 
+/// Result or source-level error for a compile-time operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstantDecision {
+    /// The computed value.
+    Value(ComptimeValue),
+    /// Division with a zero divisor.
+    DivisionByZero,
+    /// Remainder with a zero divisor.
+    RemainderByZero,
+    /// Shift count outside the unsigned 32-bit range.
+    InvalidShift,
+    /// The operand types do not support this operation.
+    Incompatible,
+}
+
+/// Compute a binary result from two fully evaluated compile-time operands.
+pub type ConstantEvaluator<'a> =
+    dyn Fn(ConstantOp, &ComptimeValue, &ComptimeValue) -> Result<ConstantDecision, ParseError> + 'a;
+
 fn apply_bin(
-    op: CtBinOp,
-    lhs: ComptimeValue,
-    rhs: ComptimeValue,
+    evaluator: Option<&ConstantEvaluator<'_>>,
+    op: ConstantOp,
+    lhs: &ComptimeValue,
+    rhs: &ComptimeValue,
     span: Span,
 ) -> Result<ComptimeValue, ParseError> {
-    match (op, lhs, rhs) {
-        (CtBinOp::Add, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a.wrapping_add(b)))
+    use ConstantDecision as D;
+    let decision = match evaluator {
+        Some(evaluate) => evaluate(op, lhs, rhs)?,
+        None => evaluate_binary(op, lhs, rhs),
+    };
+    let message = match decision {
+        D::Value(value) => return Ok(value),
+        D::DivisionByZero => "comptime division by zero".to_owned(),
+        D::RemainderByZero => "comptime remainder by zero".to_owned(),
+        D::InvalidShift => format!("invalid negative shift amount `{}`", rhs.display_text()),
+        D::Incompatible => format!(
+            "incompatible operands `{}` and `{}` in comptime binary expression",
+            lhs.display_text(),
+            rhs.display_text()
+        ),
+    };
+    Err(ParseError::new(span, message))
+}
+
+fn evaluate_binary(op: ConstantOp, lhs: &ComptimeValue, rhs: &ComptimeValue) -> ConstantDecision {
+    use ComptimeValue::{Bool, Int, Str};
+    use ConstantDecision as D;
+    use ConstantOp as Op;
+    D::Value(match (op, lhs, rhs) {
+        (Op::Add, Int(a), Int(b)) => Int(a.wrapping_add(*b)),
+        (Op::Add, Str(a), Str(b)) => Str(format!("{a}{b}")),
+        (Op::Sub, Int(a), Int(b)) => Int(a.wrapping_sub(*b)),
+        (Op::Mul, Int(a), Int(b)) => Int(a.wrapping_mul(*b)),
+        (Op::Div, Int(_), Int(0)) => return D::DivisionByZero,
+        (Op::Div, Int(a), Int(b)) => Int(a.wrapping_div(*b)),
+        (Op::Rem, Int(_), Int(0)) => return D::RemainderByZero,
+        (Op::Rem, Int(a), Int(b)) => Int(a.wrapping_rem(*b)),
+        (Op::BitAnd, Int(a), Int(b)) => Int(a & b),
+        (Op::BitOr, Int(a), Int(b)) => Int(a | b),
+        (Op::BitXor, Int(a), Int(b)) => Int(a ^ b),
+        (Op::Shl | Op::Shr, Int(a), Int(b)) => {
+            let Ok(sh) = u32::try_from(*b) else {
+                return D::InvalidShift;
+            };
+            Int(if op == Op::Shl {
+                a.wrapping_shl(sh)
+            } else {
+                a.wrapping_shr(sh)
+            })
         }
-        (CtBinOp::Add, ComptimeValue::Str(a), ComptimeValue::Str(b)) => {
-            Ok(ComptimeValue::Str(format!("{a}{b}")))
-        }
-        (CtBinOp::Sub, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a.wrapping_sub(b)))
-        }
-        (CtBinOp::Mul, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a.wrapping_mul(b)))
-        }
-        (CtBinOp::Div, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            if b == 0 {
-                return Err(ParseError::new(span, "comptime division by zero"));
-            }
-            Ok(ComptimeValue::Int(a / b))
-        }
-        (CtBinOp::Rem, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            if b == 0 {
-                return Err(ParseError::new(span, "comptime remainder by zero"));
-            }
-            Ok(ComptimeValue::Int(a % b))
-        }
-        (CtBinOp::BitAnd, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a & b))
-        }
-        (CtBinOp::BitOr, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a | b))
-        }
-        (CtBinOp::BitXor, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a ^ b))
-        }
-        (CtBinOp::Shl, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            let sh = u32::try_from(b).map_err(|_| {
-                ParseError::new(span, format!("invalid negative shift amount `{b}`"))
-            })?;
-            Ok(ComptimeValue::Int(a.wrapping_shl(sh)))
-        }
-        (CtBinOp::Shr, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            let sh = u32::try_from(b).map_err(|_| {
-                ParseError::new(span, format!("invalid negative shift amount `{b}`"))
-            })?;
-            Ok(ComptimeValue::Int(a.wrapping_shr(sh)))
-        }
-        (CtBinOp::Lt, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a < b))
-        }
-        (CtBinOp::Le, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a <= b))
-        }
-        (CtBinOp::Gt, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a > b))
-        }
-        (CtBinOp::Ge, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a >= b))
-        }
-        (CtBinOp::And, ComptimeValue::Bool(a), ComptimeValue::Bool(b)) => {
-            Ok(ComptimeValue::Bool(a && b))
-        }
-        (CtBinOp::Or, ComptimeValue::Bool(a), ComptimeValue::Bool(b)) => {
-            Ok(ComptimeValue::Bool(a || b))
-        }
-        (CtBinOp::Eq, a, b) => Ok(ComptimeValue::Bool(a == b)),
-        (CtBinOp::Ne, a, b) => Ok(ComptimeValue::Bool(a != b)),
-        (_, a, b) => Err(ParseError::new(
-            span,
-            format!(
-                "incompatible operands `{}` and `{}` in comptime binary expression",
-                a.display_text(),
-                b.display_text()
-            ),
-        )),
-    }
+        (Op::Lt, Int(a), Int(b)) => Bool(a < b),
+        (Op::Le, Int(a), Int(b)) => Bool(a <= b),
+        (Op::Gt, Int(a), Int(b)) => Bool(a > b),
+        (Op::Ge, Int(a), Int(b)) => Bool(a >= b),
+        (Op::And, Bool(a), Bool(b)) => Bool(*a && *b),
+        (Op::Or, Bool(a), Bool(b)) => Bool(*a || *b),
+        (Op::Eq, a, b) => Bool(a == b),
+        (Op::Ne, a, b) => Bool(a != b),
+        _ => return D::Incompatible,
+    })
 }

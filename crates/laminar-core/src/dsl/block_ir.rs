@@ -1476,6 +1476,11 @@ pub struct BlockKernel {
     pub shared_allocs: Vec<SharedAlloc>,
     /// Ordered top-level CTA-uniform statement body.
     pub body: Vec<BlockStmt>,
+    /// Explicit `grid (x, y, z)` launch expressions, which may reference scalar ABI
+    /// parameters. The schedule's [default grid](LaunchGeometry::default_grid)
+    /// remains available for launches without an explicit grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_exprs: Option<Box<[crate::lang::DimExpr; 3]>>,
     /// Optional original `.lam` `map` / `reduce_rows` sugar retained strictly for lossless
     /// `laminar fmt --check` round-tripping, schedule-aware re-lowering during autotuning,
     /// and native multi-threaded C++20 SIMD CPU emission (`laminar-vision`).

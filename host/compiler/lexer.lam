@@ -1,0 +1,485 @@
+enum Kind { Eof, Ident, Int, Float, String, Hash, LBracket, RBracket, LParen, RParen, LBrace, RBrace, Comma, Colon, Semi, Eq, Plus, Minus, Star, Slash, Percent, Dot, Bang, EqEq, BangEq, Lt, Le, Gt, Ge, AndAnd, OrOr, Amp, Pipe, Caret, Arrow, FatArrow, Question }
+
+enum Field { Line, Column }
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut out = Vec::new();
+    let mut pos = Vec::new();
+    let mut i = 0;
+    out.push(0)?;
+    pos.push(1)?;
+    pos.push(1)?;
+    while (i < src.len()) * (out[0] == 0) {
+        let end = scan::one(&src, i, &mut pos, &mut out);
+        if out[0] == 0 {
+            cursor::advance(&src, i, end, &mut pos);
+        }
+        i = end;
+    }
+    if out[0] == 0 {
+        record::plain(Kind::Eof, i, i, &pos, &mut out);
+    }
+    Ok(out)
+}
+
+mod chars {
+    fn at(data: &[u8], i: u32) -> u32 {
+        if i < data.len() {
+            return data[i];
+        }
+        return 256;
+    }
+
+    fn digit(c: u32) -> u32 {
+        return (c >= 48) * (c <= 57);
+    }
+
+    fn letter(c: u32) -> u32 {
+        return (c >= 65) * (c <= 90) + (c >= 97) * (c <= 122) + (c == 95);
+    }
+
+    fn leading(c: u32) -> u32 {
+        return (c < 128) + (c >= 192);
+    }
+
+    fn whitespace(data: &[u8], i: u32) -> u32 {
+        let a = data[i];
+        if a < 128 {
+            return (a == 32) + (a >= 9) * (a <= 13);
+        }
+        let b = at(&data, i + 1);
+        if a == 194 {
+            return 2 * ((b == 133) + (b == 160));
+        }
+        let c = at(&data, i + 2);
+        if a == 225 {
+            return 3 * (b == 154) * (c == 128);
+        }
+        if a == 226 {
+            if b == 128 {
+                return 3 * ((c >= 128) * (c <= 138) + (c == 168) + (c == 169) + (c == 175));
+            }
+            return 3 * (b == 129) * (c == 159);
+        }
+        return 3 * (a == 227) * (b == 128) * (c == 128);
+    }
+}
+
+mod cursor {
+    fn advance(data: &[u8], begin: u32, end: u32, pos: &mut Vec<u32>) -> u32 {
+        let mut i = begin;
+        while i < end {
+            let c = data[i];
+            if c == 10 {
+                pos[Field::Line] = pos[Field::Line] + 1;
+                pos[Field::Column] = 1;
+            } else {
+                pos[Field::Column] = pos[Field::Column] + chars::leading(c);
+            }
+            i = i + 1;
+        }
+        return end;
+    }
+}
+
+mod record {
+    fn begin(tag: u32, offset: u32, pos: &[u32], out: &mut Vec<u32>) -> u32 {
+        let row = out.len();
+        out.push(tag)?;
+        out.push(pos[Field::Line])?;
+        out.push(pos[Field::Column])?;
+        out.push(offset)?;
+        out.push(0)?;
+        out.push(0)?;
+        return row;
+    }
+
+    fn finish(row: u32, end: u32, out: &mut Vec<u32>) -> u32 {
+        out[row + 4] = end;
+        out[row + 5] = out.len() - row - 6;
+        return end;
+    }
+
+    fn plain(tag: u32, offset: u32, end: u32, pos: &[u32], out: &mut Vec<u32>) -> u32 {
+        let row = begin(tag, offset, &pos, &mut out);
+        return finish(row, end, &mut out);
+    }
+}
+
+mod diagnostic {
+    fn start(pos: &[u32], out: &mut Vec<u32>) -> u32 {
+        out.truncate(0)?;
+        out.push(1)?;
+        out.push(pos[Field::Line])?;
+        out.push(pos[Field::Column])?;
+        return 0;
+    }
+
+    fn character(data: &[u8], offset: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(data[offset])?;
+        let mut i = offset + 1;
+        while chars::leading(chars::at(&data, i)) == 0 {
+            out.push(data[i])?;
+            i = i + 1;
+        }
+        out.push(96)?;
+        return i;
+    }
+}
+
+mod number {
+    fn digits(data: &[u8], offset: u32) -> u32 {
+        let mut i = offset;
+        while i < data.len() {
+            let c = data[i];
+            if (chars::digit(c) == 0) * (c != 95) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn normalized(data: &[u8], offset: u32, end: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = offset;
+        while i < end {
+            let c = data[i];
+            if c != 95 {
+                out.push(c + 32 * (c == 69))?;
+            }
+            i = i + 1;
+        }
+        return end;
+    }
+
+    fn integer(data: &[u8], offset: u32, end: u32, pos: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut low = 0;
+        let mut high = 0;
+        let mut i = offset;
+        while i < end {
+            if data[i] != 95 {
+                let tail = (low % 65536) * 10 + data[i] - 48;
+                let middle = (low / 65536) * 10 + tail / 65536;
+                let carry = middle / 65536;
+                if (high > 429496729) + (high == 429496729) * (carry > 5) {
+                    diagnostic::start(&pos, &mut out);
+                    out.push_str("invalid integer literal `")?;
+                    normalized(&data, offset, end, &mut out);
+                    out.push(96)?;
+                    return end;
+                }
+                high = high * 10 + carry;
+                low = (middle % 65536) * 65536 + tail % 65536;
+            }
+            i = i + 1;
+        }
+        let row = record::begin(Kind::Int, offset, &pos, &mut out);
+        out.push(low)?;
+        out.push(high)?;
+        return record::finish(row, end, &mut out);
+    }
+
+    fn scan(data: &[u8], offset: u32, pos: &[u32], out: &mut Vec<u32>) -> u32 {
+        let whole = digits(&data, offset);
+        let mut i = whole;
+        if (chars::at(&data, i) == 46) * chars::digit(chars::at(&data, i + 1)) {
+            i = digits(&data, i + 1);
+        }
+        let marker = chars::at(&data, i);
+        if (marker == 69) + (marker == 101) {
+            i = i + 1;
+            let sign = chars::at(&data, i);
+            i = i + (sign == 43) + (sign == 45);
+            while chars::at(&data, i) == 95 {
+                i = i + 1;
+            }
+            if chars::digit(chars::at(&data, i)) == 0 {
+                diagnostic::start(&pos, &mut out);
+                out.push_str("invalid floating-point exponent")?;
+                return i;
+            }
+            i = digits(&data, i);
+        }
+        if i == whole {
+            return integer(&data, offset, i, &pos, &mut out);
+        }
+        let row = record::begin(Kind::Float, offset, &pos, &mut out);
+        normalized(&data, offset, i, &mut out);
+        return record::finish(row, i, &mut out);
+    }
+}
+
+mod strings {
+    fn escape(c: u32) -> u32 {
+        if (c == 34) + (c == 92) {
+            return c;
+        }
+        if c == 110 {
+            return 10;
+        }
+        if c == 114 {
+            return 13;
+        }
+        if c == 116 {
+            return 9;
+        }
+        if c == 48 {
+            return 0;
+        }
+        return 256;
+    }
+
+    fn quoted(data: &[u8], offset: u32, pos: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let row = record::begin(Kind::String, offset, &pos, &mut out);
+        let mut i = offset + 1;
+        while i < data.len() {
+            let c = data[i];
+            if c == 34 {
+                return record::finish(row, i + 1, &mut out);
+            }
+            if c == 92 {
+                i = i + 1;
+                if i == data.len() {
+                    diagnostic::start(&pos, &mut out);
+                    out.push_str("unterminated string escape")?;
+                    return i;
+                }
+                let value = escape(data[i]);
+                if value == 256 {
+                    cursor::advance(&data, offset, i, &mut pos);
+                    diagnostic::start(&pos, &mut out);
+                    out.push_str("unknown escape sequence `")?;
+                    out.push(92)?;
+                    return diagnostic::character(&data, i, &mut out);
+                }
+                out.push(value)?;
+            } else {
+                out.push(c)?;
+            }
+            i = i + 1;
+        }
+        diagnostic::start(&pos, &mut out);
+        out.push_str("unterminated string literal")?;
+        return i;
+    }
+
+    fn raw(data: &[u8], offset: u32, pos: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut i = offset + 1;
+        while chars::at(&data, i) == 35 {
+            i = i + 1;
+        }
+        if chars::at(&data, i) != 34 {
+            diagnostic::start(&pos, &mut out);
+            out.push_str("expected `")?;
+            out.push(34)?;
+            out.push_str("` to open raw string literal")?;
+            return i;
+        }
+        let hashes = i - offset - 1;
+        let row = record::begin(Kind::String, offset, &pos, &mut out);
+        i = i + 1;
+        while i < data.len() {
+            if data[i] == 34 {
+                let mut count = 0;
+                while (count < hashes) * (chars::at(&data, i + 1 + count) == 35) {
+                    count = count + 1;
+                }
+                if count == hashes {
+                    return record::finish(row, i + 1 + count, &mut out);
+                }
+            }
+            out.push(data[i])?;
+            i = i + 1;
+        }
+        diagnostic::start(&pos, &mut out);
+        out.push_str("unterminated raw string literal")?;
+        return i;
+    }
+}
+
+mod comments {
+    fn line(data: &[u8], offset: u32) -> u32 {
+        let mut i = offset + 2;
+        while i < data.len() {
+            if data[i] == 10 {
+                return i + 1;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn block(data: &[u8], offset: u32, pos: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut i = offset + 2;
+        let mut depth = 1;
+        while i < data.len() {
+            let c = data[i];
+            let next = chars::at(&data, i + 1);
+            if (c == 47) * (next == 42) {
+                depth = depth + 1;
+                i = i + 1;
+            }
+            if (c == 42) * (next == 47) {
+                depth = depth - 1;
+                if depth == 0 {
+                    return i + 2;
+                }
+                i = i + 1;
+            }
+            i = i + 1;
+        }
+        diagnostic::start(&pos, &mut out);
+        out.push_str("unterminated block comment")?;
+        return i;
+    }
+}
+
+mod punctuation {
+    fn pair(c: u32, next: u32) -> u32 {
+        if (c == 61) * (next == 61) {
+            return Kind::EqEq;
+        }
+        if (c == 33) * (next == 61) {
+            return Kind::BangEq;
+        }
+        if (c == 60) * (next == 61) {
+            return Kind::Le;
+        }
+        if (c == 62) * (next == 61) {
+            return Kind::Ge;
+        }
+        if (c == 38) * (next == 38) {
+            return Kind::AndAnd;
+        }
+        if (c == 124) * (next == 124) {
+            return Kind::OrOr;
+        }
+        if (c == 45) * (next == 62) {
+            return Kind::Arrow;
+        }
+        if (c == 61) * (next == 62) {
+            return Kind::FatArrow;
+        }
+        return Kind::Eof;
+    }
+
+    fn single(c: u32) -> u32 {
+        if c == 35 {
+            return Kind::Hash;
+        }
+        if c == 91 {
+            return Kind::LBracket;
+        }
+        if c == 93 {
+            return Kind::RBracket;
+        }
+        if c == 40 {
+            return Kind::LParen;
+        }
+        if c == 41 {
+            return Kind::RParen;
+        }
+        if c == 123 {
+            return Kind::LBrace;
+        }
+        if c == 125 {
+            return Kind::RBrace;
+        }
+        if c == 44 {
+            return Kind::Comma;
+        }
+        if c == 58 {
+            return Kind::Colon;
+        }
+        if c == 59 {
+            return Kind::Semi;
+        }
+        if c == 61 {
+            return Kind::Eq;
+        }
+        if c == 43 {
+            return Kind::Plus;
+        }
+        if c == 45 {
+            return Kind::Minus;
+        }
+        if c == 42 {
+            return Kind::Star;
+        }
+        if c == 47 {
+            return Kind::Slash;
+        }
+        if c == 37 {
+            return Kind::Percent;
+        }
+        if c == 46 {
+            return Kind::Dot;
+        }
+        if c == 33 {
+            return Kind::Bang;
+        }
+        if c == 60 {
+            return Kind::Lt;
+        }
+        if c == 62 {
+            return Kind::Gt;
+        }
+        if c == 38 {
+            return Kind::Amp;
+        }
+        if c == 124 {
+            return Kind::Pipe;
+        }
+        if c == 94 {
+            return Kind::Caret;
+        }
+        if c == 63 {
+            return Kind::Question;
+        }
+        return Kind::Eof;
+    }
+}
+
+mod scan {
+    fn one(data: &[u8], offset: u32, pos: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let space = chars::whitespace(&data, offset);
+        if space {
+            return offset + space;
+        }
+        let c = data[offset];
+        let next = chars::at(&data, offset + 1);
+        if (c == 47) * (next == 47) {
+            return comments::line(&data, offset);
+        }
+        if (c == 47) * (next == 42) {
+            return comments::block(&data, offset, &pos, &mut out);
+        }
+        if c == 34 {
+            return strings::quoted(&data, offset, &mut pos, &mut out);
+        }
+        if (c == 114) * ((next == 34) + (next == 35)) {
+            return strings::raw(&data, offset, &pos, &mut out);
+        }
+        if chars::digit(c) {
+            return number::scan(&data, offset, &pos, &mut out);
+        }
+        if chars::letter(c) {
+            let mut i = offset + 1;
+            while chars::letter(chars::at(&data, i)) + chars::digit(chars::at(&data, i)) {
+                i = i + 1;
+            }
+            return record::plain(Kind::Ident, offset, i, &pos, &mut out);
+        }
+        let pair = punctuation::pair(c, next);
+        if pair {
+            return record::plain(pair, offset, offset + 2, &pos, &mut out);
+        }
+        let single = punctuation::single(c);
+        if single {
+            return record::plain(single, offset, offset + 1, &pos, &mut out);
+        }
+        diagnostic::start(&pos, &mut out);
+        out.push_str("unexpected character `")?;
+        return diagnostic::character(&data, offset, &mut out);
+    }
+}

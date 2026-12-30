@@ -1,0 +1,1395 @@
+enum Branch { Root, Loop, Then, Else }
+
+enum Name { Input, Module, Enum, Struct, IntoWords, Pop, Truncate, PushStr, Cpu, Sort, Unique, Histogram, Scatter, Inclusive, Exclusive }
+
+struct Control {
+    branch: Branch,
+    patch: u32,
+    back: u32,
+    locals: u32,
+}
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut kind = Vec::new();
+    let mut arg = Vec::new();
+    let mut pos = Vec::new();
+    let mut first = Vec::new();
+    let mut link = Vec::new();
+    let mut name_start = Vec::new();
+    let mut name_size = Vec::new();
+    let mut layouts = Vec::new();
+    let mut slots = Vec::new();
+    let mut header = Vec::new();
+    let mut types = Vec::new();
+    let mut code = Vec::new();
+    let mut frames = Vec::<Control>::new();
+    let mut pending = Vec::new();
+    let mut targets = Vec::new();
+    let mut calls = Vec::new();
+    let mut modules = Vec::new();
+    let mut local_name = Vec::new();
+    let mut local_kind = Vec::new();
+    let mut loan = Vec::new();
+    let mut call_types = Vec::new();
+    let kw_let = 1782516;
+    let kw_mut = 1800948;
+    let kw_if = 13542;
+    let kw_else = 213596645;
+    let kw_push = 236812776;
+    let kw_ok = 10219;
+    let kw_while = 128;
+    let kw_ensure = 130;
+    let kw_return = 134;
+    let ident = 132;
+    let number = 133;
+    let mut i = 0;
+    let mut start = 0;
+    let mut token = 0;
+    let mut p = 0;
+    let mut slot = 0;
+    let mut action = 0;
+    let mut done = 0;
+    let mut condition = 0;
+    let mut helper = 0;
+    let mut namespace = 0;
+    let mut ending = 0;
+    let mut live = 0;
+    let mut binding = 0;
+    let mut mutable = 0;
+    let mut finished = 0;
+    lexer::lex(&src, &mut kind, &mut arg, &mut pos, &mut first, &mut link, &mut name_start, &mut name_size);
+    first.truncate(0)?;
+    link.truncate(0)?;
+    name_size.truncate(0)?;
+    while targets.len() < name_start.len() {
+        targets.push(0)?;
+        modules.push(0)?;
+        slots.push(0)?;
+    }
+    name_start.truncate(0)?;
+    p = records::parse_layouts(&kind, &arg, &pos, &mut layouts);
+    p = parser::parse_entry(p, &kind, &arg, &pos, &layouts, &mut slots, &mut header, &mut types, &mut code);
+    header.truncate(0)?;
+    let mut executor = 0;
+    if (kind[p] == kw_let) * (p + 6 < kind.len()) {
+        let kw_new = 1815287;
+        if (kind[p + 3] == ident) * (arg[p + 3] == Name::Cpu) * (kind[p + 4] == 58) * (kind[p + 5] == 58) * (kind[p + 6] == kw_new) {
+            executor = arg[p + 1];
+            p = parser::cpu_constructor(p, &kind, &arg, &pos, &slots, &mut code);
+        }
+    }
+    frames.push(Control { branch: Branch::Root, patch: 0, back: 0, locals: 0 })?;
+    while done == 0 {
+        let frame = frames.len() - 1;
+        token = kind[p];
+        start = pos[p];
+        slot = arg[p];
+        ensure(token != 0, 109, start)?;
+        p = p + 1;
+        action = 0;
+        finished = 0;
+        if token == kw_ok {
+            ensure((frame == 0) * (helper == 0), 110, start)?;
+            ensure(kind[p] == 40, 110, pos[p])?;
+            p = p + 1;
+            ensure(kind[p] == ident, 111, pos[p])?;
+            let result = slots[arg[p]];
+            ensure((result != 0) * (types[result] >= 2), 111, pos[p])?;
+            code::emit(24, result, start, &mut code);
+            p = p + 1;
+            if types[result] > 2 {
+                ensure(kind[p] == 46, 111, pos[p])?;
+                p = p + 1;
+                ensure((kind[p] == ident) * (arg[p] == Name::IntoWords), 111, pos[p])?;
+                p = p + 1;
+                ensure(kind[p] == 40, 111, pos[p])?;
+                p = p + 1;
+                ensure(kind[p] == 41, 111, pos[p])?;
+                p = p + 1;
+            }
+            ensure(kind[p] == 41, 110, pos[p])?;
+            p = p + 1;
+            ensure(kind[p] == 125, 110, pos[p])?;
+            p = p + 1;
+            finished = 1;
+        }
+        if (token == 125) * (frame == 0) {
+            ensure(helper * ending, 123, start)?;
+            finished = 1;
+        }
+        if (token == 125) * (frame > 0) {
+            let branch = frames[frame].branch;
+            let jump = frames[frame].patch;
+            let outer = frames[frame].locals;
+            if live > outer {
+                code::emit(40, live - outer, start, &mut code);
+                live = outer;
+            }
+            if branch == Branch::Loop {
+                code::emit(22, frames[frame].back, code[jump + 1], &mut code);
+            }
+            frames.truncate(frame)?;
+            if (branch == Branch::Then) * (kind[p] == kw_else) {
+                code[jump] = code.len() / 3 + 1;
+                frames.push(Control { branch: Branch::Else, patch: code.len() + 1, back: 0, locals: live })?;
+                code::emit(22, 0, pos[p], &mut code);
+                p = p + 1;
+                ensure(kind[p] == 123, 113, pos[p])?;
+                p = p + 1;
+            } else {
+                code[jump] = code.len() / 3;
+            }
+        }
+        if (token == kw_if) + (token == kw_while) {
+            action = 21;
+            condition = code.len() / 3;
+        }
+        if token == kw_ensure {
+            action = 23;
+            ensure(kind[p] == 40, 114, pos[p])?;
+            p = p + 1;
+        }
+        if token == kw_return {
+            ensure(helper, 123, start)?;
+            action = 36;
+            slot = 0;
+        }
+        if token == kw_let {
+            mutable = kind[p] == kw_mut;
+            p = p + mutable;
+            ensure(kind[p] == ident, 105, pos[p])?;
+            binding = arg[p];
+            if (helper == 0) * (frame == 0) {
+                ensure((slots[binding] == 0) * (binding != executor), 105, pos[p])?;
+            }
+            i = frames[frame].locals;
+            while i < live {
+                ensure(local_name[i] != binding, 105, pos[p])?;
+                i = i + 1;
+            }
+            p = p + 1;
+            ensure(kind[p] == 61, 106, pos[p])?;
+            p = p + 1;
+            slot = live;
+            action = 39;
+        }
+        if token == ident {
+            if parser::call_open(p - 1, &kind) {
+                p = p - 1;
+                action = 52;
+                slot = 0;
+            } else {
+                let local = parser::lookup(&local_name, live, slot);
+                if local {
+                    slot = local - 1;
+                    let mode = local_kind[slot];
+                    ensure((mode == 1) + (mode == 43), 124, start)?;
+                    action = 38;
+                    if mode == 43 {
+                        action = 51;
+                    }
+                } else {
+                    slot = slots[slot];
+                    ensure((helper == 0) * (slot != 0), 115, start)?;
+                    action = 7 + (types[slot] >= 2) * 2;
+                }
+                if (action == 38) + (action == 7) {
+                    ensure(kind[p] == 61, 106, pos[p])?;
+                    p = p + 1;
+                } else {
+                    if kind[p] == 61 {
+                        ensure(action == 9, 142, pos[p])?;
+                        ensure(types[slot] == 2, 142, pos[p])?;
+                        action = 57;
+                        p = p + 1;
+                    } else {
+                        if kind[p] == 91 {
+                            if action == 9 {
+                                ensure(types[slot] == 2, 139, pos[p])?;
+                            }
+                            p = p + 1;
+                            action = 26 + (action == 51);
+                        } else {
+                            ensure(kind[p] == 46, 116, pos[p])?;
+                            p = p + 1;
+                            if (kind[p] == ident) * (arg[p] == Name::Truncate) {
+                                action = 53 + (action == 51);
+                            } else {
+                                if (kind[p] == ident) * (arg[p] == Name::PushStr) {
+                                    if action == 9 {
+                                        ensure(types[slot] == 2, 139, pos[p])?;
+                                    }
+                                    action = 58 + (action == 51);
+                                } else {
+                                    ensure(kind[p] == kw_push, 116, pos[p])?;
+                                }
+                            }
+                            p = p + 1;
+                            ensure(kind[p] == 40, 116, pos[p])?;
+                            p = p + 1;
+                        }
+                    }
+                }
+            }
+        }
+        ensure(finished + (token == 125) + (action != 0), 117, start)?;
+        if finished {
+            if namespace {
+                ensure(kind[p] != 0, 146, pos[p])?;
+                if kind[p] == 125 {
+                    namespace = 0;
+                    p = p + 1;
+                }
+            }
+            if (kind[p] == ident) * (arg[p] == Name::Module) {
+                ensure(namespace == 0, 146, pos[p])?;
+                p = p + 1;
+                ensure(kind[p] == ident, 146, pos[p])?;
+                namespace = arg[p];
+                ensure(modules[namespace] == 0, 147, pos[p])?;
+                modules[namespace] = 1;
+                p = p + 1;
+                ensure(kind[p] == 123, 146, pos[p])?;
+                p = p + 1;
+                ensure(kind[p] == 13166, 146, pos[p])?;
+            }
+            if kind[p] == 0 {
+                done = 1;
+            } else {
+                let function_start = code.len();
+                p = parser::parse_signature(p, namespace, &kind, &arg, &pos, &mut targets, &mut local_name, &mut local_kind, &mut code);
+                live = code[function_start + 1];
+                helper = 1;
+                ending = 0;
+            }
+        }
+        if action == 57 {
+            p = parser::library(p, executor, slot, live, &kind, &arg, &pos, &slots, &types, &local_name, &mut code);
+            action = 0;
+        }
+        if (action == 58) + (action == 59) {
+            ensure(kind[p] == 34, 148, pos[p])?;
+            code::push_text(&src, pos[p] + 1, arg[p], 9 + 42 * (action == 59), slot, start, &mut code);
+            p = p + 1;
+            ensure(kind[p] == 41, 120, pos[p])?;
+            p = p + 1;
+            ensure(kind[p] == 63, 122, pos[p])?;
+            p = p + 1;
+            ensure(kind[p] == 59, 108, pos[p])?;
+            p = p + 1;
+            action = 0;
+        }
+        while action != 0 {
+            let mut record = 0;
+            if action == 9 {
+                if types[slot] > 2 {
+                    record = types[slot];
+                }
+            }
+            if record {
+                p = parser::constructor(p, record, live, &kind, &arg, &pos, &layouts, &slots, &types, &local_name, &local_kind, &mut pending, &mut loan, &mut calls, &mut call_types, &mut code);
+            } else {
+                p = parser::expression(p, action, helper, namespace, live, &kind, &arg, &pos, &layouts, &slots, &types, &local_name, &local_kind, &mut pending, &mut loan, &mut calls, &mut call_types, &mut code);
+            }
+            if action == 21 {
+                ensure(kind[p] == 123, 113, pos[p])?;
+                p = p + 1;
+                if token == kw_while {
+                    frames.push(Control { branch: Branch::Loop, patch: code.len() + 1, back: condition, locals: live })?;
+                } else {
+                    frames.push(Control { branch: Branch::Then, patch: code.len() + 1, back: 0, locals: live })?;
+                }
+                code::emit(21, 0, start, &mut code);
+                action = 0;
+            } else {
+                if (action == 26) + (action == 27) {
+                    ensure(kind[p] == 93, 121, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 61, 106, pos[p])?;
+                    p = p + 1;
+                    action = 8 + (action == 27) * 42;
+                } else {
+                    if action == 23 {
+                        ensure(kind[p] == 44, 114, pos[p])?;
+                        p = p + 1;
+                        ensure(kind[p] == number, 114, pos[p])?;
+                        slot = arg[p];
+                        p = p + 1;
+                    }
+                    if (action == 23) * (kind[p] == 44) {
+                        p = p + 1;
+                        action = 25;
+                    } else {
+                        if (action == 9) + (action == 51) + (action == 23) + (action == 25) + (action == 53) + (action == 54) {
+                            ensure(kind[p] == 41, 120, pos[p])?;
+                            p = p + 1;
+                            ensure(kind[p] == 63, 122, pos[p])?;
+                            p = p + 1;
+                        }
+                        ensure(kind[p] == 59, 108, pos[p])?;
+                        p = p + 1;
+                        if action == 39 {
+                            if local_name.len() == live {
+                                local_name.push(0)?;
+                                local_kind.push(0)?;
+                            }
+                            local_name[live] = binding;
+                            local_kind[live] = mutable;
+                            live = live + 1;
+                        }
+                        if action == 36 {
+                            ensure(kind[p] == 125, 123, pos[p])?;
+                            ending = frame == 0;
+                        }
+                        code::emit(action, slot, start, &mut code);
+                        action = 0;
+                    }
+                }
+            }
+        }
+    }
+    code::resolve_calls(&calls, &call_types, &targets, &mut code);
+    Ok(code)
+}
+
+mod lexer {
+    fn lex(text: &[u8], kind: &mut Vec<u32>, arg: &mut Vec<u32>, pos: &mut Vec<u32>, first: &mut Vec<u32>, link: &mut Vec<u32>, name_start: &mut Vec<u32>, name_size: &mut Vec<u32>) -> u32 {
+        let arrow = 131;
+        let ident = 132;
+        let number = 133;
+        let mut i = 0;
+        let mut j = 0;
+        let mut start = 0;
+        let mut c = 0;
+        let mut next = 0;
+        let mut token = 0;
+        let mut value = 0;
+        let mut more = 0;
+        let mut prefix = 0;
+        let mut suffix = 0;
+        let mut size = 0;
+        let mut bucket = 0;
+        let mut candidate = 0;
+        let mut same = 0;
+        while i < 128 {
+            first.push(0)?;
+            i = i + 1;
+        }
+        while link.len() <= Name::Exclusive {
+            link.push(0)?;
+            name_start.push(0)?;
+            name_size.push(0)?;
+        }
+        i = 0;
+        while i < text.len() {
+            start = i;
+            c = text[i];
+            i = i + 1;
+            token = 0;
+            value = 0;
+            if is_space(c) == 0 {
+                ensure((c >= 33) * (c <= 126), 101, start)?;
+                if is_digit(c) {
+                    token = number;
+                    value = c - 48;
+                    more = 1;
+                    while (i < text.len()) * more {
+                        c = text[i];
+                        more = is_digit(c);
+                        if more {
+                            ensure((value < 429496729) + (value == 429496729) * (c <= 53), 102, start)?;
+                            value = value * 10 + (c - 48);
+                            i = i + 1;
+                        }
+                    }
+                } else {
+                    if name_start_byte(c) {
+                        prefix = c;
+                        suffix = 0;
+                        more = 1;
+                        while (i < text.len()) * more {
+                            c = text[i];
+                            more = name_start_byte(c) + is_digit(c);
+                            if more {
+                                if i - start < 4 {
+                                    prefix = prefix * 128 + c;
+                                } else {
+                                    if i - start < 6 {
+                                        suffix = suffix * 128 + c;
+                                    }
+                                }
+                                i = i + 1;
+                            }
+                        }
+                        size = i - start;
+                        token = keyword(prefix, suffix, size);
+                        if token == 0 {
+                            token = ident;
+                            value = contextual(&text, start, size, prefix, suffix);
+                            bucket = (prefix + suffix + size % 128) % 128;
+                            candidate = first[bucket];
+                            while (candidate != 0) * (value == 0) {
+                                same = name_size[candidate] == size;
+                                j = 0;
+                                while same * (j < size) {
+                                    same = text[name_start[candidate] + j] == text[start + j];
+                                    j = j + 1;
+                                }
+                                if same {
+                                    value = candidate;
+                                }
+                                candidate = link[candidate];
+                            }
+                            if value == 0 {
+                                value = name_start.len();
+                                name_start.push(start)?;
+                                name_size.push(size)?;
+                                link.push(first[bucket])?;
+                                first[bucket] = value;
+                            }
+                        }
+                    } else {
+                        next = 0;
+                        if i < text.len() {
+                            next = text[i];
+                        }
+                        token = punctuation(c, next);
+                        i = i + (token == arrow) + (token == 15) + (token == 16) + (token == 18) + (token == 20);
+                        if token == 34 {
+                            value = quoted_end(&text, start);
+                            i = value + 1;
+                        }
+                    }
+                }
+                kind.push(token)?;
+                arg.push(value)?;
+                pos.push(start)?;
+            }
+        }
+        kind.push(0)?;
+        arg.push(0)?;
+        pos.push(text.len())?;
+        return kind.len();
+    }
+
+    fn quoted_end(text: &[u8], start: u32) -> u32 {
+        let mut i = start + 1;
+        while i < text.len() {
+            if text[i] == 34 {
+                return i;
+            }
+            if text[i] == 92 {
+                i = i + 1;
+                ensure(i < text.len(), 148, start)?;
+            }
+            i = i + 1;
+        }
+        ensure(0, 148, start)?;
+        return 0;
+    }
+
+    fn packed(text: &[u8], start: u32, count: u32) -> u32 {
+        let mut value = 0;
+        let mut i = 0;
+        while i < count {
+            value = value * 128 + text[start + i];
+            i = i + 1;
+        }
+        return value;
+    }
+
+    fn contextual(text: &[u8], start: u32, size: u32, prefix: u32, suffix: u32) -> u32 {
+        if (size == 3) * (prefix == 1800164) {
+            return Name::Module;
+        }
+        if (size == 4) * (prefix == 213629677) {
+            return Name::Enum;
+        }
+        if (size == 6) * (prefix == 243087733) * (suffix == 12788) {
+            return Name::Struct;
+        }
+        if (size == 10) * (prefix == 222018159) * (suffix == 12279) {
+            if (packed(&text, start + 6, 4) == 234664563) {
+                return Name::IntoWords;
+            }
+        }
+        if (size == 3) * (prefix == 1849328) {
+            return Name::Pop;
+        }
+        if (size == 8) * (prefix == 245152494) * (suffix == 12769) {
+            if (packed(&text, start + 6, 2) == 14949) {
+                return Name::Truncate;
+            }
+        }
+        if (size == 8) * (prefix == 236812776) * (suffix == 12275) {
+            if (packed(&text, start + 6, 2) == 14962) {
+                return Name::PushStr;
+            }
+        }
+        if (size == 3) * (prefix == 1112181) {
+            return Name::Cpu;
+        }
+        if (size == 10) * (prefix == 240677481) * (suffix == 15455) {
+            if (packed(&text, start + 6, 4) == 243005812) {
+                return Name::Sort;
+            }
+        }
+        if (size == 6) * (prefix == 247182577) * (suffix == 15077) {
+            return Name::Unique;
+        }
+        if (size == 9) * (prefix == 219838964) * (suffix == 14311) {
+            if (packed(&text, start + 6, 3) == 1880301) {
+                return Name::Histogram;
+            }
+        }
+        if (size == 7) * (prefix == 242807028) * (suffix == 14949) {
+            if (packed(&text, start + 6, 1) == 114) {
+                return Name::Scatter;
+            }
+        }
+        if (size == 24) * (prefix == 242840557) * (suffix == 13038) {
+            if (packed(&text, start + 6, 4) == 244937311) * (packed(&text, start + 14, 4) == 247264502) * (packed(&text, start + 18, 4) == 213383651) * (packed(&text, start + 22, 2) == 12526) {
+                if packed(&text, start + 10, 4) == 222015980 {
+                    return Name::Inclusive;
+                }
+                if packed(&text, start + 10, 4) == 213791212 {
+                    return Name::Exclusive;
+                }
+            }
+        }
+        return 0;
+    }
+
+    fn is_space(c: u32) -> u32 {
+        return (c == 32) + (c >= 9) * (c <= 13);
+    }
+
+    fn is_digit(c: u32) -> u32 {
+        return (c >= 48) * (c <= 57);
+    }
+
+    fn name_start_byte(c: u32) -> u32 {
+        return (c >= 65) * (c <= 90) + (c >= 97) * (c <= 122) + (c == 95);
+    }
+
+    fn keyword(prefix: u32, suffix: u32, size: u32) -> u32 {
+        let kw_fn = 13166;
+        let kw_main = 230192366;
+        let kw_src = 1898851;
+        let kw_u8 = 15032;
+        let kw_n = 78;
+        let kw_u32 = 1923506;
+        let kw_any = 95;
+        let kw_let = 1782516;
+        let kw_mut = 1800948;
+        let kw_vec = 1422051;
+        let kw_new = 1815287;
+        let kw_if = 13542;
+        let kw_else = 213596645;
+        let kw_push = 236812776;
+        let kw_len = 1782510;
+        let kw_ok = 10219;
+        let kw_while = 128;
+        let kw_result = 129;
+        let kw_ensure = 130;
+        let kw_return = 134;
+        if size <= 4 {
+            if (prefix == kw_fn) + (prefix == kw_main) + (prefix == kw_src) + (prefix == kw_u8) + (prefix == kw_n) + (prefix == kw_u32) + (prefix == kw_any) {
+                return prefix;
+            }
+            if (prefix == kw_let) + (prefix == kw_mut) + (prefix == kw_vec) + (prefix == kw_new) + (prefix == kw_if) + (prefix == kw_else) + (prefix == kw_push) + (prefix == kw_len) + (prefix == kw_ok) {
+                return prefix;
+            }
+        }
+        if (size == 5) * (prefix == 251278572) * (suffix == 101) {
+            return kw_while;
+        }
+        if (size == 6) * (prefix == 173636085) * (suffix == 13940) {
+            return kw_result;
+        }
+        if (size == 6) * (prefix == 213629429) * (suffix == 14693) {
+            return kw_ensure;
+        }
+        if (size == 6) * (prefix == 240745077) * (suffix == 14702) {
+            return kw_return;
+        }
+        return 0;
+    }
+
+    fn punctuation(c: u32, next: u32) -> u32 {
+        if c == 43 {
+            return 10;
+        }
+        if c == 45 {
+            if next == 62 {
+                return 131;
+            }
+            return 11;
+        }
+        if c == 42 {
+            return 12;
+        }
+        if c == 47 {
+            return 13;
+        }
+        if c == 37 {
+            return 14;
+        }
+        if (c == 61) * (next == 61) {
+            return 15;
+        }
+        if (c == 33) * (next == 61) {
+            return 16;
+        }
+        if (c == 60) + (c == 62) {
+            return 17 + 2 * (c == 62) + (next == 61);
+        }
+        return c;
+    }
+}
+
+mod records {
+    fn symbol(token: u32, value: u32, at: u32) -> u32 {
+        if token == 132 {
+            return value * 2;
+        }
+        ensure((token == 78) + (token == 95) + (token >= 128) * (token != 131) * (token != 133), 133, at)?;
+        return token * 2 + 1;
+    }
+
+    fn layout_id(layouts: &[u32], name: u32) -> u32 {
+        let mut base = 3;
+        while base < layouts.len() {
+            if layouts[base] == name {
+                return base;
+            }
+            base = base + 3 + layouts[base + 2] * 2;
+        }
+        return 0;
+    }
+
+    fn member(layouts: &[u32], base: u32, name: u32) -> u32 {
+        let mut index = 0;
+        while index < layouts[base + 2] {
+            if layouts[base + 3 + index * 2] == name {
+                return index;
+            }
+            index = index + 1;
+        }
+        return index;
+    }
+
+    fn parse_layouts(kind: &[u32], arg: &[u32], pos: &[u32], layouts: &mut Vec<u32>) -> u32 {
+        let kw_u32 = 1923506;
+        let kw_vec = 1422051;
+        let mut p = 0;
+        layouts.push(0)?;
+        layouts.push(0)?;
+        layouts.push(0)?;
+        while (kind[p] == 132) * ((arg[p] == Name::Enum) + (arg[p] == Name::Struct)) {
+            let form = arg[p];
+            p = p + 1;
+            let name = symbol(kind[p], arg[p], pos[p]);
+            ensure((kind[p] != kw_u32) * (kind[p] != kw_vec) * (layout_id(&layouts, name) == 0), 134, pos[p])?;
+            let base = layouts.len();
+            layouts.push(name)?;
+            layouts.push(form)?;
+            layouts.push(0)?;
+            p = p + 1;
+            ensure(kind[p] == 123, 133, pos[p])?;
+            p = p + 1;
+            let mut more = 1;
+            while more {
+                let key = symbol(kind[p], arg[p], pos[p]);
+                ensure(member(&layouts, base, key) == layouts[base + 2], 135, pos[p])?;
+                p = p + 1;
+                let mut ty = 0;
+                if form == Name::Struct {
+                    ensure(kind[p] == 58, 133, pos[p])?;
+                    p = p + 1;
+                    if kind[p] != kw_u32 {
+                        ty = layout_id(&layouts, symbol(kind[p], arg[p], pos[p]));
+                        ensure(layouts[ty + 1] == Name::Enum, 136, pos[p])?;
+                    }
+                    p = p + 1;
+                }
+                layouts.push(key)?;
+                layouts.push(ty)?;
+                layouts[base + 2] = layouts[base + 2] + 1;
+                more = kind[p] == 44;
+                p = p + more;
+                more = more * (kind[p] != 125);
+            }
+            ensure(kind[p] == 125, 133, pos[p])?;
+            p = p + 1;
+        }
+        return p;
+    }
+
+    fn variant(p: u32, expected: u32, kind: &[u32], arg: &[u32], pos: &[u32], layouts: &[u32], code: &mut Vec<u32>) -> u32 {
+        let ty = layout_id(&layouts, symbol(kind[p], arg[p], pos[p]));
+        ensure((layouts[ty + 1] == Name::Enum) * ((expected == 0) + (expected == ty)), 137, pos[p])?;
+        ensure(kind[p + 1] == 58, 137, pos[p + 1])?;
+        ensure(kind[p + 2] == 58, 137, pos[p + 2])?;
+        let tag = member(&layouts, ty, symbol(kind[p + 3], arg[p + 3], pos[p + 3]));
+        ensure(tag < layouts[ty + 2], 137, pos[p + 3])?;
+        code::emit(3, tag, pos[p], &mut code);
+        return p + 4;
+    }
+
+    fn read_field(p: u32, ty: u32, kind: &[u32], arg: &[u32], pos: &[u32], layouts: &[u32], code: &mut Vec<u32>) -> u32 {
+        ensure(kind[p] == 46, 138, pos[p])?;
+        let at = pos[p + 1];
+        let offset = member(&layouts, ty, symbol(kind[p + 1], arg[p + 1], at));
+        let width = layouts[ty + 2];
+        ensure(offset < width, 138, at)?;
+        code::emit(3, width, at, &mut code);
+        code::emit(12, 0, at, &mut code);
+        code::emit(3, offset, at, &mut code);
+        code::emit(10, 0, at, &mut code);
+        return p + 2;
+    }
+}
+
+mod parser {
+    fn parse_entry(cursor: u32, kind: &[u32], arg: &[u32], pos: &[u32], layouts: &[u32], slots: &mut Vec<u32>, header: &mut Vec<u32>, types: &mut Vec<u32>, code: &mut Vec<u32>) -> u32 {
+        let kw_fn = 13166;
+        let kw_main = 230192366;
+        let kw_src = 1898851;
+        let kw_u8 = 15032;
+        let kw_n = 78;
+        let kw_u32 = 1923506;
+        let kw_any = 95;
+        let kw_let = 1782516;
+        let kw_mut = 1800948;
+        let kw_vec = 1422051;
+        let kw_new = 1815287;
+        let kw_result = 129;
+        let arrow = 131;
+        let ident = 132;
+        let number = 133;
+        let mut start = 0;
+        let mut more = 0;
+        let mut p = cursor;
+        header.push(kw_fn)?;
+        header.push(kw_main)?;
+        header.push(40)?;
+        header.push(kw_src)?;
+        header.push(58)?;
+        header.push(kw_u8)?;
+        header.push(91)?;
+        header.push(kw_n)?;
+        header.push(93)?;
+        header.push(41)?;
+        header.push(arrow)?;
+        header.push(kw_result)?;
+        header.push(17)?;
+        header.push(kw_u32)?;
+        header.push(91)?;
+        header.push(kw_any)?;
+        header.push(93)?;
+        header.push(19)?;
+        header.push(123)?;
+        while p - cursor < header.len() {
+            ensure(kind[p] == header[p - cursor], 103, pos[p])?;
+            p = p + 1;
+        }
+        types.push(2)?;
+        more = 1;
+        while (kind[p] == kw_let) * more {
+            more = 0;
+            if p + 5 < kind.len() {
+                more = (kind[p + 1] == kw_mut) * ((kind[p + 4] == kw_vec) + (kind[p + 4] == number) * (kind[p + 5] == 59));
+            }
+            if more {
+                start = pos[p];
+                p = p + 1;
+                ensure(kind[p] == kw_mut, 104, pos[p])?;
+                p = p + 1;
+                ensure(kind[p] == ident, 105, pos[p])?;
+                ensure(slots[arg[p]] == 0, 105, pos[p])?;
+                slots[arg[p]] = types.len();
+                p = p + 1;
+                ensure(kind[p] == 61, 106, pos[p])?;
+                p = p + 1;
+                if kind[p] == number {
+                    types.push(1)?;
+                    code.push(1)?;
+                    code.push(arg[p])?;
+                    p = p + 1;
+                } else {
+                    ensure(kind[p] == kw_vec, 107, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 58, 107, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 58, 107, pos[p])?;
+                    p = p + 1;
+                    if kind[p] == 17 {
+                        p = p + 1;
+                        let ty = records::layout_id(&layouts, records::symbol(kind[p], arg[p], pos[p]));
+                        ensure(layouts[ty + 1] == Name::Struct, 139, pos[p])?;
+                        p = p + 1;
+                        ensure(kind[p] == 19, 107, pos[p])?;
+                        p = p + 1;
+                        ensure(kind[p] == 58, 107, pos[p])?;
+                        p = p + 1;
+                        ensure(kind[p] == 58, 107, pos[p])?;
+                        p = p + 1;
+                        types.push(ty)?;
+                        code.push(26)?;
+                        code.push(layouts[ty + 2])?;
+                    } else {
+                        types.push(2)?;
+                        code.push(2)?;
+                        code.push(0)?;
+                    }
+                    ensure(kind[p] == kw_new, 107, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 40, 107, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 41, 107, pos[p])?;
+                    p = p + 1;
+                }
+                code.push(start)?;
+                ensure(kind[p] == 59, 108, pos[p])?;
+                p = p + 1;
+            }
+        }
+        return p;
+    }
+
+    fn cpu_constructor(p: u32, kind: &[u32], arg: &[u32], pos: &[u32], slots: &[u32], code: &mut Vec<u32>) -> u32 {
+        let kw_new = 1815287;
+        ensure(kind[p + 1] == 132, 105, pos[p + 1])?;
+        ensure(slots[arg[p + 1]] == 0, 105, pos[p + 1])?;
+        ensure(kind[p + 2] == 61, 106, pos[p + 2])?;
+        ensure(kind[p + 4] == 58, 141, pos[p + 4])?;
+        ensure(kind[p + 5] == 58, 141, pos[p + 5])?;
+        ensure(kind[p + 6] == kw_new, 141, pos[p + 6])?;
+        ensure(kind[p + 7] == 40, 141, pos[p + 7])?;
+        ensure(kind[p + 8] == 41, 141, pos[p + 8])?;
+        ensure(kind[p + 9] == 63, 122, pos[p + 9])?;
+        ensure(kind[p + 10] == 59, 108, pos[p + 10])?;
+        code::emit(27, 0, pos[p + 1], &mut code);
+        return p + 11;
+    }
+
+    fn library(cursor: u32, executor: u32, dst: u32, live: u32, kind: &[u32], arg: &[u32], pos: &[u32], slots: &[u32], types: &[u32], local_name: &[u32], code: &mut Vec<u32>) -> u32 {
+        let ident = 132;
+        let mut p = cursor;
+        ensure((kind[p] == ident) * (arg[p] == executor) * (lookup(&local_name, live, executor) == 0), 142, pos[p])?;
+        p = p + 1;
+        ensure(kind[p] == 46, 143, pos[p])?;
+        p = p + 1;
+        let method = arg[p];
+        let at = pos[p];
+        ensure((kind[p] == ident) * (method >= Name::Sort) * (method <= Name::Exclusive), 143, at)?;
+        let op = 28 + method - Name::Sort;
+        p = p + 1;
+        ensure(kind[p] == 40, 143, pos[p])?;
+        p = p + 1;
+        let mut i = 0;
+        while i < 1 + (method >= Name::Histogram) {
+            if i {
+                ensure(kind[p] == 44, 144, pos[p])?;
+                p = p + 1;
+            }
+            if i * (method == Name::Histogram) {
+                ensure(kind[p] == 133, 144, pos[p])?;
+                code::emit(3, arg[p], pos[p], &mut code);
+            } else {
+                ensure(kind[p] == 38, 144, pos[p])?;
+                p = p + 1;
+                ensure(kind[p] == ident, 144, pos[p])?;
+                let slot = slots[arg[p]];
+                ensure((slot != 0) * (types[slot] == 2) * (lookup(&local_name, live, arg[p]) == 0), 144, pos[p])?;
+                code::emit(3, slot, pos[p], &mut code);
+            }
+            p = p + 1;
+            i = i + 1;
+        }
+        ensure(kind[p] == 41, 120, pos[p])?;
+        p = p + 1;
+        ensure(kind[p] == 63, 122, pos[p])?;
+        p = p + 1;
+        ensure(kind[p] == 59, 108, pos[p])?;
+        code::emit(op, dst, at, &mut code);
+        return p + 1;
+    }
+
+    fn parse_signature(cursor: u32, namespace: u32, kind: &[u32], arg: &[u32], pos: &[u32], targets: &mut Vec<u32>, local_name: &mut Vec<u32>, local_kind: &mut Vec<u32>, code: &mut Vec<u32>) -> u32 {
+        let kw_fn = 13166;
+        let kw_u8 = 15032;
+        let kw_u32 = 1923506;
+        let kw_mut = 1800948;
+        let kw_vec = 1422051;
+        let arrow = 131;
+        let ident = 132;
+        let mut i = 0;
+        let mut more = 0;
+        let mut p = cursor;
+        let mut live = 0;
+        ensure(kind[p] == kw_fn, 125, pos[p])?;
+        let start = pos[p];
+        p = p + 1;
+        ensure(kind[p] == ident, 125, pos[p])?;
+        let name = arg[p];
+        ensure(code::function_target(&targets, namespace, name) == 0, 126, pos[p])?;
+        let head = targets[name];
+        targets[name] = targets.len();
+        targets.push(namespace)?;
+        targets.push(code.len() / 3)?;
+        targets.push(head)?;
+        p = p + 1;
+        ensure(kind[p] == 40, 125, pos[p])?;
+        p = p + 1;
+        let signature = code.len();
+        code::emit(34, 0, start, &mut code);
+        more = kind[p] != 41;
+        while more {
+            ensure(kind[p] == ident, 125, pos[p])?;
+            i = 0;
+            while i < live {
+                ensure(local_name[i] != arg[p], 105, pos[p])?;
+                i = i + 1;
+            }
+            if local_name.len() == live {
+                local_name.push(0)?;
+                local_kind.push(0)?;
+            }
+            local_name[live] = arg[p];
+            local_kind[live] = 0;
+            live = live + 1;
+            p = p + 1;
+            ensure(kind[p] == 58, 125, pos[p])?;
+            p = p + 1;
+            if kind[p] == 38 {
+                let at = pos[p];
+                p = p + 1;
+                if kind[p] == kw_mut {
+                    p = p + 1;
+                    ensure(kind[p] == kw_vec, 129, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 17, 129, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == kw_u32, 129, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 19, 129, pos[p])?;
+                    local_kind[live - 1] = 43;
+                } else {
+                    ensure(kind[p] == 91, 129, pos[p])?;
+                    p = p + 1;
+                    ensure((kind[p] == kw_u8) + (kind[p] == kw_u32), 129, pos[p])?;
+                    local_kind[live - 1] = 41 + (kind[p] == kw_u32);
+                    p = p + 1;
+                    ensure(kind[p] == 93, 129, pos[p])?;
+                }
+                code::emit(local_kind[live - 1], live - 1, at, &mut code);
+            } else {
+                ensure(kind[p] == kw_u32, 125, pos[p])?;
+            }
+            p = p + 1;
+            more = kind[p] == 44;
+            p = p + more;
+        }
+        ensure(kind[p] == 41, 125, pos[p])?;
+        p = p + 1;
+        ensure(kind[p] == arrow, 125, pos[p])?;
+        p = p + 1;
+        ensure(kind[p] == kw_u32, 125, pos[p])?;
+        p = p + 1;
+        ensure(kind[p] == 123, 125, pos[p])?;
+        p = p + 1;
+        code[signature + 1] = live;
+        return p;
+    }
+
+    fn constructor(cursor: u32, record: u32, live: u32, kind: &[u32], arg: &[u32], pos: &[u32], layouts: &[u32], slots: &[u32], types: &[u32], local_name: &[u32], local_kind: &[u32], pending: &mut Vec<u32>, loan: &mut Vec<u32>, calls: &mut Vec<u32>, call_types: &mut Vec<u32>, code: &mut Vec<u32>) -> u32 {
+        let mut p = cursor;
+        ensure(records::symbol(kind[p], arg[p], pos[p]) == layouts[record], 139, pos[p])?;
+        p = p + 1;
+        ensure(kind[p] == 123, 139, pos[p])?;
+        p = p + 1;
+        let mut index = 0;
+        while index < layouts[record + 2] {
+            if index {
+                ensure(kind[p] == 44, 140, pos[p])?;
+                p = p + 1;
+            }
+            let field = record + 3 + index * 2;
+            ensure(records::symbol(kind[p], arg[p], pos[p]) == layouts[field], 140, pos[p])?;
+            p = p + 1;
+            ensure(kind[p] == 58, 140, pos[p])?;
+            p = p + 1;
+            let ty = layouts[field + 1];
+            if ty == 0 {
+                p = expression(p, 9, 0, 0, live, &kind, &arg, &pos, &layouts, &slots, &types, &local_name, &local_kind, &mut pending, &mut loan, &mut calls, &mut call_types, &mut code);
+            } else {
+                p = records::variant(p, ty, &kind, &arg, &pos, &layouts, &mut code);
+            }
+            index = index + 1;
+        }
+        p = p + (kind[p] == 44);
+        ensure(kind[p] == 125, 140, pos[p])?;
+        return p + 1;
+    }
+
+    fn expression(cursor: u32, action: u32, helper: u32, namespace: u32, live: u32, kind: &[u32], arg: &[u32], pos: &[u32], layouts: &[u32], slots: &[u32], types: &[u32], local_name: &[u32], local_kind: &[u32], pending: &mut Vec<u32>, loan: &mut Vec<u32>, calls: &mut Vec<u32>, call_types: &mut Vec<u32>, code: &mut Vec<u32>) -> u32 {
+        let kw_src = 1898851;
+        let kw_mut = 1800948;
+        let ident = 132;
+        let number = 133;
+        let mut i = 0;
+        let mut c = 0;
+        let mut more = 0;
+        let mut p = cursor;
+        let mut operand = 1;
+        let mut parsing = 1;
+        let mut priority = 0;
+        let mut previous = 0;
+        let mut site = 0;
+        let mut ref_mode = 0;
+        let mut ref_slot = 0;
+        let mut ref_start = 0;
+        while parsing {
+            c = kind[p];
+            if operand * (c != 0) {
+                if (kind[p + 1] == 58) * (call_open(p, &kind) == 0) {
+                    p = records::variant(p, 0, &kind, &arg, &pos, &layouts, &mut code);
+                    c = kind[p];
+                    operand = 0;
+                }
+            }
+            if operand * (c == 38) {
+                ensure(pending.len() > 0, 130, pos[p])?;
+                site = pending[pending.len() - 1];
+                ensure(call_open(site, &kind), 130, pos[p])?;
+                ref_start = pos[p];
+                p = p + 1;
+                let exclusive = kind[p] == kw_mut;
+                p = p + exclusive;
+                ensure((kind[p] == ident) + (kind[p] == kw_src), 130, pos[p])?;
+                let local = lookup(&local_name, live, arg[p]);
+                if local {
+                    ref_slot = local - 1;
+                    ref_mode = local_kind[ref_slot];
+                    ensure(ref_mode >= 41, 130, pos[p])?;
+                } else {
+                    ref_slot = slots[arg[p]];
+                    ensure((helper == 0) * ((arg[p] == Name::Input) + (ref_slot != 0)), 115, pos[p])?;
+                    ensure(types[ref_slot] == 2, 130, pos[p])?;
+                    ref_mode = 41 + (ref_slot != 0) * 2;
+                }
+                ensure((exclusive == 0) + (ref_mode == 43), 130, ref_start)?;
+                if (ref_mode == 43) * (exclusive == 0) {
+                    ref_mode = 42;
+                }
+                ensure(available(&loan, arg[p], exclusive), 131, ref_start)?;
+                loan.push(site)?;
+                loan.push(pending[pending.len() - 2] - 1)?;
+                loan.push(arg[p])?;
+                loan.push(ref_mode)?;
+                code::emit(44 + 2 * helper + exclusive, ref_slot, ref_start, &mut code);
+                p = p + 1;
+                c = kind[p];
+                ensure((c == 44) + (c == 41), 130, pos[p])?;
+                operand = 0;
+            }
+            if operand {
+                if c == number {
+                    code::emit(3, arg[p], pos[p], &mut code);
+                    operand = 0;
+                    p = p + 1;
+                } else {
+                    if c == 40 {
+                        pending.push(p)?;
+                        p = p + 1;
+                    } else {
+                        ensure((c == ident) + (c == kw_src), 118, pos[p])?;
+                        let open = call_open(p, &kind);
+                        if open {
+                            if kind[open + 1] == 41 {
+                                code::emit_call(p, open, namespace, 0, &arg, &pos, &mut calls, &mut code);
+                                operand = 0;
+                                p = open + 2;
+                            } else {
+                                pending.push(1)?;
+                                pending.push(p)?;
+                                p = open + 1;
+                            }
+                        } else {
+                            ensure(available(&loan, arg[p], 0), 131, pos[p])?;
+                            let local = lookup(&local_name, live, arg[p]);
+                            ref_mode = 0;
+                            if local {
+                                ref_slot = local - 1;
+                                ref_mode = 1;
+                                if local_kind[ref_slot] < 41 {
+                                    ref_mode = 37;
+                                }
+                            } else {
+                                ref_slot = slots[arg[p]];
+                                ensure((helper == 0) * ((arg[p] == Name::Input) + (ref_slot != 0)), 115, pos[p])?;
+                                if types[ref_slot] == 1 {
+                                    ref_mode = 4;
+                                }
+                            }
+                            if ref_mode > 1 {
+                                code::emit(ref_mode, ref_slot, pos[p], &mut code);
+                                operand = 0;
+                                p = p + 1;
+                            } else {
+                                if kind[p + 1] == 91 {
+                                    let mut record = 0;
+                                    if ref_mode == 0 {
+                                        if types[ref_slot] > 2 {
+                                            record = types[ref_slot];
+                                        }
+                                    }
+                                    pending.push(record)?;
+                                    pending.push(ref_slot)?;
+                                    pending.push(6 + 43 * ref_mode)?;
+                                    pending.push(p)?;
+                                    p = p + 2;
+                                } else {
+                                    p = vector_method(p, ref_mode, ref_slot, &kind, &arg, &pos, &types, &local_kind, &loan, &mut code);
+                                    operand = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (action == 52) * (pending.len() == 0) {
+                    ensure(c == 59, 108, pos[p])?;
+                }
+                priority = precedence(c);
+                more = 1;
+                while (pending.len() > 0) * more {
+                    site = pending[pending.len() - 1];
+                    previous = kind[site];
+                    more = 0;
+                    let prior = precedence(previous);
+                    if (prior > 0) * (prior >= priority) {
+                        code::emit(previous, 0, pos[pending.pop()?], &mut code);
+                        more = 1;
+                    }
+                }
+                if priority {
+                    pending.push(p)?;
+                    p = p + 1;
+                    operand = 1;
+                } else {
+                    if pending.len() == 0 {
+                        parsing = 0;
+                    } else {
+                        site = pending.pop()?;
+                        if kind[site] == 40 {
+                            ensure(c == 41, 120, pos[p])?;
+                        } else {
+                            let open = call_open(site, &kind);
+                            if open {
+                                let count = pending.pop()?;
+                                if c == 44 {
+                                    pending.push(count + 1)?;
+                                    pending.push(site)?;
+                                    operand = 1;
+                                } else {
+                                    ensure(c == 41, 120, pos[p])?;
+                                    let offset = call_types.len();
+                                    i = 0;
+                                    while i < count {
+                                        call_types.push(0)?;
+                                        i = i + 1;
+                                    }
+                                    more = 1;
+                                    while (loan.len() > 0) * more {
+                                        let base = loan.len() - 4;
+                                        more = loan[base] == site;
+                                        if more {
+                                            call_types[offset + loan[base + 1]] = loan[base + 3];
+                                            loan.truncate(base)?;
+                                        }
+                                    }
+                                    code::emit_call(site, open, namespace, count, &arg, &pos, &mut calls, &mut code);
+                                }
+                            } else {
+                                ensure(c == 93, 121, pos[p])?;
+                                let op = pending.pop()?;
+                                let slot = pending.pop()?;
+                                let ty = pending.pop()?;
+                                if ty {
+                                    p = records::read_field(p + 1, ty, &kind, &arg, &pos, &layouts, &mut code) - 1;
+                                }
+                                code::emit(op, slot, pos[site], &mut code);
+                            }
+                        }
+                        p = p + 1;
+                    }
+                }
+            }
+        }
+        return p;
+    }
+
+    fn vector_method(p: u32, borrowed: u32, slot: u32, kind: &[u32], arg: &[u32], pos: &[u32], types: &[u32], local_kind: &[u32], loan: &[u32], code: &mut Vec<u32>) -> u32 {
+        let kw_len = 1782510;
+        ensure(kind[p + 1] == 46, 119, pos[p + 1])?;
+        let pop = (kind[p + 2] == 132) * (arg[p + 2] == Name::Pop);
+        ensure(pop + (kind[p + 2] == kw_len), 119, pos[p + 2])?;
+        ensure(kind[p + 3] == 40, 119, pos[p + 3])?;
+        ensure(kind[p + 4] == 41, 119, pos[p + 4])?;
+        if pop {
+            if borrowed {
+                ensure(local_kind[slot] == 43, 145, pos[p])?;
+            } else {
+                ensure((slot != 0) * (types[slot] == 2), 145, pos[p])?;
+            }
+            ensure(available(&loan, arg[p], 1), 131, pos[p])?;
+            ensure(kind[p + 5] == 63, 122, pos[p + 5])?;
+            code::emit(55 + borrowed, slot, pos[p], &mut code);
+            return p + 6;
+        }
+        code::emit(5 + 43 * borrowed, slot, pos[p], &mut code);
+        return p + 5;
+    }
+
+    fn lookup(names: &[u32], live: u32, symbol: u32) -> u32 {
+        let mut i = live;
+        while i > 0 {
+            if names[i - 1] == symbol {
+                return i;
+            }
+            i = i - 1;
+        }
+        return 0;
+    }
+
+    fn available(loan: &[u32], symbol: u32, exclusive: u32) -> u32 {
+        let mut i = 0;
+        while i < loan.len() {
+            if loan[i + 2] == symbol {
+                if exclusive + (loan[i + 3] == 43) {
+                    return 0;
+                }
+            }
+            i = i + 4;
+        }
+        return 1;
+    }
+
+    fn call_open(p: u32, kind: &[u32]) -> u32 {
+        let ident = 132;
+        if kind[p] != ident {
+            return 0;
+        }
+        if kind[p + 1] == 40 {
+            return p + 1;
+        }
+        if p + 4 < kind.len() {
+            if (kind[p + 1] == 58) * (kind[p + 2] == 58) * (kind[p + 3] == ident) * (kind[p + 4] == 40) {
+                return p + 4;
+            }
+        }
+        return 0;
+    }
+
+    fn precedence(op: u32) -> u32 {
+        if (op < 10) + (op > 20) {
+            return 0;
+        }
+        return 1 + (op <= 14) + (op >= 12) * (op <= 14);
+    }
+}
+
+mod code {
+    fn emit(op: u32, payload: u32, byte: u32, code: &mut Vec<u32>) -> u32 {
+        code.push(op)?;
+        code.push(payload)?;
+        code.push(byte)?;
+        return code.len() / 3;
+    }
+
+    fn escape(c: u32, at: u32) -> u32 {
+        if c == 110 {
+            return 10;
+        }
+        if c == 114 {
+            return 13;
+        }
+        if c == 116 {
+            return 9;
+        }
+        if c == 48 {
+            return 0;
+        }
+        ensure((c == 34) + (c == 92), 149, at)?;
+        return c;
+    }
+
+    fn push_text(text: &[u8], begin: u32, end: u32, op: u32, slot: u32, site: u32, code: &mut Vec<u32>) -> u32 {
+        let mut i = begin;
+        while i < end {
+            let mut c = text[i];
+            if c == 92 {
+                i = i + 1;
+                c = escape(text[i], i);
+            }
+            emit(3, c, site, &mut code);
+            emit(op, slot, site, &mut code);
+            i = i + 1;
+        }
+        return code.len() / 3;
+    }
+
+    fn emit_call(site: u32, open: u32, namespace: u32, count: u32, arg: &[u32], pos: &[u32], calls: &mut Vec<u32>, code: &mut Vec<u32>) -> u32 {
+        calls.push(code.len())?;
+        if open == site + 1 {
+            calls.push(namespace)?;
+        } else {
+            calls.push(arg[site])?;
+        }
+        calls.push(count)?;
+        return emit(35, arg[open - 1], pos[site], &mut code);
+    }
+
+    fn function_target(targets: &[u32], namespace: u32, name: u32) -> u32 {
+        let mut cursor = targets[name];
+        while cursor {
+            if targets[cursor] == namespace {
+                return targets[cursor + 1];
+            }
+            cursor = targets[cursor + 2];
+        }
+        return 0;
+    }
+
+    fn resolve_calls(calls: &[u32], call_types: &[u32], targets: &[u32], code: &mut Vec<u32>) -> u32 {
+        let mut i = 0;
+        let mut j = 0;
+        let mut slot = 0;
+        let mut site = 0;
+        while i < calls.len() {
+            site = calls[i];
+            slot = function_target(&targets, calls[i + 1], code[site + 1]);
+            let count = calls[i + 2];
+            ensure(slot != 0, 127, code[site + 2])?;
+            ensure(code[slot * 3 + 1] == count, 128, code[site + 2])?;
+            let mut param = 0;
+            let mut meta = slot * 3 + 3;
+            while param < count {
+                let mut expected = 0;
+                if (code[meta] >= 41) * (code[meta] <= 43) * (code[meta + 1] == param) {
+                    expected = code[meta];
+                    meta = meta + 3;
+                }
+                ensure(call_types[j] == expected, 132, code[site + 2])?;
+                param = param + 1;
+                j = j + 1;
+            }
+            code[site + 1] = slot;
+            i = i + 3;
+        }
+        return calls.len() / 3;
+    }
+}

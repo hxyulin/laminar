@@ -1,0 +1,299 @@
+mod constant {
+    fn header(issue: u32, kind: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(25)?;
+        out.push(issue)?;
+        out.push(kind)?;
+        return out.len();
+    }
+
+    fn boolean(value: u32, out: &mut Vec<u32>) -> u32 {
+        header(0, ConstantKind::Bool, &mut out);
+        out.push(value)?;
+        return out.len();
+    }
+
+    fn validate(data: &[u8], tag: u32, start: u32, end: u32) -> u32 {
+        let kind = data[tag];
+        ensure((kind >= ConstantKind::Int) * (kind <= ConstantKind::Ident), 410, tag)?;
+        if kind == ConstantKind::Int {
+            ensure(end - start == 8, 410, start)?;
+        }
+        if kind == ConstantKind::Bool {
+            ensure(end - start == 1, 410, start)?;
+            ensure(data[start] <= 1, 410, start)?;
+        }
+        return kind;
+    }
+
+    fn equal(data: &[u8], rhs: u32) -> u32 {
+        if (data[3] != data[4]) + (rhs - 9 != data.len() - rhs) {
+            return 0;
+        }
+        let mut i = 0;
+        while i < rhs - 9 {
+            if data[9 + i] != data[rhs + i] {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn evaluate(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 9, 410, data.len())?;
+        let op = data[2];
+        ensure(op <= ConstantOp::Or, 410, 2)?;
+        let size = data[5] + data[6] * 256 + data[7] * 65536 + data[8] * 16777216;
+        ensure(size <= data.len() - 9, 410, 5)?;
+        let rhs = 9 + size;
+        let a = validate(&data, 3, 9, rhs);
+        let b = validate(&data, 4, rhs, data.len());
+        if (op == ConstantOp::Eq) + (op == ConstantOp::Ne) {
+            return boolean(equal(&data, rhs) != (op == ConstantOp::Ne), &mut out);
+        }
+        if a == b {
+            if (a == ConstantKind::Int) * (op <= ConstantOp::Ge) {
+                return integer(&data, op, &mut out);
+            }
+            if (a == ConstantKind::Str) * (op == ConstantOp::Add) {
+                header(0, ConstantKind::Str, &mut out);
+                let mut i = 9;
+                while i < data.len() {
+                    out.push(data[i])?;
+                    i = i + 1;
+                }
+                return out.len();
+            }
+            if a == ConstantKind::Bool {
+                if op == ConstantOp::And {
+                    return boolean(data[9] * data[rhs], &mut out);
+                }
+                if op == ConstantOp::Or {
+                    return boolean(data[9] + data[rhs] != 0, &mut out);
+                }
+            }
+        }
+        return header(4, ConstantKind::None, &mut out);
+    }
+
+    fn integer(data: &[u8], op: u32, out: &mut Vec<u32>) -> u32 {
+        if op >= ConstantOp::Lt {
+            let reverse = (op == ConstantOp::Gt) + (op == ConstantOp::Le);
+            let inclusive = (op == ConstantOp::Le) + (op == ConstantOp::Ge);
+            let first = 9 + 8 * reverse;
+            let second = 17 - 8 * reverse;
+            return boolean(less(&data, first, second) != inclusive, &mut out);
+        }
+        if (op == ConstantOp::Div) + (op == ConstantOp::Rem) {
+            return divide(&data, op, &mut out);
+        }
+        if (op == ConstantOp::Shl) + (op == ConstantOp::Shr) {
+            return shift(&data, op, &mut out);
+        }
+        header(0, ConstantKind::Int, &mut out);
+        let mut carry = op == ConstantOp::Sub;
+        let mut i = 0;
+        while i < 8 {
+            let a = data[9 + i];
+            let b = data[17 + i];
+            if op == ConstantOp::Add {
+                carry = carry + a + b;
+            }
+            if op == ConstantOp::Sub {
+                carry = carry + a + 255 - b;
+            }
+            if op == ConstantOp::Mul {
+                let mut j = 0;
+                while j <= i {
+                    carry = carry + data[9 + j] * data[17 + i - j];
+                    j = j + 1;
+                }
+            }
+            if op >= ConstantOp::BitAnd {
+                carry = bitwise(op, a, b);
+            }
+            out.push(carry % 256)?;
+            carry = carry / 256;
+            i = i + 1;
+        }
+        return out.len();
+    }
+
+    fn less(data: &[u8], a: u32, b: u32) -> u32 {
+        let negative = data[a + 7] >= 128;
+        if negative != (data[b + 7] >= 128) {
+            return negative;
+        }
+        let mut i = 8;
+        while i > 0 {
+            i = i - 1;
+            if data[a + i] != data[b + i] {
+                return data[a + i] < data[b + i];
+            }
+        }
+        return 0;
+    }
+
+    fn bitwise(op: u32, a: u32, b: u32) -> u32 {
+        let mut value = 0;
+        let mut mask = 1;
+        while mask < 256 {
+            let x = a / mask % 2;
+            let y = b / mask % 2;
+            let mut bit = x != y;
+            if op == ConstantOp::BitAnd {
+                bit = x * y;
+            }
+            if op == ConstantOp::BitOr {
+                bit = x + y != 0;
+            }
+            value = value + mask * bit;
+            mask = mask * 2;
+        }
+        return value;
+    }
+
+    fn shift(data: &[u8], op: u32, out: &mut Vec<u32>) -> u32 {
+        if data[21] + data[22] + data[23] + data[24] != 0 {
+            return header(3, ConstantKind::None, &mut out);
+        }
+        header(0, ConstantKind::Int, &mut out);
+        let bytes = data[17] / 8 % 8;
+        let bits = data[17] % 8;
+        let mut scale = 1;
+        let mut i = 0;
+        while i < bits {
+            scale = scale * 2;
+            i = i + 1;
+        }
+        i = 0;
+        let fill = 255 * (data[16] >= 128);
+        while i < 8 {
+            let mut value = 0;
+            if op == ConstantOp::Shl {
+                if i >= bytes {
+                    value = data[9 + i - bytes] * scale;
+                }
+                if i > bytes {
+                    value = value + data[8 + i - bytes] * scale / 256;
+                }
+            } else {
+                let mut lo = fill;
+                let mut hi = fill;
+                if i + bytes < 8 {
+                    lo = data[9 + i + bytes];
+                }
+                if i + bytes < 7 {
+                    hi = data[10 + i + bytes];
+                }
+                value = (lo + 256 * hi) / scale;
+            }
+            out.push(value % 256)?;
+            i = i + 1;
+        }
+        return out.len();
+    }
+
+    fn negate(start: u32, words: &mut Vec<u32>) -> u32 {
+        let mut carry = 1;
+        let mut i = start;
+        while i < start + 8 {
+            carry = carry + 255 - words[i];
+            words[i] = carry % 256;
+            carry = carry / 256;
+            i = i + 1;
+        }
+        return start;
+    }
+
+    fn at_least(words: &[u32], a: u32, b: u32) -> u32 {
+        let mut i = 8;
+        while i > 0 {
+            i = i - 1;
+            if words[a + i] != words[b + i] {
+                return words[a + i] > words[b + i];
+            }
+        }
+        return 1;
+    }
+
+    fn divide_bit(bit: u32, rem: u32, divisor: u32, words: &mut Vec<u32>) -> u32 {
+        let mut carry = bit;
+        let mut i = 0;
+        while i < 8 {
+            carry = carry + 2 * words[rem + i];
+            words[rem + i] = carry % 256;
+            carry = carry / 256;
+            i = i + 1;
+        }
+        if at_least(&words, rem, divisor) == 0 {
+            return 0;
+        }
+        carry = 1;
+        i = 0;
+        while i < 8 {
+            carry = carry + words[rem + i] + 255 - words[divisor + i];
+            words[rem + i] = carry % 256;
+            carry = carry / 256;
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn divide(data: &[u8], op: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = 17;
+        let mut nonzero = 0;
+        while i < 25 {
+            nonzero = nonzero + data[i];
+            i = i + 1;
+        }
+        if nonzero == 0 {
+            return header(1 + (op == ConstantOp::Rem), ConstantKind::None, &mut out);
+        }
+        let quotient = header(0, ConstantKind::Int, &mut out);
+        let divisor = quotient + 8;
+        let rem = divisor + 8;
+        i = 9;
+        while i < 25 {
+            out.push(data[i])?;
+            i = i + 1;
+        }
+        let negative = data[16] >= 128;
+        let divisor_negative = data[24] >= 128;
+        if negative {
+            negate(quotient, &mut out);
+        }
+        if divisor_negative {
+            negate(divisor, &mut out);
+        }
+        while out.len() < rem + 8 {
+            out.push(0)?;
+        }
+        i = 8;
+        while i > 0 {
+            i = i - 1;
+            let digit = out[quotient + i];
+            let mut mask = 128;
+            let mut value = 0;
+            while mask > 0 {
+                let bit = digit / mask % 2;
+                value = value * 2 + divide_bit(bit, rem, divisor, &mut out);
+                mask = mask / 2;
+            }
+            out[quotient + i] = value;
+        }
+        let mut result_negative = negative != divisor_negative;
+        if op == ConstantOp::Rem {
+            result_negative = negative;
+            while i < 8 {
+                out[quotient + i] = out[rem + i];
+                i = i + 1;
+            }
+        }
+        out.truncate(divisor)?;
+        if result_negative {
+            negate(quotient, &mut out);
+        }
+        return out.len();
+    }
+}

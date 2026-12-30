@@ -1,0 +1,20 @@
+type Matrix<R, C> = Tensor<[R, C], f32>;
+
+kernel relu(x: f32[R, C]) -> f32[R, C] {
+    map r in 0..R, c in 0..C { max(x[r, c], 0.0) }
+}
+
+graph residual<R: dim, C: dim>(
+    x: Matrix<R, C>,
+    gain: Matrix<R, C>,
+) -> Matrix<R, C> {
+    let positive = relu(x);
+    let scaled = positive * gain;
+    let result = x + scaled;
+    return result;
+}
+
+fn main(x: f32[R, C], gain: f32[R, C]) -> Result<f32[R, C]> {
+    let cpu = Cpu::new()?;
+    cpu.run(residual, &x, &gain)
+}

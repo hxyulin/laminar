@@ -12,7 +12,8 @@ name = "laminar_runtime"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = [
+default = ["standard", "keel"]
+standard = [
     "autotune",
     "graph",
     "verify",
@@ -22,6 +23,7 @@ default = [
     "laminar-core/backend-metal",
     "laminar-core/backend-cpu-cpp",
 ]
+keel = ["dep:laminar-keel"]
 rocm = ["laminar-core/backend-rocm"]
 autotune = ["laminar-core/graph"]
 graph = ["laminar-core/graph"]
@@ -45,11 +47,15 @@ required-features = ["wgpu"]
 anyhow.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
 laminar-core = { workspace = true, default-features = false }
+cfg-if = "1"
 libloading = "0.8"
 pollster = { version = "0.4", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 wgpu = { version = "24", optional = true }
+
+[target.'cfg(any(all(target_arch = "aarch64", target_os = "macos"), all(target_arch = "x86_64", target_os = "linux")))'.dependencies]
+laminar-keel = { path = "../laminar-keel", version = "0.3.0", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

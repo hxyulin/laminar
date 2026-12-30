@@ -1,0 +1,14 @@
+kernel scale(x: f32[N], gain: f32) -> f32[N] {
+    map i in 0..N { x[i] * gain }
+}
+
+fn main(x: f32[N], gain: f32, steps: u32, workers: u32) -> Result<f32[N]> {
+    let cpu = Cpu::with_threads(workers)?;
+    let mut y = x;
+    for i in 0..steps {
+        let job = cpu.submit(scale, &y, gain)?;
+        let scaled = job.join()?;
+        y = cpu.map(&scaled, |v| v + 1.0)?;
+    }
+    Ok(y)
+}

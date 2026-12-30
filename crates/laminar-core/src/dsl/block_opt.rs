@@ -696,9 +696,7 @@ mod tests {
             },
             launch: LaunchGeometry {
                 block_dim: [32, 1, 1],
-                default_grid: [1, 1, 1],
-                min_blocks_per_sm: 2,
-                cluster_size: 0,
+                ..LaunchGeometry::default()
             },
             pdl: PdlPolicy::disabled(),
             pdl_readonly_buffers: BTreeSet::new(),
@@ -754,6 +752,7 @@ mod tests {
                     BlockStmt::Sync(SyncOp::cta_shared()),
                 ],
             }],
+            grid_exprs: None,
             scalar_source: None,
         };
 
@@ -823,6 +822,7 @@ mod tests {
                 }),
                 BlockStmt::Sync(SyncOp::cta_shared()),
             ],
+            grid_exprs: None,
             scalar_source: None,
         };
 

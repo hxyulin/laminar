@@ -1,0 +1,12 @@
+kernel normalize(x: f32[R, C], eps: f32) -> (f32[R, C], f32[R]) {
+    reduce_rows r in 0..R, c in 0..C {
+        let v = x[r, c];
+        let inv = rsqrt(sum(v * v) / f32(C) + eps);
+        (v * inv, inv)
+    }
+}
+
+fn main(x: f32[R, C], eps: f32) -> Result<(f32[R, C], f32[R])> {
+    let cpu = Cpu::new()?;
+    cpu.run(normalize, &x, eps)
+}

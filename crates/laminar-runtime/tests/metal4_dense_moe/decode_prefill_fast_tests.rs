@@ -241,15 +241,25 @@ fn fp8_b128_alu_decode_and_m4_prefill_fp64_parity() {
         return;
     }
 
-    // 2. Metal 4 FP8-B128 Split-K (M=1, 6, 8, 11; unaligned N & K)
+    // 2. Metal 4 FP8-B128 Split-K (full tiles and every 16-element K remainder)
     let sk_configs: &[(&str, u32)] = &[
         ("laminar_gemm_fp8_b128_m4_sk8_8x16x32", 256),
         ("laminar_gemm_fp8_b128_m4_sk12_8x16x32", 384),
         ("laminar_gemm_fp8_b128_m4_sk8_ld64_8x16x64", 256),
         ("laminar_gemm_fp8_b128_m4_sk12_8x16x64", 384),
     ];
-    for &(m, nn, kk, seed) in &[(6usize, 133usize, 528usize, 1101u64), (8, 53, 144, 1102)] {
-        let case = build_fp8_case(m, nn, kk, seed);
+    for &(m, nn, kk, seed) in &[
+        (6usize, 133usize, 528usize, 1101u64),
+        (8, 53, 144, 1102),
+        (1, 17, 16, 1103),
+        (7, 35, 96, 1104),
+        (11, 49, 112, 1105),
+        (8, 32, 128, 1106),
+    ] {
+        let mut case = build_fp8_case(m, nn, kk, seed);
+        // Poison the padding after the last row. Reading past a partial K
+        // tile propagates a NaN even when the matching weights are zero.
+        case.x_bf16.extend([0x7fc0; 64]);
         let x_buf = upload_slice(&rt, &case.x_bf16);
         let w_buf = upload_slice(&rt, &case.w_u8);
         let s_buf = upload_slice(&rt, &case.s_f32);
@@ -430,8 +440,17 @@ fn nvfp4_alu_decode_and_m4_prefill_fp64_parity() {
         ("laminar_nvfp4_gemm_m4_alu_sk7_8x16x64", 224),
         ("laminar_nvfp4_gemm_m4_alu_sk14_8x16x64", 448),
     ];
-    for &(m, nn, kk, seed) in &[(6usize, 133usize, 528usize, 2101u64), (8, 53, 144, 2102)] {
-        let case = build_nvfp4_case(m, nn, kk, seed);
+    for &(m, nn, kk, seed) in &[
+        (6usize, 133usize, 528usize, 2101u64),
+        (8, 53, 144, 2102),
+        (1, 17, 16, 2103),
+        (7, 35, 96, 2104),
+        (11, 49, 112, 2105),
+        (8, 32, 128, 2106),
+    ] {
+        let mut case = build_nvfp4_case(m, nn, kk, seed);
+        // The partial activation tile must not consume a following NaN.
+        case.x_bf16.extend([0x7fc0; 64]);
         let x_buf = upload_slice(&rt, &case.x_bf16);
         let w_buf = upload_slice(&rt, &case.w_u8);
         let s_buf = upload_slice(&rt, &case.sc_u8);

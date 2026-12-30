@@ -264,6 +264,7 @@ fn make_mma_test_kernel(
             fast_body: Vec::new(),
             tail_guard: MmaTailGuard::StaticallyFull,
         })],
+        grid_exprs: None,
         scalar_source: None,
     }
 }

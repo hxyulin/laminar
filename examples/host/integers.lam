@@ -1,0 +1,13 @@
+kernel scale(x: i32[N], gain: i32) -> i32[N] {
+    map i in 0..N { x[i] * gain + 1 }
+}
+
+kernel positive(x: i32[N]) -> u8[N] {
+    map i in 0..N { select(x[i] > 0, 1, 0) }
+}
+
+fn main(x: i32[N], gain: i32) -> Result<u8[N]> {
+    let cpu = Cpu::new()?;
+    let scaled = cpu.run(scale, &x, gain)?;
+    cpu.run(positive, &scaled)
+}

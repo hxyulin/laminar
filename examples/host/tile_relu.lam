@@ -1,0 +1,29 @@
+kernel tile_relu(
+    act x: f32,
+    out y: f32,
+    param rows: u32,
+    param cols: u32,
+) {
+    grid (ceil_div(cols, 16), ceil_div(rows, 8), 1);
+    block {
+        local scratch: [f32; 2];
+        let col: u32 = bid_x() * bdim_x() + tid_x();
+        let row: u32 = bid_y() * 8u + tid_y();
+        lane_if (row < rows && col < cols) {
+            let i: u32 = row * cols + col;
+            scratch[0u] = x[i];
+            scratch[1u] = max(scratch[0u], 0.0);
+            y[i] = scratch[1u];
+        }
+    }
+    schedule {
+        threads: [16, 8, 1];
+    }
+}
+
+fn main(x: f32[R, C]) -> Result<f32[R, C]> {
+    let cpu = Cpu::new()?;
+    let mut y = zeros::<f32>(R, C)?;
+    cpu.run(tile_relu, &x, &mut y, R, C)?;
+    Ok(y)
+}

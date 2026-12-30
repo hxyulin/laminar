@@ -1,0 +1,12 @@
+kernel twice(x: f32[N]) -> f32[N] {
+    map i in 0..N { x[i] + x[i] }
+}
+
+fn main(x: f32[N]) -> Result<f32[N]> {
+    let dev = Cpu::new()?;
+    demo(&dev, &x)
+}
+
+fn demo(dev: &Device, x: &f32[N]) -> Result<f32[N]> {
+    dev.run(twice, x)
+}

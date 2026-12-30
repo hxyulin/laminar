@@ -1,0 +1,138 @@
+mod block_helpers {
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[0];
+        if tag == Kind::Eof {
+            return syntax::fail(0, 20 + HelperIssue::Head, &mut out);
+        }
+        if request == Request::HelperCall {
+            return call(&tokens, &mut out);
+        }
+        if tag == Kind::Return {
+            let mut i = syntax::emit(30 + HelperEvent::Return, 0, &mut out);
+            if tokens[i] != Kind::Semi {
+                i = block_exprs::parse(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+                if tokens[i] != Kind::Semi {
+                    return syntax::fail(i, 20 + HelperIssue::Semi, &mut out);
+                }
+            }
+            return syntax::emit(30 + HelperEvent::Semi, i, &mut out);
+        }
+        if request == Request::HelperVoid {
+            return statement(1, &mut out);
+        }
+        if (tag == Kind::Int) + (tag == Kind::Float) + (tag == Kind::LParen) + (tag == Kind::Minus) + (tag == Kind::Bang) {
+            return tail(&tokens, &mut out);
+        }
+        if (block_exprs::ident(tag) == 0) + (tag == Kind::Let) + (tag == Kind::Shared) + (tag == Kind::For) + (tag == Kind::Comptime) {
+            return statement(1, &mut out);
+        }
+        if (tag >= Kind::UniformIf) * (tag <= Kind::Comment) {
+            return statement(1, &mut out);
+        }
+        return scan(&tokens, &mut out);
+    }
+
+    fn call(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if block_exprs::ident(tokens[0]) == 0 {
+            return syntax::fail(0, 20 + HelperIssue::Head, &mut out);
+        }
+        let mut i = syntax::emit(30 + HelperEvent::Call, 0, &mut out);
+        if tokens[i] == Kind::Colon {
+            if tokens[i + 1] == Kind::Colon {
+                i = i + 2;
+                if block_exprs::ident(tokens[i]) == 0 {
+                    return syntax::fail(i, 20 + HelperIssue::Member, &mut out);
+                }
+                i = syntax::emit(30 + HelperEvent::Member, i, &mut out);
+            }
+        }
+        if tokens[i] != Kind::LParen {
+            return syntax::fail(i, 20 + HelperIssue::Open, &mut out);
+        }
+        i = syntax::emit(30 + HelperEvent::Open, i, &mut out);
+        while tokens[i] != Kind::RParen {
+            i = block_exprs::parse(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::Comma {
+                i = i + 1;
+            } else {
+                if tokens[i] != Kind::RParen {
+                    return syntax::fail(i, 20 + HelperIssue::Close, &mut out);
+                }
+            }
+        }
+        i = syntax::emit(30 + HelperEvent::Close, i, &mut out);
+        if tokens[i] == Kind::Semi {
+            i = syntax::emit(30 + HelperEvent::Semi, i, &mut out);
+        }
+        return i;
+    }
+
+    fn statement(examined: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(30 + HelperEvent::Statement, 0, &mut out);
+        return examined;
+    }
+
+    fn tail(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let i = block_exprs::parse(&tokens, 0, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RBrace {
+            return syntax::fail(i, 20 + HelperIssue::End, &mut out);
+        }
+        return syntax::emit(30 + HelperEvent::End, i, &mut out);
+    }
+
+    fn scan(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let conditional = tokens[0] == Kind::If;
+        if conditional == 0 {
+            if tokens[1] == Kind::Eq {
+                return statement(2, &mut out);
+            }
+            if tokens[1] == Kind::LBracket {
+                let close = definitions::balanced(&tokens, 1, Kind::LBracket, Kind::RBracket);
+                if tokens[close] == Kind::Eof {
+                    return statement(close, &mut out);
+                }
+                if tokens[close + 1] == Kind::Eq {
+                    return statement(close + 2, &mut out);
+                }
+            }
+        }
+        let mut value = conditional == 0;
+        let mut braces = 0;
+        let mut brackets = 0;
+        let mut parens = 0;
+        let mut i = 1;
+        while tokens[i] != Kind::Eof {
+            let t = tokens[i];
+            if braces + parens + brackets == 0 {
+                if t == Kind::RBrace {
+                    if value {
+                        return tail(&tokens, &mut out);
+                    }
+                    return statement(i + 1, &mut out);
+                }
+                if t == Kind::Semi {
+                    return statement(i + 1, &mut out);
+                }
+                if t == Kind::Else {
+                    value = 1;
+                }
+            }
+            braces = braces + (t == Kind::LBrace) - ((t == Kind::RBrace) * (braces > 0));
+            if conditional == 0 {
+                brackets = brackets + (t == Kind::LBracket) - ((t == Kind::RBracket) * (brackets > 0));
+                parens = parens + (t == Kind::LParen) - ((t == Kind::RParen) * (parens > 0));
+            }
+            i = i + 1;
+        }
+        return statement(i, &mut out);
+    }
+}

@@ -1,0 +1,157 @@
+mod block_flow {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::In)?;
+        words.push_str("in\0")?;
+        words.push(Kind::Step)?;
+        words.push_str("step\0")?;
+        words.push(Kind::Shr)?;
+        words.push_str("shr\0")?;
+        words.push(Kind::Unroll)?;
+        words.push_str("unroll\0")?;
+        words.push(Kind::Return)?;
+        words.push_str("return\0")?;
+        words.push(Kind::UniformIf)?;
+        words.push_str("if_uniform\0")?;
+        words.push(Kind::LaneIf)?;
+        words.push_str("lane_if\0")?;
+        words.push(Kind::ComptimeIf)?;
+        words.push_str("comptime_if\0")?;
+        words.push(Kind::Comptime)?;
+        words.push_str("comptime\0")?;
+        return words.len();
+    }
+
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if request <= Request::FlowComptimeFor {
+            return loop_header(&tokens, request == Request::FlowComptimeFor, &mut out);
+        }
+        if request >= Request::FlowUniformElse {
+            return alternative(&tokens, request, &mut out);
+        }
+        let i = block_exprs::parse(&tokens, 0, &mut out);
+        if out[2] {
+            return i;
+        }
+        if (request == Request::FlowUniformIf) * (tokens[i] == Kind::LBrace) {
+            if tokens[i + 1] == Kind::Return {
+                return early_return(&tokens, i + 1, &mut out);
+            }
+        }
+        return body(&tokens, i, &mut out);
+    }
+
+    fn body(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[i] != Kind::LBrace {
+            return syntax::fail(i, 20 + FlowIssue::Body, &mut out);
+        }
+        return syntax::emit(30 + FlowEvent::Body, i, &mut out);
+    }
+
+    fn early_return(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let i = syntax::emit(30 + FlowEvent::Return, start, &mut out);
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, 20 + FlowIssue::Semi, &mut out);
+        }
+        if tokens[i + 1] != Kind::RBrace {
+            return syntax::fail(i + 1, 20 + FlowIssue::Close, &mut out);
+        }
+        if tokens[i + 2] == Kind::Else {
+            return syntax::report(i + 2, start, 20 + FlowIssue::EarlyElse, &mut out);
+        }
+        return i + 2;
+    }
+
+    fn alternative(tokens: &[u32], request: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[0] != Kind::Else {
+            return syntax::fail(0, 20 + FlowIssue::Else, &mut out);
+        }
+        let i = syntax::emit(30 + FlowEvent::Else, 0, &mut out);
+        let tag = tokens[i];
+        let mut nested = (request == Request::FlowUniformElse) * (tag == Kind::UniformIf);
+        if request == Request::FlowLaneElse {
+            nested = (tag == Kind::LaneIf) + (tag == Kind::If);
+        }
+        if request == Request::FlowComptimeElse {
+            nested = (tag == Kind::ComptimeIf) + (tag == Kind::If);
+            if tag == Kind::Comptime {
+                nested = tokens[i + 1] == Kind::If;
+            }
+        }
+        if nested {
+            return syntax::emit(30 + FlowEvent::ElseIf, i, &mut out) + (tag == Kind::Comptime);
+        }
+        return body(&tokens, i, &mut out);
+    }
+
+    fn loop_header(tokens: &[u32], fixed: u32, out: &mut Vec<u32>) -> u32 {
+        if block_exprs::ident(tokens[0]) == 0 {
+            return syntax::fail(0, 20 + FlowIssue::Var + fixed, &mut out);
+        }
+        let mut i = syntax::emit(30 + FlowEvent::Var, 0, &mut out);
+        if (fixed == 0) * (tokens[i] == Kind::Colon) {
+            if block_exprs::ident(tokens[i + 1]) == 0 {
+                return syntax::fail(i + 1, 20 + FlowIssue::Type, &mut out);
+            }
+            i = syntax::emit(30 + FlowEvent::Type, i + 1, &mut out);
+        }
+        if tokens[i] != Kind::In {
+            return syntax::fail(i, 20 + FlowIssue::In, &mut out);
+        }
+        i = block_exprs::parse(&tokens, i + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Dot {
+            return syntax::fail(i, 20 + FlowIssue::Dot, &mut out);
+        }
+        if tokens[i + 1] != Kind::Dot {
+            return syntax::fail(i + 1, 20 + FlowIssue::Dot, &mut out);
+        }
+        i = block_exprs::parse(&tokens, i + 2, &mut out);
+        if out[2] {
+            return i;
+        }
+        if fixed == 0 {
+            i = options(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        return body(&tokens, i, &mut out);
+    }
+
+    fn options(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        if tokens[i] == Kind::Step {
+            i = syntax::emit(30 + FlowEvent::Step, i, &mut out);
+            i = block_exprs::parse(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+        } else {
+            if tokens[i] == Kind::Shr {
+                i = syntax::emit(30 + FlowEvent::Shr, i, &mut out);
+                i = constant(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+            }
+        }
+        if tokens[i] == Kind::Unroll {
+            i = syntax::emit(30 + FlowEvent::Unroll, i, &mut out);
+            if tokens[i] == Kind::Int {
+                syntax::emit(30 + FlowEvent::Factor, i, &mut out);
+                return constant(&tokens, i, &mut out);
+            }
+        }
+        return i;
+    }
+
+    fn constant(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let i = block_calls::constant(&tokens, start, &mut out);
+        if out[2] {
+            return syntax::fail(i, 20 + FlowIssue::Body, &mut out);
+        }
+        return i;
+    }
+}

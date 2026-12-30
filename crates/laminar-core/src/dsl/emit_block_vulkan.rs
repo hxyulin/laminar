@@ -5,6 +5,8 @@
 //! `memoryBarrierBuffer()`, or `groupMemoryBarrier()`, making missing GLSL shared-memory
 //! barriers impossible by construction.
 
+mod async_copy;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -801,21 +803,8 @@ impl VulkanPrinter {
                         let _ = writeln!(out, "{pad}memoryBarrierShared(); barrier();");
                     }
                 }
-                BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
-                    dst_shared,
-                    dst_index,
-                    src_global,
-                    src_index,
-                    ..
-                }) => {
-                    let sd = glsl_safe_ident(dst_shared);
-                    let sg = glsl_safe_ident(src_global);
-                    let di = self.emit_expr(dst_index);
-                    let si = self.emit_expr(src_index);
-                    let _ = writeln!(out, "{pad}{sd}[uint({di})] = {sg}[uint({si})];");
-                }
-                BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
-                | BlockStmt::Pdl(PdlOp::Wait | PdlOp::Trigger) => {}
+                BlockStmt::AsyncCopy(op) => self.emit_async_copy(out, op, &pad),
+                BlockStmt::Pdl(PdlOp::Wait | PdlOp::Trigger) => {}
                 BlockStmt::MmaTile(mma) => match &mma.tail_guard {
                     MmaTailGuard::StaticallyFull => {
                         let _ = writeln!(

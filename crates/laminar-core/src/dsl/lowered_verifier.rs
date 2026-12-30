@@ -2410,6 +2410,14 @@ extern "C" uint32_t bad_cpu(float x) {
 
     // ----- Positive exhaustive audits across ALL 57 canonical kernels & declarative stdlib -----
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan"
+    )]
     #[test]
     fn verifies_all_57_canonical_kernels_across_all_4_backends() {
         let programs = canonical_core_programs();
@@ -2451,6 +2459,10 @@ extern "C" uint32_t bad_cpu(float x) {
         );
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "backend-metal")),
+        ignore = "requires backend-cuda, backend-metal"
+    )]
     #[test]
     fn verifies_declarative_stdlib_modules_cuda_and_metal() {
         let stdlib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
@@ -2500,6 +2512,7 @@ extern "C" uint32_t bad_cpu(float x) {
         );
     }
 
+    #[cfg_attr(not(feature = "backend-cpu-cpp"), ignore = "requires backend-cpu-cpp")]
     #[test]
     fn tile_program_cpu_bundle_compiles_cleanly_and_canonical_cpu_lowering_points_to_rust_runtime()
     {
@@ -2579,6 +2592,14 @@ extern "C" uint32_t bad_cpu(float x) {
         );
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan"
+    )]
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -2697,6 +2718,14 @@ kernel tricky_kw_test(
         }
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan"
+    )]
     #[test]
     fn verifies_emitted_abi_across_all_canonical_block_ir_kernels_and_catches_mismatch() {
         let programs = canonical_core_programs();
@@ -2759,6 +2788,14 @@ kernel tricky_kw_test(
         );
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan"
+    )]
     #[test]
     fn deterministic_codegen_stability_moe_and_linear_stdlib() {
         let stdlib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/core");

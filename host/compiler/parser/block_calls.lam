@@ -1,0 +1,212 @@
+mod block_calls {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::VecLoad)?;
+        words.push_str("vec_load\0")?;
+        words.push(Kind::VecExtract)?;
+        words.push_str("vec_extract\0")?;
+        words.push(Kind::Load)?;
+        words.push_str("load\0")?;
+        words.push(Kind::QuantRead)?;
+        words.push_str("quant_read\0")?;
+        words.push(Kind::BlockQuant)?;
+        words.push_str("BlockQuant\0")?;
+        words.push(Kind::SizeSuffix)?;
+        words.push_str("usize\0")?;
+        words.push(Kind::Scope)?;
+        words.push_str("scope\0")?;
+        words.push(Kind::Align)?;
+        words.push_str("align\0")?;
+        words.push(Kind::Unaligned)?;
+        words.push_str("unaligned\0")?;
+        words.push(Kind::StaticMultiple)?;
+        words.push_str("static\0")?;
+        words.push(Kind::RuntimeGuarded)?;
+        words.push_str("runtime\0")?;
+        words.push(Kind::Label)?;
+        words.push_str("label\0")?;
+        words.push(Kind::OuterScale)?;
+        words.push_str("outer_scale\0")?;
+        words.push(Kind::Decode)?;
+        words.push_str("decode\0")?;
+        words.push(Kind::Predicated)?;
+        words.push_str("predicated\0")?;
+        return words.len();
+    }
+
+    fn generic(tag: u32) -> u32 {
+        return (tag == Kind::VecLoad) + (tag == Kind::VecExtract) + (tag == Kind::Load) + (tag == Kind::QuantRead);
+    }
+
+    fn parse(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let op = tokens[start];
+        syntax::emit(BExprEvent::Generic, start, &mut out);
+        let mut i = start + 2;
+        if block_exprs::ident(tokens[i]) == 0 {
+            return syntax::fail(i, BExprIssue::Generic, &mut out);
+        }
+        if op == Kind::QuantRead {
+            i = descriptors::encoding(&tokens, i, &mut out);
+            if out[2] {
+                return syntax::fail(i, BExprIssue::Generic, &mut out);
+            }
+        } else {
+            i = i + 1;
+        }
+        if tokens[i] != Kind::Gt {
+            return syntax::fail(i, BExprIssue::Generic, &mut out);
+        }
+        i = i + 1;
+        if tokens[i] != Kind::LParen {
+            return syntax::fail(i, BExprIssue::Generic, &mut out);
+        }
+        i = arguments(&tokens, i + 1, op, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, BExprIssue::Generic, &mut out);
+        }
+        return syntax::emit(BExprEvent::CloseGeneric, i, &mut out);
+    }
+
+    fn arguments(tokens: &[u32], start: u32, op: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        if op == Kind::VecExtract {
+            i = block_exprs::parse(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, BExprIssue::Generic, &mut out);
+            }
+            return constant(&tokens, i + 1, &mut out);
+        }
+        let mut names = 1 + (op != Kind::VecLoad);
+        while names {
+            if block_exprs::ident(tokens[i]) == 0 {
+                return syntax::fail(i, BExprIssue::Generic, &mut out);
+            }
+            i = i + 1;
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, BExprIssue::Generic, &mut out);
+            }
+            i = i + 1;
+            names = names - 1;
+        }
+        let mut remaining = 1 + 4 * (op == Kind::QuantRead);
+        while remaining {
+            i = block_exprs::parse(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            remaining = remaining - 1;
+            if remaining {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, BExprIssue::Generic, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        while tokens[i] == Kind::Comma {
+            i = i + 1;
+            if tokens[i] == Kind::RParen {
+                return i;
+            }
+            let key = tokens[i];
+            if block_exprs::ident(key) == 0 {
+                return syntax::fail(i, BExprIssue::Generic, &mut out);
+            }
+            if tokens[i + 1] != Kind::Eq {
+                return syntax::fail(i + 1, BExprIssue::Generic, &mut out);
+            }
+            i = option(&tokens, i + 2, op, key, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        return i;
+    }
+
+    fn option(tokens: &[u32], i: u32, op: u32, key: u32, out: &mut Vec<u32>) -> u32 {
+        let value = tokens[i];
+        if (op != Kind::Load) * (key == Kind::Label) * (value == Kind::String) {
+            return i + 1;
+        }
+        if (op != Kind::QuantRead) * (key == Kind::Align) {
+            return alignment(&tokens, i, &mut out);
+        }
+        if (op == Kind::Load) * (key == Kind::Scope) * block_exprs::ident(value) {
+            return i + 1;
+        }
+        if op == Kind::QuantRead {
+            if key == Kind::OuterScale {
+                return block_exprs::parse(&tokens, i, &mut out);
+            }
+            if (key == Kind::Decode) * block_exprs::ident(value) {
+                return i + 1;
+            }
+            if (key == Kind::Predicated) * ((value == Kind::True) + (value == Kind::False)) {
+                return i + 1;
+            }
+        }
+        return syntax::fail(i, BExprIssue::Generic, &mut out);
+    }
+
+    fn alignment(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let proof = tokens[start];
+        if proof == Kind::Unaligned {
+            return start + 1;
+        }
+        if (proof != Kind::StaticMultiple) * (proof != Kind::RuntimeGuarded) {
+            return syntax::fail(start, BExprIssue::Generic, &mut out);
+        }
+        if tokens[start + 1] != Kind::LParen {
+            return syntax::fail(start + 1, BExprIssue::Generic, &mut out);
+        }
+        let mut i = constant(&tokens, start + 2, &mut out);
+        if out[2] {
+            return i;
+        }
+        if proof == Kind::RuntimeGuarded {
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, BExprIssue::Generic, &mut out);
+            }
+            if tokens[i + 1] != Kind::String {
+                return syntax::fail(i + 1, BExprIssue::Generic, &mut out);
+            }
+            i = i + 2;
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, BExprIssue::Generic, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn constant(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        let mut depth = 0;
+        while i < tokens.len() {
+            while tokens[i] == Kind::LParen {
+                depth = depth + 1;
+                i = i + 1;
+            }
+            if tokens[i] != Kind::Int {
+                return syntax::fail(i, BExprIssue::Generic, &mut out);
+            }
+            i = i + 1;
+            i = i + (tokens[i] == Kind::IntSuffix) + (tokens[i] == Kind::SizeSuffix);
+            while depth * (tokens[i] == Kind::RParen) {
+                depth = depth - 1;
+                i = i + 1;
+            }
+            if (tokens[i] < Kind::Plus) + (tokens[i] > Kind::Percent) {
+                if depth {
+                    return syntax::fail(i, BExprIssue::Generic, &mut out);
+                }
+                return i;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+}

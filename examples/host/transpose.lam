@@ -1,0 +1,35 @@
+kernel transpose(
+    act x: f32,
+    out y: f32,
+    param rows: u32,
+    param cols: u32,
+) {
+    grid (ceil_div(cols, 16), ceil_div(rows, 16), 1);
+    block {
+        shared tile: [f32; 256];
+
+        let tx: u32 = tid_x();
+        let ty: u32 = tid_y();
+        let col: u32 = bid_x() * 16u + tx;
+        let row: u32 = bid_y() * 16u + ty;
+        lane_if (row < rows && col < cols) {
+            tile[ty * 16u + tx] = x[row * cols + col];
+        }
+        sync(cta, shared);
+        let out_col: u32 = bid_y() * 16u + tx;
+        let out_row: u32 = bid_x() * 16u + ty;
+        lane_if (out_row < cols && out_col < rows) {
+            y[out_row * rows + out_col] = tile[tx * 16u + ty];
+        }
+    }
+    schedule {
+        threads: [16, 16, 1];
+    }
+}
+
+fn main(x: f32[R, C]) -> Result<f32[C, R]> {
+    let cpu = Cpu::new()?;
+    let mut y = zeros::<f32>(C, R)?;
+    cpu.run(transpose, &x, &mut y, R, C)?;
+    Ok(y)
+}

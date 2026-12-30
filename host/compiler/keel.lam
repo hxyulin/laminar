@@ -1,0 +1,597 @@
+enum Op { Invalid, Scalar, Vector, Constant, Load, Length, Index, Store, Write, Push, Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, Branch, Jump, Check, Return, CheckAt, Records, Cpu, Sort, Unique, Histogram, Scatter, Inclusive, Exclusive, Function, Call, Ret, Get, Set, Bind, Leave, BytesParam, WordsParam, VecParam, Borrow, BorrowMut, Reborrow, ReborrowMut, RefLength, RefIndex, RefWrite, RefPush, Drop, Truncate, RefTruncate, Pop, RefPop }
+
+enum State { Locals, Frame, Start, Next, Label }
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut ops = Vec::new();
+    let mut args = Vec::new();
+    let mut live = Vec::new();
+    let mut pending = Vec::new();
+    let mut boundary = Vec::new();
+    let mut base = Vec::new();
+    let mut count = Vec::new();
+    let mut state = Vec::new();
+    let mut out = Vec::new();
+    let mut pc = 0;
+    ensure((src.len() > 0) * (src.len() % 12 == 0), 401)?;
+    while pc < src.len() {
+        let op = layout::word(&src, pc);
+        ensure((op > 0) * (op <= Op::RefPop), 402, pc)?;
+        ops.push(op)?;
+        args.push(layout::word(&src, pc + 4))?;
+        live.push(0)?;
+        boundary.push(0)?;
+        pc = pc + 12;
+    }
+    boundary.push(1)?;
+    layout::mark(&ops, &args, &mut live, &mut pending, &mut boundary);
+    let locals = 2 + layout::prefix(&ops);
+    let frame = layout::frames(&ops, &args, &live, locals, &mut base, &mut count);
+    out.push(frame)?;
+    state.push(locals)?;
+    state.push(frame)?;
+    state.push(0)?;
+    state.push(0)?;
+    state.push(0)?;
+    pc = 0;
+    while pc < ops.len() {
+        if live[pc] {
+            let mut end = pc + 1;
+            while (boundary[end] == 0) * (end - pc < 64) {
+                end = end + 1;
+            }
+            ir::begin(pc, &mut state, &mut out);
+            while pc < end {
+                let op = ops[pc];
+                let last = pc + 1 == end;
+                if last + layout::can_fail(op) {
+                    ir::budget(pc, &mut state, &mut out);
+                }
+                let mut fuel = 0;
+                if last {
+                    fuel = ir::debit(end, &mut state, &mut out);
+                }
+                if layout::transfer(op) {
+                    flow::exit(pc, op, args[pc], base[pc], count[pc], fuel, &mut state, &mut out);
+                } else {
+                    emit::instruction(pc, op, args[pc], base[pc], count[pc], &mut state, &mut out);
+                    if last {
+                        flow::jump(end, 1, 2, fuel, &mut out);
+                    }
+                }
+                pc = pc + 1;
+            }
+            out.push_str("}\n\n")?;
+        } else {
+            pc = pc + 1;
+        }
+    }
+    Ok(out)
+}
+
+mod layout {
+    fn word(data: &[u8], i: u32) -> u32 {
+        return data[i] + 256 * (data[i + 1] + 256 * (data[i + 2] + 256 * data[i + 3]));
+    }
+
+    fn prefix(ops: &[u32]) -> u32 {
+        let mut i = 0;
+        while i < ops.len() {
+            let op = ops[i];
+            if (op != Op::Vector) * (op != Op::Scalar) * (op != Op::Records) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn transfer(op: u32) -> u32 {
+        return (op == Op::Call) + (op == Op::Ret) + (op == Op::Branch) + (op == Op::Jump) + (op == Op::Return);
+    }
+
+    fn mark(ops: &[u32], args: &[u32], live: &mut Vec<u32>, pending: &mut Vec<u32>, boundary: &mut Vec<u32>) -> u32 {
+        pending.push(0)?;
+        while pending.len() > 0 {
+            let mut i = pending.pop()?;
+            if live[i] == 0 {
+                boundary[i] = 1;
+                while i < ops.len() {
+                    let op = ops[i];
+                    if op == Op::Function {
+                        boundary[i] = 1;
+                        i = ops.len();
+                    } else {
+                        live[i] = 1;
+                        if transfer(op) {
+                            boundary[i + 1] = 1;
+                        }
+                        if (op == Op::Branch) + (op == Op::Jump) {
+                            boundary[args[i]] = 1;
+                        }
+                        if op == Op::Call {
+                            ensure(ops[args[i]] == Op::Function, 403, i * 12)?;
+                            pending.push(args[i] + 1)?;
+                        }
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    fn consumed(op: u32, arg: u32, ops: &[u32], args: &[u32]) -> u32 {
+        if op == Op::Call {
+            return args[arg];
+        }
+        if op == Op::Push {
+            if ops[arg - 1] == Op::Records {
+                return args[arg - 1];
+            }
+            return 1;
+        }
+        if (op == Op::Write) + (op == Op::RefWrite) + (op == Op::CheckAt) + (op >= Op::Add) * (op <= Op::Ge) + (op >= Op::Histogram) * (op <= Op::Exclusive) {
+            return 2;
+        }
+        return (op == Op::Set) + (op == Op::Store) + (op == Op::Index) + (op == Op::RefIndex) + (op == Op::Branch) + (op == Op::Check) + (op == Op::Sort) + (op == Op::Unique) + (op == Op::Ret) + (op == Op::RefPush) + (op == Op::Drop) + (op == Op::Truncate) + (op == Op::RefTruncate);
+    }
+
+    fn result(op: u32) -> u32 {
+        return (op >= Op::Constant) * (op <= Op::Index) + (op >= Op::Add) * (op <= Op::Ge) + (op == Op::Call) + (op == Op::Get) + (op >= Op::Borrow) * (op <= Op::RefIndex) + (op == Op::Pop) + (op == Op::RefPop);
+    }
+
+    fn frames(ops: &[u32], args: &[u32], live: &[u32], locals: u32, base: &mut Vec<u32>, count: &mut Vec<u32>) -> u32 {
+        let mut top = locals;
+        let mut peak = top;
+        let mut i = 0;
+        while i < ops.len() {
+            let op = ops[i];
+            let arg = args[i];
+            if live[i] {
+                if top > peak {
+                    peak = top;
+                }
+                let n = consumed(op, arg, &ops, &args);
+                count.push(n)?;
+                top = top - n;
+                base.push(top)?;
+                if op == Op::Leave {
+                    top = top - arg;
+                }
+                top = top + result(op);
+            } else {
+                if op == Op::Function {
+                    if live[i + 1] {
+                        top = locals + arg;
+                    }
+                }
+                count.push(0)?;
+                base.push(0)?;
+            }
+            i = i + 1;
+        }
+        return peak + 1;
+    }
+
+    fn can_fail(op: u32) -> u32 {
+        return (op == Op::Length) + (op == Op::Index) + (op >= Op::Write) * (op <= Op::Rem) + (op == Op::Check) + (op == Op::CheckAt) + (op >= Op::Cpu) * (op <= Op::Exclusive) + (op >= Op::RefLength) * (op <= Op::RefPush) + (op >= Op::Truncate);
+    }
+}
+
+mod ir {
+    fn number(n: u32, out: &mut Vec<u32>) -> u32 {
+        if n >= 10 {
+            number(n / 10, &mut out);
+        }
+        out.push(48 + n % 10)?;
+        return 0;
+    }
+
+    fn begin(pc: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        state[State::Start] = pc;
+        state[State::Next] = 5;
+        state[State::Label] = 0;
+        out.push_str("func @lam_word_")?;
+        number(pc, &mut out);
+        out.push_str("(ptr, ptr, i64, i64, ptr) -> i64 cc(c) {\nb0(v0: ptr, v1: ptr, v2: i64, v3: i64, v4: ptr):\n")?;
+        return 0;
+    }
+
+    fn value(state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let id = state[State::Next];
+        state[State::Next] = id + 1;
+        out.push_str("    v")?;
+        number(id, &mut out);
+        out.push_str(" = ")?;
+        return id;
+    }
+
+    fn constant(n: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let id = value(&mut state, &mut out);
+        out.push_str("iconst.i64 ")?;
+        number(n, &mut out);
+        out.push(10)?;
+        return id;
+    }
+
+    fn negative(n: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let id = value(&mut state, &mut out);
+        out.push_str("iconst.i64 -")?;
+        number(n, &mut out);
+        out.push(10)?;
+        return id;
+    }
+
+    fn tagged(tag: u32, pc: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let id = value(&mut state, &mut out);
+        let low = tag * 294967296 + pc % 1000000000;
+        let high = tag * 4 + pc / 1000000000 + low / 1000000000;
+        out.push_str("iconst.i64 ")?;
+        number(high, &mut out);
+        let mut scale = 100000000;
+        while scale > 0 {
+            out.push(48 + low / scale % 10)?;
+            scale = scale / 10;
+        }
+        out.push(10)?;
+        return id;
+    }
+
+    fn address(slot: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let bytes = constant(slot * 8, &mut state, &mut out);
+        let ptr = value(&mut state, &mut out);
+        out.push_str("ptradd v1, v")?;
+        number(bytes, &mut out);
+        out.push(10)?;
+        return ptr;
+    }
+
+    fn read(slot: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let ptr = address(slot, &mut state, &mut out);
+        let id = value(&mut state, &mut out);
+        out.push_str("load.i64 v")?;
+        number(ptr, &mut out);
+        out.push(10)?;
+        return id;
+    }
+
+    fn store(slot: u32, id: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let ptr = address(slot, &mut state, &mut out);
+        out.push_str("    store v")?;
+        number(id, &mut out);
+        out.push_str(", v")?;
+        number(ptr, &mut out);
+        out.push(10)?;
+        return 0;
+    }
+
+    fn guard(valid: u32, error: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let yes = state[State::Label] + 1;
+        let no = yes + 1;
+        state[State::Label] = no;
+        out.push_str("    brif v")?;
+        number(valid, &mut out);
+        out.push_str(", b")?;
+        number(yes, &mut out);
+        out.push_str(", b")?;
+        number(no, &mut out);
+        out.push_str("\nb")?;
+        number(no, &mut out);
+        out.push_str(":\n    return v")?;
+        number(error, &mut out);
+        out.push_str("\nb")?;
+        number(yes, &mut out);
+        out.push_str(":\n")?;
+        return 0;
+    }
+
+    fn budget(pc: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let start = state[State::Start];
+        let offset = constant(pc - start, &mut state, &mut out);
+        let valid = value(&mut state, &mut out);
+        out.push_str("icmp.ugt v3, v")?;
+        number(offset, &mut out);
+        out.push(10)?;
+        let base = tagged(1, start, &mut state, &mut out);
+        let exhausted = value(&mut state, &mut out);
+        out.push_str("iadd v3, v")?;
+        number(base, &mut out);
+        out.push(10)?;
+        return guard(valid, exhausted, &mut state, &mut out);
+    }
+
+    fn debit(end: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let cost = end - state[State::Start];
+        let id = constant(cost, &mut state, &mut out);
+        let fuel = value(&mut state, &mut out);
+        out.push_str("isub v3, v")?;
+        number(id, &mut out);
+        out.push(10)?;
+        return fuel;
+    }
+}
+
+mod flow {
+    fn jump(pc: u32, frame: u32, depth: u32, fuel: u32, out: &mut Vec<u32>) -> u32 {
+        out.push_str("    return_call @lam_word_")?;
+        ir::number(pc, &mut out);
+        out.push_str("(v0, v")?;
+        ir::number(frame, &mut out);
+        out.push_str(", v")?;
+        ir::number(depth, &mut out);
+        out.push_str(", v")?;
+        ir::number(fuel, &mut out);
+        out.push_str(", v4)\n")?;
+        return 0;
+    }
+
+    fn exit(pc: u32, op: u32, arg: u32, base: u32, count: u32, fuel: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        if op == Op::Jump {
+            return jump(arg, 1, 2, fuel, &mut out);
+        }
+        if op == Op::Branch {
+            let cond = ir::read(base, &mut state, &mut out);
+            let yes = state[State::Label] + 1;
+            let no = yes + 1;
+            out.push_str("    brif v")?;
+            ir::number(cond, &mut out);
+            out.push_str(", b")?;
+            ir::number(yes, &mut out);
+            out.push_str(", b")?;
+            ir::number(no, &mut out);
+            out.push_str("\nb")?;
+            ir::number(yes, &mut out);
+            out.push_str(":\n")?;
+            jump(pc + 1, 1, 2, fuel, &mut out);
+            out.push_str("b")?;
+            ir::number(no, &mut out);
+            out.push_str(":\n")?;
+            return jump(arg, 1, 2, fuel, &mut out);
+        }
+        if op == Op::Call {
+            return call(pc + 1, arg + 1, base, count, fuel, &mut state, &mut out);
+        }
+        if op == Op::Ret {
+            return resume(base, fuel, &mut state, &mut out);
+        }
+        ensure(op == Op::Return, 404, pc * 12)?;
+        let slot = ir::constant(arg, &mut state, &mut out);
+        out.push_str("    return v")?;
+        ir::number(slot, &mut out);
+        out.push(10)?;
+        return 0;
+    }
+
+    fn call(cont: u32, callee: u32, base: u32, count: u32, fuel: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let max = ir::constant(1024, &mut state, &mut out);
+        let valid = ir::value(&mut state, &mut out);
+        out.push_str("icmp.ult v2, v")?;
+        ir::number(max, &mut out);
+        out.push(10)?;
+        let err = ir::tagged(2, cont - 1, &mut state, &mut out);
+        ir::guard(valid, err, &mut state, &mut out);
+        let continuation = ir::value(&mut state, &mut out);
+        out.push_str("symbol_addr @lam_word_")?;
+        ir::number(cont, &mut out);
+        out.push(10)?;
+        let output = ir::address(base, &mut state, &mut out);
+        let stride = state[State::Frame];
+        let locals = stride + state[State::Locals];
+        ir::store(stride, continuation, &mut state, &mut out);
+        ir::store(stride + 1, output, &mut state, &mut out);
+        let mut i = 0;
+        while i < count {
+            let arg = ir::read(base + i, &mut state, &mut out);
+            ir::store(locals + i, arg, &mut state, &mut out);
+            i = i + 1;
+        }
+        let one = ir::constant(1, &mut state, &mut out);
+        let depth = ir::value(&mut state, &mut out);
+        out.push_str("iadd v2, v")?;
+        ir::number(one, &mut out);
+        out.push(10)?;
+        let frame = ir::address(stride, &mut state, &mut out);
+        return jump(callee, frame, depth, fuel, &mut out);
+    }
+
+    fn resume(base: u32, fuel: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let back = ir::value(&mut state, &mut out);
+        out.push_str("load.ptr v1\n")?;
+        let addr = ir::address(1, &mut state, &mut out);
+        let output = ir::value(&mut state, &mut out);
+        out.push_str("load.ptr v")?;
+        ir::number(addr, &mut out);
+        out.push(10)?;
+        let result = ir::read(base, &mut state, &mut out);
+        out.push_str("    store v")?;
+        ir::number(result, &mut out);
+        out.push_str(", v")?;
+        ir::number(output, &mut out);
+        out.push(10)?;
+        let one = ir::constant(1, &mut state, &mut out);
+        let prev = ir::value(&mut state, &mut out);
+        out.push_str("isub v2, v")?;
+        ir::number(one, &mut out);
+        out.push(10)?;
+        let bytes = state[State::Frame] * 8;
+        let offset = ir::negative(bytes, &mut state, &mut out);
+        let frame = ir::value(&mut state, &mut out);
+        out.push_str("ptradd v1, v")?;
+        ir::number(offset, &mut out);
+        out.push(10)?;
+        out.push_str("    return_call_indirect v")?;
+        ir::number(back, &mut out);
+        out.push_str("(v0, v")?;
+        ir::number(frame, &mut out);
+        out.push_str(", v")?;
+        ir::number(prev, &mut out);
+        out.push_str(", v")?;
+        ir::number(fuel, &mut out);
+        out.push_str(", v4) : (ptr, ptr, i64, i64, ptr) -> i64 cc(c)\n")?;
+        return 0;
+    }
+}
+
+mod emit {
+    fn instruction(pc: u32, op: u32, arg: u32, base: u32, count: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let locals = state[State::Locals];
+        if (op == Op::Vector) + (op == Op::Records) + (op == Op::Bind) + (op == Op::Leave) + (op == Op::Drop) + (op >= Op::BytesParam) * (op <= Op::VecParam) {
+            return 0;
+        }
+        if op == Op::Scalar {
+            let v = ir::constant(arg, &mut state, &mut out);
+            return ir::store(2 + pc, v, &mut state, &mut out);
+        }
+        if (op == Op::Set) + (op == Op::Store) {
+            let v = ir::read(base, &mut state, &mut out);
+            let dst = arg + 1 + (op == Op::Set) * (locals - 1);
+            return ir::store(dst, v, &mut state, &mut out);
+        }
+        let v = expression(pc, op, arg, base, count, locals, &mut state, &mut out);
+        if layout::result(op) {
+            ir::store(base, v, &mut state, &mut out);
+        }
+        return 0;
+    }
+
+    fn expression(pc: u32, op: u32, arg: u32, base: u32, count: u32, locals: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        if (op == Op::Constant) + (op == Op::Borrow) + (op == Op::BorrowMut) {
+            return ir::constant(arg, &mut state, &mut out);
+        }
+        if (op == Op::Get) + (op == Op::Reborrow) + (op == Op::ReborrowMut) {
+            return ir::read(locals + arg, &mut state, &mut out);
+        }
+        if op == Op::Load {
+            return ir::read(1 + arg, &mut state, &mut out);
+        }
+        if (op >= Op::Add) * (op <= Op::Ge) {
+            return binary(pc, op, base, &mut state, &mut out);
+        }
+        let mut receiver = 0;
+        if (op >= Op::RefLength) * (op <= Op::RefPush) + (op == Op::RefPop) + (op == Op::RefTruncate) {
+            receiver = ir::read(locals + arg, &mut state, &mut out);
+        } else {
+            receiver = ir::constant(arg, &mut state, &mut out);
+        }
+        let address = ir::address(base, &mut state, &mut out);
+        let id = ir::constant(pc, &mut state, &mut out);
+        let n = ir::constant(count, &mut state, &mut out);
+        let v = ir::value(&mut state, &mut out);
+        out.push_str("call_indirect v4(v0, v")?;
+        ir::number(id, &mut out);
+        out.push_str(", v")?;
+        ir::number(receiver, &mut out);
+        out.push_str(", v")?;
+        ir::number(address, &mut out);
+        out.push_str(", v")?;
+        ir::number(n, &mut out);
+        out.push_str(") : (ptr, i64, i64, ptr, i64) -> i64 cc(c)\n")?;
+        let err = ir::negative(1, &mut state, &mut out);
+        let valid = ir::value(&mut state, &mut out);
+        out.push_str("icmp.ne v")?;
+        ir::number(v, &mut out);
+        out.push_str(", v")?;
+        ir::number(err, &mut out);
+        out.push(10)?;
+        ir::guard(valid, err, &mut state, &mut out);
+        return v;
+    }
+
+    fn binary(pc: u32, op: u32, base: u32, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let a = ir::read(base, &mut state, &mut out);
+        let b = ir::read(base + 1, &mut state, &mut out);
+        if (op == Op::Div) + (op == Op::Rem) {
+            let zero = ir::constant(0, &mut state, &mut out);
+            let valid = ir::value(&mut state, &mut out);
+            out.push_str("icmp.ne v")?;
+            ir::number(b, &mut out);
+            out.push_str(", v")?;
+            ir::number(zero, &mut out);
+            out.push(10)?;
+            let err = ir::tagged(4, pc, &mut state, &mut out);
+            ir::guard(valid, err, &mut state, &mut out);
+        }
+        let v = ir::value(&mut state, &mut out);
+        name(op, &mut out);
+        out.push_str(" v")?;
+        ir::number(a, &mut out);
+        out.push_str(", v")?;
+        ir::number(b, &mut out);
+        out.push(10)?;
+        if op <= Op::Mul {
+            let limit = ir::constant(4294967295, &mut state, &mut out);
+            let valid = ir::value(&mut state, &mut out);
+            out.push_str("icmp.ule v")?;
+            ir::number(v, &mut out);
+            out.push_str(", v")?;
+            ir::number(limit, &mut out);
+            out.push(10)?;
+            let err = ir::tagged(3, pc, &mut state, &mut out);
+            ir::guard(valid, err, &mut state, &mut out);
+        }
+        if op >= Op::Eq {
+            let one = ir::constant(1, &mut state, &mut out);
+            let zero = ir::constant(0, &mut state, &mut out);
+            let selected = ir::value(&mut state, &mut out);
+            out.push_str("select v")?;
+            ir::number(v, &mut out);
+            out.push_str(", v")?;
+            ir::number(one, &mut out);
+            out.push_str(", v")?;
+            ir::number(zero, &mut out);
+            out.push(10)?;
+            return selected;
+        }
+        return v;
+    }
+
+    fn name(op: u32, out: &mut Vec<u32>) -> u32 {
+        if op == Op::Add {
+            out.push_str("iadd")?;
+            return 0;
+        }
+        if op == Op::Sub {
+            out.push_str("isub")?;
+            return 0;
+        }
+        if op == Op::Mul {
+            out.push_str("imul")?;
+            return 0;
+        }
+        if op == Op::Div {
+            out.push_str("udiv")?;
+            return 0;
+        }
+        if op == Op::Rem {
+            out.push_str("urem")?;
+            return 0;
+        }
+        if op == Op::Eq {
+            out.push_str("icmp.eq")?;
+            return 0;
+        }
+        if op == Op::Ne {
+            out.push_str("icmp.ne")?;
+            return 0;
+        }
+        if op == Op::Lt {
+            out.push_str("icmp.ult")?;
+            return 0;
+        }
+        if op == Op::Le {
+            out.push_str("icmp.ule")?;
+            return 0;
+        }
+        if op == Op::Gt {
+            out.push_str("icmp.ugt")?;
+            return 0;
+        }
+        if op == Op::Ge {
+            out.push_str("icmp.uge")?;
+            return 0;
+        }
+        ensure(0, 405)?;
+        return 0;
+    }
+}

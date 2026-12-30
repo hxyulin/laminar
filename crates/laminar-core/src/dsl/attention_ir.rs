@@ -1022,6 +1022,14 @@ mod tests {
         lang::{format_lam_module, parse_lam_module_unresolved, parse_lam_module_with_imports_vfs},
     };
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan"
+    )]
     #[test]
     fn canonical_core_attn_all_13_kernels_are_declarative_attention_desc_and_roundtrip() {
         let root_src = include_str!("../../../../stdlib/core/mod.lam");
@@ -1098,6 +1106,10 @@ mod tests {
         assert!(metal_bundle.contains("unpack32_nvfp4_to_half4_alu"));
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "backend-metal")),
+        ignore = "requires backend-cuda, backend-metal"
+    )]
     #[test]
     fn attention_spec_orthogonal_axes_roundtrip_and_emit_cuda_metal() {
         let specs = [

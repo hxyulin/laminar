@@ -10,8 +10,9 @@ use crate::dsl::block_ir::{
 
 use super::BlockPassError;
 
-#[derive(Clone, Default)]
-struct ProofEnv {
+#[derive(Clone)]
+struct ProofEnv<'a> {
+    kernel: &'a BlockKernel,
     known_factors: BTreeMap<String, usize>,
     active_guards: Vec<BlockExpr>,
     in_dynamic_loop: bool,
@@ -33,7 +34,13 @@ struct Pass3Counts {
 pub fn verify_alignment_bounds_and_codecs(
     kernel: &BlockKernel,
 ) -> Result<(usize, usize, usize), BlockPassError> {
-    let mut env = ProofEnv::default();
+    let mut env = ProofEnv {
+        kernel,
+        known_factors: BTreeMap::new(),
+        active_guards: Vec::new(),
+        in_dynamic_loop: false,
+        fragments: BTreeMap::new(),
+    };
     let mut counts = Pass3Counts::default();
     verify_block_stmts(&kernel.body, &mut env, &mut counts)?;
     Ok((counts.vecs, counts.quants, counts.mmas))
@@ -41,7 +48,7 @@ pub fn verify_alignment_bounds_and_codecs(
 
 fn verify_common_leaf(
     leaf: CommonLeafStmtRef<'_>,
-    env: &mut ProofEnv,
+    env: &mut ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     match leaf {
@@ -91,15 +98,15 @@ fn verify_common_leaf(
     Ok(())
 }
 
-fn prepare_loop_env(
+fn prepare_loop_env<'a>(
     var: &str,
     start: &BlockExpr,
     end: &BlockExpr,
     step: &ForStep,
     track_dynamic: bool,
-    env: &ProofEnv,
+    env: &ProofEnv<'a>,
     counts: &mut Pass3Counts,
-) -> Result<ProofEnv, BlockPassError> {
+) -> Result<ProofEnv<'a>, BlockPassError> {
     verify_expr(start, env, counts)?;
     verify_expr(end, env, counts)?;
     if let ForStep::Add(s) = step {
@@ -131,7 +138,7 @@ fn prepare_loop_env(
 )]
 fn verify_block_stmts(
     stmts: &[BlockStmt],
-    env: &mut ProofEnv,
+    env: &mut ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     for stmt in stmts {
@@ -140,22 +147,8 @@ fn verify_block_stmts(
             continue;
         }
         match stmt {
-            BlockStmt::Sync(_)
-            | BlockStmt::Pdl(_)
-            | BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. }) => {}
-            BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
-                label,
-                dst_index,
-                src_index,
-                bytes,
-                align,
-                ..
-            }) => {
-                verify_expr(dst_index, env, counts)?;
-                verify_expr(src_index, env, counts)?;
-                verify_align_proof(label, *bytes, 1, src_index, align, env)?;
-                counts.vecs += 1;
-            }
+            BlockStmt::Sync(_) | BlockStmt::Pdl(_) => {}
+            BlockStmt::AsyncCopy(copy) => verify_async_copy(copy, env, counts)?,
             BlockStmt::BlockReduce { value, .. } => verify_expr(value, env, counts)?,
             BlockStmt::UniformEarlyReturn { cond } => {
                 verify_expr(cond, env, counts)?;
@@ -278,7 +271,7 @@ fn verify_block_stmts(
 
 fn verify_lane_stmts(
     stmts: &[LaneStmt],
-    env: &mut ProofEnv,
+    env: &mut ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     for stmt in stmts {
@@ -332,7 +325,7 @@ fn verify_lane_stmts(
 
 fn verify_expr(
     expr: &BlockExpr,
-    env: &ProofEnv,
+    env: &ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     match expr {
@@ -433,12 +426,66 @@ fn is_f16_16384_lit(expr: &BlockExpr) -> bool {
     }
 }
 
+// Both operands are indexed in elements, while the transfer and proof
+// widths are in bytes. The two buffers can have different storage types.
+fn verify_async_copy(
+    copy: &AsyncCopyOp,
+    env: &ProofEnv<'_>,
+    counts: &mut Pass3Counts,
+) -> Result<(), BlockPassError> {
+    let AsyncCopyOp::Copy {
+        label,
+        dst_shared,
+        dst_index,
+        src_global,
+        src_index,
+        bytes,
+        align,
+    } = copy
+    else {
+        return Ok(());
+    };
+    verify_expr(dst_index, env, counts)?;
+    verify_expr(src_index, env, counts)?;
+    let invalid = |detail| BlockPassError::InvalidAsyncCopy {
+        label: label.clone(),
+        detail,
+    };
+    if !matches!(bytes, 4 | 8 | 16) {
+        return Err(invalid(format!("expected 4, 8 or 16 bytes, found {bytes}")));
+    }
+    let src = env
+        .kernel
+        .abi
+        .buffers()
+        .find(|b| b.name == *src_global)
+        .ok_or_else(|| invalid(format!("unknown global buffer `{src_global}`")))?;
+    let dst = env
+        .kernel
+        .shared_allocs
+        .iter()
+        .find(|a| a.name == *dst_shared)
+        .ok_or_else(|| invalid(format!("unknown shared allocation `{dst_shared}`")))?;
+    let src_size = ScalarType::from_quant_encoding(src.encoding).byte_size();
+    verify_align_proof(label, *bytes, src_size, src_index, align, env)?;
+    verify_align_proof(
+        label,
+        *bytes,
+        dst.elem_ty.byte_size(),
+        dst_index,
+        align,
+        env,
+    )?;
+    counts.vecs += 1;
+    Ok(())
+}
+
 fn verify_scalar_align(
     buf: &str,
     elem_ty: ScalarType,
     index: &BlockExpr,
     align: &AlignProof,
-    env: &ProofEnv,
+    env: &ProofEnv<'_>,
 ) -> Result<(), BlockPassError> {
     match align {
         AlignProof::Unaligned => Ok(()),
@@ -451,7 +498,7 @@ fn verify_scalar_align(
     }
 }
 
-fn verify_vec_align(vs: &VecLoadStore, env: &ProofEnv) -> Result<(), BlockPassError> {
+fn verify_vec_align(vs: &VecLoadStore, env: &ProofEnv<'_>) -> Result<(), BlockPassError> {
     verify_align_proof(
         &vs.label,
         vs.access_bytes(),
@@ -468,7 +515,7 @@ fn verify_align_proof(
     elem_bytes: usize,
     index: &BlockExpr,
     align: &AlignProof,
-    env: &ProofEnv,
+    env: &ProofEnv<'_>,
 ) -> Result<(), BlockPassError> {
     if required_bytes <= elem_bytes && matches!(align, AlignProof::Unaligned) {
         return Ok(());
@@ -514,7 +561,7 @@ fn verify_align_proof(
     }
 }
 
-fn verify_quant_access(q: &BlockQuantAccess, env: &ProofEnv) -> Result<(), BlockPassError> {
+fn verify_quant_access(q: &BlockQuantAccess, env: &ProofEnv<'_>) -> Result<(), BlockPassError> {
     if eval_const_u64(&q.n_blocks) == Some(0) {
         return Err(BlockPassError::UnguardedQuantAccess {
             label: q.label.clone(),
@@ -553,7 +600,7 @@ fn verify_fragment_dims(
     frag_name: &str,
     m: u8,
     n: u8,
-    env: &ProofEnv,
+    env: &ProofEnv<'_>,
 ) -> Result<(), BlockPassError> {
     let Some(&(frag_rows, frag_cols, _)) = env.fragments.get(frag_name) else {
         return Err(BlockPassError::InvalidTileFragment {
@@ -576,7 +623,7 @@ fn verify_fragment_dims(
 
 fn verify_copy_tile(
     ct: &CopyTileOp,
-    env: &ProofEnv,
+    env: &ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     if ct.rows == 0 || ct.cols == 0 {
@@ -627,7 +674,7 @@ fn verify_copy_tile(
 
 fn verify_mma_accum(
     ma: &MmaAccumOp,
-    env: &ProofEnv,
+    env: &ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     verify_swizzle_mode(&ma.label, ma.a_swizzle)?;
@@ -656,7 +703,7 @@ fn verify_mma_accum(
 
 fn verify_frag_store(
     fs: &FragStoreOp,
-    env: &mut ProofEnv,
+    env: &mut ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     if !matches!(fs.dst_space, MemSpace::Global | MemSpace::Shared) {
@@ -695,7 +742,7 @@ fn verify_frag_store(
 
 fn verify_mma_tail_guard(
     mma: &MmaTileOp,
-    env: &ProofEnv,
+    env: &ProofEnv<'_>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     let touches_device =

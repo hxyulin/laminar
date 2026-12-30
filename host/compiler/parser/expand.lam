@@ -1,0 +1,157 @@
+mod expand {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Comptime)?;
+        words.push_str("comptime\0")?;
+        words.push(Kind::If)?;
+        words.push_str("if\0")?;
+        words.push(Kind::For)?;
+        words.push_str("for\0")?;
+        words.push(Kind::Interp)?;
+        words.push_str("ident\0")?;
+        return words.len();
+    }
+
+    fn before(data: &[u8], a: u32, b: u32) -> u32 {
+        let mut i = 0;
+        while data[a + i] == data[b + i] {
+            if data[a + i] == 0 {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return data[a + i] < data[b + i];
+    }
+
+    fn step(tokens: &[u32], i: u32) -> u32 {
+        let tag = tokens[i];
+        if tag == Kind::String {
+            return ExpandStep::Interpolate;
+        }
+        if items::ident(tag) == 0 {
+            return ExpandStep::Copy;
+        }
+        let next = tokens[i + 1];
+        if (next == Kind::Colon) * (i + 3 < tokens.len()) {
+            if (tokens[i + 2] == Kind::Colon) * items::ident(tokens[i + 3]) {
+                return ExpandStep::Codec;
+            }
+        }
+        if tag == Kind::Comptime {
+            if next == Kind::If {
+                return ExpandStep::Condition;
+            }
+            if next == Kind::For {
+                return ExpandStep::Loop;
+            }
+            if next == Kind::LParen {
+                return ExpandStep::Value;
+            }
+        }
+        if (tag == Kind::Interp) * (next == Kind::LParen) {
+            return ExpandStep::Ident;
+        }
+        return ExpandStep::Bound;
+    }
+
+    fn scan(data: &[u8], tokens: &[u32], names: &[u32], table: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let count = specialize::word(&data, 3);
+        ensure(count < tokens.len(), 414, 3)?;
+        while table.len() < count * 2 {
+            table.push(0)?;
+        }
+        let mut i = 0;
+        while i < count {
+            ensure(items::ident(tokens[i]), 414, i)?;
+            if i {
+                ensure(before(&data, names[i - 1], names[i]), 414, i)?;
+            }
+            inline::bind(&data, &names, &mut table, i);
+            i = i + 1;
+        }
+        while tokens[i] != Kind::Eof {
+            let mut action = step(&tokens, i);
+            let mut binding = 0;
+            if (action == ExpandStep::Bound) + (action == ExpandStep::Codec) {
+                if count {
+                    let key = inline::slot(&data, &names, &table, i);
+                    binding = table[key];
+                }
+                if (binding == 0) * (action == ExpandStep::Bound) {
+                    action = ExpandStep::Copy;
+                }
+            }
+            out.push(action)?;
+            out.push(binding)?;
+            i = i + 1;
+        }
+        return out.len();
+    }
+
+    fn emit(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        let end = values::operand_end(&data, 3);
+        ensure(end == data.len(), 414, end)?;
+        let kind = data[3];
+        if kind == ConstantKind::Int {
+            let negative = data[end - 1] >= 128;
+            if negative {
+                out.push(Kind::Minus)?;
+            } else {
+                out.push(Kind::Int)?;
+            }
+            let mut i = 8;
+            while i < end {
+                out.push(data[i])?;
+                i = i + 1;
+            }
+            if negative {
+                constant::negate(3, &mut out);
+            }
+            return out.len();
+        }
+        if kind == ConstantKind::Str {
+            out.push(Kind::String)?;
+        } else {
+            out.push(Kind::Ident)?;
+        }
+        return text::render(&data, 3, end, &mut out);
+    }
+
+    fn branch(taken: u32, deferred: u32, test: u32) -> u32 {
+        if taken + (test == BranchTest::False) {
+            return BranchAction::Skip;
+        }
+        if test == BranchTest::Target {
+            if deferred {
+                return BranchAction::ElseDefer;
+            }
+            return BranchAction::Defer;
+        }
+        if deferred {
+            return BranchAction::Else;
+        }
+        return BranchAction::Inline;
+    }
+
+    fn plan(data: &[u8], words: &mut Vec<u32>, tokens: &mut Vec<u32>, names: &mut Vec<u32>, table: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 3, 414, data.len())?;
+        let op = data[2];
+        ensure(op <= ExpandOp::Branch, 414, 2)?;
+        out.push(29)?;
+        out.push(op)?;
+        if op == ExpandOp::Scan {
+            ensure(data.len() >= 8, 414, data.len())?;
+            keywords(&mut words);
+            input::decode(&data, &words, 7, &mut tokens, &mut names);
+            return scan(&data, &tokens, &names, &mut table, &mut out);
+        }
+        if op == ExpandOp::Emit {
+            return emit(&data, &mut out);
+        }
+        ensure(data.len() == 6, 414, data.len())?;
+        ensure(data[3] <= 1, 414, 3)?;
+        ensure(data[4] <= 1, 414, 4)?;
+        ensure(data[5] <= BranchTest::Else, 414, 5)?;
+        out.push(branch(data[3], data[4], data[5]))?;
+        return out.len();
+    }
+}

@@ -1,0 +1,8 @@
+kernel twice(x: f32[R, C]) -> f32[R, C] {
+    map r in 0..R, c in 0..C { x[r, c] + x[r, c] }
+}
+
+fn main(x: f32[R, C]) -> Result<f32[R, C]> {
+    let cpu = Cpu::new()?;
+    cpu.run(twice, &x)
+}

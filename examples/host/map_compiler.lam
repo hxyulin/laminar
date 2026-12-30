@@ -1,0 +1,240 @@
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut kw_map = 128;
+    let mut kw_in = 129;
+    let mut kw_i = 105;
+    let mut kw_n = 78;
+    let mut kw_x = 120;
+    let mut number = 130;
+    let mut kind = Vec::new();
+    let mut arg = Vec::new();
+    let mut pos = Vec::new();
+    let mut header = Vec::new();
+    let mut rank = Vec::new();
+    let mut pending = Vec::new();
+    let mut code = Vec::new();
+    let mut i = 0;
+    let mut start = 0;
+    let mut c = 0;
+    let mut next = 0;
+    let mut token = 0;
+    let mut value = 0;
+    let mut more = 0;
+    let mut depth = 0;
+    let mut p = 0;
+    let mut operand = 1;
+    let mut parsing = 1;
+    let mut top = 0;
+    let mut binary = 0;
+    let mut priority = 0;
+    let mut previous = 0;
+    let mut site = 0;
+    while i < src.len() {
+        start = i;
+        c = src[i];
+        i = i + 1;
+        next = 0;
+        if i < src.len() {
+            next = src[i];
+        }
+        token = 0;
+        value = 0;
+        if (c == 47) * (next == 47) {
+            i = i + 1;
+            more = 1;
+            while (i < src.len()) * more {
+                more = (src[i] != 10) * (src[i] != 13);
+                i = i + 1;
+            }
+            c = 32;
+        }
+        if (c == 47) * (next == 42) {
+            i = i + 1;
+            depth = 1;
+            while depth > 0 {
+                ensure(i < src.len(), 201, start)?;
+                c = src[i];
+                i = i + 1;
+                if i < src.len() {
+                    if (c == 47) * (src[i] == 42) {
+                        depth = depth + 1;
+                        i = i + 1;
+                    } else {
+                        if (c == 42) * (src[i] == 47) {
+                            depth = depth - 1;
+                            i = i + 1;
+                        }
+                    }
+                }
+            }
+            c = 32;
+        }
+        if (c != 32) * ((c < 9) + (c > 13)) {
+            ensure((c >= 33) * (c <= 126), 202, start)?;
+            if (c >= 48) * (c <= 57) {
+                token = number;
+                value = c - 48;
+                more = 1;
+                while (i < src.len()) * more {
+                    c = src[i];
+                    more = (c >= 48) * (c <= 57);
+                    if more {
+                        ensure((value < 429496729) + (value == 429496729) * (c <= 53), 203, start)?;
+                        value = value * 10 + (c - 48);
+                        i = i + 1;
+                    }
+                }
+            } else {
+                if (c >= 65) * (c <= 90) + (c >= 97) * (c <= 122) + (c == 95) {
+                    more = 1;
+                    while (i < src.len()) * more {
+                        next = src[i];
+                        more = (next >= 65) * (next <= 90) + (next >= 97) * (next <= 122) + (next == 95) + (next >= 48) * (next <= 57);
+                        i = i + more;
+                    }
+                    if i - start == 1 {
+                        if (c == kw_n) + (c == kw_i) + (c == kw_x) {
+                            token = c;
+                        }
+                    }
+                    if i - start == 2 {
+                        if (c == 105) * (src[start + 1] == 110) {
+                            token = kw_in;
+                        }
+                    }
+                    if i - start == 3 {
+                        if (c == 109) * (src[start + 1] == 97) * (src[start + 2] == 112) {
+                            token = kw_map;
+                        }
+                    }
+                    ensure(token != 0, 204, start)?;
+                } else {
+                    token = c;
+                    if c == 43 {
+                        token = 10;
+                    }
+                    if c == 45 {
+                        token = 11;
+                    }
+                    if c == 42 {
+                        token = 12;
+                    }
+                    if c == 47 {
+                        token = 13;
+                    }
+                    if c == 37 {
+                        token = 14;
+                    }
+                    if (c == 61) * (next == 61) {
+                        token = 15;
+                        i = i + 1;
+                    }
+                    if (c == 33) * (next == 61) {
+                        token = 16;
+                        i = i + 1;
+                    }
+                    if (c == 60) + (c == 62) {
+                        token = 17 + 2 * (c == 62) + (next == 61);
+                        i = i + (next == 61);
+                    }
+                }
+            }
+            kind.push(token)?;
+            arg.push(value)?;
+            pos.push(start)?;
+        }
+    }
+    kind.push(0)?;
+    arg.push(0)?;
+    pos.push(src.len())?;
+    header.push(kw_map)?;
+    header.push(kw_i)?;
+    header.push(kw_in)?;
+    header.push(number)?;
+    header.push(46)?;
+    header.push(46)?;
+    header.push(kw_n)?;
+    header.push(123)?;
+    while p < header.len() {
+        ensure((kind[p] == header[p]) * (arg[p] == 0), 205, pos[p])?;
+        p = p + 1;
+    }
+    i = 0;
+    while i <= 20 {
+        rank.push(1 + (i <= 14) + (i >= 12) * (i <= 14))?;
+        i = i + 1;
+    }
+    while parsing {
+        if pending.len() == top {
+            pending.push(0)?;
+        }
+        c = kind[p];
+        if operand {
+            if c == 40 {
+                pending[top] = p;
+                top = top + 1;
+                p = p + 1;
+            } else {
+                if c == number {
+                    code.push(3)?;
+                    code.push(arg[p])?;
+                    code.push(pos[p])?;
+                    p = p + 1;
+                } else {
+                    ensure((c == kw_x) + (c == kw_i), 206, pos[p])?;
+                    code.push(4)?;
+                    code.push(c == kw_i)?;
+                    code.push(pos[p])?;
+                    p = p + 1;
+                    if c == kw_x {
+                        ensure(kind[p] == 91, 207, pos[p])?;
+                        p = p + 1;
+                        ensure(kind[p] == kw_i, 207, pos[p])?;
+                        p = p + 1;
+                        ensure(kind[p] == 93, 207, pos[p])?;
+                        p = p + 1;
+                    }
+                }
+                operand = 0;
+            }
+        } else {
+            binary = (c >= 10) * (c <= 20);
+            priority = 0;
+            if binary {
+                priority = rank[c];
+            }
+            more = 1;
+            while (top > 0) * more {
+                site = pending[top - 1];
+                previous = kind[site];
+                more = 0;
+                if previous != 40 {
+                    if rank[previous] >= priority {
+                        code.push(previous)?;
+                        code.push(0)?;
+                        code.push(pos[site])?;
+                        top = top - 1;
+                        more = 1;
+                    }
+                }
+            }
+            if binary {
+                pending[top] = p;
+                top = top + 1;
+                p = p + 1;
+                operand = 1;
+            } else {
+                if top == 0 {
+                    ensure(c == 125, 208, pos[p])?;
+                    p = p + 1;
+                    ensure(kind[p] == 0, 209, pos[p])?;
+                    parsing = 0;
+                } else {
+                    ensure(c == 41, 210, pos[p])?;
+                    top = top - 1;
+                    p = p + 1;
+                }
+            }
+        }
+    }
+    Ok(code)
+}

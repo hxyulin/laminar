@@ -1,0 +1,37 @@
+enum Kind { Number, Plus, Star }
+
+struct Token {
+    kind: Kind,
+    start: u32,
+    len: u32,
+}
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut tokens = Vec::<Token>::new();
+    let mut i = 0;
+    let mut start = 0;
+    let mut digit = 0;
+    while i < src.len() {
+        start = i;
+        i = i + 1;
+        if (src[start] >= 48) * (src[start] <= 57) {
+            digit = 1;
+            while (i < src.len()) * digit {
+                digit = (src[i] >= 48) * (src[i] <= 57);
+                i = i + digit;
+            }
+            tokens.push(Token { kind: Kind::Number, start: start, len: i - start })?;
+        } else {
+            if src[start] == 43 {
+                tokens.push(Token { kind: Kind::Plus, start: start, len: 1 })?;
+            } else {
+                if src[start] == 42 {
+                    tokens.push(Token { kind: Kind::Star, start: start, len: 1 })?;
+                } else {
+                    ensure(src[start] == 32, 1, start)?;
+                }
+            }
+        }
+    }
+    Ok(tokens.into_words())
+}

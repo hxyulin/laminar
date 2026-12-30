@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-description = "Opt-in in-process native CPU JIT execution backend for Laminar powered by Keel"
+description = "In-process native CPU JIT execution backend for Laminar powered by Keel"
 
 [dependencies]
 anyhow = "1"
@@ -12,7 +12,10 @@ keel-codegen = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa" 
 keel-ir = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa" }
 keel-jit = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa" }
 keel-opt = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa" }
-laminar-core = { path = "../laminar-core", features = ["backend-keel", "reference-eval"] }
+laminar-core = { path = "../laminar-core", default-features = false, features = ["backend-keel"] }
+
+[dev-dependencies]
+laminar-core = { path = "../laminar-core", features = ["reference-eval"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

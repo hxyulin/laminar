@@ -1,0 +1,14 @@
+kernel scale(x: f32[N], gain: f32) -> f32[N] {
+    map i in 0..N { x[i] * gain }
+}
+
+fn main(x: f32[N], gain: f32) -> Result<f32[N]> {
+    let gpu = Gpu::new(0)?;
+    let cpu = Cpu::new()?;
+
+    let a = gpu.submit(scale, &x, gain)?;
+    let b = cpu.submit(scale, &x, gain)?;
+    let u = b.join()?;
+    let v = a.join()?;
+    cpu.zip(&u, &v, |p, q| p + q)
+}

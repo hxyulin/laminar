@@ -1,0 +1,8 @@
+fn square_value(x: f32) -> f32 {
+    x * x
+}
+
+fn main(x: f32[N]) -> Result<f32[N]> {
+    let dev = Cpu::new()?;
+    dev.map(&x, square_value)
+}

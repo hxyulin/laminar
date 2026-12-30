@@ -1,0 +1,20 @@
+kernel accumulate(
+    act x: f32,
+    act y: f32,
+    state acc: f32,
+    param gain: f32,
+    param n: u32,
+) {
+    map i in 0..n {
+        acc[i] = acc[i] + x[i] * gain + y[i];
+    }
+}
+
+fn main(x: f32[N], y: f32[N], initial: f32[N], gain: f32, steps: u32) -> Result<f32[N]> {
+    let cpu = Cpu::new()?;
+    let mut acc = initial;
+    for step in 0..steps {
+        cpu.run(accumulate, &x, &y, &mut acc, gain, u32::try_from(N)?)?;
+    }
+    Ok(acc)
+}

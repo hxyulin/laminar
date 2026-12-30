@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    CodecCompanion, CodecDef, FnDef, FnKind, FnParam, FnParamType, FnTypeSig, V2Registry,
+    CodecCompanion, CodecDef, ExpansionRegistry, FnDef, FnKind, FnParam, FnParamType, FnTypeSig,
     eval_comptime::eval_const_u32_tokens, slice_source_inclusive_brace,
 };
 use crate::lang::{
@@ -17,7 +17,7 @@ use crate::lang::{
 };
 
 /// CTA-collective keywords forbidden inside a plain (non-`uniform`) `fn` body.
-const CTA_ONLY_KEYWORDS: &[&str] = &[
+pub const CTA_ONLY_KEYWORDS: &[&str] = &[
     "sync",
     "block_reduce_sum",
     "block_reduce_max",
@@ -316,8 +316,8 @@ pub(crate) fn parse_fn_def(
         }
     }
 
-    let source = slice_source_inclusive_brace(src, start_span, close_span);
-    let body_source = slice_source_inclusive_brace(src, open_span, close_span);
+    let source = slice_source_inclusive_brace(src, start_span, close_span)?;
+    let body_source = slice_source_inclusive_brace(src, open_span, close_span)?;
     Ok(FnDef {
         kind,
         doc,
@@ -340,7 +340,7 @@ pub(crate) fn parse_codec_def(
     tokens: &[Token],
     pos: &mut usize,
     src: &str,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
 ) -> Result<CodecDef, ParseError> {
     let start_span = tokens[*pos].span;
     let mut cur = TokenCursor::new(tokens, pos);
@@ -494,7 +494,7 @@ pub(crate) fn parse_codec_def(
         ));
     };
 
-    let source = slice_source_inclusive_brace(src, start_span, close_span);
+    let source = slice_source_inclusive_brace(src, start_span, close_span)?;
     Ok(CodecDef {
         doc,
         name,

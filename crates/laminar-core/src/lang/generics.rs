@@ -8,28 +8,33 @@
 //! `BlockIr` verifier, and the `FP64` oracle automatically handle every instantiation with
 //! zero runtime overhead.
 
+pub(super) mod expand;
+pub(super) mod plan;
+pub(super) mod text;
+
+use expand::expand_token_slice;
+use plan::eval_iterable;
+use text::interpolate_string;
+
 use std::{collections::BTreeMap, fmt::Write as _};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     ParseError, Span,
-    lexer::{Token, TokenKind, tokenize},
+    lexer::{Token, TokenKind},
     types::DimParam,
     v2::{
-        FnTypeSig, V2Registry,
+        ExpansionRegistry, FnTypeSig,
         eval_comptime::{eval_codec_assoc, eval_comptime_fn_call},
-        inline::{
-            CodecParamBinding, expand_codec_param_list_tokens, try_expand_codec_path_in_tokens,
-            validate_fn_arg_matches_sig,
-        },
+        inline::expand_codec_param_list_tokens,
         parse::parse_fn_type_sig,
     },
 };
 
 /// Maximum concrete instantiations allowed from a single `for comptime` / `comptime for` loop
 /// to guard against accidental runaway expansion.
-const MAX_COMPTIME_ITERS: usize = 4096;
+pub const MAX_COMPTIME_ITERS: usize = 4096;
 
 /// Kind of a generic parameter on a `.lam` kernel template.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -123,36 +128,6 @@ impl ComptimeValue {
             Self::Bool(b) => b.to_string(),
         }
     }
-
-    /// Emits concrete `.lam` tokens representing this value at `span`.
-    fn push_tokens(&self, span: Span, out: &mut Vec<Token>) {
-        match self {
-            Self::Dtype(s) | Self::Codec(s) | Self::FnRef(s) | Self::Ident(s) => out.push(Token {
-                kind: TokenKind::Ident(s.clone()),
-                span,
-            }),
-            Self::Bool(b) => out.push(Token {
-                kind: TokenKind::Ident(if *b { "true" } else { "false" }.to_owned()),
-                span,
-            }),
-            Self::Str(s) => out.push(Token {
-                kind: TokenKind::String(s.clone()),
-                span,
-            }),
-            Self::Int(n) => {
-                if *n < 0 {
-                    out.push(Token {
-                        kind: TokenKind::Minus,
-                        span,
-                    });
-                }
-                out.push(Token {
-                    kind: TokenKind::Int(n.unsigned_abs()),
-                    span,
-                });
-            }
-        }
-    }
 }
 
 /// Unary operator in a `.lam` compile-time expression.
@@ -198,7 +173,7 @@ pub enum ComptimeBinOp {
 }
 
 impl ComptimeBinOp {
-    const fn symbol(self) -> &'static str {
+    pub(super) const fn symbol(self) -> &'static str {
         match self {
             Self::Add => "+",
             Self::Sub => "-",
@@ -482,7 +457,7 @@ pub fn is_valid_lam_dtype(ident: &str) -> bool {
 }
 
 /// Returns `true` if `s` is a valid `.lam` / C / Metal / GLSL identifier.
-fn is_valid_ident(s: &str) -> bool {
+pub(super) fn is_valid_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -607,9 +582,52 @@ fn slice_source_inclusive_brace(src: &str, start_span: Span, end_brace_span: Spa
 // Recursive-Descent & Pratt Parser for Generic Headers & Export Items
 // ---------------------------------------------------------------------------
 
-use super::cursor::{TokenCursor, TokenCursor as Cursor};
+use super::{
+    cursor::TokenCursor,
+    parser::{GenericRequest, ParsedGeneric},
+};
 
 impl TokenCursor<'_> {
+    fn expansion_expr(
+        &mut self,
+        registry: &ExpansionRegistry<'_>,
+    ) -> Result<ComptimeExpr, ParseError> {
+        let Some(parse) = registry.generics else {
+            return self.parse_comptime_expr(false);
+        };
+        self.parse_generic(
+            registry,
+            parse,
+            "",
+            GenericRequest::Expression,
+            |item| match item {
+                ParsedGeneric::Expression(value) => Some(value),
+                _ => None,
+            },
+        )
+    }
+
+    fn expansion_loop(
+        &mut self,
+        registry: &ExpansionRegistry<'_>,
+    ) -> Result<(ComptimeBinding, ComptimeIterable), ParseError> {
+        let Some(parse) = registry.generics else {
+            let binding = self.parse_comptime_binding()?;
+            self.expect_keyword("in")?;
+            return Ok((binding, self.parse_comptime_iterable()?));
+        };
+        self.parse_generic(
+            registry,
+            parse,
+            "",
+            GenericRequest::Loop,
+            |item| match item {
+                ParsedGeneric::Loop(binding, iter) => Some((binding, iter)),
+                _ => None,
+            },
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Parses dtype, Codec, dim, and comptime scalar/fn generic template parameters."
@@ -1246,14 +1264,10 @@ pub(super) fn parse_export_item(
 
 type ComptimeEnv = BTreeMap<String, ComptimeValue>;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Evaluates all ComptimeExpr variants including comptime fn calls and codec associated constants."
-)]
 fn eval_comptime_expr(
     expr: &ComptimeExpr,
     env: &ComptimeEnv,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
 ) -> Result<ComptimeValue, ParseError> {
     match expr {
@@ -1267,7 +1281,7 @@ fn eval_comptime_expr(
                 Ok(v.clone())
             } else if is_valid_lam_dtype(name) {
                 Ok(ComptimeValue::Dtype(name.clone()))
-            } else if registry.lookup_codec(name).is_some() {
+            } else if registry.items.lookup_codec(name).is_some() {
                 Ok(ComptimeValue::Codec(name.clone()))
             } else {
                 Ok(ComptimeValue::Ident(name.clone()))
@@ -1275,68 +1289,24 @@ fn eval_comptime_expr(
         }
         ComptimeExpr::IdentInterp(inner) => {
             let val = eval_comptime_expr(inner, env, registry, span)?;
-            let text = match val {
-                ComptimeValue::Str(s)
-                | ComptimeValue::Ident(s)
-                | ComptimeValue::Dtype(s)
-                | ComptimeValue::Codec(s)
-                | ComptimeValue::FnRef(s) => s,
-                other => {
-                    return Err(ParseError::new(
-                        span,
-                        format!(
-                            "`ident(...)` expects a string expression, found `{}`",
-                            other.display_text()
-                        ),
-                    ));
-                }
-            };
-            if !is_valid_ident(&text) {
-                return Err(ParseError::new(
-                    span,
-                    format!("`ident(...)` produced invalid identifier `{text}`"),
-                ));
-            }
-            Ok(ComptimeValue::Ident(text))
+            registry.eval_ident(&val, span)
         }
         ComptimeExpr::Unary { op, expr } => {
-            let v = eval_comptime_expr(expr, env, registry, span)?;
-            match (op, v) {
-                (ComptimeUnaryOp::Neg, ComptimeValue::Int(n)) => Ok(ComptimeValue::Int(-n)),
-                (ComptimeUnaryOp::Not, ComptimeValue::Bool(b)) => Ok(ComptimeValue::Bool(!b)),
-                (ComptimeUnaryOp::Neg, other) => Err(ParseError::new(
-                    span,
-                    format!(
-                        "unary `-` requires integer operand, found `{}`",
-                        other.display_text()
-                    ),
-                )),
-                (ComptimeUnaryOp::Not, other) => Err(ParseError::new(
-                    span,
-                    format!(
-                        "unary `!` requires bool operand, found `{}`",
-                        other.display_text()
-                    ),
-                )),
-            }
+            let operand = eval_comptime_expr(expr, env, registry, span)?;
+            registry.eval_unary_value(*op, &operand, span)
         }
         ComptimeExpr::Binary { op, lhs, rhs } => {
-            // Short-circuit logical ops.
-            if *op == ComptimeBinOp::And {
-                let l = eval_bool(lhs, env, registry, span)?;
-                return Ok(ComptimeValue::Bool(
-                    l && eval_bool(rhs, env, registry, span)?,
-                ));
-            }
-            if *op == ComptimeBinOp::Or {
-                let l = eval_bool(lhs, env, registry, span)?;
-                return Ok(ComptimeValue::Bool(
-                    l || eval_bool(rhs, env, registry, span)?,
-                ));
+            if matches!(op, ComptimeBinOp::And | ComptimeBinOp::Or) {
+                let left = eval_bool(lhs, env, registry, span)?;
+                let result = match registry.short_circuit(*op, left, span)? {
+                    Some(value) => value,
+                    None => eval_bool(rhs, env, registry, span)?,
+                };
+                return Ok(ComptimeValue::Bool(result));
             }
             let lv = eval_comptime_expr(lhs, env, registry, span)?;
             let rv = eval_comptime_expr(rhs, env, registry, span)?;
-            eval_binary_values(*op, lv, rv, span)
+            registry.eval_template_binary(*op, &lv, &rv, span)
         }
         ComptimeExpr::If {
             cond,
@@ -1378,7 +1348,7 @@ fn eval_comptime_expr(
 fn eval_bool(
     expr: &ComptimeExpr,
     env: &ComptimeEnv,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
 ) -> Result<bool, ParseError> {
     match eval_comptime_expr(expr, env, registry, span)? {
@@ -1393,7 +1363,7 @@ fn eval_bool(
 fn eval_int(
     expr: &ComptimeExpr,
     env: &ComptimeEnv,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
 ) -> Result<i64, ParseError> {
     match eval_comptime_expr(expr, env, registry, span)? {
@@ -1402,330 +1372,6 @@ fn eval_int(
             span,
             format!(
                 "expected comptime integer, found `{}`",
-                other.display_text()
-            ),
-        )),
-    }
-}
-
-fn eval_binary_values(
-    op: ComptimeBinOp,
-    lhs: ComptimeValue,
-    rhs: ComptimeValue,
-    span: Span,
-) -> Result<ComptimeValue, ParseError> {
-    match (op, lhs, rhs) {
-        (ComptimeBinOp::Add, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a.wrapping_add(b)))
-        }
-        (ComptimeBinOp::Add, ComptimeValue::Str(a), ComptimeValue::Str(b)) => {
-            Ok(ComptimeValue::Str(format!("{a}{b}")))
-        }
-        (ComptimeBinOp::Sub, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a.wrapping_sub(b)))
-        }
-        (ComptimeBinOp::Mul, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Int(a.wrapping_mul(b)))
-        }
-        (ComptimeBinOp::Div, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            if b == 0 {
-                return Err(ParseError::new(span, "comptime integer division by zero"));
-            }
-            Ok(ComptimeValue::Int(a / b))
-        }
-        (ComptimeBinOp::Rem, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            if b == 0 {
-                return Err(ParseError::new(span, "comptime integer remainder by zero"));
-            }
-            Ok(ComptimeValue::Int(a % b))
-        }
-        (ComptimeBinOp::Lt, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a < b))
-        }
-        (ComptimeBinOp::Le, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a <= b))
-        }
-        (ComptimeBinOp::Gt, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a > b))
-        }
-        (ComptimeBinOp::Ge, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
-            Ok(ComptimeValue::Bool(a >= b))
-        }
-        (ComptimeBinOp::Eq, a, b) => Ok(ComptimeValue::Bool(comptime_values_equal(&a, &b))),
-        (ComptimeBinOp::Ne, a, b) => Ok(ComptimeValue::Bool(!comptime_values_equal(&a, &b))),
-        (op, a, b) => Err(ParseError::new(
-            span,
-            format!(
-                "invalid comptime binary operation `{}` on `{}` and `{}`",
-                op.symbol(),
-                a.display_text(),
-                b.display_text()
-            ),
-        )),
-    }
-}
-
-fn comptime_values_equal(a: &ComptimeValue, b: &ComptimeValue) -> bool {
-    match (a, b) {
-        (
-            ComptimeValue::Dtype(x)
-            | ComptimeValue::Ident(x)
-            | ComptimeValue::Codec(x)
-            | ComptimeValue::FnRef(x),
-            ComptimeValue::Dtype(y)
-            | ComptimeValue::Ident(y)
-            | ComptimeValue::Codec(y)
-            | ComptimeValue::FnRef(y),
-        ) => x == y,
-        _ => a == b,
-    }
-}
-
-/// Interpolates `{comptime_expr}` placeholders inside a string literal (`{{` / `}}` escape
-/// literal braces).
-fn interpolate_string(
-    s: &str,
-    env: &ComptimeEnv,
-    registry: &V2Registry,
-    span: Span,
-) -> Result<String, ParseError> {
-    if !s.contains('{') && !s.contains('}') {
-        return Ok(s.to_owned());
-    }
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '{' {
-            if i + 1 < chars.len() && chars[i + 1] == '{' {
-                out.push('{');
-                i += 2;
-                continue;
-            }
-            let start = i + 1;
-            let mut j = start;
-            let mut depth = 1usize;
-            while j < chars.len() && depth > 0 {
-                if chars[j] == '{' {
-                    depth += 1;
-                } else if chars[j] == '}' {
-                    depth -= 1;
-                }
-                if depth > 0 {
-                    j += 1;
-                }
-            }
-            if depth != 0 {
-                return Err(ParseError::new(
-                    span,
-                    format!("unterminated `{{` interpolation in string \"{s}\""),
-                ));
-            }
-            let inner: String = chars[start..j].iter().collect();
-            let toks = tokenize(&inner).map_err(|e| {
-                ParseError::new(
-                    span,
-                    format!("invalid interpolation `{{{inner}}}`: {}", e.message),
-                )
-            })?;
-            let mut p = 0usize;
-            let mut cur = Cursor {
-                tokens: &toks,
-                pos: &mut p,
-            };
-            let expr = cur.parse_comptime_expr(false).map_err(|e| {
-                ParseError::new(
-                    span,
-                    format!("invalid interpolation `{{{inner}}}`: {}", e.message),
-                )
-            })?;
-            if cur.peek().kind != TokenKind::Eof {
-                return Err(ParseError::new(
-                    span,
-                    format!("unexpected trailing tokens in interpolation `{{{inner}}}`"),
-                ));
-            }
-            let val = eval_comptime_expr(&expr, env, registry, span)?;
-            out.push_str(&val.display_text());
-            i = j + 1;
-        } else if chars[i] == '}' {
-            if i + 1 < chars.len() && chars[i + 1] == '}' {
-                out.push('}');
-                i += 2;
-            } else {
-                return Err(ParseError::new(
-                    span,
-                    format!("unmatched `}}` in interpolated string \"{s}\" (escape as `}}}}`)"),
-                ));
-            }
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn eval_iterable(
-    binding: &ComptimeBinding,
-    iter: &ComptimeIterable,
-    env: &ComptimeEnv,
-    registry: &V2Registry,
-    span: Span,
-) -> Result<Vec<Vec<(String, ComptimeValue)>>, ParseError> {
-    match (binding, iter) {
-        (ComptimeBinding::Single(var), ComptimeIterable::Exclusive { start, end }) => {
-            let s = eval_int(start, env, registry, span)?;
-            let e = eval_int(end, env, registry, span)?;
-            let count = e.saturating_sub(s).max(0);
-            if usize::try_from(count).unwrap_or(usize::MAX) > MAX_COMPTIME_ITERS {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "comptime range `{s}..{e}` exceeds limit of {MAX_COMPTIME_ITERS} iterations"
-                    ),
-                ));
-            }
-            Ok((s..e)
-                .map(|v| vec![(var.clone(), ComptimeValue::Int(v))])
-                .collect())
-        }
-        (ComptimeBinding::Single(var), ComptimeIterable::Inclusive { start, end }) => {
-            let s = eval_int(start, env, registry, span)?;
-            let e = eval_int(end, env, registry, span)?;
-            let count = if e >= s {
-                e.saturating_sub(s).saturating_add(1)
-            } else {
-                0
-            };
-            if usize::try_from(count).unwrap_or(usize::MAX) > MAX_COMPTIME_ITERS {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "comptime range `{s}..={e}` exceeds limit of {MAX_COMPTIME_ITERS} iterations"
-                    ),
-                ));
-            }
-            Ok((s..=e)
-                .map(|v| vec![(var.clone(), ComptimeValue::Int(v))])
-                .collect())
-        }
-        (ComptimeBinding::Single(var), ComptimeIterable::List(items)) => {
-            let mut rows = Vec::with_capacity(items.len());
-            for item in items {
-                let v = eval_comptime_expr(item, env, registry, span)?;
-                rows.push(vec![(var.clone(), v)]);
-            }
-            Ok(rows)
-        }
-        (ComptimeBinding::Tuple(vars), ComptimeIterable::TupleList(tuple_rows)) => {
-            let mut rows = Vec::with_capacity(tuple_rows.len());
-            for elems in tuple_rows {
-                if elems.len() != vars.len() {
-                    return Err(ParseError::new(
-                        span,
-                        format!(
-                            "comptime tuple arity mismatch: expected {} elements, found {}",
-                            vars.len(),
-                            elems.len()
-                        ),
-                    ));
-                }
-                let mut row = Vec::with_capacity(vars.len());
-                for (var, expr) in vars.iter().zip(elems.iter()) {
-                    row.push((var.clone(), eval_comptime_expr(expr, env, registry, span)?));
-                }
-                rows.push(row);
-            }
-            Ok(rows)
-        }
-        (ComptimeBinding::Tuple(_), _) => Err(ParseError::new(
-            span,
-            "tuple binding `for comptime (a, b)` requires a list of tuples `[(...), ...]`",
-        )),
-        (ComptimeBinding::Single(_), ComptimeIterable::TupleList(_)) => Err(ParseError::new(
-            span,
-            "single binding `for comptime x` cannot iterate over a list of tuples; use `for comptime (a, b)`",
-        )),
-    }
-}
-
-fn coerce_param_value(
-    param: &KernelGenericParam,
-    val: ComptimeValue,
-    registry: &V2Registry,
-    span: Span,
-) -> Result<ComptimeValue, ParseError> {
-    match (&param.kind, val) {
-        (KernelGenericParamKind::Dtype, ComptimeValue::Dtype(d)) => Ok(ComptimeValue::Dtype(d)),
-        (KernelGenericParamKind::Dtype, ComptimeValue::Ident(d)) if is_valid_lam_dtype(&d) => {
-            Ok(ComptimeValue::Dtype(d))
-        }
-        (KernelGenericParamKind::Dtype, other) => Err(ParseError::new(
-            span,
-            format!(
-                "generic dtype parameter `{}` expects a valid `.lam` dtype (`bf16`, `f16`, `f32`, ...), found `{}`",
-                param.name,
-                other.display_text()
-            ),
-        )),
-        (KernelGenericParamKind::Codec, ComptimeValue::Codec(c) | ComptimeValue::Ident(c)) => {
-            if registry.lookup_codec(&c).is_none() {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "generic `Codec` parameter `{}` references unknown codec `{c}` (declare `codec {c} {{ ... }}`)",
-                        param.name
-                    ),
-                ));
-            }
-            Ok(ComptimeValue::Codec(c))
-        }
-        (KernelGenericParamKind::Codec, other) => Err(ParseError::new(
-            span,
-            format!(
-                "generic `Codec` parameter `{}` expects a declared `codec` name, found `{}`",
-                param.name,
-                other.display_text()
-            ),
-        )),
-        (KernelGenericParamKind::ComptimeU32, ComptimeValue::Int(n)) => {
-            if u32::try_from(n).is_err() {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "comptime `u32` parameter `{}` out of range: `{n}`",
-                        param.name
-                    ),
-                ));
-            }
-            Ok(ComptimeValue::Int(n))
-        }
-        (KernelGenericParamKind::ComptimeI64, ComptimeValue::Int(n)) => Ok(ComptimeValue::Int(n)),
-        (KernelGenericParamKind::ComptimeBool, ComptimeValue::Bool(b)) => {
-            Ok(ComptimeValue::Bool(b))
-        }
-        (KernelGenericParamKind::ComptimeStr, ComptimeValue::Str(s)) => Ok(ComptimeValue::Str(s)),
-        (
-            KernelGenericParamKind::ComptimeIdent,
-            ComptimeValue::Ident(id)
-            | ComptimeValue::Dtype(id)
-            | ComptimeValue::Codec(id)
-            | ComptimeValue::FnRef(id),
-        ) => Ok(ComptimeValue::Ident(id)),
-        (
-            KernelGenericParamKind::ComptimeFn(sig),
-            ComptimeValue::FnRef(fname) | ComptimeValue::Ident(fname),
-        ) => {
-            validate_fn_arg_matches_sig(&fname, sig, registry, span)?;
-            Ok(ComptimeValue::FnRef(fname))
-        }
-        (kind, other) => Err(ParseError::new(
-            span,
-            format!(
-                "comptime parameter `{}: {}` received incompatible value `{}`",
-                param.name,
-                kind.display_label(),
                 other.display_text()
             ),
         )),
@@ -1742,7 +1388,7 @@ fn coerce_param_value(
 pub(super) fn expand_export_items(
     items: &[ExportItem],
     templates: &BTreeMap<String, &KernelTemplateDef>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     base_span: Span,
 ) -> Result<Vec<ExpandedKernelTokens>, ParseError> {
     let mut out = Vec::new();
@@ -1754,7 +1400,7 @@ pub(super) fn expand_export_items(
 fn expand_export_items_rec(
     items: &[ExportItem],
     templates: &BTreeMap<String, &KernelTemplateDef>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     env: &ComptimeEnv,
     span: Span,
     out: &mut Vec<ExpandedKernelTokens>,
@@ -1796,14 +1442,10 @@ fn expand_export_items_rec(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Binds positional/default comptime args, resolves alias/doc override, and captures SymbolProvenance."
-)]
 fn instantiate_export(
     spec: &KernelExportSpec,
     templates: &BTreeMap<String, &KernelTemplateDef>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     outer_env: &ComptimeEnv,
     span: Span,
 ) -> Result<ExpandedKernelTokens, ParseError> {
@@ -1816,87 +1458,28 @@ fn instantiate_export(
             ),
         ));
     };
-    if spec.args.len() > tmpl.params.len() {
-        return Err(ParseError::new(
-            span,
-            format!(
-                "template `{}` takes at most {} generic argument(s), got {}",
-                tmpl.name,
-                tmpl.params.len(),
-                spec.args.len()
-            ),
-        ));
-    }
+    let (tmpl_env, resolved_args) = plan::bind(tmpl, spec, outer_env, registry, span)?;
 
-    let mut tmpl_env = ComptimeEnv::new();
-    let mut resolved_args = Vec::with_capacity(tmpl.params.len());
-    for (idx, param) in tmpl.params.iter().enumerate() {
-        let raw_val = if let Some(arg_expr) = spec.args.get(idx) {
-            eval_comptime_expr(arg_expr, outer_env, registry, span)?
-        } else if let Some(default_expr) = &param.default {
-            eval_comptime_expr(default_expr, &tmpl_env, registry, span)?
-        } else {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "missing required generic argument `{}` for template `{}`",
-                    param.name, tmpl.name
-                ),
-            ));
-        };
-        let coerced = coerce_param_value(param, raw_val, registry, span)?;
-        resolved_args.push(coerced.clone());
-        tmpl_env.insert(param.name.clone(), coerced);
-    }
-
-    // Resolve exported kernel symbol name.
-    let export_name = if let Some(alias_expr) = &spec.alias {
-        // Allow alias expression to reference both outer loop vars AND template params.
-        let mut name_env = outer_env.clone();
-        for (k, v) in &tmpl_env {
-            name_env.insert(k.clone(), v.clone());
-        }
-        let val = eval_comptime_expr(alias_expr, &name_env, registry, span)?;
-        match val {
-            ComptimeValue::Str(s)
-            | ComptimeValue::Ident(s)
-            | ComptimeValue::Dtype(s)
-            | ComptimeValue::Codec(s)
-            | ComptimeValue::FnRef(s) => s,
-            other => {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "`export ... as ...` expects an identifier or string, found `{}`",
-                        other.display_text()
-                    ),
-                ));
-            }
-        }
+    // Aliases and documentation share a scope. Template parameters shadow loop variables.
+    let mut merged;
+    let export_env = if outer_env.is_empty() || (spec.alias.is_none() && spec.doc.is_none()) {
+        &tmpl_env
     } else {
-        let mut s = tmpl.name.clone();
-        for a in &resolved_args {
-            s.push('_');
-            s.push_str(&a.display_text());
-        }
-        s
+        merged = outer_env.clone();
+        merged.extend(tmpl_env.clone());
+        &merged
     };
-    if !is_valid_ident(&export_name) {
-        return Err(ParseError::new(
-            span,
-            format!("exported kernel name `{export_name}` is not a valid identifier"),
-        ));
-    }
-
-    let doc_override = if let Some(doc_tmpl) = &spec.doc {
-        let mut doc_env = outer_env.clone();
-        for (k, v) in &tmpl_env {
-            doc_env.insert(k.clone(), v.clone());
-        }
-        Some(interpolate_string(doc_tmpl, &doc_env, registry, span)?)
-    } else {
-        None
-    };
+    let alias = spec
+        .alias
+        .as_ref()
+        .map(|expr| eval_comptime_expr(expr, export_env, registry, span))
+        .transpose()?;
+    let export_name = registry.export_name(&tmpl.name, &resolved_args, alias.as_ref(), span)?;
+    let doc_override = spec
+        .doc
+        .as_deref()
+        .map(|doc| interpolate_string(doc, export_env, registry, span))
+        .transpose()?;
 
     let export_span = if spec.line > 0 {
         Span {
@@ -1910,8 +1493,8 @@ fn instantiate_export(
         .params
         .iter()
         .zip(resolved_args.iter())
-        .map(|(p, v)| (p.name.clone(), v.display_text()))
-        .collect();
+        .map(|(p, v)| Ok((p.name.clone(), registry.render(v, span)?)))
+        .collect::<Result<_, ParseError>>()?;
     let tokens = monomorphize_template_tokens(
         tmpl,
         &tmpl_env,
@@ -1936,11 +1519,11 @@ fn instantiate_export(
 fn monomorphize_template_tokens(
     tmpl: &KernelTemplateDef,
     env: &ComptimeEnv,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     export_name: &str,
     doc_override: Option<&str>,
 ) -> Result<Vec<Token>, ParseError> {
-    let mut raw_tokens = tokenize(&tmpl.source)?;
+    let mut raw_tokens = registry.tokenize(&tmpl.source)?;
     let line_offset = tmpl.start_line.saturating_sub(1);
     for tok in &mut raw_tokens {
         tok.span.line += line_offset;
@@ -1948,6 +1531,12 @@ fn monomorphize_template_tokens(
 
     let empty_codec_bindings = BTreeMap::new();
     let kw_pos = skip_attr_tokens(&raw_tokens, 0);
+    if !is_generic_kernel_at(&raw_tokens, kw_pos) {
+        return Err(ParseError::new(
+            raw_tokens[kw_pos].span,
+            "expected generic kernel template",
+        ));
+    }
     let mut out = Vec::with_capacity(raw_tokens.len());
 
     // 1. Expand leading attributes (stripping template #[doc(...)] if export overrides it).
@@ -2093,7 +1682,13 @@ fn monomorphize_template_tokens(
             }
         }
         let rparen_idx = pi;
-        let rparen_span = raw_tokens.get(rparen_idx).map_or(lparen_span, |t| t.span);
+        if pdepth != 0 {
+            return Err(ParseError::new(
+                lparen_span,
+                "unterminated template parameter list",
+            ));
+        }
+        let rparen_span = raw_tokens[rparen_idx].span;
 
         // First expand any `comptime if` / dtype params inside the parameter list, keeping
         // `Codec` names intact so `expand_codec_param_list_tokens` sees them.
@@ -2162,344 +1757,6 @@ fn skip_single_attr(tokens: &[Token], start: usize) -> usize {
         i += 1;
     }
     i
-}
-
-fn capture_braced_slice(tokens: &[Token], pos: &mut usize) -> Result<(usize, usize), ParseError> {
-    if *pos >= tokens.len() || tokens[*pos].kind != TokenKind::LBrace {
-        let sp = tokens
-            .get(*pos)
-            .map_or(Span { line: 1, col: 1 }, |t| t.span);
-        return Err(ParseError::new(sp, "expected `{` in comptime block"));
-    }
-    let open_span = tokens[*pos].span;
-    *pos += 1;
-    let body_start = *pos;
-    let mut depth = 1usize;
-    while *pos < tokens.len() && depth > 0 {
-        match tokens[*pos].kind {
-            TokenKind::LBrace => depth += 1,
-            TokenKind::RBrace => depth -= 1,
-            TokenKind::Eof => {
-                return Err(ParseError::new(
-                    open_span,
-                    "unterminated `{` in comptime block",
-                ));
-            }
-            _ => {}
-        }
-        if depth > 0 {
-            *pos += 1;
-        }
-    }
-    if depth != 0 {
-        return Err(ParseError::new(
-            open_span,
-            "unterminated `{` in comptime block",
-        ));
-    }
-    let body_end = *pos;
-    *pos += 1; // consume closing `}`
-    Ok((body_start, body_end))
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Expands codec paths, comptime if/for, comptime(...), ident(...), string interpolation, and bound params."
-)]
-fn expand_token_slice(
-    tokens: &[Token],
-    env: &ComptimeEnv,
-    registry: &V2Registry,
-    codec_bindings: &BTreeMap<String, CodecParamBinding>,
-    out: &mut Vec<Token>,
-) -> Result<(), ParseError> {
-    let mut i = 0usize;
-    while i < tokens.len() {
-        // Codec associated paths (`W::group_size`, `W::storage`, `W::decode_elem(w, ...)`).
-        if let Some(next_i) = try_expand_codec_path_in_tokens(
-            tokens,
-            i,
-            env,
-            registry,
-            codec_bindings,
-            out,
-            |arg_toks, dst| expand_token_slice(arg_toks, env, registry, codec_bindings, dst),
-        )? {
-            i = next_i;
-            continue;
-        }
-        let tok = &tokens[i];
-        match &tok.kind {
-            // `comptime if <cond> { ... } [else if ...]* [else { ... }]`
-            TokenKind::Ident(s)
-                if s == "comptime"
-                    && i + 1 < tokens.len()
-                    && matches!(&tokens[i + 1].kind, TokenKind::Ident(n) if n == "if") =>
-            {
-                i += 1; // consume `comptime`, now at `if`
-                expand_comptime_if_tokens(tokens, &mut i, env, registry, codec_bindings, out)?;
-            }
-            // `comptime for <binding> in <iterable> { ... }`
-            TokenKind::Ident(s)
-                if s == "comptime"
-                    && i + 1 < tokens.len()
-                    && matches!(&tokens[i + 1].kind, TokenKind::Ident(n) if n == "for") =>
-            {
-                let span = tok.span;
-                i += 2; // consume `comptime for`
-                let mut cur = Cursor {
-                    tokens,
-                    pos: &mut i,
-                };
-                let binding = cur.parse_comptime_binding()?;
-                cur.expect_keyword("in")?;
-                let iter = cur.parse_comptime_iterable()?;
-                let (bstart, bend) = capture_braced_slice(tokens, &mut i)?;
-                let rows = eval_iterable(&binding, &iter, env, registry, span)?;
-                for row in rows {
-                    let mut child_env = env.clone();
-                    for (k, v) in row {
-                        child_env.insert(k, v);
-                    }
-                    expand_token_slice(
-                        &tokens[bstart..bend],
-                        &child_env,
-                        registry,
-                        codec_bindings,
-                        out,
-                    )?;
-                }
-            }
-            // `comptime(<expr>)`
-            TokenKind::Ident(s)
-                if s == "comptime"
-                    && i + 1 < tokens.len()
-                    && tokens[i + 1].kind == TokenKind::LParen =>
-            {
-                let span = tok.span;
-                i += 2; // consume `comptime (`
-                let mut cur = Cursor {
-                    tokens,
-                    pos: &mut i,
-                };
-                let expr = cur.parse_comptime_expr(false)?;
-                cur.expect(&TokenKind::RParen)?;
-                let val = eval_comptime_expr(&expr, env, registry, span)?;
-                val.push_tokens(span, out);
-            }
-            // `ident(<str_expr>)`
-            TokenKind::Ident(s)
-                if s == "ident"
-                    && i + 1 < tokens.len()
-                    && tokens[i + 1].kind == TokenKind::LParen =>
-            {
-                let span = tok.span;
-                i += 2; // consume `ident (`
-                let mut cur = Cursor {
-                    tokens,
-                    pos: &mut i,
-                };
-                let inner = cur.parse_comptime_expr(false)?;
-                cur.expect(&TokenKind::RParen)?;
-                let val = eval_comptime_expr(
-                    &ComptimeExpr::IdentInterp(Box::new(inner)),
-                    env,
-                    registry,
-                    span,
-                )?;
-                val.push_tokens(span, out);
-            }
-            TokenKind::String(s) => {
-                let resolved = interpolate_string(s, env, registry, tok.span)?;
-                out.push(Token {
-                    kind: TokenKind::String(resolved),
-                    span: tok.span,
-                });
-                i += 1;
-            }
-            TokenKind::Ident(s) => {
-                if let Some(val) = env.get(s) {
-                    val.push_tokens(tok.span, out);
-                } else {
-                    out.push(tok.clone());
-                }
-                i += 1;
-            }
-            _ => {
-                out.push(tok.clone());
-                i += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn expr_references_target_predicate(expr: &ComptimeExpr, env: &ComptimeEnv) -> bool {
-    match expr {
-        ComptimeExpr::Ident(name) => {
-            !env.contains_key(name) && crate::dsl::block_comptime::is_target_comptime_ident(name)
-        }
-        ComptimeExpr::IdentInterp(inner) | ComptimeExpr::Unary { expr: inner, .. } => {
-            expr_references_target_predicate(inner, env)
-        }
-        ComptimeExpr::Binary { lhs, rhs, .. } => {
-            expr_references_target_predicate(lhs, env) || expr_references_target_predicate(rhs, env)
-        }
-        ComptimeExpr::If {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_references_target_predicate(cond, env)
-                || expr_references_target_predicate(then_expr, env)
-                || expr_references_target_predicate(else_expr, env)
-        }
-        ComptimeExpr::Call { args, .. } => args
-            .iter()
-            .any(|a| expr_references_target_predicate(a, env)),
-        ComptimeExpr::CodecAssoc { .. }
-        | ComptimeExpr::Int(_)
-        | ComptimeExpr::Bool(_)
-        | ComptimeExpr::Str(_) => false,
-    }
-}
-
-fn emit_braced_expansion(
-    tokens: &[Token],
-    env: &ComptimeEnv,
-    registry: &V2Registry,
-    codec_bindings: &BTreeMap<String, CodecParamBinding>,
-    span: Span,
-    out: &mut Vec<Token>,
-) -> Result<(), ParseError> {
-    out.push(Token {
-        kind: TokenKind::LBrace,
-        span,
-    });
-    expand_token_slice(tokens, env, registry, codec_bindings, out)?;
-    out.push(Token {
-        kind: TokenKind::RBrace,
-        span,
-    });
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Evaluates monomorphization-time comptime if chains while deferring target-arch predicates to Pass 0."
-)]
-fn expand_comptime_if_tokens(
-    tokens: &[Token],
-    pos: &mut usize,
-    env: &ComptimeEnv,
-    registry: &V2Registry,
-    codec_bindings: &BTreeMap<String, CodecParamBinding>,
-    out: &mut Vec<Token>,
-) -> Result<(), ParseError> {
-    let mut taken = false;
-    let mut deferred = false;
-    loop {
-        let if_span = tokens[*pos].span;
-        *pos += 1; // consume `if` or `comptime_if`
-        let cond_start = *pos;
-        let mut cur = Cursor { tokens, pos };
-        let cond = cur.parse_comptime_expr(false)?;
-        let cond_end = *pos;
-        let (tstart, tend) = capture_braced_slice(tokens, pos)?;
-        if !taken {
-            if expr_references_target_predicate(&cond, env) {
-                if deferred {
-                    out.push(Token {
-                        kind: TokenKind::Ident("else".to_owned()),
-                        span: if_span,
-                    });
-                }
-                deferred = true;
-                out.push(Token {
-                    kind: TokenKind::Ident("comptime_if".to_owned()),
-                    span: if_span,
-                });
-                out.push(Token {
-                    kind: TokenKind::LParen,
-                    span: if_span,
-                });
-                expand_token_slice(
-                    &tokens[cond_start..cond_end],
-                    env,
-                    registry,
-                    codec_bindings,
-                    out,
-                )?;
-                out.push(Token {
-                    kind: TokenKind::RParen,
-                    span: if_span,
-                });
-                emit_braced_expansion(
-                    &tokens[tstart..tend],
-                    env,
-                    registry,
-                    codec_bindings,
-                    if_span,
-                    out,
-                )?;
-            } else if eval_bool(&cond, env, registry, if_span)? {
-                taken = true;
-                if deferred {
-                    out.push(Token {
-                        kind: TokenKind::Ident("else".to_owned()),
-                        span: if_span,
-                    });
-                    emit_braced_expansion(
-                        &tokens[tstart..tend],
-                        env,
-                        registry,
-                        codec_bindings,
-                        if_span,
-                        out,
-                    )?;
-                } else {
-                    expand_token_slice(&tokens[tstart..tend], env, registry, codec_bindings, out)?;
-                }
-            }
-        }
-        if *pos < tokens.len() && matches!(&tokens[*pos].kind, TokenKind::Ident(s) if s == "else") {
-            let else_span = tokens[*pos].span;
-            *pos += 1; // consume `else`
-            if *pos < tokens.len()
-                && matches!(&tokens[*pos].kind, TokenKind::Ident(s) if s == "if" || s == "comptime_if")
-            {
-                continue;
-            }
-            if *pos + 1 < tokens.len()
-                && matches!(&tokens[*pos].kind, TokenKind::Ident(s) if s == "comptime")
-                && matches!(&tokens[*pos + 1].kind, TokenKind::Ident(s) if s == "if")
-            {
-                *pos += 1; // consume `comptime`, now at `if`
-                continue;
-            }
-            let (estart, eend) = capture_braced_slice(tokens, pos)?;
-            if !taken {
-                if deferred {
-                    out.push(Token {
-                        kind: TokenKind::Ident("else".to_owned()),
-                        span: else_span,
-                    });
-                    emit_braced_expansion(
-                        &tokens[estart..eend],
-                        env,
-                        registry,
-                        codec_bindings,
-                        else_span,
-                        out,
-                    )?;
-                } else {
-                    expand_token_slice(&tokens[estart..eend], env, registry, codec_bindings, out)?;
-                }
-            }
-        }
-        break;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2784,6 +2041,14 @@ mod tests {
         lang::{format_lam_module, parse_lam_module, parse_lam_module_unresolved},
     };
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan"
+    )]
     #[test]
     fn generic_scalar_kernel_monomorphizes_emits_and_round_trips_fmt() {
         let src = r#"
@@ -2852,6 +2117,7 @@ for comptime T in [bf16, f16, f32] {
         assert_eq!(m1.exports, m2.exports);
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     fn comptime_if_and_comptime_for_eliminate_dead_branches_and_unroll() {
         let src = r"

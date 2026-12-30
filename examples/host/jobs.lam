@@ -1,0 +1,14 @@
+kernel square(x: f32[N]) -> f32[N] {
+    map i in 0..N { x[i] * x[i] }
+}
+
+fn main(x: f32[N], y: f32[N]) -> Result<f32[N]> {
+    let cpu = Cpu::with_threads(8)?;
+    let (left, right) = cpu.split_at(3)?;
+    let a = left.submit(square, &x)?;
+    let b = right.submit(square, &y)?;
+    let u = a.join()?;
+    let v = b.join()?;
+    let all = Cpu::combine(left, right)?;
+    all.zip(&u, &v, |p, q| p + q)
+}

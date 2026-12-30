@@ -1,0 +1,162 @@
+mod descriptors {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::TileField)?;
+        words.push_str("tile\0")?;
+        words.push(Kind::Mode)?;
+        words.push_str("mode\0")?;
+        words.push(Kind::ModeArg)?;
+        words.push_str("parallel\0")?;
+        words.push(Kind::ModeArg)?;
+        words.push_str("batch_indirect\0")?;
+        words.push(Kind::ModeArg)?;
+        words.push_str("batch_verify_indirect\0")?;
+        words.push(Kind::Weight)?;
+        words.push_str("weight\0")?;
+        words.push(Kind::Act)?;
+        words.push_str("act\0")?;
+        words.push(Kind::Out)?;
+        words.push_str("out\0")?;
+        words.push(Kind::RoundExpert)?;
+        words.push_str("round_expert\0")?;
+        words.push(Kind::StateEnc)?;
+        words.push_str("state_enc\0")?;
+        words.push(Kind::KvEnc)?;
+        words.push_str("kv_enc\0")?;
+        words.push(Kind::InEnc)?;
+        words.push_str("in_enc\0")?;
+        words.push(Kind::OutEnc)?;
+        words.push_str("out_enc\0")?;
+        words.push(Kind::ActEnc)?;
+        words.push_str("act_enc\0")?;
+        return words.len();
+    }
+
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut i = 0;
+        if (request == Request::Contract) + (request == Request::Scan) {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, DescIssue::Kind, &mut out);
+            }
+            i = syntax::emit(DescEvent::Kind, i, &mut out);
+        }
+        if tokens[i] != Kind::LParen {
+            return syntax::fail(i, DescIssue::LParen, &mut out);
+        }
+        i = syntax::emit(DescEvent::Open, i, &mut out);
+        while tokens[i] != Kind::RParen {
+            let key = tokens[i];
+            if items::ident(key) == 0 {
+                return syntax::fail(i, DescIssue::Key, &mut out);
+            }
+            if tokens[i + 1] != Kind::Eq {
+                return syntax::fail(i + 1, DescIssue::Eq, &mut out);
+            }
+            i = syntax::emit(DescEvent::Key, i, &mut out) + 1;
+            i = argument(&tokens, request, key, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::RParen {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, DescIssue::RParen, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        i = syntax::emit(DescEvent::Close, i, &mut out);
+        if request >= Request::Attention {
+            if tokens[i] != Kind::Semi {
+                return syntax::fail(i, DescIssue::Semi, &mut out);
+            }
+            i = syntax::emit(DescEvent::Semi, i, &mut out);
+        }
+        return i;
+    }
+
+    fn is_encoding(request: u32, key: u32) -> u32 {
+        let io = (key == Kind::Act) + (key == Kind::Out);
+        if request <= Request::TiledGemm {
+            return io + (key == Kind::Weight) + (request == Request::Contract) * (key == Kind::RoundExpert);
+        }
+        if request == Request::Scan {
+            return key == Kind::StateEnc;
+        }
+        if request == Request::Attention {
+            return key == Kind::KvEnc;
+        }
+        if request == Request::Utility {
+            return (key == Kind::InEnc) + (key == Kind::OutEnc);
+        }
+        return io + (key == Kind::ActEnc) + (key == Kind::OutEnc);
+    }
+
+    fn encoding(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        let mark = out.len();
+        let end = types::encoding(&tokens, i, &mut out);
+        out.truncate(mark)?;
+        return end;
+    }
+
+    fn argument(tokens: &[u32], request: u32, key: u32, start: u32, out: &mut Vec<u32>) -> u32 {
+        if (request == Request::TiledGemm) * (key == Kind::TileField) {
+            return triple(&tokens, start, &mut out);
+        }
+        let mut i = value(&tokens, start, &mut out);
+        if out[2] {
+            return i;
+        }
+        if (tokens[start] == Kind::BlockQuant) * (tokens[i] == Kind::Lt) * is_encoding(request, key) {
+            i = encoding(&tokens, start, &mut out);
+            if out[2] == 0 {
+                syntax::emit(DescEvent::EndValue, i - 1, &mut out);
+            }
+        }
+        if (request == Request::Scan) * (key == Kind::Mode) * (tokens[start] == Kind::ModeArg) * (tokens[i] == Kind::LParen) {
+            i = syntax::emit(DescEvent::Argument, i, &mut out);
+            i = value(&tokens, i, &mut out);
+            return close(&tokens, i, &mut out);
+        }
+        return i;
+    }
+
+    fn value(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(DescEvent::Value, i, &mut out);
+        if items::ident(tokens[i]) + (tokens[i] == Kind::Int) {
+            return i + 1;
+        }
+        return syntax::fail(i, DescIssue::Value, &mut out);
+    }
+
+    fn triple(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LParen {
+            return syntax::fail(start, DescIssue::LParen, &mut out);
+        }
+        let mut i = syntax::emit(DescEvent::Triple, start, &mut out);
+        let mut count = 0;
+        while count < 3 {
+            if count {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, DescIssue::Comma, &mut out);
+                }
+                i = i + 1;
+            }
+            i = value(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            count = count + 1;
+        }
+        i = i + (tokens[i] == Kind::Comma);
+        return close(&tokens, i, &mut out);
+    }
+
+    fn close(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, DescIssue::RParen, &mut out);
+        }
+        return syntax::emit(DescEvent::EndValue, i, &mut out);
+    }
+}

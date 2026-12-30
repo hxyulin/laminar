@@ -1,0 +1,16 @@
+kernel tile_product(act x: f32, weight w: f32, out y: f32) {
+    block {
+        shared a: SharedTile<f32, 8, 8> align 16;
+        shared b: SharedTile<f32, 8, 8> align 16;
+        let lhs = TileView::from_global(x, rows = 8u, cols = 8u);
+        let rhs = TileView::from_global(w, 8u, 8u, 8u);
+        let dst = TileView::from_global(y, 8u, 8u);
+        copy_tile(a, lhs.subtile(0u, 0u));
+        copy_tile(b, rhs.subtile(0u, 0u, 8, 8));
+        sync(cta, shared);
+        let mut acc: Frag<f32, 8, 8> = frag_zero();
+        mma_accum(acc, a, b, b_transposed = false);
+        frag_store(acc, dst.subtile(0u, 0u));
+    }
+    schedule { threads: 32; }
+}

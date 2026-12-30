@@ -1,0 +1,106 @@
+mod signatures {
+    fn after_label(data: &[u8], start: u32) -> u32 {
+        let end = input::terminator(&data, start);
+        ensure(end < data.len(), 409, end)?;
+        return end + 1;
+    }
+
+    fn list_end(data: &[u8], start: u32) -> u32 {
+        let mut i = start;
+        while i < data.len() {
+            if data[i] == 0 {
+                return i;
+            }
+            i = after_label(&data, i);
+        }
+        ensure(0, 409, i)?;
+        return i;
+    }
+
+    fn builtin(data: &[u8], expected: u32, end: u32, words: &mut Vec<u32>) -> u32 {
+        words.push_str("f32\0")?;
+        if input::matches(&data, expected, &words, 0) == 0 {
+            return SignatureIssue::Unknown;
+        }
+        let mut i = expected + words.len();
+        let mut arity = 0;
+        while i < end {
+            if input::matches(&data, i, &words, 0) == 0 {
+                return SignatureIssue::Unknown;
+            }
+            i = i + words.len();
+            arity = arity + 1;
+        }
+        words.truncate(0)?;
+        if arity == 1 {
+            words.push_str("silu\0sigmoid\0gelu\0relu\0relu2\0erf\0sign\0exp\0fast_exp2\0log\0sqrt\0rsqrt\0abs\0tanh\0floor\0ceil\0round_even\0sin\0cos\0")?;
+        }
+        if arity == 2 {
+            words.push_str("min\0max\0pow\0")?;
+        }
+        if arity == 3 {
+            words.push_str("clamp\0fma\0")?;
+        }
+        i = 0;
+        while i < words.len() {
+            if input::matches(&data, 4, &words, i) {
+                return SignatureIssue::None;
+            }
+            while words[i] {
+                i = i + 1;
+            }
+            i = i + 1;
+        }
+        return SignatureIssue::Unknown;
+    }
+
+    fn reply(issue: u32, site: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(25)?;
+        out.push(issue)?;
+        out.push(site)?;
+        return out.len();
+    }
+
+    fn check(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 10, 409, data.len())?;
+        ensure(data[2] <= InlineKind::Comptime, 409, 2)?;
+        ensure(data[3] <= 1, 409, 3)?;
+        ensure(data[4] != 0, 409, 4)?;
+        let expected = after_label(&data, 4);
+        let mut left = after_label(&data, expected);
+        let left_end = list_end(&data, left);
+        let actual = left_end + 1;
+        let mut right = after_label(&data, actual);
+        let right_end = list_end(&data, right);
+        ensure(right_end + 1 == data.len(), 409, right_end + 1)?;
+        if data[2] == InlineKind::None {
+            ensure(right_end == actual + 1, 409, actual)?;
+            let issue = builtin(&data, expected, left_end, &mut out);
+            out.truncate(0)?;
+            return reply(issue, 0, &mut out);
+        }
+        if (data[2] == InlineKind::Uniform) * (data[3] == 0) {
+            return reply(SignatureIssue::Uniform, 0, &mut out);
+        }
+        let mut count = 0;
+        let mut mismatch = 0;
+        while (left < left_end) * (right < right_end) {
+            count = count + 1;
+            if (mismatch == 0) * (types::same(&data, left, right) == 0) {
+                mismatch = count;
+            }
+            left = after_label(&data, left);
+            right = after_label(&data, right);
+        }
+        if (left != left_end) + (right != right_end) {
+            return reply(SignatureIssue::Arity, 0, &mut out);
+        }
+        if mismatch {
+            return reply(SignatureIssue::Parameter, mismatch - 1, &mut out);
+        }
+        if types::same(&data, expected, actual) == 0 {
+            return reply(SignatureIssue::Return, 0, &mut out);
+        }
+        return reply(SignatureIssue::None, 0, &mut out);
+    }
+}

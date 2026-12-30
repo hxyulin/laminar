@@ -7,17 +7,107 @@
 
 use crate::dsl::block_ir::{
     AlignProof, BlockBinaryOp, BlockExpr, BlockStmt, BlockType, CopyTileOp, FragStoreOp, MemSpace,
-    MmaAccumOp, MmaTailGuard, ScalarType, SharedAlloc, SwizzleMode,
+    MmaAccumOp, ScalarType, SharedAlloc, SwizzleMode,
 };
 
 use super::{
-    super::{
-        ParseError, Span,
-        lexer::TokenKind,
-        v2::eval_comptime::{eval_const_u32_tokens, eval_const_usize_tokens},
-    },
-    BlockParser, BufferBinding,
+    super::v2::eval_comptime::{eval_const_u32_tokens, eval_const_usize_tokens},
+    BlockExprSyntax, BlockParser, BufferBinding, ParseError, Span, Token, TokenKind,
+    statement_events::{Events, StatementEvent},
 };
+
+/// The fragment begins at the type, constructor or operation keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockViewRequest {
+    /// Shared tile type and allocation options following the colon.
+    SharedTile,
+    /// View constructor following a binding's equals sign.
+    TileView,
+    /// Bidirectional copy between a shared tile and a subtile.
+    CopyTile,
+    /// Multiply shared tiles into a fragment.
+    MmaAccum,
+    /// Store a fragment into a subtile.
+    FragStore,
+    /// Initialize a typed fragment binding.
+    FragZero,
+}
+
+/// Ordered markers and operands for one tile declaration or shorthand call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockViewEvent {
+    /// Type, constructor or operation keyword.
+    Head,
+    /// Element type, constructor method, buffer, shared tile or fragment.
+    Ident,
+    /// Dimension, allocation value or stage count evaluated at compile time.
+    Constant,
+    /// Positional or named view argument, or a subtile offset.
+    Expr(BlockExprSyntax),
+    /// Named argument key.
+    Option,
+    /// View name preceding a subtile selection.
+    Subtile,
+    /// Shared alignment keyword.
+    Align,
+    /// Shared byte offset keyword.
+    Offset,
+    /// Final semicolon.
+    Semi,
+}
+
+/// A complete fragment or the valid prefix before a syntax error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockViewSyntax {
+    /// Number of tokens including the final semicolon on success.
+    pub consumed: usize,
+    /// Events paired with positions relative to the fragment head.
+    pub events: Vec<(BlockViewEvent, usize)>,
+    /// Report after resolving preceding operands in the enclosing scope.
+    pub error: Option<ParseError>,
+}
+
+/// Parse one fragment from a token suffix including EOF.
+pub type BlockViewParser<'a> =
+    dyn Fn(&[Token], BlockViewRequest) -> Result<BlockViewSyntax, ParseError> + 'a;
+
+use BlockViewEvent as E;
+use BlockViewRequest as R;
+
+impl StatementEvent for E {
+    const NAME: &'static str = "view";
+
+    fn into_expr(self) -> Option<BlockExprSyntax> {
+        match self {
+            Self::Expr(expr) => Some(expr),
+            _ => None,
+        }
+    }
+}
+
+type View = Events<E>;
+
+impl View {
+    fn begin(p: &BlockParser<'_>, request: R) -> Result<Self, ParseError> {
+        let Some(parse) = p.v2_registry.block_views else {
+            return Ok(Self::Rust);
+        };
+        let reply = parse(&p.cur.tokens[*p.cur.pos..], request)?;
+        let mut events = Self::saved(&p.cur, reply.consumed, reply.events, reply.error)?;
+        events.take(&p.cur, E::Head)?;
+        Ok(events)
+    }
+
+    fn ident(&mut self, p: &mut BlockParser<'_>, what: &str) -> Result<(String, Span), ParseError> {
+        self.take(&p.cur, E::Ident)?;
+        p.cur.expect_ident(what)
+    }
+
+    fn constant(&mut self, p: &mut BlockParser<'_>, what: &str) -> Result<u32, ParseError> {
+        self.take(&p.cur, E::Constant)?;
+        eval_const_u32_tokens(&mut p.cur, p.v2_registry, what)
+    }
+}
 
 /// Compile-time layout metadata attached to a `shared s: SharedTile<T, M, N, swizzle = ...>;`
 /// declaration.
@@ -104,13 +194,15 @@ impl BlockParser<'_> {
     /// Parses `SharedTile<T, M, N [, swizzle = xor(b, base, s) | none]>` after `shared name:`
     /// has already been consumed.
     pub(super) fn parse_shared_tile_after_colon(&mut self, name: String) -> Result<(), ParseError> {
+        let mut events = View::begin(self, R::SharedTile)?;
         self.cur.expect_keyword("SharedTile")?;
         self.cur.expect(&TokenKind::Lt)?;
+        events.take(&self.cur, E::Ident)?;
         let elem_ty = self.expect_scalar_type("SharedTile element type")?;
         self.cur.expect(&TokenKind::Comma)?;
-        let rows = eval_const_u32_tokens(&mut self.cur, self.v2_registry, "SharedTile rows")?;
+        let rows = events.constant(self, "SharedTile rows")?;
         self.cur.expect(&TokenKind::Comma)?;
-        let cols = eval_const_u32_tokens(&mut self.cur, self.v2_registry, "SharedTile cols")?;
+        let cols = events.constant(self, "SharedTile cols")?;
 
         let mut swizzle = SwizzleMode::None;
         while self.cur.at(&TokenKind::Comma) {
@@ -118,6 +210,7 @@ impl BlockParser<'_> {
             if self.cur.at(&TokenKind::Gt) {
                 break;
             }
+            events.take(&self.cur, E::Option)?;
             let (opt, ospan) = self.cur.expect_ident("SharedTile option (`swizzle`)")?;
             self.cur.expect(&TokenKind::Eq)?;
             match opt.as_str() {
@@ -134,23 +227,31 @@ impl BlockParser<'_> {
 
         let mut align_bytes = elem_ty.byte_size().max(4);
         let mut explicit_offset: Option<usize> = None;
-        loop {
-            if self.cur.at_ident("align") {
-                self.cur.bump();
+        while self.cur.at_ident("align") || self.cur.at_ident("offset") {
+            if events.at(&self.cur, &E::Align, || self.cur.at_ident("align"))? {
+                events.take(&self.cur, E::Align)?;
+                self.cur.expect_keyword("align")?;
+                events.take(&self.cur, E::Constant)?;
                 align_bytes =
                     eval_const_usize_tokens(&mut self.cur, self.v2_registry, "shared alignment")?;
-            } else if self.cur.at_ident("offset") {
-                self.cur.bump();
+            } else {
+                events.take(&self.cur, E::Offset)?;
+                self.cur.expect_keyword("offset")?;
+                events.take(&self.cur, E::Constant)?;
                 explicit_offset = Some(eval_const_usize_tokens(
                     &mut self.cur,
                     self.v2_registry,
                     "shared byte offset",
                 )?);
-            } else {
-                break;
             }
         }
+        // A constant scanner can include a stray token after an operand.
+        // Diagnose that token before checking the saved terminal offset.
+        if self.cur.at(&TokenKind::Semi) {
+            events.take(&self.cur, E::Semi)?;
+        }
         self.cur.expect(&TokenKind::Semi)?;
+        events.finish(&self.cur, *self.cur.pos)?;
 
         let count = (rows as usize).saturating_mul(cols as usize);
         let offset_bytes = explicit_offset
@@ -193,11 +294,13 @@ impl BlockParser<'_> {
         reason = "Parses named and positional TileView::from_global/from_shared arguments with space validation."
     )]
     pub(super) fn parse_tile_view_binding(&mut self, var_name: String) -> Result<(), ParseError> {
+        let mut events = View::begin(self, R::TileView)?;
         self.cur.expect_keyword("TileView")?;
         self.cur.bump_colon_colon()?;
-        let (ctor, cspan) = self
-            .cur
-            .expect_ident("TileView constructor (`from_global` or `from_shared`)")?;
+        let (ctor, cspan) = events.ident(
+            self,
+            "TileView constructor (`from_global` or `from_shared`)",
+        )?;
         let expected_space = match ctor.as_str() {
             "from_global" => MemSpace::Global,
             "from_shared" => MemSpace::Shared,
@@ -211,7 +314,7 @@ impl BlockParser<'_> {
             }
         };
         self.cur.expect(&TokenKind::LParen)?;
-        let (buf, bspan) = self.cur.expect_ident("TileView buffer name")?;
+        let (buf, bspan) = events.ident(self, "TileView buffer name")?;
         let binding = self.lookup_buffer(&buf, bspan)?;
         if binding.space != expected_space {
             return Err(ParseError::new(
@@ -234,12 +337,14 @@ impl BlockParser<'_> {
             if self.cur.at(&TokenKind::RParen) {
                 break;
             }
-            if matches!(self.cur.peek().kind, TokenKind::Ident(_))
-                && self.cur.peek_next().kind == TokenKind::Eq
-            {
+            if events.at(&self.cur, &E::Option, || {
+                matches!(self.cur.peek().kind, TokenKind::Ident(_))
+                    && self.cur.peek_next().kind == TokenKind::Eq
+            })? {
+                events.take(&self.cur, E::Option)?;
                 let (key, kspan) = self.cur.expect_ident("TileView named argument")?;
                 self.cur.expect(&TokenKind::Eq)?;
-                let val = self.parse_expr()?;
+                let val = events.expr(self)?;
                 match key.as_str() {
                     "rows" => rows = Some(val),
                     "cols" => cols = Some(val),
@@ -255,7 +360,7 @@ impl BlockParser<'_> {
                     }
                 }
             } else {
-                let val = self.parse_expr()?;
+                let val = events.expr(self)?;
                 match pos_idx {
                     0 => rows = Some(val),
                     1 => cols = Some(val),
@@ -272,7 +377,7 @@ impl BlockParser<'_> {
             }
         }
         self.cur.expect(&TokenKind::RParen)?;
-        self.cur.expect(&TokenKind::Semi)?;
+        events.semi(self, E::Semi)?;
 
         let Some(rows) = rows else {
             return Err(ParseError::new(
@@ -305,8 +410,10 @@ impl BlockParser<'_> {
 
     fn parse_subtile_expr(
         &mut self,
+        events: &mut View,
         default_dims: Option<(u32, u32)>,
     ) -> Result<SubtileSlice, ParseError> {
+        events.take(&self.cur, E::Subtile)?;
         let (view_name, vspan) = self.cur.expect_ident("TileView variable name")?;
         let Some(view) = self.tile_views.get(&view_name).cloned() else {
             return Err(ParseError::new(
@@ -319,14 +426,14 @@ impl BlockParser<'_> {
         self.cur.expect(&TokenKind::Dot)?;
         self.cur.expect_keyword("subtile")?;
         self.cur.expect(&TokenKind::LParen)?;
-        let row_off = self.parse_expr()?;
+        let row_off = events.expr(self)?;
         self.cur.expect(&TokenKind::Comma)?;
-        let col_off = self.parse_expr()?;
+        let col_off = events.expr(self)?;
         let (tile_rows, tile_cols) = if self.cur.at(&TokenKind::Comma) {
             self.cur.bump();
-            let tr = eval_const_u32_tokens(&mut self.cur, self.v2_registry, "subtile rows")?;
+            let tr = events.constant(self, "subtile rows")?;
             self.cur.expect(&TokenKind::Comma)?;
-            let tc = eval_const_u32_tokens(&mut self.cur, self.v2_registry, "subtile cols")?;
+            let tc = events.constant(self, "subtile cols")?;
             if self.cur.at(&TokenKind::Comma) {
                 self.cur.bump();
             }
@@ -356,12 +463,15 @@ impl BlockParser<'_> {
         reason = "Desugars bidirectional copy_tile(SharedTile, TileView.subtile) with swizzle and auto bounds."
     )]
     pub(super) fn parse_copy_tile_sugar(&mut self) -> Result<CopyTileOp, ParseError> {
-        let kw_span = self.cur.expect_keyword("copy_tile")?;
+        let mut events = View::begin(self, R::CopyTile)?;
+        self.cur.expect_keyword("copy_tile")?;
         self.cur.expect(&TokenKind::LParen)?;
 
         // Case 1: `copy_tile(smem_tile, g_view.subtile(...), ...)` (Global -> Shared)
         // Case 2: `copy_tile(g_view.subtile(...), smem_tile, ...)` (Shared -> Global)
-        let first_is_subtile = self.cur.peek_at(1).kind == TokenKind::Dot;
+        let first_is_subtile = events.at(&self.cur, &E::Subtile, || {
+            self.cur.peek_at(1).kind == TokenKind::Dot
+        })?;
         let (
             src_space,
             src_buf,
@@ -378,9 +488,9 @@ impl BlockParser<'_> {
             row_limit,
             col_limit,
         ) = if first_is_subtile {
-            let dst_sub = self.parse_subtile_expr(None)?;
+            let dst_sub = self.parse_subtile_expr(&mut events, None)?;
             self.cur.expect(&TokenKind::Comma)?;
-            let (smem_name, sspan) = self.cur.expect_ident("SharedTile name")?;
+            let (smem_name, sspan) = events.ident(self, "SharedTile name")?;
             let Some(&tile) = self.shared_tiles.get(&smem_name) else {
                 return Err(ParseError::new(
                     sspan,
@@ -421,7 +531,7 @@ impl BlockParser<'_> {
                 Some(remaining_extent(&dst_sub.view.cols, &dst_sub.col_off)),
             )
         } else {
-            let (smem_name, sspan) = self.cur.expect_ident("SharedTile destination name")?;
+            let (smem_name, sspan) = events.ident(self, "SharedTile destination name")?;
             let Some(&tile) = self.shared_tiles.get(&smem_name) else {
                 return Err(ParseError::new(
                     sspan,
@@ -431,7 +541,7 @@ impl BlockParser<'_> {
                 ));
             };
             self.cur.expect(&TokenKind::Comma)?;
-            let src_sub = self.parse_subtile_expr(Some((tile.rows, tile.cols)))?;
+            let src_sub = self.parse_subtile_expr(&mut events, Some((tile.rows, tile.cols)))?;
             if tile.rows != src_sub.tile_rows || tile.cols != src_sub.tile_cols {
                 return Err(ParseError::new(
                     sspan,
@@ -467,18 +577,16 @@ impl BlockParser<'_> {
 
         let mut align = AlignProof::Unaligned;
         let mut label = format!("copy_tile_{src_buf}_to_{dst_buf}");
-        let mut stages: Option<u32> = None;
-        self.parse_optional_kv_args("copy_tile option", |p, opt, ospan| {
-            match opt {
+        while let Some((opt, ospan)) = events.next_option(self, E::Option, "copy_tile option")? {
+            match opt.as_str() {
                 "stages" => {
-                    let s = eval_const_u32_tokens(&mut p.cur, p.v2_registry, "copy_tile stages")?;
+                    let s = events.constant(self, "copy_tile stages")?;
                     if s == 0 {
                         return Err(ParseError::new(ospan, "copy_tile `stages` must be >= 1"));
                     }
-                    stages = Some(s);
                 }
-                "align" => align = p.parse_align_proof()?,
-                "label" => label = p.cur.expect_string("copy_tile label")?.0,
+                "align" => align = self.parse_align_proof()?,
+                "label" => label = self.cur.expect_string("copy_tile label")?.0,
                 other => {
                     return Err(ParseError::new(
                         ospan,
@@ -488,12 +596,10 @@ impl BlockParser<'_> {
                     ));
                 }
             }
-            Ok(())
-        })?;
+        }
         self.cur.expect(&TokenKind::RParen)?;
-        self.cur.expect(&TokenKind::Semi)?;
+        events.semi(self, E::Semi)?;
 
-        let _ = (kw_span, stages);
         Ok(CopyTileOp {
             label,
             src_space,
@@ -517,9 +623,10 @@ impl BlockParser<'_> {
     /// Parses ergonomic `mma_accum(acc, smem_a, smem_b [, b_transposed = true, label = "..."]);`
     /// (called when `mma_accum` is followed by `(` instead of `<`).
     pub(super) fn parse_mma_accum_sugar(&mut self) -> Result<MmaAccumOp, ParseError> {
+        let mut events = View::begin(self, R::MmaAccum)?;
         let kw_span = self.cur.expect_keyword("mma_accum")?;
         self.cur.expect(&TokenKind::LParen)?;
-        let (acc, acc_span) = self.cur.expect_ident("mma_accum fragment accumulator")?;
+        let (acc, acc_span) = events.ident(self, "mma_accum fragment accumulator")?;
         let Some(BlockType::TileFragment {
             rows: m, cols: n, ..
         }) = self.var_types.get(&acc).copied()
@@ -532,7 +639,7 @@ impl BlockParser<'_> {
             ));
         };
         self.cur.expect(&TokenKind::Comma)?;
-        let (a_buf, a_span) = self.cur.expect_ident("mma_accum A SharedTile")?;
+        let (a_buf, a_span) = events.ident(self, "mma_accum A SharedTile")?;
         let Some(&a_tile) = self.shared_tiles.get(&a_buf) else {
             return Err(ParseError::new(
                 a_span,
@@ -540,7 +647,7 @@ impl BlockParser<'_> {
             ));
         };
         self.cur.expect(&TokenKind::Comma)?;
-        let (b_buf, b_span) = self.cur.expect_ident("mma_accum B SharedTile")?;
+        let (b_buf, b_span) = events.ident(self, "mma_accum B SharedTile")?;
         let Some(&b_tile) = self.shared_tiles.get(&b_buf) else {
             return Err(ParseError::new(
                 b_span,
@@ -560,10 +667,10 @@ impl BlockParser<'_> {
         // Default `b_transposed`: true if B is [N, K] (row-major transposed B), false if [K, N].
         let mut b_transposed = b_tile.rows == u32::from(n) && b_tile.cols == u32::from(k);
         let mut label = format!("mma_accum_{m}x{n}x{k}_{acc}");
-        self.parse_optional_kv_args("mma_accum option", |p, opt, ospan| {
-            match opt {
-                "b_transposed" => b_transposed = p.cur.expect_bool("b_transposed")?,
-                "label" => label = p.cur.expect_string("mma_accum label")?.0,
+        while let Some((opt, ospan)) = events.next_option(self, E::Option, "mma_accum option")? {
+            match opt.as_str() {
+                "b_transposed" => b_transposed = self.cur.expect_bool("b_transposed")?,
+                "label" => label = self.cur.expect_string("mma_accum label")?.0,
                 other => {
                     return Err(ParseError::new(
                         ospan,
@@ -573,10 +680,9 @@ impl BlockParser<'_> {
                     ));
                 }
             }
-            Ok(())
-        })?;
+        }
         self.cur.expect(&TokenKind::RParen)?;
-        self.cur.expect(&TokenKind::Semi)?;
+        events.semi(self, E::Semi)?;
 
         if a_tile.rows != u32::from(m) {
             return Err(ParseError::new(
@@ -610,9 +716,10 @@ impl BlockParser<'_> {
     /// Parses ergonomic `frag_store(acc, g_c.subtile(row, col [, M, N]) [, label = "..."]);`
     /// (called when `frag_store` is followed by `(` instead of `<`).
     pub(super) fn parse_frag_store_sugar(&mut self) -> Result<FragStoreOp, ParseError> {
+        let mut events = View::begin(self, R::FragStore)?;
         self.cur.expect_keyword("frag_store")?;
         self.cur.expect(&TokenKind::LParen)?;
-        let (src, src_span) = self.cur.expect_ident("frag_store fragment source")?;
+        let (src, src_span) = events.ident(self, "frag_store fragment source")?;
         let Some(BlockType::TileFragment {
             rows: m, cols: n, ..
         }) = self.var_types.get(&src).copied()
@@ -623,11 +730,11 @@ impl BlockParser<'_> {
             ));
         };
         self.cur.expect(&TokenKind::Comma)?;
-        let dst_sub = self.parse_subtile_expr(Some((u32::from(m), u32::from(n))))?;
+        let dst_sub = self.parse_subtile_expr(&mut events, Some((u32::from(m), u32::from(n))))?;
         let mut label = format!("frag_store_{src}_to_{}", dst_sub.view.buf);
-        self.parse_optional_kv_args("frag_store option", |p, opt, ospan| {
-            match opt {
-                "label" => label = p.cur.expect_string("frag_store label")?.0,
+        while let Some((opt, ospan)) = events.next_option(self, E::Option, "frag_store option")? {
+            match opt.as_str() {
+                "label" => label = self.cur.expect_string("frag_store label")?.0,
                 other => {
                     return Err(ParseError::new(
                         ospan,
@@ -635,10 +742,9 @@ impl BlockParser<'_> {
                     ));
                 }
             }
-            Ok(())
-        })?;
+        }
         self.cur.expect(&TokenKind::RParen)?;
-        self.cur.expect(&TokenKind::Semi)?;
+        events.semi(self, E::Semi)?;
 
         let dst_offset = build_2d_offset(
             &dst_sub.view.base_offset,
@@ -670,10 +776,11 @@ impl BlockParser<'_> {
         explicit_ty: Option<BlockType>,
         span: Span,
     ) -> Result<BlockStmt, ParseError> {
+        let events = View::begin(self, R::FragZero)?;
         self.cur.expect_keyword("frag_zero")?;
         self.cur.expect(&TokenKind::LParen)?;
         self.cur.expect(&TokenKind::RParen)?;
-        self.cur.expect(&TokenKind::Semi)?;
+        events.semi(self, E::Semi)?;
         let Some(BlockType::TileFragment {
             elem: elem_ty,
             rows,
@@ -724,243 +831,5 @@ impl BlockParser<'_> {
                 ),
             )),
         }
-    }
-
-    pub(super) fn parse_copy_tile_stmt(&mut self) -> Result<CopyTileOp, ParseError> {
-        self.cur.expect_keyword("copy_tile")?;
-        self.cur.expect(&TokenKind::Lt)?;
-        let elem_ty = self.expect_scalar_type("copy_tile element type")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let rows = self.cur.expect_const_u32("copy_tile rows")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let cols = self.cur.expect_const_u32("copy_tile cols")?;
-        self.cur.expect(&TokenKind::Gt)?;
-        self.cur.expect(&TokenKind::LParen)?;
-        let src_space = self.parse_mem_space()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let (src_buf, _) = self.cur.expect_ident("copy_tile source buffer")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let src_offset = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let src_stride = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let dst_space = self.parse_mem_space()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let (dst_buf, _) = self.cur.expect_ident("copy_tile destination buffer")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let dst_offset = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let dst_stride = self.parse_expr()?;
-        let mut swizzle = SwizzleMode::None;
-        let mut align = AlignProof::Unaligned;
-        let mut row_limit = None;
-        let mut col_limit = None;
-        let mut label = format!("copy_tile_{src_buf}_to_{dst_buf}");
-        self.parse_optional_kv_args("copy_tile option", |p, opt, ospan| {
-            match opt {
-                "swizzle" => swizzle = p.parse_swizzle_mode()?,
-                "align" => align = p.parse_align_proof()?,
-                "row_limit" => row_limit = Some(p.parse_expr()?),
-                "col_limit" => col_limit = Some(p.parse_expr()?),
-                "label" => label = p.cur.expect_string("copy_tile label")?.0,
-                other => {
-                    return Err(ParseError::new(
-                        ospan,
-                        format!("unknown copy_tile option `{other}`"),
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        self.cur.expect(&TokenKind::RParen)?;
-        self.cur.expect(&TokenKind::Semi)?;
-        Ok(CopyTileOp {
-            label,
-            src_space,
-            src_buf,
-            src_offset,
-            src_stride,
-            dst_space,
-            dst_buf,
-            dst_offset,
-            dst_stride,
-            elem_ty,
-            rows,
-            cols,
-            swizzle,
-            align,
-            row_limit,
-            col_limit,
-        })
-    }
-
-    pub(super) fn parse_frag_zero_stmt(&mut self) -> Result<BlockStmt, ParseError> {
-        self.cur.expect_keyword("frag_zero")?;
-        let (name, _) = self.cur.expect_ident("fragment accumulator name")?;
-        self.cur.expect(&TokenKind::Colon)?;
-        self.cur.expect_keyword("frag")?;
-        self.cur.expect(&TokenKind::Lt)?;
-        let elem_ty = self.expect_scalar_type("fragment element type")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let rows = self.cur.expect_const_u8("fragment rows")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let cols = self.cur.expect_const_u8("fragment cols")?;
-        self.cur.expect(&TokenKind::Gt)?;
-        self.cur.expect(&TokenKind::Semi)?;
-        self.var_types.insert(
-            name.clone(),
-            BlockType::TileFragment {
-                elem: elem_ty,
-                rows,
-                cols,
-            },
-        );
-        Ok(BlockStmt::FragZero {
-            name,
-            rows,
-            cols,
-            elem_ty,
-        })
-    }
-
-    pub(super) fn parse_mma_accum_stmt(&mut self) -> Result<MmaAccumOp, ParseError> {
-        self.cur.expect_keyword("mma_accum")?;
-        self.cur.expect(&TokenKind::Lt)?;
-        let m = self.cur.expect_const_u8("mma_accum M")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let n = self.cur.expect_const_u8("mma_accum N")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let k = self.cur.expect_const_u8("mma_accum K")?;
-        self.cur.expect(&TokenKind::Gt)?;
-        self.cur.expect(&TokenKind::LParen)?;
-        let (acc, _) = self.cur.expect_ident("mma_accum accumulator")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let (a_buf, a_span) = self.cur.expect_ident("mma_accum A buffer")?;
-        let mut a_ty = self
-            .lookup_buffer(&a_buf, a_span)
-            .map_or(ScalarType::F16, |b| b.elem_ty);
-        self.cur.expect(&TokenKind::Comma)?;
-        let a_offset = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let a_stride = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let (b_buf, b_span) = self.cur.expect_ident("mma_accum B buffer")?;
-        let mut b_ty = self
-            .lookup_buffer(&b_buf, b_span)
-            .map_or(ScalarType::F16, |b| b.elem_ty);
-        self.cur.expect(&TokenKind::Comma)?;
-        let b_offset = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let b_stride = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let b_transposed = self.cur.expect_bool("b_transposed")?;
-        let mut a_swizzle = SwizzleMode::None;
-        let mut b_swizzle = SwizzleMode::None;
-        let mut label = format!("mma_accum_{m}x{n}x{k}_{acc}");
-        self.parse_optional_kv_args("mma_accum option", |p, opt, ospan| {
-            match opt {
-                "a_ty" => a_ty = p.expect_scalar_type("a_ty")?,
-                "b_ty" => b_ty = p.expect_scalar_type("b_ty")?,
-                "a_swizzle" => a_swizzle = p.parse_swizzle_mode()?,
-                "b_swizzle" => b_swizzle = p.parse_swizzle_mode()?,
-                "label" => label = p.cur.expect_string("mma_accum label")?.0,
-                other => {
-                    return Err(ParseError::new(
-                        ospan,
-                        format!("unknown mma_accum option `{other}`"),
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        self.cur.expect(&TokenKind::RParen)?;
-        self.cur.expect(&TokenKind::Semi)?;
-        Ok(MmaAccumOp {
-            label,
-            acc,
-            a_buf,
-            a_offset,
-            a_stride,
-            a_swizzle,
-            a_ty,
-            b_buf,
-            b_offset,
-            b_stride,
-            b_swizzle,
-            b_ty,
-            b_transposed,
-            m,
-            n,
-            k,
-        })
-    }
-
-    pub(super) fn parse_frag_store_stmt(&mut self) -> Result<FragStoreOp, ParseError> {
-        self.cur.expect_keyword("frag_store")?;
-        self.cur.expect(&TokenKind::Lt)?;
-        let dst_ty = self.expect_scalar_type("frag_store dst_ty")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let m = self.cur.expect_const_u8("frag_store M")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let n = self.cur.expect_const_u8("frag_store N")?;
-        self.cur.expect(&TokenKind::Gt)?;
-        self.cur.expect(&TokenKind::LParen)?;
-        let (src, _) = self.cur.expect_ident("frag_store source fragment")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let dst_space = self.parse_mem_space()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let (dst_buf, _) = self.cur.expect_ident("frag_store dst buffer")?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let dst_offset = self.parse_expr()?;
-        self.cur.expect(&TokenKind::Comma)?;
-        let dst_stride = self.parse_expr()?;
-        let mut row_limit = None;
-        let mut col_limit = None;
-        let mut label = format!("frag_store_{src}_to_{dst_buf}");
-        self.parse_optional_kv_args("frag_store option", |p, opt, ospan| {
-            match opt {
-                "row_limit" => row_limit = Some(p.parse_expr()?),
-                "col_limit" => col_limit = Some(p.parse_expr()?),
-                "label" => label = p.cur.expect_string("frag_store label")?.0,
-                other => {
-                    return Err(ParseError::new(
-                        ospan,
-                        format!("unknown frag_store option `{other}`"),
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        self.cur.expect(&TokenKind::RParen)?;
-        let guard = if self.cur.at_ident("guard") {
-            self.cur.bump();
-            let guard_cond = self.parse_expr()?;
-            self.cur.expect_keyword("else")?;
-            let tail_fallback = self.parse_scoped_block_stmts()?;
-            if self.cur.at(&TokenKind::Semi) {
-                self.cur.bump();
-            }
-            Some(MmaTailGuard::UniformGuarded {
-                guard_cond,
-                tail_fallback,
-            })
-        } else {
-            self.cur.expect(&TokenKind::Semi)?;
-            None
-        };
-        Ok(FragStoreOp {
-            label,
-            src,
-            dst_space,
-            dst_buf,
-            dst_offset,
-            dst_stride,
-            m,
-            n,
-            dst_ty,
-            row_limit,
-            col_limit,
-            guard,
-        })
     }
 }

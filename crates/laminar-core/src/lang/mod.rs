@@ -11,6 +11,7 @@ pub mod block_printer;
 mod cursor;
 pub mod generics;
 pub mod graph_ast;
+pub mod host;
 pub mod lexer;
 pub mod parser;
 pub mod printer;
@@ -572,6 +573,7 @@ kernel sample_gemv {
         assert!(err.message.contains("missing a `schedule"));
     }
 
+    #[cfg(all(feature = "graph", feature = "backend-cuda"))]
     #[test]
     fn typechecks_lowers_and_codegen_stdlib_graphs_and_core_norm() {
         use crate::{
@@ -799,6 +801,7 @@ kernel bad_tune {
         assert!(err.to_string().contains("typo_param"), "{err}");
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -926,6 +929,7 @@ kernel missing_prelude_test(act x: f32, out y: f32) {
         );
     }
 
+    #[cfg_attr(not(feature = "backend-metal"), ignore = "requires backend-metal")]
     #[test]
     fn metal_bundle_preludes_line_directives_and_helper_isolation() {
         let src = r##"
@@ -1012,6 +1016,10 @@ static inline float scale_it(float v) { return v + 3.0f; }
         );
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "backend-metal")),
+        ignore = "requires backend-cuda, backend-metal"
+    )]
     #[test]
     fn cross_file_suite_resolves_shared_preludes_and_rejects_duplicates() {
         let common_src = r##"
@@ -1133,6 +1141,7 @@ kernel suite_k1(
         assert!(on_disk.kernels.len() >= 63);
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     #[expect(
         clippy::too_many_lines,

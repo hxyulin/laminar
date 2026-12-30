@@ -1303,6 +1303,7 @@ pub fn mk_kernel(
         pdl: PdlPolicy::disabled(),
         shared_allocs,
         body,
+        grid_exprs: None,
         scalar_source: None,
     }
 }

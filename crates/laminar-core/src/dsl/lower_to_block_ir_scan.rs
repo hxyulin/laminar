@@ -1260,6 +1260,16 @@ mod tests {
         lang::parse_lam,
     };
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-cpu-cpp",
+            feature = "backend-rocm"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-cpu-cpp, backend-rocm"
+    )]
     #[test]
     fn scan_descriptors_and_mistral5_gdp_lower_through_block_ir_all_backends() {
         let mut progs =

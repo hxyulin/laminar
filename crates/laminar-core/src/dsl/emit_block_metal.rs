@@ -603,13 +603,29 @@ impl MetalPrinter {
                     dst_index,
                     src_global,
                     src_index,
+                    bytes,
                     ..
                 }) => {
                     let sd = metal_safe_ident(dst_shared);
                     let sg = metal_safe_ident(src_global);
                     let di = self.emit_expr(dst_index);
                     let si = self.emit_expr(src_index);
-                    let _ = writeln!(out, "{pad}{sd}[{di}] = {sg}[{si}];");
+                    // MSL has distinct pointer address spaces. Copy storage bits
+                    // from the two element addresses without numeric conversion.
+                    let _ = writeln!(out, "{pad}{{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    threadgroup uchar* _lam_dst = (threadgroup uchar*)(&{sd}[{di}]);"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}    device const uchar* _lam_src = (device const uchar*)(&{sg}[{si}]);"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}    for (uint _lam_b = 0u; _lam_b < {bytes}u; ++_lam_b) _lam_dst[_lam_b] = _lam_src[_lam_b];"
+                    );
+                    let _ = writeln!(out, "{pad}}}");
                 }
                 BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
                 | BlockStmt::Pdl(PdlOp::Wait | PdlOp::Trigger) => {}
@@ -1557,7 +1573,8 @@ impl MetalPrinter {
             .value
             .as_ref()
             .map_or_else(|| "{}".to_owned(), |v| self.emit_expr(v));
-        let _ = writeln!(out, "{pad}*(device {vty}*)(&{sbuf}[{idx}]) = {val};");
+        let space = metal_address_space(vs.space);
+        let _ = writeln!(out, "{pad}*({space} {vty}*)(&{sbuf}[{idx}]) = {val};");
     }
 
     #[expect(
@@ -1688,7 +1705,8 @@ impl MetalPrinter {
             BlockExpr::VecLoad(vl) => {
                 let vty = metal_vec_type(vl.elem_ty, vl.lanes);
                 format!(
-                    "(*(device const {vty}*)(&{}[{}]))",
+                    "(*({} const {vty}*)(&{}[{}]))",
+                    metal_address_space(vl.space),
                     metal_safe_ident(&vl.buf),
                     self.emit_expr(&vl.index)
                 )
@@ -1888,6 +1906,15 @@ fn metal_swizzle_offset(swizzle: SwizzleMode, row: &str, col: &str, stride: &str
                 "((ulong({row}) * ulong({stride}) + ulong({col})) ^ (((ulong({row}) >> {base}u) & {mask}u) << {shift}u))"
             )
         }
+    }
+}
+
+const fn metal_address_space(space: MemSpace) -> &'static str {
+    match space {
+        MemSpace::Global => "device",
+        MemSpace::Shared => "threadgroup",
+        MemSpace::Register => "thread",
+        MemSpace::Constant => "constant",
     }
 }
 

@@ -1,17 +1,22 @@
 //! Tile index & epilogue expression parsers shared by `contract`, `tiled_gemm`, and `scan`.
 
+mod events;
+
+pub use events::{TileEvent, TileParser, TileSyntax};
+
 use std::collections::BTreeSet;
 
 use crate::dsl::{
-    IndexCmpOp, IndexCond, IndexExpr, TileBinaryOp, TileExpr, TileReduceKind, TileUnaryOp,
+    IndexCmpOp, IndexCond, IndexExpr, QuantEncoding, TileBinaryOp, TileExpr, TileReduceKind,
+    TileUnaryOp,
 };
 
 use super::{
     super::{ParseError, lexer::TokenKind},
-    Parser,
+    Parser, Span, Token, TokenCursor,
 };
 
-impl Parser {
+impl Parser<'_> {
     /// Parses either `{ epilogue { <TileExpr> [;] } }` or `;` after a descriptor's `(...)`.
     pub(super) fn parse_optional_epilogue_block(
         &mut self,
@@ -19,6 +24,14 @@ impl Parser {
         local_syms: &[&str],
         scalar_params: &BTreeSet<String>,
     ) -> Result<Option<TileExpr>, ParseError> {
+        if let Some(parse) = self.v2_registry.tiles {
+            let tokens = &self.tokens[self.pos..];
+            let syntax = parse(tokens, container)?;
+            let consumed = syntax.consumed;
+            let expr = syntax.resolve(tokens, local_syms, scalar_params)?;
+            self.pos += consumed;
+            return Ok(expr);
+        }
         let mut epilogue_expr: Option<TileExpr> = None;
         if self.at(&TokenKind::LBrace) {
             self.cur().bump();
@@ -41,10 +54,7 @@ impl Parser {
                     ));
                 }
                 self.cur().expect(&TokenKind::LBrace)?;
-                let local_vars: BTreeSet<String> =
-                    local_syms.iter().map(|&s| s.to_owned()).collect();
-                let empty_loops = BTreeSet::new();
-                let expr = self.parse_tile_expr(scalar_params, &local_vars, &empty_loops)?;
+                let expr = self.parse_tile_expr(scalar_params, local_syms)?;
                 if self.at(&TokenKind::Semi) {
                     self.cur().bump();
                 }
@@ -58,18 +68,15 @@ impl Parser {
         Ok(epilogue_expr)
     }
 
-    fn parse_tile_index_expr(
-        &mut self,
-        loop_vars: &BTreeSet<String>,
-    ) -> Result<IndexExpr, ParseError> {
-        let mut lhs = self.parse_tile_index_term(loop_vars)?;
+    fn parse_tile_index_expr(&mut self) -> Result<IndexExpr, ParseError> {
+        let mut lhs = self.parse_tile_index_term()?;
         loop {
             if self.at(&TokenKind::Plus) {
                 self.cur().bump();
-                lhs = IndexExpr::add_expr(lhs, self.parse_tile_index_term(loop_vars)?);
+                lhs = IndexExpr::add_expr(lhs, self.parse_tile_index_term()?);
             } else if self.at(&TokenKind::Minus) {
                 self.cur().bump();
-                lhs = IndexExpr::sub_expr(lhs, self.parse_tile_index_term(loop_vars)?);
+                lhs = IndexExpr::sub_expr(lhs, self.parse_tile_index_term()?);
             } else {
                 break;
             }
@@ -77,21 +84,18 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_tile_index_term(
-        &mut self,
-        loop_vars: &BTreeSet<String>,
-    ) -> Result<IndexExpr, ParseError> {
-        let mut lhs = self.parse_tile_index_factor(loop_vars)?;
+    fn parse_tile_index_term(&mut self) -> Result<IndexExpr, ParseError> {
+        let mut lhs = self.parse_tile_index_factor()?;
         loop {
             if self.at(&TokenKind::Star) {
                 self.cur().bump();
-                lhs = IndexExpr::mul_expr(lhs, self.parse_tile_index_factor(loop_vars)?);
+                lhs = IndexExpr::mul_expr(lhs, self.parse_tile_index_factor()?);
             } else if self.at(&TokenKind::Slash) {
                 self.cur().bump();
-                lhs = IndexExpr::div_expr(lhs, self.parse_tile_index_factor(loop_vars)?);
+                lhs = IndexExpr::div_expr(lhs, self.parse_tile_index_factor()?);
             } else if self.at(&TokenKind::Percent) {
                 self.cur().bump();
-                lhs = IndexExpr::modulo(lhs, self.parse_tile_index_factor(loop_vars)?);
+                lhs = IndexExpr::modulo(lhs, self.parse_tile_index_factor()?);
             } else {
                 break;
             }
@@ -99,26 +103,17 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_tile_index_factor(
-        &mut self,
-        loop_vars: &BTreeSet<String>,
-    ) -> Result<IndexExpr, ParseError> {
+    fn parse_tile_index_factor(&mut self) -> Result<IndexExpr, ParseError> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Minus => {
                 self.cur().bump();
-                let inner = self.parse_tile_index_factor(loop_vars)?;
-                Ok(match inner {
-                    IndexExpr::Const(v) => IndexExpr::Const(-v),
-                    other => IndexExpr::sub_expr(IndexExpr::Const(0), other),
-                })
+                let inner = self.parse_tile_index_factor()?;
+                Ok(negate_index(inner))
             }
             TokenKind::Int(n) => {
                 self.cur().bump();
-                let v = i64::try_from(n).map_err(|_| {
-                    ParseError::new(tok.span, format!("index integer `{n}` overflows i64"))
-                })?;
-                Ok(IndexExpr::Const(v))
+                index_integer(n, tok.span)
             }
             TokenKind::Ident(s) => {
                 self.cur().bump();
@@ -129,7 +124,7 @@ impl Parser {
                             let (buf, _) =
                                 self.cur().expect_ident("index buffer parameter name")?;
                             self.cur().expect(&TokenKind::Comma)?;
-                            let index = self.parse_tile_index_expr(loop_vars)?;
+                            let index = self.parse_tile_index_expr()?;
                             self.cur().expect(&TokenKind::RParen)?;
                             return Ok(IndexExpr::load_int(buf, index));
                         }
@@ -137,38 +132,30 @@ impl Parser {
                             self.cur().bump();
                             let encoding = self.expect_encoding()?;
                             self.cur().expect(&TokenKind::Comma)?;
-                            let ptr = self.parse_tile_index_expr(loop_vars)?;
+                            let ptr = self.parse_tile_index_expr()?;
                             self.cur().expect(&TokenKind::Comma)?;
-                            let index = self.parse_tile_index_expr(loop_vars)?;
+                            let index = self.parse_tile_index_expr()?;
                             self.cur().expect(&TokenKind::RParen)?;
                             return Ok(IndexExpr::load_ptr_int(encoding, ptr, index));
                         }
                         "select_idx" => {
                             self.cur().bump();
-                            let cond = self.parse_tile_index_cond(loop_vars)?;
+                            let cond = self.parse_tile_index_cond()?;
                             self.cur().expect(&TokenKind::Comma)?;
-                            let then_val = self.parse_tile_index_expr(loop_vars)?;
+                            let then_val = self.parse_tile_index_expr()?;
                             self.cur().expect(&TokenKind::Comma)?;
-                            let else_val = self.parse_tile_index_expr(loop_vars)?;
+                            let else_val = self.parse_tile_index_expr()?;
                             self.cur().expect(&TokenKind::RParen)?;
                             return Ok(IndexExpr::select(cond, then_val, else_val));
                         }
                         _ => {}
                     }
                 }
-                Ok(match s.as_str() {
-                    "row" => IndexExpr::Row,
-                    "group" => IndexExpr::Group,
-                    "elem" => IndexExpr::Elem,
-                    "grid_rows" => IndexExpr::GridRows,
-                    "grid_groups" => IndexExpr::GridGroups,
-                    _ if loop_vars.contains(&s) => IndexExpr::LoopVar(s),
-                    _ => IndexExpr::Param(s),
-                })
+                Ok(index_name(s))
             }
             TokenKind::LParen => {
                 self.cur().bump();
-                let inner = self.parse_tile_index_expr(loop_vars)?;
+                let inner = self.parse_tile_index_expr()?;
                 self.cur().expect(&TokenKind::RParen)?;
                 Ok(inner)
             }
@@ -179,34 +166,25 @@ impl Parser {
         }
     }
 
-    fn parse_tile_index_cond(
-        &mut self,
-        loop_vars: &BTreeSet<String>,
-    ) -> Result<IndexCond, ParseError> {
-        let mut lhs = self.parse_tile_index_cond_and(loop_vars)?;
+    fn parse_tile_index_cond(&mut self) -> Result<IndexCond, ParseError> {
+        let mut lhs = self.parse_tile_index_cond_and()?;
         while self.at(&TokenKind::OrOr) {
             self.cur().bump();
-            lhs = IndexCond::or_expr(lhs, self.parse_tile_index_cond_and(loop_vars)?);
+            lhs = IndexCond::or_expr(lhs, self.parse_tile_index_cond_and()?);
         }
         Ok(lhs)
     }
 
-    fn parse_tile_index_cond_and(
-        &mut self,
-        loop_vars: &BTreeSet<String>,
-    ) -> Result<IndexCond, ParseError> {
-        let mut lhs = self.parse_tile_index_cond_atom(loop_vars)?;
+    fn parse_tile_index_cond_and(&mut self) -> Result<IndexCond, ParseError> {
+        let mut lhs = self.parse_tile_index_cond_atom()?;
         while self.at(&TokenKind::AndAnd) {
             self.cur().bump();
-            lhs = IndexCond::and_expr(lhs, self.parse_tile_index_cond_atom(loop_vars)?);
+            lhs = IndexCond::and_expr(lhs, self.parse_tile_index_cond_atom()?);
         }
         Ok(lhs)
     }
 
-    fn parse_tile_index_cond_atom(
-        &mut self,
-        loop_vars: &BTreeSet<String>,
-    ) -> Result<IndexCond, ParseError> {
+    fn parse_tile_index_cond_atom(&mut self) -> Result<IndexCond, ParseError> {
         if self.cur().at_ident("non_null") {
             self.cur().bump();
             self.cur().expect(&TokenKind::LParen)?;
@@ -214,47 +192,29 @@ impl Parser {
             self.cur().expect(&TokenKind::RParen)?;
             return Ok(IndexCond::NonNull(buf));
         }
-        let lhs = self.parse_tile_index_expr(loop_vars)?;
+        let lhs = self.parse_tile_index_expr()?;
         let tok = self.peek().clone();
-        let op = match tok.kind {
-            TokenKind::EqEq => IndexCmpOp::Eq,
-            TokenKind::BangEq => IndexCmpOp::Ne,
-            TokenKind::Lt => IndexCmpOp::Lt,
-            TokenKind::Le => IndexCmpOp::Le,
-            TokenKind::Gt => IndexCmpOp::Gt,
-            TokenKind::Ge => IndexCmpOp::Ge,
-            _ => {
-                return Err(ParseError::new(
-                    tok.span,
-                    format!(
-                        "expected comparison operator (`==`, `!=`, `<`, `<=`, `>`, `>=`), found {}",
-                        tok.kind.describe()
-                    ),
-                ));
-            }
-        };
+        let op = comparison(&tok)?;
         self.cur().bump();
-        let rhs = self.parse_tile_index_expr(loop_vars)?;
+        let rhs = self.parse_tile_index_expr()?;
         Ok(IndexCond::cmp(op, lhs, rhs))
     }
 
     fn parse_tile_expr(
         &mut self,
         scalar_params: &BTreeSet<String>,
-        local_vars: &BTreeSet<String>,
-        loop_vars: &BTreeSet<String>,
+        local_vars: &[&str],
     ) -> Result<TileExpr, ParseError> {
-        self.parse_tile_bin_expr(1, scalar_params, local_vars, loop_vars)
+        self.parse_tile_bin_expr(1, scalar_params, local_vars)
     }
 
     fn parse_tile_bin_expr(
         &mut self,
         min_prec: u8,
         scalar_params: &BTreeSet<String>,
-        local_vars: &BTreeSet<String>,
-        loop_vars: &BTreeSet<String>,
+        local_vars: &[&str],
     ) -> Result<TileExpr, ParseError> {
-        let mut lhs = self.parse_tile_expr_unary(scalar_params, local_vars, loop_vars)?;
+        let mut lhs = self.parse_tile_expr_unary(scalar_params, local_vars)?;
         loop {
             let (op, prec) = match self.peek().kind {
                 TokenKind::Plus => (TileBinaryOp::Add, 1),
@@ -267,7 +227,7 @@ impl Parser {
                 break;
             }
             self.cur().bump();
-            let rhs = self.parse_tile_bin_expr(prec + 1, scalar_params, local_vars, loop_vars)?;
+            let rhs = self.parse_tile_bin_expr(prec + 1, scalar_params, local_vars)?;
             lhs = TileExpr::binary(op, lhs, rhs);
         }
         Ok(lhs)
@@ -276,45 +236,22 @@ impl Parser {
     fn parse_tile_expr_unary(
         &mut self,
         scalar_params: &BTreeSet<String>,
-        local_vars: &BTreeSet<String>,
-        loop_vars: &BTreeSet<String>,
+        local_vars: &[&str],
     ) -> Result<TileExpr, ParseError> {
         if self.at(&TokenKind::Minus) {
             self.cur().bump();
             return Ok(TileExpr::unary(
                 TileUnaryOp::Neg,
-                self.parse_tile_expr_unary(scalar_params, local_vars, loop_vars)?,
+                self.parse_tile_expr_unary(scalar_params, local_vars)?,
             ));
         }
-        self.parse_tile_expr_primary(scalar_params, local_vars, loop_vars)
+        self.parse_tile_expr_primary(scalar_params, local_vars)
     }
 
-    fn parse_tile_expr_args(
-        &mut self,
-        count: usize,
-        scalar_params: &BTreeSet<String>,
-        local_vars: &BTreeSet<String>,
-        loop_vars: &BTreeSet<String>,
-    ) -> Result<Vec<TileExpr>, ParseError> {
-        let mut args = Vec::with_capacity(count);
-        for i in 0..count {
-            if i > 0 {
-                self.cur().expect(&TokenKind::Comma)?;
-            }
-            args.push(self.parse_tile_expr(scalar_params, local_vars, loop_vars)?);
-        }
-        Ok(args)
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses all TileExpr primary literals, loads, reductions, and builtin macros."
-    )]
     fn parse_tile_expr_primary(
         &mut self,
         scalar_params: &BTreeSet<String>,
-        local_vars: &BTreeSet<String>,
-        loop_vars: &BTreeSet<String>,
+        local_vars: &[&str],
     ) -> Result<TileExpr, ParseError> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -324,159 +261,30 @@ impl Parser {
             }
             TokenKind::Int(n) => {
                 self.cur().bump();
-                let v = i32::try_from(n).map_err(|_| {
-                    ParseError::new(tok.span, format!("integer `{n}` overflows i32"))
-                })?;
-                Ok(TileExpr::ConstI32(v))
+                tile_integer(n, tok.span)
             }
             TokenKind::LParen => {
                 self.cur().bump();
-                let inner = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                let inner = self.parse_tile_expr(scalar_params, local_vars)?;
                 self.cur().expect(&TokenKind::RParen)?;
                 Ok(inner)
             }
             TokenKind::Ident(name) => {
                 self.cur().bump();
                 if !self.at(&TokenKind::LParen) {
-                    return Ok(if local_vars.contains(&name) {
-                        TileExpr::Var(name)
-                    } else if scalar_params.contains(&name) || name == "row" || name == "group" {
-                        TileExpr::Param(name)
-                    } else {
-                        TileExpr::Var(name)
-                    });
+                    return Ok(tile_name(name, scalar_params, local_vars));
                 }
                 self.cur().bump();
-                let expr = if let Some(uop) = match name.as_str() {
-                    "abs" => Some(TileUnaryOp::Abs),
-                    "sqrt" => Some(TileUnaryOp::Sqrt),
-                    "rsqrt" => Some(TileUnaryOp::Rsqrt),
-                    "exp" => Some(TileUnaryOp::Exp),
-                    "sigmoid" => Some(TileUnaryOp::Sigmoid),
-                    "silu" => Some(TileUnaryOp::Silu),
-                    "tanh" => Some(TileUnaryOp::Tanh),
-                    "gelu_tanh" => Some(TileUnaryOp::GeluTanh),
-                    "gelu_erf" => Some(TileUnaryOp::GeluErf),
-                    "log" => Some(TileUnaryOp::Log),
-                    "relu2" => Some(TileUnaryOp::Relu2),
-                    "sign" => Some(TileUnaryOp::Sign),
-                    _ => None,
-                } {
-                    TileExpr::unary(
-                        uop,
-                        self.parse_tile_expr(scalar_params, local_vars, loop_vars)?,
-                    )
-                } else {
-                    match name.as_str() {
-                        "load_tile" => {
-                            let (buf, _) = self.cur().expect_ident("buffer parameter name")?;
-                            self.cur().expect(&TokenKind::Comma)?;
-                            TileExpr::load_tile(buf, self.parse_tile_index_expr(loop_vars)?)
-                        }
-                        "load_ptr_tile" => {
-                            let enc = self.expect_encoding()?;
-                            self.cur().expect(&TokenKind::Comma)?;
-                            let ptr = self.parse_tile_index_expr(loop_vars)?;
-                            self.cur().expect(&TokenKind::Comma)?;
-                            TileExpr::load_ptr_tile(
-                                enc,
-                                ptr,
-                                self.parse_tile_index_expr(loop_vars)?,
-                            )
-                        }
-                        "load_scalar" => {
-                            let (buf, _) = self.cur().expect_ident("buffer parameter name")?;
-                            self.cur().expect(&TokenKind::Comma)?;
-                            TileExpr::load_scalar(buf, self.parse_tile_index_expr(loop_vars)?)
-                        }
-                        "float_idx" => TileExpr::IndexAsF32(self.parse_tile_index_expr(loop_vars)?),
-                        "load_scalar_or" => {
-                            let (buf, _) = self.cur().expect_ident("buffer parameter name")?;
-                            self.cur().expect(&TokenKind::Comma)?;
-                            let index = self.parse_tile_index_expr(loop_vars)?;
-                            self.cur().expect(&TokenKind::Comma)?;
-                            let default =
-                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
-                            TileExpr::load_scalar_opt(buf, index, default)
-                        }
-                        "round_to" => {
-                            let enc = self.expect_encoding()?;
-                            self.cur().expect(&TokenKind::Comma)?;
-                            TileExpr::unary(
-                                TileUnaryOp::RoundTo(enc),
-                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?,
-                            )
-                        }
-                        "relu" | "softmax_norm" | "reduce_sum" | "reduce_max" | "reduce_min"
-                        | "mean" | "fwht256" => {
-                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
-                            match name.as_str() {
-                                "relu" => TileExpr::relu(x),
-                                "softmax_norm" => TileExpr::softmax_norm(x),
-                                "reduce_sum" => TileExpr::reduce(TileReduceKind::Sum, x),
-                                "reduce_max" => TileExpr::reduce(TileReduceKind::Max, x),
-                                "reduce_min" => TileExpr::reduce(TileReduceKind::Min, x),
-                                "mean" => TileExpr::mean(x),
-                                _ => TileExpr::fwht256(x),
-                            }
-                        }
-                        "rms_norm_weightless"
-                        | "silu_mul"
-                        | "unit_norm"
-                        | "softcap"
-                        | "requant_u8"
-                        | "max"
-                        | "min" => {
-                            let mut a =
-                                self.parse_tile_expr_args(2, scalar_params, local_vars, loop_vars)?;
-                            let (y, x) = (a.pop().unwrap(), a.pop().unwrap());
-                            match name.as_str() {
-                                "rms_norm_weightless" => TileExpr::rms_norm_weightless(x, y),
-                                "silu_mul" => TileExpr::silu_mul(x, y),
-                                "unit_norm" => TileExpr::unit_norm(x, y),
-                                "softcap" => TileExpr::softcap(x, y),
-                                "requant_u8" => TileExpr::requant_u8(x, y),
-                                "max" => TileExpr::binary(TileBinaryOp::Max, x, y),
-                                _ => TileExpr::binary(TileBinaryOp::Min, x, y),
-                            }
-                        }
-                        "select" | "rms_norm" | "rms_norm_1p" | "rms_norm_centered"
-                        | "gated_add" | "fma" => {
-                            let mut a =
-                                self.parse_tile_expr_args(3, scalar_params, local_vars, loop_vars)?;
-                            let (z, y, x) = (a.pop().unwrap(), a.pop().unwrap(), a.pop().unwrap());
-                            match name.as_str() {
-                                "select" => TileExpr::select(x, y, z),
-                                "rms_norm" => TileExpr::rms_norm(x, y, z),
-                                "rms_norm_1p" => TileExpr::rms_norm_1p(x, y, z),
-                                "rms_norm_centered" => TileExpr::rms_norm_centered(x, y, z),
-                                "gated_add" => TileExpr::gated_add(x, y, z),
-                                _ => TileExpr::fma(x, y, z),
-                            }
-                        }
-                        "rms_norm_mode" | "upsample_add" => {
-                            let mut args =
-                                self.parse_tile_expr_args(4, scalar_params, local_vars, loop_vars)?;
-                            let (a3, a2, a1, a0) = (
-                                args.pop().unwrap(),
-                                args.pop().unwrap(),
-                                args.pop().unwrap(),
-                                args.pop().unwrap(),
-                            );
-                            if name == "rms_norm_mode" {
-                                TileExpr::rms_norm_mode(a0, a1, a2, a3)
-                            } else {
-                                TileExpr::upsample_add(a0, a1, a2, a3)
-                            }
-                        }
-                        other => {
-                            return Err(ParseError::new(
-                                tok.span,
-                                format!("unknown epilogue intrinsic `{other}(...)`"),
-                            ));
-                        }
-                    }
-                };
+                let expr = intrinsic(
+                    &name,
+                    tok.span,
+                    &mut SourceArgs {
+                        parser: self,
+                        scalar_params,
+                        local_vars,
+                        first: true,
+                    },
+                )?;
                 self.cur().expect(&TokenKind::RParen)?;
                 Ok(expr)
             }
@@ -486,4 +294,172 @@ impl Parser {
             )),
         }
     }
+}
+
+fn comparison(tok: &Token) -> Result<IndexCmpOp, ParseError> {
+    Ok(match tok.kind {
+        TokenKind::EqEq => IndexCmpOp::Eq,
+        TokenKind::BangEq => IndexCmpOp::Ne,
+        TokenKind::Lt => IndexCmpOp::Lt,
+        TokenKind::Le => IndexCmpOp::Le,
+        TokenKind::Gt => IndexCmpOp::Gt,
+        TokenKind::Ge => IndexCmpOp::Ge,
+        _ => {
+            return Err(ParseError::new(
+                tok.span,
+                format!(
+                    "expected comparison operator (`==`, `!=`, `<`, `<=`, `>`, `>=`), found {}",
+                    tok.kind.describe()
+                ),
+            ));
+        }
+    })
+}
+
+fn tile_integer(n: u64, span: Span) -> Result<TileExpr, ParseError> {
+    i32::try_from(n)
+        .map(TileExpr::ConstI32)
+        .map_err(|_| ParseError::new(span, format!("integer `{n}` overflows i32")))
+}
+
+fn index_integer(n: u64, span: Span) -> Result<IndexExpr, ParseError> {
+    i64::try_from(n)
+        .map(IndexExpr::Const)
+        .map_err(|_| ParseError::new(span, format!("index integer `{n}` overflows i64")))
+}
+
+fn negate_index(inner: IndexExpr) -> IndexExpr {
+    match inner {
+        IndexExpr::Const(v) => IndexExpr::Const(-v),
+        other => IndexExpr::sub_expr(IndexExpr::Const(0), other),
+    }
+}
+
+fn index_name(name: String) -> IndexExpr {
+    match name.as_str() {
+        "row" => IndexExpr::Row,
+        "group" => IndexExpr::Group,
+        "elem" => IndexExpr::Elem,
+        "grid_rows" => IndexExpr::GridRows,
+        "grid_groups" => IndexExpr::GridGroups,
+        _ => IndexExpr::Param(name),
+    }
+}
+
+fn tile_name(name: String, params: &BTreeSet<String>, locals: &[&str]) -> TileExpr {
+    if !locals.contains(&name.as_str())
+        && (params.contains(&name) || name == "row" || name == "group")
+    {
+        TileExpr::Param(name)
+    } else {
+        TileExpr::Var(name)
+    }
+}
+
+// Share intrinsic arities and constructors between the token parser and the
+// postfix reader. Each supplies arguments in source order.
+trait Arguments {
+    fn tile(&mut self) -> Result<TileExpr, ParseError>;
+    fn index(&mut self) -> Result<IndexExpr, ParseError>;
+    fn buffer(&mut self) -> Result<String, ParseError>;
+    fn encoding(&mut self) -> Result<QuantEncoding, ParseError>;
+}
+
+struct SourceArgs<'a, 'p> {
+    parser: &'a mut Parser<'p>,
+    scalar_params: &'a BTreeSet<String>,
+    local_vars: &'a [&'a str],
+    first: bool,
+}
+
+impl SourceArgs<'_, '_> {
+    fn separator(&mut self) -> Result<(), ParseError> {
+        if !self.first {
+            self.parser.cur().expect(&TokenKind::Comma)?;
+        }
+        self.first = false;
+        Ok(())
+    }
+}
+
+impl Arguments for SourceArgs<'_, '_> {
+    fn tile(&mut self) -> Result<TileExpr, ParseError> {
+        self.separator()?;
+        self.parser
+            .parse_tile_expr(self.scalar_params, self.local_vars)
+    }
+
+    fn index(&mut self) -> Result<IndexExpr, ParseError> {
+        self.separator()?;
+        self.parser.parse_tile_index_expr()
+    }
+
+    fn buffer(&mut self) -> Result<String, ParseError> {
+        self.separator()?;
+        Ok(self.parser.cur().expect_ident("buffer parameter name")?.0)
+    }
+
+    fn encoding(&mut self) -> Result<QuantEncoding, ParseError> {
+        self.separator()?;
+        self.parser.expect_encoding()
+    }
+}
+
+fn intrinsic(name: &str, span: Span, args: &mut impl Arguments) -> Result<TileExpr, ParseError> {
+    use TileExpr as T;
+    use TileUnaryOp as U;
+    let unary = match name {
+        "abs" => Some(U::Abs),
+        "sqrt" => Some(U::Sqrt),
+        "rsqrt" => Some(U::Rsqrt),
+        "exp" => Some(U::Exp),
+        "sigmoid" => Some(U::Sigmoid),
+        "silu" => Some(U::Silu),
+        "tanh" => Some(U::Tanh),
+        "gelu_tanh" => Some(U::GeluTanh),
+        "gelu_erf" => Some(U::GeluErf),
+        "log" => Some(U::Log),
+        "relu2" => Some(U::Relu2),
+        "sign" => Some(U::Sign),
+        "round_to" => Some(U::RoundTo(args.encoding()?)),
+        _ => None,
+    };
+    if let Some(op) = unary {
+        return Ok(T::unary(op, args.tile()?));
+    }
+    Ok(match name {
+        "load_tile" => T::load_tile(args.buffer()?, args.index()?),
+        "load_ptr_tile" => T::load_ptr_tile(args.encoding()?, args.index()?, args.index()?),
+        "load_scalar" => T::load_scalar(args.buffer()?, args.index()?),
+        "float_idx" => T::IndexAsF32(args.index()?),
+        "load_scalar_or" => T::load_scalar_opt(args.buffer()?, args.index()?, args.tile()?),
+        "relu" => T::relu(args.tile()?),
+        "softmax_norm" => T::softmax_norm(args.tile()?),
+        "reduce_sum" => T::reduce(TileReduceKind::Sum, args.tile()?),
+        "reduce_max" => T::reduce(TileReduceKind::Max, args.tile()?),
+        "reduce_min" => T::reduce(TileReduceKind::Min, args.tile()?),
+        "mean" => T::mean(args.tile()?),
+        "fwht256" => T::fwht256(args.tile()?),
+        "rms_norm_weightless" => T::rms_norm_weightless(args.tile()?, args.tile()?),
+        "silu_mul" => T::silu_mul(args.tile()?, args.tile()?),
+        "unit_norm" => T::unit_norm(args.tile()?, args.tile()?),
+        "softcap" => T::softcap(args.tile()?, args.tile()?),
+        "requant_u8" => T::requant_u8(args.tile()?, args.tile()?),
+        "max" => T::binary(TileBinaryOp::Max, args.tile()?, args.tile()?),
+        "min" => T::binary(TileBinaryOp::Min, args.tile()?, args.tile()?),
+        "select" => T::select(args.tile()?, args.tile()?, args.tile()?),
+        "rms_norm" => T::rms_norm(args.tile()?, args.tile()?, args.tile()?),
+        "rms_norm_1p" => T::rms_norm_1p(args.tile()?, args.tile()?, args.tile()?),
+        "rms_norm_centered" => T::rms_norm_centered(args.tile()?, args.tile()?, args.tile()?),
+        "gated_add" => T::gated_add(args.tile()?, args.tile()?, args.tile()?),
+        "fma" => T::fma(args.tile()?, args.tile()?, args.tile()?),
+        "rms_norm_mode" => T::rms_norm_mode(args.tile()?, args.tile()?, args.tile()?, args.tile()?),
+        "upsample_add" => T::upsample_add(args.tile()?, args.tile()?, args.tile()?, args.tile()?),
+        _ => {
+            return Err(ParseError::new(
+                span,
+                format!("unknown epilogue intrinsic `{name}(...)`"),
+            ));
+        }
+    })
 }

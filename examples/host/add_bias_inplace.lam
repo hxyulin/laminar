@@ -1,0 +1,18 @@
+kernel add_bias_inplace(
+    state x: f32,
+    param bias: f32,
+    param n: u32,
+) {
+    map i in 0..n {
+        x[i] = x[i] + bias;
+    }
+}
+
+fn main(x: f32[N], bias: f32, steps: u32) -> Result<f32[N]> {
+    let cpu = Cpu::new()?;
+    let mut y = x;
+    for step in 0..steps {
+        cpu.run(add_bias_inplace, &mut y, bias, u32::try_from(N)?)?;
+    }
+    Ok(y)
+}

@@ -1,0 +1,325 @@
+mod tiles {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Epilogue)?;
+        words.push_str("epilogue\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("abs\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("sqrt\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("rsqrt\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("exp\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("sigmoid\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("silu\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("tanh\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("gelu_tanh\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("gelu_erf\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("log\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("relu2\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("sign\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("relu\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("softmax_norm\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("reduce_sum\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("reduce_max\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("reduce_min\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("mean\0")?;
+        words.push(Kind::TileOne)?;
+        words.push_str("fwht256\0")?;
+        words.push(Kind::TileTwo)?;
+        words.push_str("rms_norm_weightless\0")?;
+        words.push(Kind::TileTwo)?;
+        words.push_str("silu_mul\0")?;
+        words.push(Kind::TileTwo)?;
+        words.push_str("unit_norm\0")?;
+        words.push(Kind::TileTwo)?;
+        words.push_str("softcap\0")?;
+        words.push(Kind::TileTwo)?;
+        words.push_str("requant_u8\0")?;
+        words.push(Kind::TileTwo)?;
+        words.push_str("max\0")?;
+        words.push(Kind::TileTwo)?;
+        words.push_str("min\0")?;
+        words.push(Kind::TileThree)?;
+        words.push_str("select\0")?;
+        words.push(Kind::TileThree)?;
+        words.push_str("rms_norm\0")?;
+        words.push(Kind::TileThree)?;
+        words.push_str("rms_norm_1p\0")?;
+        words.push(Kind::TileThree)?;
+        words.push_str("rms_norm_centered\0")?;
+        words.push(Kind::TileThree)?;
+        words.push_str("gated_add\0")?;
+        words.push(Kind::TileThree)?;
+        words.push_str("fma\0")?;
+        words.push(Kind::TileFour)?;
+        words.push_str("rms_norm_mode\0")?;
+        words.push(Kind::TileFour)?;
+        words.push_str("upsample_add\0")?;
+        words.push(Kind::TileLoad)?;
+        words.push_str("load_tile\0")?;
+        words.push(Kind::TileLoad)?;
+        words.push_str("load_scalar\0")?;
+        words.push(Kind::OptLoad)?;
+        words.push_str("load_scalar_or\0")?;
+        words.push(Kind::PtrLoad)?;
+        words.push_str("load_ptr_tile\0")?;
+        words.push(Kind::FloatIdx)?;
+        words.push_str("float_idx\0")?;
+        words.push(Kind::RoundTo)?;
+        words.push_str("round_to\0")?;
+        words.push(Kind::LoadIdx)?;
+        words.push_str("load_idx\0")?;
+        words.push(Kind::PtrIdx)?;
+        words.push_str("load_ptr_idx\0")?;
+        words.push(Kind::SelectIdx)?;
+        words.push_str("select_idx\0")?;
+        words.push(Kind::NonNull)?;
+        words.push_str("non_null\0")?;
+        return words.len();
+    }
+
+    fn parse(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if tokens[0] == Kind::Semi {
+            return syntax::emit(TileEvent::Semi, 0, &mut out);
+        }
+        if tokens[0] != Kind::LBrace {
+            return syntax::fail(0, DescIssue::Semi, &mut out);
+        }
+        let mut i = syntax::emit(TileEvent::Open, 0, &mut out);
+        while tokens[i] != Kind::RBrace {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, DescIssue::Member, &mut out);
+            }
+            if tokens[i] != Kind::Epilogue {
+                return syntax::fail(i, DescIssue::UnknownMember, &mut out);
+            }
+            if i > 1 {
+                return syntax::fail(i, DescIssue::Duplicate, &mut out);
+            }
+            i = syntax::emit(TileEvent::Epilogue, i, &mut out);
+            if tokens[i] != Kind::LBrace {
+                return syntax::fail(i, DescIssue::LBrace, &mut out);
+            }
+            i = syntax::emit(TileEvent::Body, i, &mut out);
+            i = expr(&tokens, i, 0, 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            i = i + (tokens[i] == Kind::Semi);
+            if tokens[i] != Kind::RBrace {
+                return syntax::fail(i, DescIssue::RBrace, &mut out);
+            }
+            i = syntax::emit(TileEvent::EndBody, i, &mut out);
+        }
+        return syntax::emit(TileEvent::Close, i, &mut out);
+    }
+
+    fn choose(index: u32, tile_event: u32, index_event: u32) -> u32 {
+        if index {
+            return index_event;
+        }
+        return tile_event;
+    }
+
+    fn precedence(tag: u32, index: u32) -> u32 {
+        if (tag == Kind::Plus) + (tag == Kind::Minus) {
+            return 1;
+        }
+        if (tag == Kind::Star) + (tag == Kind::Slash) + index * (tag == Kind::Percent) {
+            return 2;
+        }
+        return 0;
+    }
+
+    fn expr(tokens: &[u32], start: u32, index: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let mut first = start;
+        while tokens[first] == Kind::Minus {
+            first = first + 1;
+        }
+        let mut i = atom(&tokens, first, index, &mut out);
+        if out[2] {
+            return i;
+        }
+        while first > start {
+            first = first - 1;
+            syntax::emit(choose(index, TileEvent::Unary, TileEvent::IndexNeg), first, &mut out);
+        }
+        while out[2] == 0 {
+            let level = precedence(tokens[i], index);
+            if level < minimum {
+                return i;
+            }
+            let op = i;
+            i = expr(&tokens, i + 1, index, level + 1, &mut out);
+            if out[2] == 0 {
+                syntax::emit(choose(index, TileEvent::Binary, TileEvent::IndexBinary), op, &mut out);
+            }
+        }
+        return i;
+    }
+
+    fn atom(tokens: &[u32], i: u32, index: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[i];
+        if tag == Kind::Int {
+            return syntax::emit(choose(index, TileEvent::Int, TileEvent::IndexInt), i, &mut out);
+        }
+        if (tag == Kind::Float) * (index == 0) {
+            return syntax::emit(TileEvent::Float, i, &mut out);
+        }
+        if tag == Kind::LParen {
+            let end = expr(&tokens, i + 1, index, 1, &mut out);
+            return close(&tokens, end, TileEvent::Group, i, &mut out);
+        }
+        if items::ident(tag) == 0 {
+            return syntax::fail(i, choose(index, DescIssue::Expression, DescIssue::Index), &mut out);
+        }
+        if index {
+            if (tokens[i + 1] == Kind::LParen) * (tag >= Kind::LoadIdx) * (tag <= Kind::SelectIdx) {
+                return index_call(&tokens, i, &mut out);
+            }
+            return syntax::emit(TileEvent::IndexName, i, &mut out);
+        }
+        if tokens[i + 1] == Kind::LParen {
+            return call(&tokens, i, &mut out);
+        }
+        return syntax::emit(TileEvent::Name, i, &mut out);
+    }
+
+    fn close(tokens: &[u32], end: u32, event: u32, site: u32, out: &mut Vec<u32>) -> u32 {
+        if out[2] {
+            return end;
+        }
+        if tokens[end] != Kind::RParen {
+            return syntax::fail(end, DescIssue::RParen, &mut out);
+        }
+        syntax::emit(event, site, &mut out);
+        return end + 1;
+    }
+
+    fn buffer(tokens: &[u32], i: u32, issue: u32, out: &mut Vec<u32>) -> u32 {
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, issue, &mut out);
+        }
+        return syntax::emit(TileEvent::Buffer, i, &mut out);
+    }
+
+    fn encoding(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(TileEvent::Encoding, i, &mut out);
+        return descriptors::encoding(&tokens, i, &mut out);
+    }
+
+    fn next_expr(tokens: &[u32], i: u32, index: u32, out: &mut Vec<u32>) -> u32 {
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, DescIssue::Comma, &mut out);
+        }
+        return expr(&tokens, i + 1, index, 1, &mut out);
+    }
+
+    fn call(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        let mut i = start + 2;
+        if (tag >= Kind::TileOne) * (tag <= Kind::TileFour) {
+            let mut remaining = tag - Kind::TileOne;
+            i = expr(&tokens, i, 0, 1, &mut out);
+            while remaining {
+                i = next_expr(&tokens, i, 0, &mut out);
+                remaining = remaining - 1;
+            }
+            return close(&tokens, i, TileEvent::Call, start, &mut out);
+        }
+        if (tag == Kind::TileLoad) + (tag == Kind::OptLoad) {
+            i = buffer(&tokens, i, DescIssue::Buffer, &mut out);
+            i = next_expr(&tokens, i, 1, &mut out);
+            if tag == Kind::OptLoad {
+                i = next_expr(&tokens, i, 0, &mut out);
+            }
+            return close(&tokens, i, TileEvent::Call, start, &mut out);
+        }
+        if (tag == Kind::PtrLoad) + (tag == Kind::RoundTo) {
+            i = encoding(&tokens, i, &mut out);
+            if tag == Kind::PtrLoad {
+                i = next_expr(&tokens, i, 1, &mut out);
+            }
+            i = next_expr(&tokens, i, tag == Kind::PtrLoad, &mut out);
+            return close(&tokens, i, TileEvent::Call, start, &mut out);
+        }
+        if tag == Kind::FloatIdx {
+            i = expr(&tokens, i, 1, 1, &mut out);
+            return close(&tokens, i, TileEvent::Call, start, &mut out);
+        }
+        return syntax::report(i, start, DescIssue::Intrinsic, &mut out);
+    }
+
+    fn index_call(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        let mut i = start + 2;
+        if tag == Kind::LoadIdx {
+            i = buffer(&tokens, i, DescIssue::IndexBuffer, &mut out);
+        } else {
+            if tag == Kind::SelectIdx {
+                i = condition(&tokens, i, 1, &mut out);
+            } else {
+                i = encoding(&tokens, i, &mut out);
+            }
+            i = next_expr(&tokens, i, 1, &mut out);
+        }
+        i = next_expr(&tokens, i, 1, &mut out);
+        return close(&tokens, i, TileEvent::IndexCall, start, &mut out);
+    }
+
+    fn condition(tokens: &[u32], start: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = comparison(&tokens, start, &mut out);
+        while out[2] == 0 {
+            let level = (tokens[i] == Kind::OrOr) + 2 * (tokens[i] == Kind::AndAnd);
+            if level < minimum {
+                return i;
+            }
+            let op = i;
+            i = condition(&tokens, i + 1, level + 1, &mut out);
+            if out[2] == 0 {
+                syntax::emit(TileEvent::Logic, op, &mut out);
+            }
+        }
+        return i;
+    }
+
+    fn comparison(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] == Kind::NonNull {
+            if tokens[start + 1] != Kind::LParen {
+                return syntax::fail(start + 1, DescIssue::LParen, &mut out);
+            }
+            let last = buffer(&tokens, start + 2, DescIssue::Buffer, &mut out);
+            return close(&tokens, last, TileEvent::NonNull, start, &mut out);
+        }
+        let op = expr(&tokens, start, 1, 1, &mut out);
+        if out[2] {
+            return op;
+        }
+        if (tokens[op] < Kind::EqEq) + (tokens[op] > Kind::Ge) {
+            return syntax::fail(op, DescIssue::Compare, &mut out);
+        }
+        let end = expr(&tokens, op + 1, 1, 1, &mut out);
+        if out[2] == 0 {
+            syntax::emit(TileEvent::Compare, op, &mut out);
+        }
+        return end;
+    }
+}

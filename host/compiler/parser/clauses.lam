@@ -1,0 +1,264 @@
+mod tuning {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        input::booleans(&mut words);
+        words.push(Kind::Where)?;
+        words.push_str("where\0")?;
+        words.push(Kind::In)?;
+        words.push_str("in\0")?;
+        words.push(Kind::Default)?;
+        words.push_str("default\0")?;
+        words.push(Kind::Target)?;
+        words.push_str("target\0")?;
+        return words.len();
+    }
+
+    fn parse(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if tokens[0] != Kind::LBrace {
+            return syntax::fail(0, TuneIssue::LBrace, &mut out);
+        }
+        let mut i = syntax::emit(TuneEvent::Open, 0, &mut out);
+        while tokens[i] != Kind::RBrace {
+            if tokens[i] == Kind::Where {
+                i = syntax::emit(TuneEvent::Where, i, &mut out);
+                i = expression(&tokens, i, 1, &mut out);
+            } else {
+                i = parameter(&tokens, i, &mut out);
+            }
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::Semi {
+                return syntax::fail(i, TuneIssue::Semi, &mut out);
+            }
+            i = syntax::emit(TuneEvent::Semi, i, &mut out);
+        }
+        return syntax::emit(TuneEvent::Close, i, &mut out);
+    }
+
+    fn parameter(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, TuneIssue::Param, &mut out);
+        }
+        let mut i = syntax::emit(TuneEvent::Param, start, &mut out);
+        if tokens[i] != Kind::In {
+            return syntax::fail(i, TuneIssue::In, &mut out);
+        }
+        if tokens[i + 1] != Kind::LBracket {
+            return syntax::fail(i + 1, TuneIssue::LBracket, &mut out);
+        }
+        i = i + 2;
+        while tokens[i] != Kind::RBracket {
+            i = value(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::RBracket {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, TuneIssue::RBracket, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        i = i + 1;
+        if tokens[i] == Kind::Default {
+            i = syntax::emit(TuneEvent::Default, i, &mut out);
+            return value(&tokens, i, &mut out);
+        }
+        return i;
+    }
+
+    fn value(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[i] == Kind::Minus {
+            if tokens[i + 1] != Kind::Int {
+                return syntax::fail(i + 1, TuneIssue::NegativeValue, &mut out);
+            }
+            return syntax::emit(TuneEvent::NegativeValue, i, &mut out) + 1;
+        }
+        if (tokens[i] == Kind::Int) + items::ident(tokens[i]) {
+            return syntax::emit(TuneEvent::Value, i, &mut out);
+        }
+        return syntax::fail(i, TuneIssue::Value, &mut out);
+    }
+
+    fn expression(tokens: &[u32], start: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while (tokens[i] == Kind::Bang) + (tokens[i] == Kind::Minus) {
+            i = i + 1;
+        }
+        let mut end = primary(&tokens, i, &mut out);
+        if out[2] {
+            return end;
+        }
+        while i > start {
+            i = i - 1;
+            syntax::emit(TuneEvent::Unary, i, &mut out);
+        }
+        while out[2] == 0 {
+            let prec = comptime::precedence(tokens[end], 0);
+            if prec < minimum {
+                return end;
+            }
+            let op = end;
+            end = expression(&tokens, end + 1, prec + 1, &mut out);
+            if out[2] == 0 {
+                syntax::emit(TuneEvent::Binary, op, &mut out);
+            }
+        }
+        return end;
+    }
+
+    fn primary(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[i];
+        if tag == Kind::LParen {
+            let end = expression(&tokens, i + 1, 1, &mut out);
+            if out[2] {
+                return end;
+            }
+            if tokens[end] != Kind::RParen {
+                return syntax::fail(end, TuneIssue::RParen, &mut out);
+            }
+            return end + 1;
+        }
+        if (tag == Kind::Int) + (tag == Kind::True) + (tag == Kind::False) {
+            return syntax::emit(TuneEvent::Literal, i, &mut out);
+        }
+        if tag == Kind::Target {
+            if tokens[i + 1] == Kind::Dot {
+                if items::ident(tokens[i + 2]) == 0 {
+                    return syntax::fail(i + 2, TuneIssue::Property, &mut out);
+                }
+                return syntax::emit(TuneEvent::Target, i, &mut out) + 2;
+            }
+        }
+        if items::ident(tag) {
+            return syntax::emit(TuneEvent::Reference, i, &mut out);
+        }
+        return syntax::fail(i, TuneIssue::Expression, &mut out);
+    }
+}
+
+mod epilogue {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        input::type_operators(&mut words);
+        words.push(Kind::SimpleOp)?;
+        words.push_str("scale_outer\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("add_residual\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("bias_add\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("silu\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("silu_mul_gate\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("gelu\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("relu2\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("weighted_scatter_add\0")?;
+        words.push(Kind::SimpleOp)?;
+        words.push_str("split_k_atomic_add\0")?;
+        words.push(Kind::QuantizeOut)?;
+        words.push_str("quantize_out\0")?;
+        words.push(Kind::Clamp)?;
+        words.push_str("clamp\0")?;
+        words.push(Kind::Min)?;
+        words.push_str("min\0")?;
+        words.push(Kind::Max)?;
+        words.push_str("max\0")?;
+        return words.len();
+    }
+
+    fn parse(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if tokens[0] != Kind::LBrace {
+            return syntax::fail(0, EpIssue::LBrace, &mut out);
+        }
+        let mut i = syntax::emit(EpEvent::Open, 0, &mut out);
+        while tokens[i] != Kind::RBrace {
+            let op = tokens[i];
+            if items::ident(op) == 0 {
+                return syntax::fail(i, EpIssue::Name, &mut out);
+            }
+            let start = i;
+            i = syntax::emit(EpEvent::Op, i, &mut out);
+            if tokens[i] != Kind::LParen {
+                return syntax::fail(i, EpIssue::LParen, &mut out);
+            }
+            i = i + 1;
+            if op == Kind::QuantizeOut {
+                syntax::emit(EpEvent::Encoding, i, &mut out);
+                i = types::encoding(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+                syntax::emit(Event::SegmentEnd, i, &mut out);
+            } else {
+                if op == Kind::Clamp {
+                    i = bounds(&tokens, start, &mut out);
+                    if out[2] {
+                        return i;
+                    }
+                } else {
+                    if op != Kind::SimpleOp {
+                        return syntax::report(i, start, EpIssue::UnknownOp, &mut out);
+                    }
+                }
+            }
+            if tokens[i] != Kind::RParen {
+                return syntax::fail(i, EpIssue::RParen, &mut out);
+            }
+            if tokens[i + 1] != Kind::Semi {
+                return syntax::fail(i + 1, EpIssue::Semi, &mut out);
+            }
+            i = syntax::emit(EpEvent::Semi, i + 1, &mut out);
+        }
+        return syntax::emit(EpEvent::Close, i, &mut out);
+    }
+
+    fn bounds(tokens: &[u32], op: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = op + 2;
+        let mut low = 0;
+        let mut high = 0;
+        let mut more = 1;
+        while more * (tokens[i] != Kind::RParen) {
+            let key = i;
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, EpIssue::Key, &mut out);
+            }
+            i = syntax::emit(EpEvent::Bound, i, &mut out);
+            if tokens[i] != Kind::Eq {
+                return syntax::fail(i, EpIssue::Eq, &mut out);
+            }
+            i = i + 1;
+            let upper = tokens[key] == Kind::Max;
+            if (tokens[key] != Kind::Min) * (upper == 0) {
+                return syntax::report(i, key, EpIssue::UnknownKey, &mut out);
+            }
+            i = i + (tokens[i] == Kind::Minus);
+            if (tokens[i] != Kind::Float) * (tokens[i] != Kind::Int) {
+                return syntax::fail(i, EpIssue::Min + upper, &mut out);
+            }
+            i = syntax::emit(EpEvent::Number, i, &mut out);
+            if upper {
+                if high {
+                    return syntax::report(i, key, EpIssue::DuplicateMax, &mut out);
+                }
+                high = 1;
+            } else {
+                if low {
+                    return syntax::report(i, key, EpIssue::DuplicateMin, &mut out);
+                }
+                low = 1;
+            }
+            more = tokens[i] == Kind::Comma;
+            i = i + more;
+        }
+        if low == 0 {
+            return syntax::report(i, op, EpIssue::MissingMin, &mut out);
+        }
+        if high == 0 {
+            return syntax::report(i, op, EpIssue::MissingMax, &mut out);
+        }
+        return i;
+    }
+}

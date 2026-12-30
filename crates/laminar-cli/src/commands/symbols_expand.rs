@@ -13,7 +13,8 @@ use laminar_core::{
     dsl::{KernelBody, KernelProgram, embedded_stdlib_vfs_lookup},
     lang::{
         LamModule, SymbolProvenance, format_lam_file, parse_lam_module_unresolved,
-        parse_lam_module_with_imports_unresolved, parse_lam_module_with_imports_vfs_unresolved,
+        parse_lam_module_with_imports_unresolved,
+        parser::{self, Frontend},
     },
 };
 use serde::Serialize;
@@ -240,9 +241,10 @@ pub(crate) fn symbols_from_module(
 }
 
 /// Indexes symbols across explicit paths, `./stdlib`, or the embedded stdlib VFS.
-pub(crate) fn index_symbols(
+fn index_symbols(
     paths: &[PathBuf],
     include_templates: bool,
+    frontend: Option<&Frontend<'_>>,
 ) -> anyhow::Result<Vec<SymbolEntry>> {
     let mut all = Vec::new();
     let mut seen_keys: BTreeSet<(String, String, usize)> = BTreeSet::new();
@@ -252,8 +254,13 @@ pub(crate) fn index_symbols(
             let label = file.display().to_string();
             let src =
                 fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-            let module = parse_lam_module_unresolved(&src, Some(&label))
-                .with_context(|| format!("parsing {}", file.display()))?;
+            let module = match frontend {
+                Some(frontend) => {
+                    parser::parse_module_unresolved_with_frontend(&src, Some(&label), *frontend)
+                }
+                None => parse_lam_module_unresolved(&src, Some(&label)),
+            }
+            .with_context(|| format!("parsing {}", file.display()))?;
             for entry in symbols_from_module(&module, Some(&label), include_templates) {
                 let key = (
                     entry.name.clone(),
@@ -270,13 +277,14 @@ pub(crate) fn index_symbols(
 
     let local_stdlib = Path::new("stdlib");
     if local_stdlib.is_dir() {
-        return index_symbols(&[local_stdlib.to_path_buf()], include_templates);
+        return index_symbols(&[local_stdlib.to_path_buf()], include_templates, frontend);
     }
 
     // Fallback: index embedded canonical stdlib VFS (`stdlib/core/mod.lam`).
-    let module = parse_lam_module_with_imports_vfs_unresolved(
+    let module = parser::parse_module_with_imports_vfs_unresolved_with_frontend(
         "stdlib/core/mod.lam",
         embedded_stdlib_vfs_lookup,
+        frontend,
     )
     .context("parsing embedded stdlib/core/mod.lam")?;
     for entry in symbols_from_module(&module, Some("stdlib/core/mod.lam"), include_templates) {
@@ -290,8 +298,9 @@ pub(crate) fn run_symbols(
     paths: &[PathBuf],
     include_templates: bool,
     json: bool,
+    frontend: Option<&Frontend<'_>>,
 ) -> anyhow::Result<()> {
-    let all = index_symbols(paths, include_templates)?;
+    let all = index_symbols(paths, include_templates, frontend)?;
     let pat = pattern.unwrap_or("");
     let matched: Vec<SymbolEntry> = all
         .into_iter()
@@ -354,9 +363,15 @@ pub(crate) fn run_expand(
     file: &Path,
     kernel_pattern: Option<&str>,
     out_path: Option<&Path>,
+    frontend: Option<&Frontend<'_>>,
 ) -> anyhow::Result<()> {
-    let module = parse_lam_module_with_imports_unresolved(file)
-        .with_context(|| format!("expanding {}", file.display()))?;
+    let module = match frontend {
+        Some(frontend) => {
+            parser::parse_module_with_imports_unresolved_with_frontend(file, *frontend)
+        }
+        None => parse_lam_module_with_imports_unresolved(file),
+    }
+    .with_context(|| format!("expanding {}", file.display()))?;
     let selected: Vec<KernelProgram> = match kernel_pattern {
         Some(pat) => module
             .kernels

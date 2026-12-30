@@ -209,7 +209,8 @@ impl DimExpr {
         }
     }
 
-    /// Lower-precedence formatting helper to avoid redundant parentheses.
+    /// Parenthesize equal-precedence right operands to preserve evaluation
+    /// order, including exact division and checked arithmetic.
     fn fmt_prec(&self, f: &mut fmt::Formatter<'_>, parent_prec: u8) -> fmt::Result {
         match self {
             Self::Const(n) => write!(f, "{n}"),
@@ -220,7 +221,7 @@ impl DimExpr {
                 }
                 a.fmt_prec(f, 1)?;
                 f.write_str(" + ")?;
-                b.fmt_prec(f, 1)?;
+                b.fmt_prec(f, 2)?;
                 if parent_prec > 1 {
                     f.write_str(")")?;
                 }
@@ -244,7 +245,7 @@ impl DimExpr {
                 }
                 a.fmt_prec(f, 2)?;
                 f.write_str(" * ")?;
-                b.fmt_prec(f, 2)?;
+                b.fmt_prec(f, 3)?;
                 if parent_prec > 2 {
                     f.write_str(")")?;
                 }

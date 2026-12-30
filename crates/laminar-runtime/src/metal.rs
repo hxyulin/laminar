@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{cache::KernelCache, dynlib::DynLib};
 
+mod submission;
+pub(crate) use submission::MetalAllocation;
+
 #[cfg(target_os = "macos")]
 const METAL_SHIM_SOURCE: &str = r##"
 #import <Metal/Metal.h>
@@ -46,19 +49,24 @@ struct LaminarMetalBuffer {
 
 extern "C" {
 
-int laminar_metal_is_available() {
+int laminar_metal_default_id(uint64_t* registry_id) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        return dev != nil ? 1 : 0;
+        if (dev == nil) return 0;
+        *registry_id = [dev registryID];
+        return 1;
     }
 }
 
-void* laminar_metal_create_ctx() {
+void* laminar_metal_create_ctx(const uint64_t* expected, int* error) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (dev == nil) return nullptr;
+        if (dev == nil) { *error = 1; return nullptr; }
+        // Check the actual object used to create the queue, even if the
+        // default adapter changed between discovery and this open.
+        if (expected && *expected != [dev registryID]) { *error = 2; return nullptr; }
         id<MTLCommandQueue> q = [dev newCommandQueue];
-        if (q == nil) return nullptr;
+        if (q == nil) { *error = 3; return nullptr; }
         auto* ctx = new LaminarMetalCtx();
         ctx->device = dev;
         ctx->queue = q;
@@ -81,18 +89,33 @@ const char* laminar_metal_device_name(void* raw) {
     }
 }
 
+size_t laminar_metal_max_buffer_length(void* raw) {
+    auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw);
+    return ctx ? [ctx->device maxBufferLength] : 0;
+}
+
 const char* laminar_metal_last_error(void* raw) {
     auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw);
     return ctx ? ctx->last_error.c_str() : "null metal ctx";
 }
 
-void* laminar_metal_compile_library_version(void* raw, const char* source, int force_msl31) {
+void* laminar_metal_compile_library_version(void* raw, const char* source, int force_msl31, int precise) {
     @autoreleasepool {
         auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw);
         if (!ctx) return nullptr;
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:source];
         MTLCompileOptions* opts = [MTLCompileOptions new];
+        if (precise) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeSafe;
+            } else
+#endif
+            {
+                opts.fastMathEnabled = NO;
+            }
+        }
         if (force_msl31 != 0) {
             opts.languageVersion = MTLLanguageVersion3_1;
         } else {
@@ -119,7 +142,7 @@ void* laminar_metal_compile_library_version(void* raw, const char* source, int f
 }
 
 void* laminar_metal_compile_library(void* raw, const char* source) {
-    return laminar_metal_compile_library_version(raw, source, 0);
+    return laminar_metal_compile_library_version(raw, source, 0, 0);
 }
 
 void laminar_metal_destroy_library(void* raw) {
@@ -282,8 +305,8 @@ void* laminar_metal_alloc_buffer(void* raw_ctx, uint64_t byte_len) {
         size_t alloc_len = byte_len > 0 ? static_cast<size_t>(byte_len) : 4;
         id<MTLBuffer> buf = [ctx->device newBufferWithLength:alloc_len
                                                      options:MTLResourceStorageModeShared];
-        if (buf == nil) {
-            ctx->last_error = "newBufferWithLength returned nil";
+        if (buf == nil || [buf contents] == nullptr) {
+            ctx->last_error = "failed to allocate a CPU-accessible Metal buffer";
             return nullptr;
         }
         auto* out = new LaminarMetalBuffer();
@@ -302,6 +325,28 @@ void laminar_metal_destroy_buffer(void* raw_buf) {
     delete reinterpret_cast<LaminarMetalBuffer*>(raw_buf);
 }
 
+static int finish_command(LaminarMetalCtx* ctx, id<MTLCommandBuffer> cb, double* out_gpu_secs) {
+    [cb waitUntilCompleted];
+    if ([cb status] != MTLCommandBufferStatusCompleted) {
+        NSError* err = [cb error];
+        ctx->last_error = err ? [[err localizedDescription] UTF8String] : "MTLCommandBuffer failed";
+        return -3;
+    }
+    if (out_gpu_secs) {
+        double start = [cb GPUStartTime];
+        double end = [cb GPUEndTime];
+        *out_gpu_secs = (end > start) ? (end - start) : 0.0;
+    }
+    return 0;
+}
+
+int laminar_metal_wait_command(void* raw_ctx, void* command) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)command;
+        return finish_command(reinterpret_cast<LaminarMetalCtx*>(raw_ctx), cb, nullptr);
+    }
+}
+
 int laminar_metal_dispatch_device_buffers(
     void* raw_ctx,
     void* raw_pipe,
@@ -312,7 +357,8 @@ int laminar_metal_dispatch_device_buffers(
     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
     uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
     uint32_t iters,
-    double* out_gpu_secs
+    double* out_gpu_secs,
+    void** out_command
 ) {
     @autoreleasepool {
         auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw_ctx);
@@ -325,6 +371,10 @@ int laminar_metal_dispatch_device_buffers(
         uint32_t n_iters = iters > 0 ? iters : 1;
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) {
+            ctx->last_error = "failed to create a Metal command buffer or compute encoder";
+            return -5;
+        }
         [enc setComputePipelineState:pipe->pso];
         for (uint32_t i = 0; i < num_buffers; ++i) {
             auto* b = reinterpret_cast<LaminarMetalBuffer*>(raw_bufs[i]);
@@ -344,18 +394,11 @@ int laminar_metal_dispatch_device_buffers(
         }
         [enc endEncoding];
         [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] == MTLCommandBufferStatusError) {
-            NSError* err = [cb error];
-            ctx->last_error = err ? [[err localizedDescription] UTF8String] : "MTLCommandBuffer failed";
-            return -3;
+        if (out_command) {
+            *out_command = (__bridge_retained void*)cb;
+            return 0;
         }
-        if (out_gpu_secs) {
-            double start = [cb GPUStartTime];
-            double end = [cb GPUEndTime];
-            *out_gpu_secs = (end > start) ? (end - start) : 0.0;
-        }
-        return 0;
+        return finish_command(ctx, cb, out_gpu_secs);
     }
 }
 
@@ -563,13 +606,16 @@ pub struct MetalPipelineOptions<'a> {
 
 /// Live Apple Silicon Metal execution runtime.
 pub struct MetalRuntime {
+    pub(crate) adapter_id: Option<u64>,
     _lib: DynLib,
     ctx: *mut c_void,
     destroy_ctx: unsafe extern "C" fn(*mut c_void),
+    max_buffer_length: usize,
     device_name_fn: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     last_error_fn: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     compile_library_fn: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
-    compile_library_ver_fn: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void,
+    compile_library_ver_fn:
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int) -> *mut c_void,
     destroy_library_fn: unsafe extern "C" fn(*mut c_void),
     library_pipeline_fn:
         unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void,
@@ -605,7 +651,9 @@ pub struct MetalRuntime {
         u32,
         u32,
         *mut f64,
+        *mut *mut c_void,
     ) -> c_int,
+    wait_command_fn: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     dispatch_device_sets_fn: unsafe extern "C" fn(
         *mut c_void,
         *mut c_void,
@@ -745,6 +793,11 @@ fn ensure_metal_shim(cache: &KernelCache) -> anyhow::Result<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
+        // Threads in this process share the same PID-based temporary paths.
+        static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = BUILD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dylib = cache.shim_path("laminar_metal_shim", METAL_SHIM_SOURCE, "dylib");
         if dylib.is_file() {
             return Ok(dylib);
@@ -794,47 +847,53 @@ impl MetalRuntime {
     /// Returns `true` if running on macOS with a system Metal GPU.
     #[must_use]
     pub fn is_available(cache: &KernelCache) -> bool {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = cache;
-            false
+        Self::default_registry_id(cache).is_ok_and(|id| id.is_some())
+    }
+
+    /// Probe the system default device without creating a command queue.
+    /// A failed shim build or load is distinct from an empty adapter list.
+    pub(crate) fn default_registry_id(cache: &KernelCache) -> anyhow::Result<Option<u64>> {
+        if !cfg!(target_os = "macos") {
+            return Ok(None);
         }
-        #[cfg(target_os = "macos")]
-        {
-            let Ok(path) = ensure_metal_shim(cache) else {
-                return false;
-            };
-            let Ok(lib) = DynLib::open_path(&path) else {
-                return false;
-            };
-            // SAFETY: Matches `int laminar_metal_is_available()` and `lib` stays alive across call.
-            let Ok(func) = (unsafe {
-                lib.get_symbol::<unsafe extern "C" fn() -> c_int>("laminar_metal_is_available")
-            }) else {
-                return false;
-            };
-            // SAFETY: Safe Metal availability query.
-            unsafe { func() != 0 }
-        }
+        let lib = DynLib::open_path(&ensure_metal_shim(cache)?)?;
+        let probe = load_metal_sym!(
+            lib,
+            "laminar_metal_default_id",
+            unsafe extern "C" fn(*mut u64) -> c_int
+        );
+        let mut id = 0;
+        // SAFETY: The shim writes to a live u64 while the library is loaded.
+        let present = unsafe { probe(&raw mut id) };
+        Ok((present != 0).then_some(id))
     }
 
     /// Creates a live Metal runtime on the system default Apple Silicon GPU.
+    pub fn new(cache: &KernelCache) -> anyhow::Result<Self> {
+        Self::new_matching(cache, None)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Loads all FFI function pointers from the cached Metal Objective-C++ shim."
     )]
-    pub fn new(cache: &KernelCache) -> anyhow::Result<Self> {
+    pub(crate) fn new_matching(cache: &KernelCache, expected: Option<u64>) -> anyhow::Result<Self> {
         let dylib = ensure_metal_shim(cache)?;
         let lib = DynLib::open_path(&dylib)?;
         let create_ctx = load_metal_sym!(
             lib,
             "laminar_metal_create_ctx",
-            unsafe extern "C" fn() -> *mut c_void
+            unsafe extern "C" fn(*const u64, *mut c_int) -> *mut c_void
         );
         let destroy_ctx = load_metal_sym!(
             lib,
             "laminar_metal_destroy_ctx",
             unsafe extern "C" fn(*mut c_void)
+        );
+        let max_buffer_length_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_max_buffer_length",
+            unsafe extern "C" fn(*mut c_void) -> usize
         );
         let device_name_fn = load_metal_sym!(
             lib,
@@ -854,7 +913,7 @@ impl MetalRuntime {
         let compile_library_ver_fn = load_metal_sym!(
             lib,
             "laminar_metal_compile_library_version",
-            unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void
+            unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int) -> *mut c_void
         );
         let destroy_library_fn = load_metal_sym!(
             lib,
@@ -933,7 +992,13 @@ impl MetalRuntime {
                 u32,
                 u32,
                 *mut f64,
+                *mut *mut c_void,
             ) -> c_int
+        );
+        let wait_command_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_wait_command",
+            unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
         );
         let dispatch_device_sets_fn = load_metal_sym!(
             lib,
@@ -976,13 +1041,27 @@ impl MetalRuntime {
                 u32,
             ) -> c_int
         );
-        // SAFETY: Creates the Objective-C++ Metal context.
-        let ctx = unsafe { create_ctx() };
-        ensure!(!ctx.is_null(), "MTLCreateSystemDefaultDevice returned null");
+        let mut error = 0;
+        let id = expected
+            .as_ref()
+            .map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: Both local arguments live throughout the call. The shim
+        // reads the optional identity synchronously and never retains it.
+        let ctx = unsafe { create_ctx(id, &raw mut error) };
+        if ctx.is_null() {
+            match error {
+                1 => bail!("MTLCreateSystemDefaultDevice returned null"),
+                2 => bail!("Metal adapter changed since discovery"),
+                _ => bail!("failed to create a Metal command queue"),
+            }
+        }
         Ok(Self {
+            adapter_id: expected,
             _lib: lib,
             ctx,
             destroy_ctx,
+            // SAFETY: The context was just created and owns the selected device.
+            max_buffer_length: unsafe { max_buffer_length_fn(ctx) },
             device_name_fn,
             last_error_fn,
             compile_library_fn,
@@ -998,9 +1077,16 @@ impl MetalRuntime {
             buffer_contents_fn,
             destroy_buffer_fn,
             dispatch_device_fn,
+            wait_command_fn,
             dispatch_device_sets_fn,
             dispatch_fn,
         })
+    }
+
+    /// Maximum byte length of a single buffer on the selected device.
+    #[must_use]
+    pub fn max_buffer_length(&self) -> usize {
+        self.max_buffer_length
     }
 
     /// Returns the Metal GPU device name (e.g. `"Apple M5 Max"`).
@@ -1117,10 +1203,36 @@ impl MetalRuntime {
         source: &str,
         version: MetalLanguageVersion,
     ) -> anyhow::Result<MetalLibrary> {
+        self.compile_library_options(source, version, false)
+    }
+
+    /// Preserve the grouping of individual host map operations.
+    pub(crate) fn compile_msl_precise(
+        &self,
+        source: &str,
+        entry_name: &str,
+    ) -> anyhow::Result<MetalPipeline> {
+        let library = self.compile_library_options(source, MetalLanguageVersion::Auto, true)?;
+        self.library_pipeline(&library, entry_name)
+    }
+
+    fn compile_library_options(
+        &self,
+        source: &str,
+        version: MetalLanguageVersion,
+        precise: bool,
+    ) -> anyhow::Result<MetalLibrary> {
         let c_src = CString::new(source)?;
         let force_msl31 = c_int::from(matches!(version, MetalLanguageVersion::Msl31));
         // SAFETY: Valid C string and live Metal context.
-        let raw = unsafe { (self.compile_library_ver_fn)(self.ctx, c_src.as_ptr(), force_msl31) };
+        let raw = unsafe {
+            (self.compile_library_ver_fn)(
+                self.ctx,
+                c_src.as_ptr(),
+                force_msl31,
+                c_int::from(precise),
+            )
+        };
         if raw.is_null() {
             bail!(
                 "Metal {version:?} library compile failed: {}",
@@ -1216,53 +1328,6 @@ impl MetalRuntime {
             len: byte_len,
             destroy_fn: self.destroy_buffer_fn,
         })
-    }
-
-    /// Dispatches `pipeline` over persistent unified-memory [`MetalBuffer`]s for `iters`
-    /// back-to-back iterations inside one `MTLCommandBuffer`, returning hardware GPU elapsed time
-    /// in seconds (`GPUEndTime - GPUStartTime`).
-    pub fn dispatch_device_buffers(
-        &self,
-        pipeline: &MetalPipeline,
-        buffers: &[&MetalBuffer],
-        params_bytes: &[u8],
-        grid: [u32; 3],
-        threadgroup: [u32; 3],
-        iters: u32,
-    ) -> anyhow::Result<f64> {
-        let raw_bufs: Vec<*mut c_void> = buffers.iter().map(|b| b.raw).collect();
-        let params_ptr = if params_bytes.is_empty() {
-            std::ptr::null()
-        } else {
-            params_bytes.as_ptr().cast::<c_void>()
-        };
-        let mut gpu_secs = 0.0f64;
-        // SAFETY: All `MetalBuffer` handles and `pipeline` are live for the duration of the call.
-        let rc = unsafe {
-            (self.dispatch_device_fn)(
-                self.ctx,
-                pipeline.raw,
-                u32::try_from(raw_bufs.len())?,
-                raw_bufs.as_ptr(),
-                params_ptr,
-                params_bytes.len() as u64,
-                grid[0],
-                grid[1],
-                grid[2],
-                threadgroup[0],
-                threadgroup[1],
-                threadgroup[2],
-                iters.max(1),
-                &raw mut gpu_secs,
-            )
-        };
-        if rc != 0 {
-            bail!(
-                "Metal device-buffer dispatch failed (rc={rc}): {}",
-                self.last_error()
-            );
-        }
-        Ok(gpu_secs)
     }
 
     /// Dispatches `pipeline` for `iters` back-to-back iterations inside ONE `MTLCommandBuffer`,

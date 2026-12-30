@@ -706,6 +706,10 @@ mod tests {
         results
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "graph")),
+        ignore = "requires backend-cuda, graph"
+    )]
     #[test]
     fn emit_rust_bindings_all_stdlib_files_have_valid_unique_param_names() {
         const FORBIDDEN_C_TYPES: &[&str] = &[

@@ -1,0 +1,12 @@
+kernel split_sign(x: f32[N]) -> (f32[N], f32[N]) {
+    map i in 0..N {
+        let v = x[i];
+        (max(v, 0.0), max(-v, 0.0))
+    }
+}
+
+fn main(x: f32[N]) -> Result<(f32[N], f32[N])> {
+    let cpu = Cpu::new()?;
+    let (positive, negative) = cpu.run(split_sign, &x)?;
+    Ok((positive, negative))
+}

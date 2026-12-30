@@ -1515,6 +1515,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan"
+    ))]
     use crate::dsl::{
         PdlPolicy, canonical_core_programs,
         emit_block_cuda::emit_block_kernel_cuda,
@@ -1524,6 +1530,12 @@ mod tests {
         lowered_verifier::{LoweredBackend, verify_lowered_source},
     };
 
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan"
+    ))]
     #[test]
     fn all_22_canonical_kernels_lower_verify_and_emit_all_4_backends() {
         let progs = canonical_core_programs();
@@ -1593,6 +1605,12 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan"
+    ))]
     #[test]
     fn phase2b_mistral5_simt_kernels_lower_verify_and_emit_all_4_backends() {
         let expected = [
@@ -1643,6 +1661,12 @@ mod tests {
         assert_eq!(count, expected.len());
     }
 
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan"
+    ))]
     #[test]
     fn mma_tile_uniform_guarded_emits_both_fast_and_fallback_branches_all_4_backends() {
         use crate::dsl::{
@@ -1695,6 +1719,7 @@ mod tests {
                     tail_fallback: vec![BlockStmt::Comment("scalar_tail_path".to_owned())],
                 },
             })],
+            grid_exprs: None,
             scalar_source: None,
         };
 
@@ -1877,6 +1902,7 @@ mod tests {
                     ],
                 },
             ],
+            grid_exprs: None,
             scalar_source: None,
         };
         let transforms = vec![
@@ -1976,6 +2002,7 @@ mod tests {
                     tail_guard: MmaTailGuard::StaticallyFull,
                 }),
             ],
+            grid_exprs: None,
             scalar_source: None,
         };
 

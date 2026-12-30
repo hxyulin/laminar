@@ -1,0 +1,52 @@
+kernel squared_distance(
+    act a: f32,
+    act b: f32,
+    out c: f32,
+    param rows: u32,
+    param cols: u32,
+    param inner: u32,
+) {
+    grid (ceil_div(cols, 16), ceil_div(rows, 16), 1);
+    block {
+        shared lhs: [f32; 272];
+        shared rhs: [f32; 256];
+
+        let tx: u32 = tid_x();
+        let ty: u32 = tid_y();
+        let col: u32 = bid_x() * 16u + tx;
+        let row: u32 = bid_y() * 16u + ty;
+        let acc: f32 = 0.0;
+        for_uniform t in 0u..inner / 16u + select(inner % 16u != 0u, 1u, 0u) {
+            let ka: u32 = t * 16u + tx;
+            let kb: u32 = t * 16u + ty;
+            lane_if (row < rows && ka < inner) {
+                lhs[tx * 17u + ty] = a[row * inner + ka];
+            } else {
+                lhs[tx * 17u + ty] = 0.0;
+            }
+            lane_if (kb < inner && col < cols) {
+                rhs[ty * 16u + tx] = b[kb * cols + col];
+            } else {
+                rhs[ty * 16u + tx] = 0.0;
+            }
+            sync(cta, shared);
+            lane_for p in 0u..16u {
+                acc = acc + (lhs[p * 17u + ty] - rhs[p * 16u + tx]) * (lhs[p * 17u + ty] - rhs[p * 16u + tx]);
+            }
+            sync(cta, shared);
+        }
+        lane_if (row < rows && col < cols) {
+            c[row * cols + col] = acc;
+        }
+    }
+    schedule {
+        threads: [16, 16, 1];
+    }
+}
+
+fn main(a: f32[M, K], b: f32[K, N]) -> Result<f32[M, N]> {
+    let cpu = Cpu::new()?;
+    let mut c = zeros::<f32>(M, N)?;
+    cpu.run(squared_distance, &a, &b, &mut c, M, N, K)?;
+    Ok(c)
+}

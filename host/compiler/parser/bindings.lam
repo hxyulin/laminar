@@ -1,0 +1,213 @@
+mod bindings {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Let)?;
+        words.push_str("let\0")?;
+        words.push(Kind::Mut)?;
+        words.push_str("mut\0")?;
+        words.push(Kind::Local)?;
+        words.push_str("local\0")?;
+        words.push(Kind::Shared)?;
+        words.push_str("shared\0")?;
+        words.push(Kind::SharedTile)?;
+        words.push_str("SharedTile\0")?;
+        words.push(Kind::Align)?;
+        words.push_str("align\0")?;
+        words.push(Kind::Offset)?;
+        words.push_str("offset\0")?;
+        words.push(Kind::Frag)?;
+        words.push_str("frag\0")?;
+        words.push(Kind::Frag)?;
+        words.push_str("Frag\0")?;
+        words.push(Kind::If)?;
+        words.push_str("if\0")?;
+        return words.len();
+    }
+
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut expected = Kind::Let;
+        let mut event = BindEvent::Let;
+        if request == Request::BlockLocal {
+            expected = Kind::Local;
+            event = BindEvent::Local;
+        }
+        if request == Request::BlockShared {
+            expected = Kind::Shared;
+            event = BindEvent::Shared;
+        }
+        if tokens[0] != expected {
+            return syntax::fail(0, BindIssue::Keyword, &mut out);
+        }
+        let mut i = syntax::emit(event, 0, &mut out);
+        if (request == Request::BlockLet) * (tokens[i] == Kind::Mut) {
+            i = syntax::emit(BindEvent::Mut, i, &mut out);
+        }
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, BindIssue::Name, &mut out);
+        }
+        i = syntax::emit(BindEvent::Name, i, &mut out);
+        if request == Request::BlockLet {
+            if tokens[i] == Kind::Colon {
+                i = annotation(&tokens, i + 1, &mut out);
+                if out[2] {
+                    return i;
+                }
+            }
+            if tokens[i] != Kind::Eq {
+                return syntax::fail(i, BindIssue::Eq, &mut out);
+            }
+            return syntax::emit(BindEvent::Eq, i, &mut out);
+        }
+        if tokens[i] != Kind::Colon {
+            return syntax::fail(i, BindIssue::Colon, &mut out);
+        }
+        i = i + 1;
+        if (request == Request::BlockShared) * (tokens[i] == Kind::SharedTile) {
+            return syntax::emit(BindEvent::SharedTile, i, &mut out);
+        }
+        i = array(&tokens, i, &mut out);
+        if out[2] {
+            return i;
+        }
+        if request == Request::BlockShared {
+            i = options(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, BindIssue::Semi, &mut out);
+        }
+        return syntax::emit(BindEvent::Semi, i, &mut out);
+    }
+
+    fn array(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LBracket {
+            return syntax::fail(start, BindIssue::LBracket, &mut out);
+        }
+        let mut i = syntax::emit(BindEvent::Array, start, &mut out);
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, BindIssue::Element, &mut out);
+        }
+        i = syntax::emit(BindEvent::Element, i, &mut out);
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, BindIssue::Semi, &mut out);
+        }
+        syntax::emit(BindEvent::Length, i + 1, &mut out);
+        i = expression(&tokens, i + 1, 0);
+        if tokens[i] != Kind::RBracket {
+            return syntax::fail(i, BindIssue::RBracket, &mut out);
+        }
+        return syntax::emit(BindEvent::EndArray, i, &mut out);
+    }
+
+    fn annotation(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] == Kind::LBracket {
+            return array(&tokens, start, &mut out);
+        }
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, BindIssue::Type, &mut out);
+        }
+        if (tokens[start] != Kind::Frag) + (tokens[start + 1] != Kind::Lt) {
+            return syntax::emit(BindEvent::Type, start, &mut out);
+        }
+        let mut i = syntax::emit(BindEvent::Frag, start, &mut out) + 1;
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, BindIssue::Element, &mut out);
+        }
+        i = syntax::emit(BindEvent::Element, i, &mut out);
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, BindIssue::Comma, &mut out);
+        }
+        syntax::emit(BindEvent::Rows, i + 1, &mut out);
+        i = expression(&tokens, i + 1, 0);
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, BindIssue::Comma, &mut out);
+        }
+        syntax::emit(BindEvent::Cols, i + 1, &mut out);
+        i = expression(&tokens, i + 1, 0);
+        if tokens[i] != Kind::Gt {
+            return syntax::fail(i, BindIssue::Gt, &mut out);
+        }
+        return syntax::emit(BindEvent::EndFrag, i, &mut out);
+    }
+
+    fn constant(tokens: &[u32], start: u32) -> u32 {
+        return expression(&tokens, start, 1);
+    }
+
+    fn expression(tokens: &[u32], start: u32, unsigned: u32) -> u32 {
+        let mut i = start;
+        let mut condition = 0;
+        while tokens[i] != Kind::Eof {
+            let tag = tokens[i];
+            if (tag == Kind::Comma) + (tag == Kind::RBracket) + (tag == Kind::Semi) + (tag == Kind::RParen) + (tag == Kind::RBrace) + (tag == Kind::Eq) {
+                return i;
+            }
+            if (tag == Kind::Gt) * (condition == 0) + unsigned * ((tag == Kind::Align) + (tag == Kind::Offset)) {
+                return i;
+            }
+            if tag == Kind::If {
+                condition = 1;
+            }
+            if tag == Kind::LBrace {
+                condition = 0;
+                i = definitions::balanced(&tokens, i, Kind::LBrace, Kind::RBrace);
+                i = i + (tokens[i] == Kind::RBrace);
+            } else {
+                if tag == Kind::LParen {
+                    i = definitions::balanced(&tokens, i, Kind::LParen, Kind::RParen);
+                    i = i + (tokens[i] == Kind::RParen);
+                } else {
+                    i = i + 1;
+                }
+            }
+        }
+        return i;
+    }
+
+    fn options(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while (tokens[i] == Kind::Align) + (tokens[i] == Kind::Offset) + (tokens[i] == Kind::Eq) {
+            if tokens[i] == Kind::Eq {
+                i = initializer(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+            } else {
+                if tokens[i] == Kind::Align {
+                    i = syntax::emit(BindEvent::Align, i, &mut out);
+                } else {
+                    i = syntax::emit(BindEvent::Offset, i, &mut out);
+                }
+                syntax::emit(BindEvent::Integer, i, &mut out);
+                i = constant(&tokens, i);
+            }
+        }
+        return i;
+    }
+
+    fn initializer(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = syntax::emit(BindEvent::Init, start, &mut out);
+        if tokens[i] != Kind::LBracket {
+            return syntax::fail(i, BindIssue::LBracket, &mut out);
+        }
+        i = i + 1;
+        while tokens[i] != Kind::RBracket {
+            let value = i;
+            i = i + (tokens[i] == Kind::Minus);
+            if (tokens[i] != Kind::Int) * (tokens[i] != Kind::Float) {
+                return syntax::fail(i, BindIssue::Value, &mut out);
+            }
+            syntax::emit(BindEvent::Value, value, &mut out);
+            i = i + 1;
+            if tokens[i] != Kind::Comma {
+                if tokens[i] != Kind::RBracket {
+                    return syntax::fail(i, BindIssue::RBracket, &mut out);
+                }
+                return syntax::emit(BindEvent::EndInit, i, &mut out);
+            }
+            i = i + 1;
+        }
+        return syntax::emit(BindEvent::EndInit, i, &mut out);
+    }
+}

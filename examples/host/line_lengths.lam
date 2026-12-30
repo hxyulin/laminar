@@ -1,0 +1,32 @@
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut starts = Vec::new();
+    let mut lengths = Vec::new();
+    find_lines(&src, &mut starts);
+    measure(&starts, src.len(), &mut lengths);
+    Ok(lengths)
+}
+
+fn find_lines(text: &[u8], starts: &mut Vec<u32>) -> u32 {
+    starts.push(0)?;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == 10 {
+            starts.push(i + 1)?;
+        }
+        i = i + 1;
+    }
+    return starts.len();
+}
+
+fn measure(starts: &[u32], size: u32, lengths: &mut Vec<u32>) -> u32 {
+    let mut i = 0;
+    while i < starts.len() {
+        let mut end = size;
+        if i + 1 < starts.len() {
+            end = starts[i + 1] - 1;
+        }
+        lengths.push(end - starts[i])?;
+        i = i + 1;
+    }
+    return lengths.len();
+}

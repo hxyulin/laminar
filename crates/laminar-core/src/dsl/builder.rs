@@ -1044,7 +1044,7 @@ macro_rules! lam_module {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TargetSpec, lang::parse_lam};
+    use crate::lang::parse_lam;
 
     #[test]
     fn builder_and_macros_round_trip_through_canonical_lam() {
@@ -1118,7 +1118,7 @@ mod tests {
             let y = x.clone() + mlp.forward(&norm.forward(&x));
             g.output("out", &y);
 
-            let rtx4090 = TargetSpec::from_preset("rtx4090").expect("rtx4090");
+            let rtx4090 = crate::TargetSpec::from_preset("rtx4090").expect("rtx4090");
             let graph_lam = g.to_lam(&rtx4090).expect("export Graph to canonical .lam");
             let graph_progs = parse_lam(&graph_lam).expect("parse Graph-generated .lam");
             assert!(

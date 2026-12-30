@@ -1,0 +1,266 @@
+mod values {
+    fn check_operand(valid: u32, request: u32, pos: u32) -> u32 {
+        if request == Request::Value {
+            ensure(valid, 411, pos)?;
+        } else {
+            ensure(valid, 413, pos)?;
+        }
+        return valid;
+    }
+
+    fn operand_end(data: &[u8], pos: u32) -> u32 {
+        let request = data[1];
+        check_operand(data.len() - pos >= 5, request, pos);
+        let kind = data[pos];
+        check_operand((kind >= ConstantKind::Int) * (kind <= ConstantKind::Ident), request, pos);
+        let size = data[pos + 1] + data[pos + 2] * 256 + data[pos + 3] * 65536 + data[pos + 4] * 16777216;
+        let start = pos + 5;
+        check_operand(size <= data.len() - start, request, pos + 1);
+        if kind == ConstantKind::Int {
+            check_operand(size == 8, request, pos + 1);
+        }
+        if kind == ConstantKind::Bool {
+            check_operand(size == 1, request, pos + 1);
+            check_operand(data[start] <= 1, request, start);
+        }
+        return start + size;
+    }
+
+    fn lookup(data: &[u8], start: u32, end: u32, words: &mut Vec<u32>) -> u32 {
+        let mut i = 0;
+        let mut index = 1;
+        while i < words.len() {
+            let begin = i;
+            while words[i] {
+                i = i + 1;
+            }
+            if i - begin == end - start {
+                let mut j = 0;
+                let mut matched = 1;
+                while j < i - begin {
+                    if data[start + j] != words[begin + j] {
+                        matched = 0;
+                    }
+                    j = j + 1;
+                }
+                if matched {
+                    words.truncate(0)?;
+                    return index;
+                }
+            }
+            index = index + 1;
+            i = i + 1;
+        }
+        words.truncate(0)?;
+        return 0;
+    }
+
+    fn header(issue: u32, kind: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(26)?;
+        out.push(issue)?;
+        out.push(kind)?;
+        return out.len();
+    }
+
+    fn error(issue: u32, out: &mut Vec<u32>) -> u32 {
+        return header(issue, ConstantKind::None, &mut out);
+    }
+
+    fn boolean(value: u32, out: &mut Vec<u32>) -> u32 {
+        header(ValueIssue::None, ConstantKind::Bool, &mut out);
+        out.push(value)?;
+        return out.len();
+    }
+
+    fn emit(data: &[u8], kind: u32, pos: u32, end: u32, out: &mut Vec<u32>) -> u32 {
+        header(ValueIssue::None, kind, &mut out);
+        let mut i = pos + 5;
+        while i < end {
+            out.push(data[i])?;
+            i = i + 1;
+        }
+        return out.len();
+    }
+
+    fn valid_dtype(data: &[u8], start: u32, words: &mut Vec<u32>) -> u32 {
+        words.push_str("f64\0f32\0bf16\0f16\0fp8_e4m3\0int8\0i8\0i16\0mxfp8\0nvfp4\0int4_g32\0int4_g64\0u8\0u16\0i32\0u32\0i64\0u64\0")?;
+        return lookup(&data, start, data.len(), &mut words) != 0;
+    }
+
+    fn fits_32(data: &[u8], start: u32, signed: u32) -> u32 {
+        let fill = 255 * signed * (data[start + 3] >= 128);
+        let mut i = start + 4;
+        while i < start + 8 {
+            if data[i] != fill {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn coerce(data: &[u8], name: u32, pos: u32, out: &mut Vec<u32>) -> u32 {
+        let kind = data[pos];
+        let start = pos + 5;
+        if (kind == ConstantKind::Int) * (name >= ValueName::U32) * (name <= ValueName::I8) {
+            if (name == ValueName::U32) + (name == ValueName::I32) {
+                if fits_32(&data, start, name == ValueName::I32) == 0 {
+                    return error(ValueIssue::Range, &mut out);
+                }
+            }
+            return emit(&data, kind, pos, data.len(), &mut out);
+        }
+        if (name == ValueName::Bool) * (kind == ConstantKind::Bool) + (name == ValueName::Str) * (kind == ConstantKind::Str) {
+            return emit(&data, kind, pos, data.len(), &mut out);
+        }
+        if (kind == ConstantKind::Dtype) + (kind == ConstantKind::Ident) {
+            if name == ValueName::Ident {
+                return emit(&data, ConstantKind::Ident, pos, data.len(), &mut out);
+            }
+            if name == ValueName::Dtype {
+                if kind == ConstantKind::Ident {
+                    if valid_dtype(&data, start, &mut out) == 0 {
+                        return error(ValueIssue::Incompatible, &mut out);
+                    }
+                }
+                return emit(&data, ConstantKind::Dtype, pos, data.len(), &mut out);
+            }
+        }
+        return error(ValueIssue::Incompatible, &mut out);
+    }
+
+    fn builtin(data: &[u8], name: u32, left: u32, right: u32, out: &mut Vec<u32>) -> u32 {
+        if (name >= ValueName::U32) * (name <= ValueName::I64) {
+            if data[3] != 1 {
+                return error(ValueIssue::CastArity, &mut out);
+            }
+            if data[left] == ConstantKind::Int {
+                return emit(&data, ConstantKind::Int, left, data.len(), &mut out);
+            }
+            if data[left] == ConstantKind::Bool {
+                header(ValueIssue::None, ConstantKind::Int, &mut out);
+                out.push(data[left + 5])?;
+                let mut i = 1;
+                while i < 8 {
+                    out.push(0)?;
+                    i = i + 1;
+                }
+                return out.len();
+            }
+            return error(ValueIssue::InvalidCast, &mut out);
+        }
+        if (name == ValueName::Min) + (name == ValueName::Max) {
+            if data[3] != 2 {
+                return error(ValueIssue::MinMaxArity, &mut out);
+            }
+            if (data[left] != ConstantKind::Int) + (data[right] != ConstantKind::Int) {
+                return error(ValueIssue::InvalidMinMax, &mut out);
+            }
+            if constant::less(&data, left + 5, right + 5) == (name == ValueName::Min) {
+                return emit(&data, ConstantKind::Int, left, right, &mut out);
+            }
+            return emit(&data, ConstantKind::Int, right, data.len(), &mut out);
+        }
+        return error(ValueIssue::UnknownBuiltin, &mut out);
+    }
+
+    fn valid_identifier(words: &[u32], start: u32) -> u32 {
+        let mut i = start;
+        while i < words.len() {
+            let c = words[i];
+            let letter = (c >= 65) * (c <= 90) + (c >= 97) * (c <= 122) + (c == 95);
+            let digit = (c >= 48) * (c <= 57);
+            if letter + digit * (i != start) == 0 {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return i > start;
+    }
+
+    fn identifier(data: &[u8], pos: u32, out: &mut Vec<u32>) -> u32 {
+        if data[pos] < ConstantKind::Str {
+            return error(ValueIssue::Incompatible, &mut out);
+        }
+        emit(&data, ConstantKind::Ident, pos, data.len(), &mut out);
+        if valid_identifier(&out, 3) == 0 {
+            out.truncate(0)?;
+            return error(ValueIssue::InvalidIdent, &mut out);
+        }
+        return out.len();
+    }
+
+    fn equal(data: &[u8], left: u32, right: u32) -> u32 {
+        if (data[left] != data[right]) * ((data[left] < ConstantKind::Dtype) + (data[right] < ConstantKind::Dtype)) {
+            return 0;
+        }
+        if right - left != data.len() - right {
+            return 0;
+        }
+        let mut i = 5;
+        while right + i < data.len() {
+            if data[left + i] != data[right + i] {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn evaluate(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 5, 411, data.len())?;
+        let op = data[2];
+        let count = data[3];
+        ensure(op <= ValueOp::Or, 411, 2)?;
+        ensure(count <= 3, 411, 3)?;
+        let binary = (op == ValueOp::TemplateEq) + (op == ValueOp::TemplateNe);
+        if op != ValueOp::Builtin {
+            ensure(count == 1 + binary, 411, 3)?;
+        }
+        let end = input::terminator(&data, 4);
+        ensure(end < data.len(), 411, end)?;
+        let named = (op == ValueOp::Coerce) + (op == ValueOp::Builtin);
+        ensure((end > 4) == named, 411, 4)?;
+        let left = end + 1;
+        let mut right = left;
+        if (count == 1) + (count == 2) {
+            right = operand_end(&data, left);
+        }
+        let mut next = right;
+        if count == 2 {
+            next = operand_end(&data, right);
+        }
+        ensure(next == data.len(), 411, next)?;
+        if named {
+            out.push_str("u32\0i32\0u64\0i64\0u16\0i16\0u8\0i8\0bool\0str\0dtype\0ident\0min\0max\0")?;
+            let name = lookup(&data, 4, end, &mut out);
+            if op == ValueOp::Builtin {
+                return builtin(&data, name, left, right, &mut out);
+            }
+            return coerce(&data, name, left, &mut out);
+        }
+        if binary {
+            return boolean(equal(&data, left, right) != (op == ValueOp::TemplateNe), &mut out);
+        }
+        if op == ValueOp::Ident {
+            return identifier(&data, left, &mut out);
+        }
+        if (op == ValueOp::Neg) * (data[left] == ConstantKind::Int) {
+            emit(&data, ConstantKind::Int, left, data.len(), &mut out);
+            constant::negate(3, &mut out);
+            return out.len();
+        }
+        if (op == ValueOp::Not) * (data[left] == ConstantKind::Bool) {
+            return boolean(data[left + 5] == 0, &mut out);
+        }
+        if (op == ValueOp::And) + (op == ValueOp::Or) {
+            ensure(data[left] == ConstantKind::Bool, 411, left)?;
+            let value = data[left + 5];
+            if value == (op == ValueOp::Or) {
+                return boolean(value, &mut out);
+            }
+            return error(ValueIssue::NeedRhs, &mut out);
+        }
+        return error(ValueIssue::Incompatible, &mut out);
+    }
+}

@@ -35,6 +35,10 @@ Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents
                   └─ cpu_rust/ (f32) + reference_eval/ (FP64)
 ```
 
+### Explicit block launch grids
+
+`BlockKernel.grid_exprs` retains the three dimension expressions from a top-level `grid` clause. An absent clause serializes as before. Set `grid_exprs: None` in Rust struct literals that rely on `launch.default_grid`. The [C++ grid lowerer](../crates/laminar-core/src/dsl/lower_cpu/grid.rs) resolves the expressions against integer ABI parameters. The [standalone execution tests](../crates/laminar-core/tests/block_cpu_launch.rs) compile the resulting C++ without a host dispatcher.
+
 ### `BlockIr` Pass 0 + 4-Pass Verifier (`block_comptime.rs`, `block_passes.rs`)
 0. **Pass 0 (`block_comptime.rs`)**: `specialize_block_kernel` evaluates `ComptimeIf` / `ComptimeFor` (with hygienic iteration alpha-renaming) and folds compile-time constants before verification & backend emission.
 1. Type-level barrier legality (`BlockStmt` vs `LaneStmt` — divergent CTA barriers are syntactically unrepresentable; unspecialized comptime rejected).
@@ -46,7 +50,7 @@ Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents
 
 ## 2. Canonical Cross-Model Stdlib (`stdlib/core/mod.lam` — 120 Kernels)
 
-All model-agnostic ops live in `stdlib/core/*.lam` (1,523 LOC total) and are registered in `crates/laminar-core/src/dsl/canonical.rs`:
+All model-agnostic ops live in `stdlib/core/*.lam` and are registered in `crates/laminar-core/src/dsl/canonical.rs`:
 
 | Submodule | Kernels | Lowering Path |
 | :--- | ---: | :--- |
@@ -60,7 +64,7 @@ All model-agnostic ops live in `stdlib/core/*.lam` (1,523 LOC total) and are reg
 | `ssm.lam` | 5 | `BlockIr` (`conv1d_short`, `delta_rule_step`) + Mamba-2 (`conv1d_silu`, `ssd_scan`, `rmsnorm_gated`) |
 | `attention.lam` | 12 | `BlockIr` (`gqa_attn_sink`, `sparse_kv_attn_sink_{bf16,nvfp4}`, `indexer_score`, `splitk_reduce`) + GQA/SplitK/DFlash |
 | `linear.lam` | 25 | `BlockIr` (`embed_nvfp4`, `gemm_bf16_small_n`, `gemm_fp8_b32_ue8m0_bf16`) + NVFP4/FP8/INT8/BF16 GEMV/GEMM *(note: CUDA BF16 `GemmFp8B32Ue8m0` uses an intentional fast-path in `lower_utility_cuda.rs`)* |
-| `moe.lam` | 36 | `BlockIr` (3 routers) + parameterized `MoeQuantDecodeSpec` (`mxfp4`, `nvfp4`, `absvq4d256`, `absvq4096`, `absvq8d256`, `absvq8d16`, regular + CSR) |
+| `moe.lam` | 66 | Scalar and block kernels for routing and expert operations, plus regular and CSR descriptors including QTIP V2 and T16 CSR |
 
 > **Model-specific `.lam` files** (`stdlib/qwen4_*.lam`, `stdlib/mistral5.lam`, `cuda_modules/*.cu`) hold only model-specific ops that do not share a canonical ABI (e.g., `mistral5.lam` defines 38 Mistral 5-specific kernels while `MISTRAL5_KERNEL_NAMES` pulls 8 shared MoE/FWHT kernels directly from `stdlib/core/{moe,quant}.lam`). **Never** add new generic ops there; put all new ops in `stdlib/core/*.lam`.
 
@@ -91,22 +95,27 @@ Defined in `crates/laminar-core/src/dsl/moe_ir.rs` (`MoeQuantDecodeSpec`):
 | `AbsVq4096` | `absvq_4096` | `u8` | `80 B` (packed 12-bit idx + `32 B` signs) | `4096 × 8` u8 (`32 KiB`) | `2.5625 bpw` (`g256`), canonical |
 | `AbsVq8d256` | `absvq_8d256` | `u8` | `64 B` (`32 × [idx_u8, sgn_u8]`) | `256 × 8` u8 (`2 KiB`) | `2.0625 bpw` (`g256`), BF16 SMEM pre-expand |
 | `AbsVq8d16` | `absvq_8d16` | `u8` | `48 B` (`16 B` nibbles + `32 B` signs) | `16 × 8` u8 (`128 B`) | `1.5625 bpw` (`g256`), BF16 SMEM pre-expand |
+| `QtipV2K3`–`QtipV2K7` | `qtip_v2_k3`–`qtip_v2_k7` | `u8` | `16 × K` bytes, 128 circular pairs | 256 fixed FP16 values | Six history bits before each pair |
+| `T16K2`–`T16K8` | `t16_k2`–`t16_k8` | `u8` | `16 × K` bytes, 128 circular pairs | none | Ten-bit states advance by alternating floor and ceiling halves of K |
 | `Mxfp4` | `mxfp4` | `u8` | E2M1 + UE8M0 block-32 scales | none | OCP MXFP4 (`4.25 bpw`) |
 | `Nvfp4` / `Nvfp4Pe` | `nvfp4` / `nvfp4_pe` | `u8` | E2M1 + FP8 E4M3 block-16 + F32 `scale2` | none | `Nvfp4Pe` = per-expert `w_gs2[E]` |
+
+The [Vulkan trellis decoder](../crates/laminar-core/src/dsl/lower_canonical_vulkan/trellis.rs) shares the AbsVQ CSR rotation and reduction loops. It reads FP16 group scales and wraps bit windows within each 256-weight chunk. The codebook binding stays in the ABI. QTIP uses a table embedded in the shader and T16 computes weights arithmetically.
 
 ---
 
 ## 5. Cargo Feature Matrix (100% Additive)
 
 ### `laminar-core` (`crates/laminar-core/Cargo.toml`)
-- **Backends**: `backend-cuda`, `backend-metal`, `backend-vulkan`, `backend-cpu-cpp`, `backend-level-zero`, `backend-keel` (`all-backends` bundles all 6). Disabling a backend makes `emit_<backend>` return a clean `Err(...)` instead of breaking compilation.
-- **Subsystems**: `graph` (`graph/`, `cost_model`, `checkpoint`, `nn`, `tensor`), `vision` (`vision`, `vision_l0_cnn`, plus `vision_cpu` / `vision_l0` when paired with their backends), `reference-eval` (`reference_eval/`).
+- **Backends**: `backend-cuda`, `backend-rocm`, `backend-metal`, `backend-vulkan`, `backend-cpu-cpp`, `backend-level-zero`, `backend-keel`, `backend-wgsl`, `backend-webgl` (`all-backends` bundles all nine). Disabling a backend makes `emit_<backend>` return a clean `Err(...)` instead of breaking compilation.
+- **Subsystems**: `graph` (`graph/`, `cost_model`, `checkpoint`, `nn`, `tensor`), `reference-eval` (`reference_eval/`).
 - **Always compiled** (zero-cycle core): `dtype.rs`, `dsl/scalar_codec.rs`, `dsl/block_ir.rs`, `dsl/scalar_ir.rs`, `dsl/eval_block_ir.rs`, `lang/`.
-- **`default`**: `["all-backends", "graph", "vision", "reference-eval"]`.
+- **`default`**: `["all-backends", "graph", "reference-eval"]`.
+- Run `cargo test -p laminar-core --no-default-features` to exercise the parser, host compiler and evaluator without source emitters. The multi-backend suites require their respective emitters. The `gpt2` example requires `graph`.
 - **Siphon minimal builds**: `siphon-runtime` uses `default-features = false` with **only** `backend-metal` (macOS) or `backend-cuda` (Linux) + opt-in `vulkan`; `siphon-cli` adds `graph`.
 
 ### `laminar-runtime` (`crates/laminar-runtime/Cargo.toml`)
-- Features forward 1-to-1: `autotune`, `graph`, `verify` (`laminar-core/reference-eval`), `vulkan` (`ash` + `backend-vulkan`), `level-zero`, `vision-cpu`. Opt-in live Keel JIT lives in the excluded standalone crate `crates/laminar-keel` (`cargo test --manifest-path crates/laminar-keel/Cargo.toml`) so default workspace/CLI builds carry zero `keel.git` fetches.
+- Features forward 1-to-1: `autotune`, `graph`, `verify` (`laminar-core/reference-eval`), `vulkan` (`ash` + `backend-vulkan`), `level-zero`, `vision-cpu`. The default `keel` feature selects the [native JIT](../crates/laminar-keel/src/host.rs) for host CPU kernels and [sequential programs](design/heterogeneous-laminar/compiler.md#native-execution) on Apple Silicon macOS and x86-64 Linux. The default build needs the pinned Keel Git revision. The `standard` feature groups the other default runtime capabilities. The [host execution guide](design/heterogeneous-laminar/delivery.md#native-cpu-execution) covers interpreter builds and CPU selection. Test the separate adapter with `cargo test --manifest-path crates/laminar-keel/Cargo.toml`.
 
 ---
 

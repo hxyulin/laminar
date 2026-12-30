@@ -1,0 +1,16 @@
+kernel rectify_into(
+    act x: f32,
+    out y: f32,
+    param n: u32,
+) {
+    map i in 0..n {
+        y[i] = max(x[i], 0.0);
+    }
+}
+
+fn main(x: f32[N]) -> Result<f32[N]> {
+    let cpu = Cpu::new()?;
+    let mut y = zeros::<f32>(N)?;
+    cpu.run(rectify_into, &x, &mut y, u32::try_from(N)?)?;
+    Ok(y)
+}

@@ -1,0 +1,23 @@
+kernel block_relu(
+    act x: f32,
+    out y: f32,
+    param n: u32,
+) {
+    grid (ceil_div(n, 128), 1, 1);
+    block {
+        let i: u32 = bid_x() * bdim_x() + tid_x();
+        lane_if (i < n) {
+            y[i] = max(x[i], 0.0);
+        }
+    }
+    schedule {
+        threads: 128;
+    }
+}
+
+fn main(x: f32[N]) -> Result<f32[N]> {
+    let cpu = Cpu::new()?;
+    let mut y = zeros::<f32>(N)?;
+    cpu.run(block_relu, &x, &mut y, u32::try_from(N)?)?;
+    Ok(y)
+}

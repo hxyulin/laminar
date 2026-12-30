@@ -12,15 +12,14 @@ use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use laminar_core::{
     RecipeSet, TargetSpec,
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
-    dsl::{KernelStdlib, TargetArch},
+    dsl::{KernelProgram, KernelStdlib, TargetArch},
     graph,
     lang::{
-        LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam_module_unresolved,
-        typecheck_module,
+        LamModule, format_lam_module, lower_checked_graph_to_ir, parser::Frontend, typecheck_module,
     },
 };
 
-use super::{load_program, load_recipe_context, parse_lam_module_files, parse_lam_modules};
+use super::{load_recipe_context, parse_lam_module_files, parse_lam_modules};
 
 pub(crate) fn recipes_command() -> Command {
     Command::new("recipes")
@@ -125,22 +124,15 @@ pub(crate) fn run_recipes(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI emit handler accepts target/recipe override parameters alongside output flags."
-)]
 pub(crate) fn run_emit(
-    stdlib: &KernelStdlib,
-    spec: &str,
+    mut program: KernelProgram,
     arch: TargetArch,
     target_preset: Option<&str>,
     recipe_files: &[PathBuf],
-    kernel_name: Option<&str>,
     out_path: Option<&Path>,
     adapt: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let mut program = load_program(stdlib, spec, kernel_name)?;
     if let Some((target, recipes)) = load_recipe_context(arch, target_preset, recipe_files)?
         && let Some(applied_id) = recipes.apply_to_program(&target, &mut program)
     {
@@ -184,14 +176,11 @@ pub(crate) fn run_emit(
 }
 
 pub(crate) fn run_emit_keel(
-    stdlib: &KernelStdlib,
-    spec: &str,
+    program: &KernelProgram,
     arch: TargetArch,
-    kernel_name: Option<&str>,
     out_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let program = load_program(stdlib, spec, kernel_name)?;
-    let keel_ir = laminar_core::dsl::emit_keel_ir(&program, arch)?;
+    let keel_ir = laminar_core::dsl::emit_keel_ir(program, arch)?;
     if let Some(path) = out_path {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -221,7 +210,7 @@ pub(crate) fn run_check(
     specs: &[String],
     arch: Option<TargetArch>,
 ) -> anyhow::Result<()> {
-    run_check_with_options(stdlib, specs, arch, false)
+    run_check_with_options(Some(stdlib), specs, arch, false, None)
 }
 
 #[expect(
@@ -229,21 +218,22 @@ pub(crate) fn run_check(
     reason = "Handles parsing, typechecking, structural/arch validation, post-lowering verification, and graph planning."
 )]
 pub(crate) fn run_check_with_options(
-    stdlib: &KernelStdlib,
+    stdlib: Option<&KernelStdlib>,
     specs: &[String],
     arch: Option<TargetArch>,
     verify_lowered: bool,
+    frontend: Option<&Frontend<'_>>,
 ) -> anyhow::Result<()> {
     let file_paths: Vec<PathBuf> = specs
         .iter()
         .map(PathBuf::from)
-        .filter(|p| p.is_file())
+        .filter(|p| stdlib.is_none() || p.is_file())
         .collect();
-    let mut parsed_files = parse_lam_module_files(&file_paths)?.into_iter();
+    let mut parsed_files = parse_lam_module_files(&file_paths, frontend)?.into_iter();
 
     for spec in specs {
         let path = Path::new(spec);
-        let module = if path.is_file() {
+        let module = if stdlib.is_none() || path.is_file() {
             let parsed = parsed_files
                 .next()
                 .expect("parsed_files matches file specs");
@@ -257,7 +247,7 @@ pub(crate) fn run_check_with_options(
                 path.display()
             );
             parsed
-        } else if let Some(prog) = stdlib.get(spec) {
+        } else if let Some(prog) = stdlib.and_then(|registry| registry.get(spec)) {
             LamModule {
                 kernels: vec![prog.clone()],
                 ..LamModule::default()
@@ -408,13 +398,26 @@ pub(crate) fn run_check_with_options(
 }
 
 pub(crate) fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Result<()> {
+    format_files(files, write, check, None, None)
+}
+
+pub(crate) fn format_files(
+    files: &[PathBuf],
+    write: bool,
+    check: bool,
+    host_entry: Option<&str>,
+    frontend: Option<&Frontend<'_>>,
+) -> anyhow::Result<()> {
     let mut unformatted = Vec::new();
     for path in files {
         let original = fs::read_to_string(path)
             .with_context(|| format!("reading .lam source from {}", path.display()))?;
-        let module = parse_lam_module_unresolved(&original, Some(&path.display().to_string()))
-            .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
-        let formatted = format_lam_module(&module);
+        let formatted = if let Some(entry) = host_entry {
+            super::host_tools::format(path, &original, entry, write)?
+        } else {
+            let module = super::parse_lam_source(path, &original, frontend)?;
+            format_lam_module(&module)
+        };
         if check {
             if original != formatted {
                 eprintln!("{}: needs formatting", path.display());
@@ -431,8 +434,11 @@ pub(crate) fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Re
         }
     }
     if check && !unformatted.is_empty() {
+        let host = host_entry
+            .map(|entry| format!(" --host-entry {entry}"))
+            .unwrap_or_default();
         bail!(
-            "{} file(s) need formatting ({}); run `laminar fmt --write`",
+            "{} file(s) need formatting ({}); run `laminar fmt{host} --write`",
             unformatted.len(),
             unformatted.join(", ")
         );

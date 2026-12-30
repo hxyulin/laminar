@@ -869,6 +869,7 @@ mod tests {
         assert!(bad_metal_smem.validate(TargetArch::Metal).is_err());
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     fn pdl_safety_audit_forbids_restrict_on_activations_and_orders_wait_after_preload() {
         let pdl_presets = [
@@ -928,6 +929,15 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-cpu-cpp"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-cpu-cpp"
+    )]
     #[test]
     fn all_presets_emit_cleanly_across_all_five_backend_families() {
         let targets = [
@@ -1018,6 +1028,14 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan"
+    )]
     #[test]
     fn cuda_tiled_gemm_emits_cp_async_and_bf16_mma() {
         let gemm = presets::qwen4_bf16_tiled_gemm_verify();
@@ -1042,6 +1060,19 @@ mod tests {
         assert!(vulkan.source.contains("void main()"));
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-rocm",
+            feature = "backend-cpu-cpp",
+            feature = "backend-level-zero",
+            feature = "backend-wgsl",
+            feature = "backend-webgl"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-rocm, backend-cpu-cpp, backend-level-zero, backend-wgsl, backend-webgl"
+    )]
     #[test]
     fn recurrent_gdn_step_emits_cleanly_across_all_backends() {
         let gdn = KernelProgram {
@@ -1084,6 +1115,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     fn blackwell_mxf4nvf4_tc_gemm_and_cluster16_gemv_emit_genuine_ptx_and_sm89_fallbacks() {
         assert_eq!(PRESET_NAMES.len(), 3);
@@ -1122,6 +1154,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     fn canonical_contract_gate_up_nvfp4_emits_and_roundtrips() {
         let non_grouped = embedded_program("laminar_gemv_nvfp4_gate_up_swiglu_bf16")
@@ -1137,6 +1170,19 @@ mod tests {
         assert_eq!(parsed, non_grouped);
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-rocm",
+            feature = "backend-cpu-cpp",
+            feature = "backend-level-zero",
+            feature = "backend-wgsl",
+            feature = "backend-webgl"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-rocm, backend-cpu-cpp, backend-level-zero, backend-wgsl, backend-webgl"
+    )]
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -1359,6 +1405,19 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-rocm",
+            feature = "backend-cpu-cpp",
+            feature = "backend-level-zero",
+            feature = "backend-wgsl",
+            feature = "backend-webgl"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-rocm, backend-cpu-cpp, backend-level-zero, backend-wgsl, backend-webgl"
+    )]
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -1530,6 +1589,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     fn rms_fp8_scalar_kernel_cuda_emit() {
         let rms_fp8 = KernelProgram::from_lam(
@@ -1558,6 +1618,7 @@ kernel rms_fp8_out(
         assert!(rms_cu.source.contains("f32_to_fp8_e4m3_bits"));
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     fn int8_cost_model_and_hint4_cuda_bundles_emit_cleanly() {
         #[cfg(feature = "graph")]
@@ -1638,6 +1699,7 @@ kernel rms_fp8_out(
         }
     }
 
+    #[cfg_attr(not(feature = "backend-cuda"), ignore = "requires backend-cuda")]
     #[test]
     #[expect(
         clippy::too_many_lines,

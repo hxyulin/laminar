@@ -1,0 +1,8 @@
+fn main(x: f32[N], gain: f32, steps: u32) -> Result<f32[N]> {
+    let cpu = Cpu::new()?;
+    let mut y = x;
+    for step in 0..steps {
+        y = cpu.map(&y, |v| v * gain)?;
+    }
+    Ok(y)
+}

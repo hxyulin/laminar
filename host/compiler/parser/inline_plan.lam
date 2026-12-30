@@ -1,0 +1,84 @@
+mod inline_plan {
+    fn tags_end(data: &[u8], start: u32, maximum: u32) -> u32 {
+        let mut i = start;
+        while i < data.len() {
+            if data[i] == 0 {
+                return i;
+            }
+            ensure(data[i] <= maximum, 408, i)?;
+            i = i + 1;
+        }
+        ensure(0, 408, i)?;
+        return i;
+    }
+
+    fn header(issue: u32, site: u32, region: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(24)?;
+        out.push(issue)?;
+        out.push(site)?;
+        out.push(region)?;
+        return out.len();
+    }
+
+    fn plan(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 9, 408, data.len())?;
+        let caller = data[2];
+        let kind = data[3];
+        let usage = data[4];
+        let returns_value = data[5];
+        let depth = data[6];
+        ensure((caller >= InlineRegion::Scalar) * (caller <= InlineRegion::Lane), 408, 2)?;
+        ensure((kind >= InlineKind::Inline) * (kind <= InlineKind::Comptime), 408, 3)?;
+        ensure(usage <= InlineUse::Value, 408, 4)?;
+        ensure(returns_value <= 1, 408, 5)?;
+        let formals = 7;
+        let formal_end = tags_end(&data, formals, InlineFormal::FragRef);
+        let actuals = formal_end + 1;
+        let actual_end = tags_end(&data, actuals, InlineActual::Variable);
+        ensure(actual_end + 1 == data.len(), 408, actual_end + 1)?;
+        if usage == InlineUse::StatementHead {
+            ensure(actual_end == actuals, 408, actuals)?;
+        }
+        if (kind == InlineKind::Uniform) * (caller != InlineRegion::Block) {
+            return header(InlineIssue::Uniform, 0, InlineRegion::None, &mut out);
+        }
+        if usage == InlineUse::StatementHead {
+            return header(InlineIssue::None, 0, InlineRegion::None, &mut out);
+        }
+        if (usage == InlineUse::Value) * (returns_value == 0) {
+            return header(InlineIssue::Void, 0, InlineRegion::None, &mut out);
+        }
+        if depth >= 16 {
+            return header(InlineIssue::Depth, 0, InlineRegion::None, &mut out);
+        }
+        let count = formal_end - formals;
+        if count != actual_end - actuals {
+            return header(InlineIssue::Arity, 0, InlineRegion::None, &mut out);
+        }
+        let mut i = 0;
+        while i < count {
+            if (data[formals + i] != InlineFormal::Scalar) * (data[actuals + i] != InlineActual::Variable) {
+                return header(InlineIssue::Reference, i, InlineRegion::None, &mut out);
+            }
+            i = i + 1;
+        }
+        let mut region = InlineRegion::Lane;
+        if caller == InlineRegion::Scalar {
+            region = InlineRegion::Scalar;
+        }
+        if kind == InlineKind::Uniform {
+            region = InlineRegion::Block;
+        }
+        header(InlineIssue::None, 0, region, &mut out);
+        i = 0;
+        while i < count {
+            if data[formals + i] == InlineFormal::Scalar {
+                out.push(InlineBinding::Temporary)?;
+            } else {
+                out.push(InlineBinding::Alias)?;
+            }
+            i = i + 1;
+        }
+        return out.len();
+    }
+}

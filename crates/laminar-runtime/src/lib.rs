@@ -19,6 +19,7 @@ pub mod cuda;
 pub mod dlpack;
 pub mod dynlib;
 pub mod ffi;
+pub mod host;
 pub mod metal;
 pub mod metal_bench;
 #[cfg(feature = "autotune")]

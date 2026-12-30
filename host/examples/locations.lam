@@ -1,0 +1,17 @@
+struct Location {
+    line: u32,
+    column: u32,
+}
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut starts = Vec::new();
+    let mut locations = Vec::<Location>::new();
+    bytes::line_starts(&src, &mut starts);
+    let mut at = bytes::find(&src, 0, 64);
+    while at < src.len() {
+        let line = words::upper_bound(&starts, at);
+        locations.push(Location { line: line, column: at - starts[line - 1] + 1 })?;
+        at = bytes::find(&src, at + 1, 64);
+    }
+    Ok(locations.into_words())
+}

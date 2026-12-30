@@ -1,0 +1,8 @@
+fn main(x: f32[N], workers: u32, cut: u32) -> Result<f32[N]> {
+    let cpu = Cpu::with_threads(workers)?;
+    let (left, right) = cpu.split_at(cut)?;
+    let a = left.map(&x, |v| v * v)?;
+    let b = right.map(&x, |v| v + v)?;
+    let all = Cpu::combine(left, right)?;
+    all.zip(&a, &b, |u, v| u + v)
+}

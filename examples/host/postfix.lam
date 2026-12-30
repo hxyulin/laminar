@@ -1,0 +1,30 @@
+kernel mark(src: u8[N]) -> u32[N] {
+    map i in 0..N { select(src[i] == 32u, 0u, 1u) }
+}
+
+kernel encode(x: u8[N]) -> u32[N] {
+    map i in 0..N { u32(select(x[i] == 43, 10, select(x[i] == 42, 11, select(x[i] < 48, 12, select(x[i] > 57, 12, i32(x[i]) - 48))))) }
+}
+
+fn validate_stack(code: u32[N]) -> Result<u32[N]> {
+    let mut depth = 0u32;
+    for i in 0..code.len() {
+        ensure(code[i] < 12, "invalid instruction")?;
+        if code[i] < 10 {
+            depth = depth + 1;
+        } else {
+            ensure(depth >= 2, "stack underflow")?;
+            depth = depth - 1;
+        }
+    }
+    ensure(depth == 1, "invalid final depth")?;
+    Ok(code)
+}
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let cpu = Cpu::new()?;
+    let mask = cpu.run(mark, &src)?;
+    let tokens = cpu.compact(&src, &mask)?;
+    let code = cpu.run(encode, &tokens)?;
+    validate_stack(code)
+}

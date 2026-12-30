@@ -1,0 +1,688 @@
+enum Op { Invalid, Scalar, Vector, Constant, Load, Length, Index, Store, Write, Push, Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, Branch, Jump, Check, Return, CheckAt, Records, Cpu, Sort, Unique, Histogram, Scatter, Inclusive, Exclusive, Function, Call, Ret, Get, Set, Bind, Leave, BytesParam, WordsParam, VecParam, Borrow, BorrowMut, Reborrow, ReborrowMut, RefLength, RefIndex, RefWrite, RefPush, Drop, Truncate, RefTruncate, Pop, RefPop }
+
+enum Type { None, Word, Bytes, Words, Exclusive }
+
+enum Field { Height, Consumed, ResultType, Locals, Carry, Start }
+
+enum Issue { None, Partial, Unknown, MissingReturn, BadPosition, CallTarget, ArgumentType, Stack, BorrowSlot, Param, BorrowSource, Immutable, Loan, Read, Write, Word, Statement, Return, Bind, Leave, Local, Jump, Edge, Helper, ReadOnly, Late, Cpu, Width, VectorArg, CpuCall, CpuArg, Scalar, Vector, Mutable, Owned, Early, Entry, Location }
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut ops = Vec::new();
+    let mut args = Vec::new();
+    let mut sites = Vec::new();
+    let mut scopes = Vec::new();
+    let mut bindings = Vec::new();
+    let mut types = Vec::new();
+    let mut keys = Vec::new();
+    let mut loans = Vec::new();
+    let mut out = Vec::new();
+    let mut status = 0;
+    let mut cursor = 8;
+    let mut begin = 0;
+    let mut end = 0;
+    let mut pc = 0;
+    out.push(0)?;
+    loans.push(0)?;
+    if src.len() % 12 != 8 {
+        status = diagnostic::report(Issue::Partial, 0, &mut out);
+    }
+    while (status == 0) * (cursor < src.len()) {
+        let op = input::word(&src, cursor);
+        if (op == 0) + (op > Op::RefPop) {
+            status = diagnostic::report(Issue::Unknown, op, &mut out);
+        } else {
+            ops.push(op)?;
+            args.push(input::word(&src, cursor + 4))?;
+            sites.push(input::word(&src, cursor + 8))?;
+            scopes.push(0)?;
+            loans.push(0)?;
+            let mut i = 0;
+            while i < 6 {
+                out.push(0)?;
+                i = i + 1;
+            }
+        }
+        cursor = cursor + 12;
+    }
+    while (status == 0) * (begin <= ops.len()) {
+        end = input::end(&ops, begin);
+        status = body::verify(begin, end, &ops, &args, &sites, &mut scopes, &mut bindings, &mut types, &mut keys, &mut loans, &mut out);
+        begin = end + 1;
+    }
+    if status == 0 {
+        if input::word(&src, 0) {
+            let size = input::word(&src, 4);
+            while (status == 0) * (pc < sites.len()) {
+                if sites[pc] >= size {
+                    status = diagnostic::report(Issue::Location, sites[pc], &mut out);
+                }
+                pc = pc + 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+mod input {
+    fn word(data: &[u8], i: u32) -> u32 {
+        return data[i] + 256 * (data[i + 1] + 256 * (data[i + 2] + 256 * data[i + 3]));
+    }
+
+    fn end(ops: &[u32], begin: u32) -> u32 {
+        let mut i = begin;
+        while i < ops.len() {
+            if ops[i] == Op::Function {
+                return i;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn declaration(op: u32) -> u32 {
+        return (op == Op::Scalar) + (op == Op::Vector) + (op == Op::Records) + (op == Op::Cpu);
+    }
+
+    fn parameter(op: u32) -> u32 {
+        return (op >= Op::BytesParam) * (op <= Op::VecParam);
+    }
+
+    fn prefix(ops: &[u32], begin: u32, end: u32) -> u32 {
+        let mut i = begin;
+        while i < end {
+            if begin == 0 {
+                if declaration(ops[i]) == 0 {
+                    return i;
+                }
+            } else {
+                if parameter(ops[i]) == 0 {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn reference(args: &[u32], begin: u32, limit: u32, slot: u32) -> u32 {
+        if begin == 0 {
+            return 0;
+        }
+        let mut low = begin;
+        let mut high = limit;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if args[mid] == slot {
+                return mid;
+            }
+            if args[mid] < slot {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return 0;
+    }
+}
+
+mod body {
+    fn verify(begin: u32, end: u32, ops: &[u32], args: &[u32], sites: &[u32], scopes: &mut Vec<u32>, bindings: &mut Vec<u32>, types: &mut Vec<u32>, keys: &mut Vec<u32>, loans: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        if begin == end {
+            return diagnostic::report(Issue::MissingReturn, 0, &mut out);
+        }
+        let terminal = ops[end - 1];
+        if (begin == 0) * (terminal != Op::Return) + (begin != 0) * (terminal != Op::Ret) {
+            return diagnostic::report(Issue::MissingReturn, 0, &mut out);
+        }
+        let limit = input::prefix(&ops, begin, end);
+        let mut params = 0;
+        if begin {
+            params = args[begin - 1];
+            let mut j = begin;
+            while j < limit {
+                if (args[j] >= params) + (j > begin) * (args[j] <= args[j - 1]) {
+                    return diagnostic::report(Issue::BadPosition, sites[j], &mut out);
+                }
+                j = j + 1;
+            }
+        }
+        bindings.truncate(0)?;
+        bindings.push(0)?;
+        out[1 + begin * 6 + Field::Start] = 1;
+        let mut pc = begin;
+        while pc < end {
+            let op = ops[pc];
+            let arg = args[pc];
+            let row = 1 + pc * 6;
+            let depth = bindings.len() - 1;
+            scopes[pc] = bindings[depth];
+            let carry = depth > 4294967295 - params;
+            let mut locals = 0;
+            if carry {
+                locals = depth - (4294967295 - params) - 1;
+            } else {
+                locals = params + depth;
+            }
+            out[row + Field::Height] = types.len();
+            out[row + Field::Locals] = locals;
+            out[row + Field::Carry] = carry;
+            if (pc + 1 < end) * ((op == Op::Branch) + (op == Op::Jump) + (op == Op::Call) + (op == Op::Ret)) {
+                out[row + 6 + Field::Start] = 1;
+            }
+            let issue = instruction(pc, begin, end, limit, locals, carry, &ops, &args, &mut bindings, &mut types, &mut keys, &mut loans, &mut out);
+            if issue {
+                return diagnostic::report(issue, sites[pc], &mut out);
+            }
+            pc = pc + 1;
+        }
+        pc = begin;
+        while pc < end {
+            if (ops[pc] == Op::Branch) + (ops[pc] == Op::Jump) {
+                let target = args[pc];
+                let row = 1 + target * 6;
+                if (out[row + Field::Height] != 0) + (scopes[pc] != scopes[target]) {
+                    return diagnostic::report(Issue::Edge, sites[pc], &mut out);
+                }
+                out[row + Field::Start] = 1;
+            }
+            pc = pc + 1;
+        }
+        return 0;
+    }
+
+    fn instruction(pc: u32, begin: u32, end: u32, limit: u32, locals: u32, carry: u32, ops: &[u32], args: &[u32], bindings: &mut Vec<u32>, types: &mut Vec<u32>, keys: &mut Vec<u32>, loans: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let op = ops[pc];
+        let arg = args[pc];
+        let row = 1 + pc * 6;
+        if op == Op::Call {
+            if arg >= ops.len() {
+                return Issue::CallTarget;
+            }
+            if ops[arg] != Op::Function {
+                return Issue::CallTarget;
+            }
+            out[row + Field::Consumed] = args[arg];
+            out[row + Field::ResultType] = Type::Word;
+            return stack::call(arg, &ops, &args, &mut types, &mut keys, &mut loans);
+        }
+        if (pc < limit) * (begin != 0) {
+            return 0;
+        }
+        let param = input::reference(&args, begin, limit, arg);
+        if (op >= Op::Borrow) * (op <= Op::ReborrowMut) {
+            let issue = stack::borrow(op, arg, begin, limit, param, &ops, &mut types, &mut keys, &mut loans);
+            if issue {
+                return issue;
+            }
+            out[row + Field::ResultType] = types[types.len() - 1];
+            return 0;
+        }
+        let by_ref = (op >= Op::RefLength) * (op <= Op::RefPush) + (op == Op::RefTruncate) + (op == Op::RefPop);
+        let issue = kinds::check(pc, begin, end, limit, locals, carry, param, by_ref, &ops, &args, &mut bindings);
+        if issue {
+            return issue;
+        }
+        if (op == Op::Length) + (op == Op::Index) + (op == Op::RefIndex) + (op == Op::RefLength) + (op >= Op::Truncate) {
+            let mut key = arg;
+            if by_ref {
+                key = param;
+            }
+            if op >= Op::Truncate {
+                if loans[key] != 0 {
+                    return Issue::Write;
+                }
+            } else {
+                if loans[key] == 4294967295 {
+                    return Issue::Read;
+                }
+            }
+        }
+        let n = kinds::consumed(op, arg, &ops, &args);
+        let result = kinds::result(op);
+        out[row + Field::Consumed] = n;
+        out[row + Field::ResultType] = result;
+        return stack::words(n, result, &mut types, &mut keys);
+    }
+}
+
+mod stack {
+    fn words(n: u32, result: u32, types: &mut Vec<u32>, keys: &mut Vec<u32>) -> u32 {
+        if n > types.len() {
+            return Issue::Stack;
+        }
+        let base = types.len() - n;
+        let mut i = base;
+        while i < types.len() {
+            if types[i] != Type::Word {
+                return Issue::Word;
+            }
+            i = i + 1;
+        }
+        if (result == 0) * (base != 0) {
+            return Issue::Statement;
+        }
+        types.truncate(base)?;
+        keys.truncate(base)?;
+        if result {
+            types.push(Type::Word)?;
+            keys.push(0)?;
+        }
+        return 0;
+    }
+
+    fn borrow(op: u32, arg: u32, begin: u32, limit: u32, param: u32, ops: &[u32], types: &mut Vec<u32>, keys: &mut Vec<u32>, loans: &mut Vec<u32>) -> u32 {
+        let mut key = arg;
+        let mut ty = Type::Bytes;
+        if begin == 0 {
+            if op >= Op::Reborrow {
+                return Issue::BorrowSource;
+            }
+            if arg {
+                if arg > limit {
+                    return Issue::BorrowSlot;
+                }
+                if ops[arg - 1] != Op::Vector {
+                    return Issue::BorrowSlot;
+                }
+                ty = Type::Exclusive;
+            }
+        } else {
+            if op < Op::Reborrow {
+                return Issue::BorrowSource;
+            }
+            if param == 0 {
+                return Issue::Param;
+            }
+            key = param;
+            ty = Type::Bytes + (ops[param] - Op::BytesParam);
+        }
+        if (op == Op::BorrowMut) + (op == Op::ReborrowMut) {
+            if ty != Type::Exclusive {
+                return Issue::Immutable;
+            }
+            if loans[key] {
+                return Issue::Loan;
+            }
+            loans[key] = 4294967295;
+        } else {
+            if loans[key] == 4294967295 {
+                return Issue::Loan;
+            }
+            loans[key] = loans[key] + 1;
+            if ty == Type::Exclusive {
+                ty = Type::Words;
+            }
+        }
+        types.push(ty)?;
+        keys.push(key)?;
+        return 0;
+    }
+
+    fn call(target: u32, ops: &[u32], args: &[u32], types: &mut Vec<u32>, keys: &mut Vec<u32>, loans: &mut Vec<u32>) -> u32 {
+        let n = args[target];
+        if n > types.len() {
+            return Issue::Stack;
+        }
+        let base = types.len() - n;
+        let mut param = target + 1;
+        let mut i = 0;
+        while i < n {
+            let mut expected = Type::Word;
+            if param < ops.len() {
+                if input::parameter(ops[param]) * (args[param] == i) {
+                    expected = Type::Bytes + (ops[param] - Op::BytesParam);
+                    param = param + 1;
+                }
+            }
+            if types[base + i] != expected {
+                return Issue::ArgumentType;
+            }
+            if expected != Type::Word {
+                let key = keys[base + i];
+                if expected == Type::Exclusive {
+                    loans[key] = 0;
+                } else {
+                    loans[key] = loans[key] - 1;
+                }
+            }
+            i = i + 1;
+        }
+        types.truncate(base)?;
+        keys.truncate(base)?;
+        types.push(Type::Word)?;
+        keys.push(0)?;
+        return 0;
+    }
+}
+
+mod kinds {
+    fn check(pc: u32, begin: u32, end: u32, limit: u32, locals: u32, carry: u32, param: u32, by_ref: u32, ops: &[u32], args: &[u32], bindings: &mut Vec<u32>) -> u32 {
+        let op = ops[pc];
+        let arg = args[pc];
+        if by_ref {
+            if param == 0 {
+                return Issue::Param;
+            }
+            if (op != Op::RefLength) * (op != Op::RefIndex) * (ops[param] != Op::VecParam) {
+                return Issue::ReadOnly;
+            }
+            return 0;
+        }
+        if op == Op::Ret {
+            if (begin == 0) + (arg != 0) {
+                return Issue::Return;
+            }
+            return 0;
+        }
+        if op == Op::Bind {
+            if carry + (arg != locals) {
+                return Issue::Bind;
+            }
+            bindings.push(pc + 1)?;
+            return 0;
+        }
+        if op == Op::Leave {
+            if arg >= bindings.len() {
+                return Issue::Leave;
+            }
+            bindings.truncate(bindings.len() - arg)?;
+            return 0;
+        }
+        if (op == Op::Get) + (op == Op::Set) {
+            if (carry == 0) * (arg >= locals) + (param != 0) {
+                return Issue::Local;
+            }
+            return 0;
+        }
+        if (op == Op::Constant) + (op == Op::Check) + (op == Op::CheckAt) {
+            return 0;
+        }
+        if (op == Op::Jump) + (op == Op::Branch) {
+            if (arg < limit) + (arg >= end) {
+                return Issue::Jump;
+            }
+            return 0;
+        }
+        if (arg == 0) * ((op == Op::Drop) + (op >= Op::Add) * (op <= Op::Ge)) {
+            return 0;
+        }
+        if begin {
+            return Issue::Helper;
+        }
+        return entry::check(pc, end, limit, &ops, &args);
+    }
+
+    fn consumed(op: u32, arg: u32, ops: &[u32], args: &[u32]) -> u32 {
+        if op == Op::Push {
+            if ops[arg - 1] == Op::Records {
+                return args[arg - 1];
+            }
+            return 1;
+        }
+        if (op == Op::Write) + (op == Op::RefWrite) + (op == Op::CheckAt) + (op >= Op::Add) * (op <= Op::Ge) + (op >= Op::Histogram) * (op <= Op::Exclusive) {
+            return 2;
+        }
+        return (op == Op::Set) + (op == Op::Store) + (op == Op::Index) + (op == Op::RefIndex) + (op == Op::Branch) + (op == Op::Check) + (op == Op::Sort) + (op == Op::Unique) + (op == Op::Ret) + (op == Op::Bind) + (op == Op::RefPush) + (op == Op::Drop) + (op == Op::Truncate) + (op == Op::RefTruncate);
+    }
+
+    fn result(op: u32) -> u32 {
+        return (op >= Op::Constant) * (op <= Op::Index) + (op >= Op::Add) * (op <= Op::Ge) + (op == Op::Get) + (op == Op::RefLength) + (op == Op::RefIndex) + (op == Op::Pop) + (op == Op::RefPop);
+    }
+}
+
+mod entry {
+    fn slot(ops: &[u32], limit: u32, id: u32) -> u32 {
+        if (id == 0) + (id > limit) {
+            return Op::Invalid;
+        }
+        return ops[id - 1];
+    }
+
+    fn check(pc: u32, end: u32, limit: u32, ops: &[u32], args: &[u32]) -> u32 {
+        let op = ops[pc];
+        let arg = args[pc];
+        if input::declaration(op) {
+            if pc >= limit {
+                return Issue::Late;
+            }
+            if (op == Op::Cpu) * ((pc + 1 != limit) + (arg != 0)) {
+                return Issue::Cpu;
+            }
+            if (op == Op::Records) * (arg == 0) {
+                return Issue::Width;
+            }
+            if (op == Op::Vector) * (arg != 0) {
+                return Issue::VectorArg;
+            }
+            return 0;
+        }
+        let kind = slot(&ops, limit, arg);
+        if (op >= Op::Sort) * (op <= Op::Exclusive) {
+            let n = 1 + (op >= Op::Histogram);
+            if (limit == 0) + (kind != Op::Vector) + (pc < n) {
+                return Issue::CpuCall;
+            }
+            if ops[limit - 1] != Op::Cpu {
+                return Issue::CpuCall;
+            }
+            let mut i = pc - n;
+            while i < pc {
+                if ops[i] != Op::Constant {
+                    return Issue::CpuArg;
+                }
+                if (i == pc - n) + (op != Op::Histogram) {
+                    if slot(&ops, limit, args[i]) != Op::Vector {
+                        return Issue::CpuArg;
+                    }
+                }
+                i = i + 1;
+            }
+            return 0;
+        }
+        if (op == Op::Load) + (op == Op::Store) {
+            if kind != Op::Scalar {
+                return Issue::Scalar;
+            }
+            return 0;
+        }
+        if (op == Op::Length) + (op == Op::Index) {
+            if (arg != 0) * (kind != Op::Vector) * (kind != Op::Records) {
+                return Issue::Vector;
+            }
+            return 0;
+        }
+        if (op == Op::Write) + (op == Op::Pop) {
+            if kind != Op::Vector {
+                return Issue::Mutable;
+            }
+            return 0;
+        }
+        if (op == Op::Return) + (op == Op::Push) + (op == Op::Truncate) {
+            if (kind != Op::Vector) * (kind != Op::Records) {
+                return Issue::Owned;
+            }
+            if (op == Op::Return) * (pc + 1 != end) {
+                return Issue::Early;
+            }
+            return 0;
+        }
+        return Issue::Entry;
+    }
+}
+
+mod diagnostic {
+    fn number(n: u32, out: &mut Vec<u32>) -> u32 {
+        if n >= 10 {
+            number(n / 10, &mut out);
+        }
+        out.push(48 + n % 10)?;
+        return 0;
+    }
+
+    fn report(issue: u32, site: u32, out: &mut Vec<u32>) -> u32 {
+        out.truncate(0)?;
+        out.push(1)?;
+        message(issue, &mut out);
+        if issue == Issue::Unknown {
+            number(site, &mut out);
+        }
+        if issue > Issue::MissingReturn {
+            out.push_str(" at program byte ")?;
+            number(site, &mut out);
+        }
+        return issue;
+    }
+
+    fn message(issue: u32, out: &mut Vec<u32>) -> u32 {
+        if issue == Issue::Partial {
+            out.push_str("partial instruction")?;
+            return 0;
+        }
+        if issue == Issue::Unknown {
+            out.push_str("unknown opcode ")?;
+            return 0;
+        }
+        if issue == Issue::MissingReturn {
+            out.push_str("missing final return")?;
+            return 0;
+        }
+        if issue == Issue::BadPosition {
+            out.push_str("invalid reference parameter position")?;
+            return 0;
+        }
+        if issue == Issue::CallTarget {
+            out.push_str("invalid call target")?;
+            return 0;
+        }
+        if issue == Issue::ArgumentType {
+            out.push_str("call argument type mismatch")?;
+            return 0;
+        }
+        if issue == Issue::Stack {
+            out.push_str("stack underflow")?;
+            return 0;
+        }
+        if issue == Issue::BorrowSlot {
+            out.push_str("expected a vector slot")?;
+            return 0;
+        }
+        if issue == Issue::Param {
+            out.push_str("expected a reference parameter")?;
+            return 0;
+        }
+        if issue == Issue::BorrowSource {
+            out.push_str("invalid borrow source")?;
+            return 0;
+        }
+        if issue == Issue::Immutable {
+            out.push_str("cannot mutably borrow a read-only slice")?;
+            return 0;
+        }
+        if issue == Issue::Loan {
+            out.push_str("conflicting vector borrows")?;
+            return 0;
+        }
+        if issue == Issue::Read {
+            out.push_str("read of mutably borrowed vector")?;
+            return 0;
+        }
+        if issue == Issue::Write {
+            out.push_str("write to borrowed vector")?;
+            return 0;
+        }
+        if issue == Issue::Word {
+            out.push_str("expected a word, found a reference")?;
+            return 0;
+        }
+        if issue == Issue::Statement {
+            out.push_str("nonempty stack after statement")?;
+            return 0;
+        }
+        if issue == Issue::Return {
+            out.push_str("invalid word return")?;
+            return 0;
+        }
+        if issue == Issue::Bind {
+            out.push_str("invalid binding slot")?;
+            return 0;
+        }
+        if issue == Issue::Leave {
+            out.push_str("invalid scope exit")?;
+            return 0;
+        }
+        if issue == Issue::Local {
+            out.push_str("invalid word slot")?;
+            return 0;
+        }
+        if issue == Issue::Jump {
+            out.push_str("invalid jump target")?;
+            return 0;
+        }
+        if issue == Issue::Edge {
+            out.push_str("jump into expression or across local scopes")?;
+            return 0;
+        }
+        if issue == Issue::Helper {
+            out.push_str("invalid helper instruction")?;
+            return 0;
+        }
+        if issue == Issue::ReadOnly {
+            out.push_str("cannot write a read-only slice")?;
+            return 0;
+        }
+        if issue == Issue::Late {
+            out.push_str("declaration after code")?;
+            return 0;
+        }
+        if issue == Issue::Cpu {
+            out.push_str("expected CPU after data declarations")?;
+            return 0;
+        }
+        if issue == Issue::Width {
+            out.push_str("invalid record width")?;
+            return 0;
+        }
+        if issue == Issue::VectorArg {
+            out.push_str("unexpected vector argument")?;
+            return 0;
+        }
+        if issue == Issue::CpuCall {
+            out.push_str("invalid CPU call")?;
+            return 0;
+        }
+        if issue == Issue::CpuArg {
+            out.push_str("invalid CPU argument")?;
+            return 0;
+        }
+        if issue == Issue::Scalar {
+            out.push_str("expected scalar")?;
+            return 0;
+        }
+        if issue == Issue::Vector {
+            out.push_str("expected vector")?;
+            return 0;
+        }
+        if issue == Issue::Mutable {
+            out.push_str("expected mutable word vector")?;
+            return 0;
+        }
+        if issue == Issue::Owned {
+            out.push_str("expected owned vector")?;
+            return 0;
+        }
+        if issue == Issue::Early {
+            out.push_str("premature return")?;
+            return 0;
+        }
+        if issue == Issue::Entry {
+            out.push_str("invalid entry instruction")?;
+            return 0;
+        }
+        if issue == Issue::Location {
+            out.push_str("host location out of range")?;
+            return 0;
+        }
+        ensure(0, 501)?;
+        return 0;
+    }
+}

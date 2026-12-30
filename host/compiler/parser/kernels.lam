@@ -1,0 +1,331 @@
+mod kernels {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        input::booleans(&mut words);
+        input::type_operators(&mut words);
+        words.push(Kind::Block)?;
+        words.push_str("block\0")?;
+        words.push(Kind::Map)?;
+        words.push_str("map\0")?;
+        words.push(Kind::ReduceRows)?;
+        words.push_str("reduce_rows\0")?;
+        words.push(Kind::Contract)?;
+        words.push_str("contract\0")?;
+        words.push(Kind::TiledGemm)?;
+        words.push_str("tiled_gemm\0")?;
+        words.push(Kind::Scan)?;
+        words.push_str("scan\0")?;
+        words.push(Kind::AttentionDesc)?;
+        words.push_str("attention_desc\0")?;
+        words.push(Kind::UtilityDesc)?;
+        words.push_str("utility_desc\0")?;
+        words.push(Kind::MoeDesc)?;
+        words.push_str("moe_desc\0")?;
+        words.push(Kind::Schedule)?;
+        words.push_str("schedule\0")?;
+        words.push(Kind::Epilogue)?;
+        words.push_str("epilogue\0")?;
+        words.push(Kind::Tune)?;
+        words.push_str("tune\0")?;
+        words.push(Kind::Uses)?;
+        words.push_str("uses\0")?;
+        words.push(Kind::Grid)?;
+        words.push_str("grid\0")?;
+        words.push(Kind::Smem)?;
+        words.push_str("smem\0")?;
+        words.push(Kind::Intrinsic)?;
+        words.push_str("intrinsic\0")?;
+        words.push(Kind::Cuda)?;
+        words.push_str("cuda\0")?;
+        words.push(Kind::Metal)?;
+        words.push_str("metal\0")?;
+        words.push(Kind::Vulkan)?;
+        words.push_str("vulkan\0")?;
+        words.push(Kind::Cpu)?;
+        words.push_str("cpu\0")?;
+        words.push(Kind::Arch)?;
+        words.push_str("arch\0")?;
+        words.push(Kind::MinSm)?;
+        words.push_str("min_sm\0")?;
+        words.push(Kind::Pdl)?;
+        words.push_str("pdl\0")?;
+        words.push(Kind::Includes)?;
+        words.push_str("includes\0")?;
+        words.push(Kind::Extensions)?;
+        words.push_str("extensions\0")?;
+        words.push(Kind::Target)?;
+        words.push_str("target\0")?;
+        words.push(Kind::Manual)?;
+        words.push_str("manual\0")?;
+        words.push(Kind::Auto)?;
+        words.push_str("auto\0")?;
+        words.push(Kind::Off)?;
+        words.push_str("off\0")?;
+        words.push(Kind::Helper)?;
+        words.push_str("helper\0")?;
+        words.push(Kind::Body)?;
+        words.push_str("body\0")?;
+        words.push(Kind::Extensions)?;
+        words.push_str("ext\0")?;
+        return words.len();
+    }
+
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if request == Request::KernelHeader {
+            return header(&tokens, &mut out);
+        }
+        return member(&tokens, &mut out);
+    }
+
+    fn header(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if tokens[0] != Kind::Kernel {
+            return syntax::fail(0, Expected::KernelKeyword, &mut out);
+        }
+        if items::ident(tokens[1]) == 0 {
+            return syntax::fail(1, Expected::KernelName, &mut out);
+        }
+        let mut i = syntax::emit(Event::Name, 1, &mut out);
+        if tokens[i] == Kind::Lt {
+            syntax::emit(Event::Dimensions, i, &mut out);
+            i = declarations::dimensions(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            syntax::emit(Event::SegmentEnd, i, &mut out);
+        }
+        if tokens[i] == Kind::LParen {
+            syntax::emit(Event::Params, i, &mut out);
+            i = declarations::parameters(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            syntax::emit(Event::SegmentEnd, i, &mut out);
+        }
+        if tokens[i] != Kind::LBrace {
+            return syntax::fail(i, Expected::LBrace, &mut out);
+        }
+        return syntax::emit(Event::Open, i, &mut out);
+    }
+
+    fn member(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[0];
+        if tag == Kind::RBrace {
+            return syntax::emit(Event::Close, 0, &mut out);
+        }
+        if items::ident(tag) == 0 {
+            return syntax::fail(0, Expected::KernelMember, &mut out);
+        }
+        if (tag < Kind::Block) + (tag > Kind::Intrinsic) {
+            return syntax::fail(0, Expected::UnknownMember, &mut out);
+        }
+        let mut i = syntax::emit(Event::Block + (tag - Kind::Block), 0, &mut out);
+        if tag == Kind::Intrinsic {
+            return intrinsics::parse(&tokens, &mut out);
+        }
+        if tag == Kind::Uses {
+            i = uses(&tokens, &mut out);
+        }
+        if tag == Kind::Grid {
+            i = grid(&tokens, &mut out);
+        }
+        if tag == Kind::Smem {
+            if tokens[1] != Kind::Int {
+                return syntax::fail(1, Expected::SmemBytes, &mut out);
+            }
+            i = syntax::emit(Event::Int, 1, &mut out);
+        }
+        if (tag < Kind::Uses) + out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, Expected::Semi, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn uses(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut i = 1;
+        while items::ident(tokens[i]) {
+            i = syntax::emit(Event::Name, i, &mut out);
+            if tokens[i] != Kind::Comma {
+                return i;
+            }
+            i = i + 1;
+        }
+        return syntax::fail(i, Expected::PreludeName, &mut out);
+    }
+
+    fn grid(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if tokens[1] != Kind::LParen {
+            return syntax::fail(1, Expected::LParen, &mut out);
+        }
+        let mut i = 2;
+        let mut axis = 0;
+        while axis < 3 {
+            syntax::emit(Event::Axis, i, &mut out);
+            i = dimension::expr(&tokens, i, 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            syntax::emit(Event::SegmentEnd, i, &mut out);
+            axis = axis + 1;
+            if tokens[i] == Kind::Comma {
+                i = i + 1;
+            } else {
+                if axis < 3 {
+                    return syntax::fail(i, Expected::Comma, &mut out);
+                }
+            }
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, Expected::RParen, &mut out);
+        }
+        return i + 1;
+    }
+}
+
+mod intrinsics {
+    fn parse(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let backend = tokens[1];
+        if items::ident(backend) == 0 {
+            return syntax::fail(1, Expected::Backend, &mut out);
+        }
+        if (backend < Kind::Cuda) + (backend > Kind::Cpu) {
+            return syntax::fail(1, Expected::UnknownBackend, &mut out);
+        }
+        let mut i = syntax::emit(Event::Backend, 1, &mut out);
+        if tokens[i] == Kind::LParen {
+            i = options(&tokens, backend, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        if tokens[i] != Kind::LBrace {
+            return syntax::fail(i, Expected::LBrace, &mut out);
+        }
+        i = syntax::emit(Event::Open, i, &mut out);
+        let mut body = 0;
+        while tokens[i] != Kind::RBrace {
+            let tag = tokens[i];
+            if items::ident(tag) == 0 {
+                return syntax::fail(i, Expected::IntrinsicMember, &mut out);
+            }
+            if (tag != Kind::Helper) * (tag != Kind::Body) {
+                return syntax::fail(i, Expected::UnknownIntrinsicMember, &mut out);
+            }
+            if tokens[i + 1] != Kind::String {
+                if tag == Kind::Body {
+                    return syntax::fail(i + 1, Expected::BodyCode, &mut out);
+                }
+                return syntax::fail(i + 1, Expected::HelperCode, &mut out);
+            }
+            if tokens[i + 2] != Kind::Semi {
+                return syntax::fail(i + 2, Expected::Semi, &mut out);
+            }
+            if tag == Kind::Body {
+                body = 1;
+                syntax::emit(Event::Body, i, &mut out);
+            } else {
+                syntax::emit(Event::Helper, i, &mut out);
+            }
+            i = i + 3;
+        }
+        i = syntax::emit(Event::Close, i, &mut out);
+        if body == 0 {
+            return syntax::report(i, 1, Expected::MissingBody, &mut out);
+        }
+        return i;
+    }
+
+    fn options(tokens: &[u32], backend: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = 3;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::Option, &mut out);
+            }
+            if tokens[i + 1] != Kind::Eq {
+                return syntax::fail(i + 1, Expected::Eq, &mut out);
+            }
+            i = option(&tokens, backend, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::RParen {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn option(tokens: &[u32], backend: u32, key: u32, out: &mut Vec<u32>) -> u32 {
+        let name = tokens[key];
+        let i = key + 2;
+        let value = tokens[i];
+        if name == Kind::Arch {
+            if value != Kind::String {
+                return syntax::fail(i, Expected::Arch, &mut out);
+            }
+            syntax::emit(Event::Arch, key, &mut out);
+            return i + 1;
+        }
+        if backend == Kind::Cuda {
+            if name == Kind::MinSm {
+                if value != Kind::Int {
+                    return syntax::fail(i, Expected::MinSm, &mut out);
+                }
+                syntax::emit(Event::MinSm, key, &mut out);
+                return i + 1;
+            }
+            if name == Kind::Pdl {
+                if items::ident(value) == 0 {
+                    return syntax::fail(i, Expected::PdlMode, &mut out);
+                }
+                if (value != Kind::Manual) * (value != Kind::Auto) * (value != Kind::Off) * (value != Kind::True) * (value != Kind::False) {
+                    return syntax::fail(i, Expected::UnknownMode, &mut out);
+                }
+                syntax::emit(Event::PdlMode, key, &mut out);
+                return i + 1;
+            }
+        }
+        if (backend == Kind::Cpu) * (name == Kind::Target) {
+            if value != Kind::String {
+                return syntax::fail(i, Expected::Target, &mut out);
+            }
+            syntax::emit(Event::Target, key, &mut out);
+            return i + 1;
+        }
+        if (name == Kind::Includes) * ((backend == Kind::Cuda) + (backend == Kind::Cpu)) {
+            return strings(&tokens, key, Event::Includes, Expected::Include, &mut out);
+        }
+        if (name == Kind::Extensions) * (backend == Kind::Vulkan) {
+            return strings(&tokens, key, Event::Extensions, Expected::Extension, &mut out);
+        }
+        return syntax::report(i, key, Expected::UnknownOption, &mut out);
+    }
+
+    fn strings(tokens: &[u32], key: u32, event: u32, issue: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[key + 2] != Kind::LBracket {
+            return syntax::fail(key + 2, Expected::LBracket, &mut out);
+        }
+        let mut i = key + 3;
+        while tokens[i] != Kind::RBracket {
+            if tokens[i] != Kind::String {
+                return syntax::fail(i, issue, &mut out);
+            }
+            i = i + 1;
+            if tokens[i] == Kind::Comma {
+                i = i + 1;
+            } else {
+                if tokens[i] != Kind::RBracket {
+                    return syntax::fail(i, Expected::RBracket, &mut out);
+                }
+            }
+        }
+        syntax::emit(event, key, &mut out);
+        syntax::emit(Event::SegmentEnd, i + 1, &mut out);
+        return i + 1;
+    }
+}

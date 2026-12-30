@@ -80,6 +80,8 @@ pub enum TokenKind {
     Arrow,
     /// `=>`
     FatArrow,
+    /// Postfix error propagation in host functions.
+    Question,
     /// End of input.
     Eof,
 }
@@ -124,6 +126,7 @@ impl TokenKind {
             Self::Caret => "`^`".to_owned(),
             Self::Arrow => "`->`".to_owned(),
             Self::FatArrow => "`=>`".to_owned(),
+            Self::Question => "`?`".to_owned(),
             Self::Eof => "end of file".to_owned(),
         }
     }
@@ -136,6 +139,55 @@ pub struct Token {
     pub kind: TokenKind,
     /// Start location in the source file.
     pub span: Span,
+}
+
+/// A lexer for a complete source or expansion fragment. Token starts must increase
+/// in source order, using one-based Unicode character columns, with one final EOF.
+pub type Tokenizer<'a> = dyn Fn(&str) -> Result<Vec<Token>, ParseError> + 'a;
+
+/// Check the invariants assumed by token cursors and inclusive source slicing.
+/// The built-in lexer establishes these while scanning.
+pub(super) fn tokenize_using(
+    src: &str,
+    lex: Option<&Tokenizer<'_>>,
+) -> Result<Vec<Token>, ParseError> {
+    let Some(lex) = lex else {
+        return tokenize(src);
+    };
+    let tokens = lex(src)?;
+    let Some((eof, body)) = tokens.split_last() else {
+        return Err(ParseError::new(
+            Span { line: 1, col: 1 },
+            "missing EOF token",
+        ));
+    };
+    if eof.kind != TokenKind::Eof {
+        return Err(ParseError::new(eof.span, "missing EOF token"));
+    }
+    let mut cursor = Lexer::new(src);
+    for token in body {
+        if token.kind == TokenKind::Eof {
+            return Err(ParseError::new(token.span, "unexpected early EOF token"));
+        }
+        let span = token.span;
+        while (cursor.line, cursor.col) < (span.line, span.col) && cursor.bump().is_some() {}
+        let Some(ch) = cursor.peek().filter(|_| cursor.span() == span) else {
+            return Err(ParseError::new(span, "invalid or out-of-order token span"));
+        };
+        // A stored template or function ends one byte past the closing brace.
+        if token.kind == TokenKind::RBrace && ch != '}' {
+            return Err(ParseError::new(span, "invalid closing brace span"));
+        }
+        cursor.bump();
+    }
+    while cursor.bump().is_some() {}
+    if cursor.span() != eof.span {
+        return Err(ParseError::new(
+            eof.span,
+            "EOF span does not match end of source",
+        ));
+    }
+    Ok(tokens)
 }
 
 /// Tokenizes `.lam` source text into a complete token stream ending with [`TokenKind::Eof`].
@@ -263,6 +315,10 @@ impl<'a> Lexer<'a> {
         };
 
         let kind = match ch {
+            '?' => {
+                self.bump();
+                TokenKind::Question
+            }
             '#' => {
                 self.bump();
                 TokenKind::Hash

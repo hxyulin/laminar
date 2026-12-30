@@ -7,6 +7,8 @@
 pub mod eval_comptime;
 pub mod inline;
 pub mod parse;
+pub(crate) mod plan;
+pub(super) mod values;
 
 use std::{collections::BTreeMap, fmt};
 
@@ -15,8 +17,16 @@ use serde::{Deserialize, Serialize};
 use crate::dsl::ArgRole;
 
 use super::{
-    Span,
-    lexer::{Token, TokenKind},
+    ParseError, Span,
+    lexer::{Token, TokenKind, Tokenizer, tokenize_using},
+    parser::{
+        BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser, BlockMemoryParser,
+        BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser, ConstantEvaluator,
+        DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner, ExpressionParser,
+        GenericParser, GenericPlanner, GraphDefinitionParser, GraphParser, InlinePlanner,
+        InlineRenamer, KernelParser, RewriteParser, ScalarGrammar, ScheduleParser,
+        SignatureChecker, TextPlanner, TileParser, TypeParser, ValueEvaluator,
+    },
 };
 
 /// Function execution / staging category in `.lam` v2.
@@ -254,6 +264,78 @@ impl PartialEq for CodecDef {
     }
 }
 
+/// Parser-local environment. Nested expansions inherit the lexer along with the
+/// visible definitions, without tying the public registry to a parser lifetime.
+#[derive(Clone, Default)]
+pub(crate) struct ExpansionRegistry<'a> {
+    pub items: V2Registry,
+    pub lex: Option<&'a Tokenizer<'a>>,
+    pub types: Option<&'a TypeParser<'a>>,
+    pub declarations: Option<&'a DeclarationParser<'a>>,
+    /// Parse graph signatures, bindings and returned names in the current alias scope.
+    pub graph: Option<&'a GraphParser<'a>>,
+    /// Parse graph right-hand sides and standalone rewrite attribute values.
+    pub expressions: Option<&'a ExpressionParser<'a>>,
+    /// Parse entire rewrite rules after checking their outer attributes.
+    pub rewrites: Option<&'a RewriteParser<'a>>,
+    /// Parse complete function and codec definitions, including doc attributes.
+    pub definitions: Option<&'a DefinitionParser<'a>>,
+    /// Parse templates, export directives and compile-time expansion fragments.
+    pub generics: Option<&'a GenericParser<'a>>,
+    /// Plan generic parameter binding, argument conversion and compile-time iteration.
+    pub generic_planner: Option<&'a GenericPlanner<'a>>,
+    /// Scan and render generic strings, select export names and format bound arguments.
+    pub text_planner: Option<&'a TextPlanner<'a>>,
+    /// Plan template substitutions and select compile-time branches.
+    pub expansion_planner: Option<&'a ExpansionPlanner<'a>>,
+    /// Parse an entire graph, including local aliases, in one request.
+    pub graph_definitions: Option<&'a GraphDefinitionParser<'a>>,
+    /// Parse concrete kernel headers and body members, including expanded templates.
+    pub kernels: Option<&'a KernelParser<'a>>,
+    /// Parse scalar domains and statements, including inlined helper bodies.
+    pub scalars: Option<&'a ScalarGrammar<'a>>,
+    /// Parse epilogue and tuning blocks after kernel template expansion.
+    pub clauses: Option<&'a ClauseParser<'a>>,
+    /// Parse tile schedules and block launch geometry after template expansion.
+    pub schedules: Option<&'a ScheduleParser<'a>>,
+    /// Parse the argument lists of structured kernel descriptors.
+    pub descriptors: Option<&'a DescriptorParser<'a>>,
+    /// Parse tile epilogues on contracts, tiled GEMMs and scans.
+    pub tiles: Option<&'a TileParser<'a>>,
+    /// Select block and lane statements and parse complete synchronization and comment calls.
+    pub blocks: Option<&'a BlockParserFn<'a>>,
+    /// Parse block declarations and binding headers.
+    pub block_bindings: Option<&'a BlockBindingParser<'a>>,
+    /// Parse block expressions, including generic calls and inlined bodies.
+    pub block_exprs: Option<&'a BlockExprParser<'a>>,
+    /// Parse block and lane loop headers, conditionals and branch continuations.
+    pub block_flow: Option<&'a BlockFlowParser<'a>>,
+    /// Parse assignments, stores, atomic additions and asynchronous copies.
+    pub block_memory: Option<&'a BlockMemoryParser<'a>>,
+    /// Parse explicit tile copies, register fragments and matrix operations.
+    pub block_tiles: Option<&'a BlockTileParser<'a>>,
+    /// Parse shared tiles, views and operations on subtiles and register fragments.
+    pub block_views: Option<&'a BlockViewParser<'a>>,
+    /// Parse registered block helper calls and individual items of inlined bodies.
+    pub block_helpers: Option<&'a BlockHelperParser<'a>>,
+    /// Select parameter and local substitutions before parsing helper bodies.
+    pub inline_renamer: Option<&'a InlineRenamer<'a>>,
+    /// Check calls and plan parameter binding before expansion.
+    pub inline_planner: Option<&'a InlinePlanner<'a>>,
+    /// Check a named helper or builtin against a higher-order parameter.
+    pub signature_checker: Option<&'a SignatureChecker<'a>>,
+    /// Evaluate binary operations in compile-time functions and constant token expressions.
+    pub constant_evaluator: Option<&'a ConstantEvaluator<'a>>,
+    /// Evaluate template operations, unary expressions, builtin calls and scalar conversions.
+    pub value_evaluator: Option<&'a ValueEvaluator<'a>>,
+}
+
+impl ExpansionRegistry<'_> {
+    pub fn tokenize(&self, src: &str) -> Result<Vec<Token>, ParseError> {
+        tokenize_using(src, self.lex)
+    }
+}
+
 /// In-memory lookup table of `.lam` v2 functions and codecs visible during parsing and expansion.
 #[derive(Clone, Debug, Default)]
 pub struct V2Registry {
@@ -364,9 +446,12 @@ pub(super) fn slice_source_inclusive_brace(
     src: &str,
     start_span: Span,
     end_brace_span: Span,
-) -> String {
+) -> Result<String, ParseError> {
     let start = span_to_byte_offset(src, start_span);
     let end_brace = span_to_byte_offset(src, end_brace_span);
-    let end = (end_brace + 1).min(src.len());
-    src[start..end].trim().to_owned()
+    let text = src
+        .get(start..=end_brace)
+        .filter(|s| s.ends_with('}'))
+        .ok_or_else(|| ParseError::new(start_span, "invalid definition source range"))?;
+    Ok(text.trim().to_owned())
 }

@@ -1,0 +1,14 @@
+kernel accumulate(x: u32[N]) -> u32[N] {
+    map i in 0..N {
+        let mut acc = x[i];
+        for j in 0..4 {
+            acc = acc + j;
+        }
+        acc
+    }
+}
+
+fn main(x: u32[N]) -> Result<u32[N]> {
+    let cpu = Cpu::new()?;
+    cpu.run(accumulate, &x)
+}

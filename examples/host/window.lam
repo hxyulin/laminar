@@ -1,0 +1,9 @@
+kernel twice(x: f32[N]) -> f32[N] {
+    map i in 0..N { x[i] + x[i] }
+}
+
+fn main(x: f32[N], start: u32, end: u32) -> Result<f32[_]> {
+    let window = x.slice(start..end)?;
+    let cpu = Cpu::new()?;
+    cpu.run(twice, &window)
+}

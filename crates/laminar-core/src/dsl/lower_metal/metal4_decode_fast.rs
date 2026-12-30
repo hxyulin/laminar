@@ -426,7 +426,9 @@ static inline void run_fp8_m4_sk_8x16(
     if (n0 >= p.n || m0 >= p.m) return;
     uint m_rem = min(8u, p.m - m0);
     uint kb = (p.k + 127u) >> 7u;
-    uint k_tiles = (p.k + BK - 1u) / BK;
+    // MPP can read a full BK even from a shorter slice. Zero weights
+    // cannot mask NaNs fetched past the last activation row.
+    uint k_tiles = p.k / BK;
     device const float* s_row = s + ulong(n0 >> 7u) * ulong(kb);
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -466,7 +468,7 @@ static inline void run_fp8_m4_sk_8x16(
         #pragma unroll
         for (uint u = 0u; u < U4_PER_LANE; ++u) {
             uint kc = k0 + c_off + u * 16u;
-            if (row_ok && kc < p.k) {
+            if (row_ok) {
                 uint4 wv = *reinterpret_cast<device const uint4*>(w_row + ulong(kc));
                 dst4[u * 4u + 0u] = fp8x4_alu_h4(wv.x) * hsc256;
                 dst4[u * 4u + 1u] = fp8x4_alu_h4(wv.y) * hsc256;
@@ -502,6 +504,14 @@ static inline void run_fp8_m4_sk_8x16(
             float sum = 0.0f;
             #pragma unroll
             for (uint sg = 0u; sg < NSG; ++sg) sum += s_red[sg * 128u + lid];
+            // The FP8 ABI packs 16 elements per weight load. Finish the
+            // remaining groups without crossing a row or a scale block.
+            for (uint k = k_tiles * BK; k < p.k; k += 4u) {
+                bfloat4 a = *reinterpret_cast<device const bfloat4*>(x + ulong(m0 + tm) * p.k + k);
+                uint b = *reinterpret_cast<device const uint*>(w + ulong(out_row) * p.k + k);
+                half scale = half(s_row[k >> 7u] * 256.0f);
+                sum += dot(float4(a), float4(fp8x4_alu_h4(b) * scale));
+            }
             y[ulong(m0 + tm) * ulong(p.n) + ulong(out_row)] = bfloat(sum);
         }
     }
@@ -531,7 +541,8 @@ static inline void run_nvfp4_m4_alu_sk_8x16x64(
     ulong k_u64 = ulong(p.k);
     ulong k_packed = k_u64 >> 1u;
     ulong k_sc = k_u64 >> 4u;
-    uint k_tiles = (p.k + 63u) >> 6u;
+    // Only complete activation tiles are safe for a 64-wide MPP read.
+    uint k_tiles = p.k >> 6u;
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         8, 16, 64, false, true, true,
@@ -596,7 +607,7 @@ static inline void run_nvfp4_m4_alu_sk_8x16x64(
             for (uint blk = 0u; blk < 2u; ++blk) {
                 uint kb = k_base + blk * 16u;
                 threadgroup half4* bdst = dst4 + blk * 4u;
-                if (row_ok && kb < p.k) {
+                if (row_ok) {
                     uint2 wv = *reinterpret_cast<device const uint2*>(w_row + ulong(kb >> 1u));
                     half s0 = e4m3_h128(s_row[kb >> 4u]);
                     bdst[0] = decode_e2m1_raw(wv.x) * s0;
@@ -634,6 +645,16 @@ static inline void run_nvfp4_m4_alu_sk_8x16x64(
             float sum = 0.0f;
             #pragma unroll
             for (uint sg = 0u; sg < NSG; ++sg) sum += s_red[sg * 128u + lid];
+            // Finish partial tiles in complete NVFP4 groups of 16.
+            for (uint k = k_tiles * 64u; k < p.k; k += 16u) {
+                half scale = e4m3_h128(sc_u8[ulong(out_row) * k_sc + (k >> 4u)]);
+                device const bfloat4* a = reinterpret_cast<device const bfloat4*>(x + ulong(m0 + tm) * k_u64 + k);
+                device const ushort* b = reinterpret_cast<device const ushort*>(w_u8 + ulong(out_row) * k_packed + (k >> 1u));
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    sum += dot(float4(a[j]), float4(decode_e2m1_raw(b[j]) * scale));
+                }
+            }
             float val = sum * (512.0f * p.gs2);
             ulong idx = ulong(m0 + tm) * ulong(p.n) + ulong(out_row);
             y[idx] = (p.add_inplace != 0u) ? bfloat(float(y[idx]) + val) : bfloat(val);

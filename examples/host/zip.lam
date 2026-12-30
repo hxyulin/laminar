@@ -1,0 +1,4 @@
+fn main(x: f32[N], y: f32[N], gain: f32) -> Result<f32[N]> {
+    let dev = Cpu::new()?;
+    dev.zip(&x, &y, |a, b| a * gain + b)
+}

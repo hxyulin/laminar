@@ -1,11 +1,16 @@
 //! In-process native CPU JIT execution backend powered by **Keel** (`keel-ir` / `keel-opt` /
-//! `keel-codegen` / `keel-jit`), opt-in behind `--features keel`.
+//! `keel-codegen` / `keel-jit`).
 //!
 //! Takes any `BlockIr`-supported [`KernelProgram`], emits textual Keel SSA IR via
 //! [`laminar_core::dsl::emit_keel_ir`] (including the uniform 5-arg `@<sym>_thunk` C grid loop),
 //! parses and verifies it with `keel_ir`, optimizes with `keel_opt`, compiles in-memory with
 //! `keel_jit::compile::module`, loads into the executable JIT arena via `keel_jit::Jit::load`,
 //! and invokes the resolved `@<sym>_thunk` function pointer directly in-process.
+
+mod host;
+mod words;
+pub use host::{KeelIntegerMap, KeelMap};
+pub use words::KeelWordProgram;
 
 use std::{collections::BTreeMap, time::Instant};
 
@@ -107,7 +112,11 @@ impl KeelJitRuntime {
 
     /// Creates a new Keel JIT runtime with configurable `keel_opt` optimization.
     pub fn with_optimize(optimize: bool) -> anyhow::Result<Self> {
-        let jit = keel_jit::Jit::new(keel_jit::Options::default())
+        Self::with_options(optimize, keel_jit::Options::default())
+    }
+
+    fn with_options(optimize: bool, options: keel_jit::Options) -> anyhow::Result<Self> {
+        let jit = keel_jit::Jit::new(options)
             .map_err(|e| anyhow!("failed to initialize keel-jit arena: {e}"))?;
         Ok(Self {
             jit,
@@ -123,16 +132,23 @@ impl KeelJitRuntime {
         program: &KernelProgram,
     ) -> anyhow::Result<&KeelCompiledKernel> {
         let total_t0 = Instant::now();
-        let sym = program.name.clone();
-
-        let t0 = Instant::now();
+        let sym = program.name.as_str();
         let ir_text = emit_keel_ir(program, host_cpu_arch())
             .with_context(|| format!("emit_keel_ir failed for `{sym}`"))?;
-        let emit_ir_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.compile_ir(sym, &ir_text, total_t0)
+    }
+
+    fn compile_ir(
+        &mut self,
+        sym: &str,
+        ir_text: &str,
+        total_t0: Instant,
+    ) -> anyhow::Result<&KeelCompiledKernel> {
+        let emit_ir_ms = total_t0.elapsed().as_secs_f64() * 1e3;
         let ir_bytes = ir_text.len();
 
         let t1 = Instant::now();
-        let mut module = keel_ir::parse(&ir_text)
+        let mut module = keel_ir::parse(ir_text)
             .map_err(|e| anyhow!("keel_ir::parse failed for `{sym}`: {e}"))?;
         keel_ir::verify_module(&module)
             .map_err(|e| anyhow!("keel_ir::verify_module failed for `{sym}`: {e:?}"))?;
@@ -173,11 +189,11 @@ impl KeelJitRuntime {
         let thunk: KeelThunk = unsafe { std::mem::transmute::<usize, KeelThunk>(addr as usize) };
 
         let compiled = KeelCompiledKernel {
-            name: sym.clone(),
+            name: sym.to_owned(),
             thunk_symbol,
             thunk,
             stats: KeelCompileStats {
-                kernel_name: sym.clone(),
+                kernel_name: sym.to_owned(),
                 emit_ir_ms,
                 parse_verify_ms,
                 opt_ms,
@@ -187,8 +203,8 @@ impl KeelJitRuntime {
                 ir_bytes,
             },
         };
-        self.kernels.insert(sym.clone(), compiled);
-        Ok(&self.kernels[&sym])
+        self.kernels.insert(sym.to_owned(), compiled);
+        Ok(&self.kernels[sym])
     }
 
     /// Compiles and loads every program in `programs`, returning per-kernel compile metrics.
@@ -218,15 +234,43 @@ impl KeelJitRuntime {
         scalars: &[KeelScalar],
         grid: [u32; 3],
     ) -> anyhow::Result<()> {
+        let buf_ptrs: Vec<_> = bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        // SAFETY: This low-level interface requires buffers and scalars in ABI
+        // order. The slices stay live and exclusive through the synchronous call.
+        unsafe { self.launch_raw(name, &buf_ptrs, scalars, grid) }
+    }
+
+    /// All pointers must remain valid for the accesses in the loaded kernel.
+    /// Callers must validate both buffer sizes and scalar ABI order.
+    unsafe fn launch_raw(
+        &self,
+        name: &str,
+        buf_ptrs: &[*mut u8],
+        scalars: &[KeelScalar],
+        grid: [u32; 3],
+    ) -> anyhow::Result<()> {
         let Some(kernel) = self.kernels.get(name) else {
             bail!("KeelJitRuntime has no loaded kernel named `{name}`");
         };
-        let mut buf_ptrs: Vec<*mut u8> = bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        // SAFETY: The caller validates buffer access. This runtime owns the loaded image.
+        unsafe { kernel.launch_raw(buf_ptrs, scalars, grid) }
+    }
+}
+
+impl KeelCompiledKernel {
+    /// The JIT owning this image must stay live and the caller must
+    /// validate the buffer spans and scalar ABI before entering the thunk.
+    unsafe fn launch_raw(
+        &self,
+        buf_ptrs: &[*mut u8],
+        scalars: &[KeelScalar],
+        grid: [u32; 3],
+    ) -> anyhow::Result<()> {
         let scalar_slots: Vec<u64> = scalars.iter().map(|s| s.to_u64_slot()).collect();
         let bufs_ptr = if buf_ptrs.is_empty() {
             std::ptr::null()
         } else {
-            buf_ptrs.as_mut_ptr().cast_const()
+            buf_ptrs.as_ptr()
         };
         let scalars_ptr = if scalar_slots.is_empty() {
             std::ptr::null()
@@ -236,10 +280,10 @@ impl KeelJitRuntime {
         let gx = i32::try_from(grid[0]).context("grid.x overflows i32")?;
         let gy = i32::try_from(grid[1]).context("grid.y overflows i32")?;
         let gz = i32::try_from(grid[2]).context("grid.z overflows i32")?;
-        // SAFETY: Caller supplies valid mutable byte slices matching the kernel ABI buffer count
-        // and scalar slots matching the kernel ABI scalar count; the thunk stays live in `self.jit`.
+        // SAFETY: The caller provides buffers and scalars matching the ABI.
+        // The caller keeps the executable image live throughout the call.
         unsafe {
-            (kernel.thunk)(bufs_ptr, scalars_ptr, gx, gy, gz);
+            (self.thunk)(bufs_ptr, scalars_ptr, gx, gy, gz);
         }
         Ok(())
     }

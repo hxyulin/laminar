@@ -4,11 +4,75 @@
 //! items into [`LamModule`] / [`KernelProgram`] values with precise `line:col` [`ParseError`]
 //! diagnostics.
 
+mod declarations;
+mod definitions;
+mod descriptor_events;
 mod descriptors;
+mod expressions;
+mod frontend;
+mod generic;
 mod graph;
 mod kernel;
+mod rewrites;
+mod routing;
 mod schedule;
+mod schedule_events;
 mod tile_expr;
+
+pub use super::block_parser::{
+    BlockBindingEvent, BlockBindingParser, BlockBindingRequest, BlockBindingSyntax, BlockExprEvent,
+    BlockExprParser, BlockExprSyntax, BlockFlowEvent, BlockFlowParser, BlockFlowRequest,
+    BlockFlowSyntax, BlockHelperEvent, BlockHelperParser, BlockHelperRequest, BlockHelperSyntax,
+    BlockMemoryEvent, BlockMemoryParser, BlockMemoryRequest, BlockMemorySyntax, BlockTileEvent,
+    BlockTileParser, BlockTileRequest, BlockTileSyntax, BlockViewEvent, BlockViewParser,
+    BlockViewRequest, BlockViewSyntax,
+    dispatch::{
+        BlockContext, BlockHead, BlockParserFn, BlockSyntax, resolve_async_wait,
+        resolve_block_sync, resolve_sync_scope,
+    },
+};
+pub use super::cursor::{parse_arg_role, parse_encoding};
+pub use super::generics::MAX_COMPTIME_ITERS;
+pub use super::generics::expand::{
+    BranchAction, BranchTest, ExpansionDecision, ExpansionPlanner, ExpansionRequest, ExpansionStep,
+};
+pub use super::generics::plan::{
+    COMPTIME_FUNCTION_BATCH, GenericDecision, GenericPlanRequest, GenericPlanner, GenericSource,
+};
+pub use super::generics::text::{TextDecision, TextPart, TextPlanner, TextRequest};
+pub use super::scalar_parser::{ScalarEvent, ScalarGrammar, ScalarRequest, ScalarSyntax};
+pub use super::v2::eval_comptime::{ConstantDecision, ConstantEvaluator, ConstantOp};
+pub use super::v2::inline::{SignatureChecker, SignatureDecision};
+pub use super::v2::plan::{
+    InlineBinding, InlineDecision, InlinePlanner, InlineRegion, InlineRequest, InlineUse,
+};
+pub use super::v2::values::{ValueDecision, ValueEvaluator, ValueRequest};
+pub use declarations::{
+    DeclarationParser, DeclarationRequest, KernelAttrs, KernelParameter, ParsedDeclaration,
+};
+pub use definitions::{
+    DefinitionConstant, DefinitionInput, DefinitionParser, DefinitionRequest, ParsedDefinition,
+};
+pub use descriptor_events::{
+    DescriptorEvent, DescriptorParser, DescriptorRequest, DescriptorSyntax,
+};
+pub use expressions::{ExpressionParser, ExpressionRequest, GraphExpression, ParsedExpression};
+pub use frontend::{
+    Frontend, InlineRename, InlineRenamer, InlineSource, ItemParser, ModuleItem, ModuleItems,
+    ParsedType, TypeParser, TypeRequest,
+};
+pub use generic::{GenericParser, GenericRequest, ParsedGeneric};
+pub use graph::{
+    GraphBindings, GraphDefinitionParser, GraphParser, GraphRequest, GraphSignature, ParsedGraph,
+    validate_graph_alias,
+};
+pub use kernel::{KernelMember, KernelParser, KernelRequest, ParsedKernel};
+pub use rewrites::RewriteParser;
+pub use routing::{ItemKind, ItemRouter};
+pub use schedule::{ClauseParser, ClauseRequest, ParsedClause};
+pub(super) use schedule_events::ScheduleEvents;
+pub use schedule_events::{ScheduleEvent, ScheduleParser, ScheduleRequest, ScheduleSyntax};
+pub use tile_expr::{TileEvent, TileParser, TileSyntax};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,19 +80,16 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::dsl::{
-    ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, OccupancyContract, PdlPolicy,
-    PdlTrigger, QuantEncoding, TileParam,
-};
+use crate::dsl::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, QuantEncoding, TileParam};
 
 use super::{
     ParseError, Span,
-    cursor::{TokenCursor, parse_arg_role, set_once},
+    cursor::TokenCursor,
     generics,
-    graph_ast::{LamModule, PreludeDef, TypeAliasDef},
-    lexer::{Token, TokenKind, tokenize},
-    types::{DimExpr, DimParam, TensorType},
-    v2::{self, V2Registry},
+    graph_ast::{GraphDef, LamModule, PreludeDef, TypeAliasDef},
+    lexer::{Token, TokenKind, Tokenizer, tokenize_using},
+    types::{DimExpr, TensorType},
+    v2::{self, ExpansionRegistry, V2Registry},
 };
 
 /// Parses a `.lam` source file containing zero or more `kernel` and `graph` definitions.
@@ -41,7 +102,27 @@ pub fn parse_module_unresolved(
     src: &str,
     source_file: Option<&str>,
 ) -> Result<LamModule, ParseError> {
-    Ok(parse_module_unresolved_with_spans(src, source_file)?.0)
+    Ok(parse_module_unresolved_with_spans(src, source_file, None)?.0)
+}
+
+/// Parses a source file without resolving preludes, using `lex` for the file
+/// and any template, interpolation, or function bodies expanded from it.
+pub fn parse_module_unresolved_using(
+    src: &str,
+    source_file: Option<&str>,
+    lex: &Tokenizer<'_>,
+) -> Result<LamModule, ParseError> {
+    parse_module_unresolved_with_frontend(src, source_file, Frontend::new(lex))
+}
+
+/// Parse one file with the selected frontend passes.
+/// Leave `uses` and dependencies unresolved.
+pub fn parse_module_unresolved_with_frontend(
+    src: &str,
+    source_file: Option<&str>,
+    frontend: Frontend<'_>,
+) -> Result<LamModule, ParseError> {
+    Ok(parse_module_unresolved_with_spans(src, source_file, Some(&frontend))?.0)
 }
 
 fn reject_attrs_on(attrs: &KernelAttrs, what: &str, span: Span) -> Result<(), ParseError> {
@@ -54,25 +135,77 @@ fn reject_attrs_on(attrs: &KernelAttrs, what: &str, span: Span) -> Result<(), Pa
     Ok(())
 }
 
+fn expansion_registry<'a>(
+    frontend: Option<&Frontend<'a>>,
+    items: V2Registry,
+) -> ExpansionRegistry<'a> {
+    ExpansionRegistry {
+        items,
+        lex: frontend.map(|f| f.lex),
+        types: frontend.and_then(|f| f.types),
+        declarations: frontend.and_then(|f| f.declarations),
+        graph: frontend.and_then(|f| f.graph),
+        expressions: frontend.and_then(|f| f.expressions),
+        rewrites: frontend.and_then(|f| f.rewrites),
+        definitions: frontend.and_then(|f| f.definitions),
+        generics: frontend.and_then(|f| f.generics),
+        generic_planner: frontend.and_then(|f| f.generic_planner),
+        text_planner: frontend.and_then(|f| f.text_planner),
+        expansion_planner: frontend.and_then(|f| f.expansion_planner),
+        graph_definitions: frontend.and_then(|f| f.graph_definitions),
+        kernels: frontend.and_then(|f| f.kernels),
+        scalars: frontend.and_then(|f| f.scalars),
+        clauses: frontend.and_then(|f| f.clauses),
+        schedules: frontend.and_then(|f| f.schedules),
+        descriptors: frontend.and_then(|f| f.descriptors),
+        tiles: frontend.and_then(|f| f.tiles),
+        blocks: frontend.and_then(|f| f.blocks),
+        block_bindings: frontend.and_then(|f| f.block_bindings),
+        block_exprs: frontend.and_then(|f| f.block_exprs),
+        block_flow: frontend.and_then(|f| f.block_flow),
+        block_memory: frontend.and_then(|f| f.block_memory),
+        block_tiles: frontend.and_then(|f| f.block_tiles),
+        block_views: frontend.and_then(|f| f.block_views),
+        block_helpers: frontend.and_then(|f| f.block_helpers),
+        inline_renamer: frontend.and_then(|f| f.inline_renamer),
+        inline_planner: frontend.and_then(|f| f.inline_planner),
+        signature_checker: frontend.and_then(|f| f.signature_checker),
+        constant_evaluator: frontend.and_then(|f| f.constant_evaluator),
+        value_evaluator: frontend.and_then(|f| f.value_evaluator),
+    }
+}
+
 fn parse_module_unresolved_with_spans(
     src: &str,
     source_file: Option<&str>,
+    frontend: Option<&Frontend<'_>>,
 ) -> Result<(LamModule, Vec<(usize, Span)>), ParseError> {
-    parse_module_unresolved_with_spans_v2(src, source_file, &V2Registry::default())
+    let (tokens, items) = frontend::read_module(src, frontend)?;
+    parse_module_tokens(
+        src,
+        source_file,
+        tokens,
+        items,
+        frontend,
+        V2Registry::default(),
+    )
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "Top-level .lam module dispatcher handling mod/import/prelude/type/fn/codec/kernel/export/graph/rewrite."
 )]
-fn parse_module_unresolved_with_spans_v2(
+fn parse_module_tokens(
     src: &str,
     source_file: Option<&str>,
-    inherited_v2: &V2Registry,
+    tokens: Vec<Token>,
+    mut items: Option<ModuleItems>,
+    frontend: Option<&Frontend<'_>>,
+    registry: V2Registry,
 ) -> Result<(LamModule, Vec<(usize, Span)>), ParseError> {
-    let tokens = tokenize(src)?;
     let mut parser = Parser::new(tokens, source_file.map(ToOwned::to_owned));
-    parser.v2_registry = inherited_v2.clone();
+    parser.v2_registry = expansion_registry(frontend, registry);
+    let route = frontend.and_then(|f| f.route);
     let mut module = LamModule::default();
     let mut prelude_spans: BTreeMap<String, Span> = BTreeMap::new();
     let mut fn_spans: BTreeMap<String, Span> = BTreeMap::new();
@@ -83,109 +216,76 @@ fn parse_module_unresolved_with_spans_v2(
     let mut known_kernel_names: BTreeSet<String> = BTreeSet::new();
 
     while !parser.at_eof() {
-        let kw_pos = generics::skip_attr_tokens(&parser.tokens, parser.pos);
-        if v2::is_fn_def_at(&parser.tokens, kw_pos) {
-            let fn_span = parser.tokens[kw_pos].span;
-            let def = v2::parse::parse_fn_def(&parser.tokens, &mut parser.pos, src)?;
-            if fn_spans.insert(def.name.clone(), fn_span).is_some() {
-                return Err(ParseError::new(
-                    fn_span,
-                    format!("duplicate top-level function `{}`", def.name),
-                ));
-            }
-            parser.v2_registry.insert_fn(def.clone());
-            module.functions.push(def);
-            continue;
-        }
-        if v2::is_codec_def_at(&parser.tokens, kw_pos) {
-            let codec_span = parser.tokens[kw_pos].span;
-            let def = v2::parse::parse_codec_def(
-                &parser.tokens,
-                &mut parser.pos,
-                src,
-                &parser.v2_registry,
-            )?;
-            if codec_spans.insert(def.name.clone(), codec_span).is_some() {
-                return Err(ParseError::new(
-                    codec_span,
-                    format!("duplicate top-level `codec` `{}`", def.name),
-                ));
-            }
-            parser.v2_registry.insert_codec(def.clone());
-            module.codecs.push(def);
-            continue;
-        }
-        if generics::is_generic_kernel_at(&parser.tokens, kw_pos) {
-            let tmpl_span = parser.tokens[kw_pos].span;
-            let tmpl = generics::parse_kernel_template(&parser.tokens, &mut parser.pos, src)?;
-            if template_spans
-                .insert(tmpl.name.clone(), tmpl_span)
-                .is_some()
-            {
-                return Err(ParseError::new(
-                    tmpl_span,
-                    format!("duplicate generic kernel template `{}`", tmpl.name),
-                ));
-            }
-            module.kernel_templates.push(tmpl);
-            continue;
-        }
-        if generics::is_export_item_at(&parser.tokens, kw_pos) {
-            let exp_span = parser.tokens[kw_pos].span;
-            let item = generics::parse_export_item(&parser.tokens, &mut parser.pos)?;
-            module.exports.push(item.clone());
-            deferred_exports.push((item, exp_span));
-            continue;
-        }
-        let attrs = parser.parse_attrs()?;
-        let tok = parser.peek().clone();
-        match &tok.kind {
-            TokenKind::Ident(kw) if kw == "import" => {
-                reject_attrs_on(&attrs, "`import` directives", tok.span)?;
-                parser.cur().bump();
-                let (rel_path, _) = parser.cur().expect_string("import path")?;
-                parser.cur().expect(&TokenKind::Semi)?;
-                module.imports.push(rel_path);
-            }
-            TokenKind::Ident(kw) if kw == "mod" => {
-                reject_attrs_on(&attrs, "`mod` declarations", tok.span)?;
-                parser.cur().bump();
-                let (mod_name, _) = parser.cur().expect_ident("module name")?;
-                parser.cur().expect(&TokenKind::Semi)?;
-                module.mods.push(mod_name);
-            }
-            TokenKind::Ident(kw) if kw == "prelude" => {
-                reject_attrs_on(&attrs, "`prelude` definitions", tok.span)?;
-                let def = parser.parse_prelude()?;
-                let pkey = format!("{}::{}", def.backend, def.name);
-                if prelude_spans.insert(pkey, tok.span).is_some() {
+        let (kind, span, attrs) = parser.route_item(route)?;
+        match kind {
+            ItemKind::Function => {
+                let def = parser.parse_function(src)?;
+                if fn_spans.insert(def.name.clone(), span).is_some() {
                     return Err(ParseError::new(
-                        tok.span,
-                        format!(
-                            "duplicate `prelude {}` definition `{}`",
-                            def.backend, def.name
-                        ),
+                        span,
+                        format!("duplicate top-level function `{}`", def.name),
                     ));
                 }
-                module.preludes.push(def);
+                parser.v2_registry.items.insert_fn(def.clone());
+                module.functions.push(def);
             }
-            TokenKind::Ident(kw) if kw == "type" => {
-                reject_attrs_on(&attrs, "`type` alias declarations", tok.span)?;
-                let scope = parser.module_type_aliases.clone();
-                let alias = parser.parse_type_alias(&scope)?;
-                if parser
-                    .module_type_aliases
-                    .insert(alias.name.clone(), alias.clone())
-                    .is_some()
-                {
+            ItemKind::Codec => {
+                let def = parser.parse_codec(src)?;
+                if codec_spans.insert(def.name.clone(), span).is_some() {
                     return Err(ParseError::new(
-                        tok.span,
-                        format!("duplicate top-level `type` alias `{}`", alias.name),
+                        span,
+                        format!("duplicate top-level `codec` `{}`", def.name),
                     ));
                 }
+                parser.v2_registry.items.insert_codec(def.clone());
+                module.codecs.push(def);
+            }
+            ItemKind::Template => {
+                let tmpl = parser.parse_template(src)?;
+                if template_spans.insert(tmpl.name.clone(), span).is_some() {
+                    return Err(ParseError::new(
+                        span,
+                        format!("duplicate generic kernel template `{}`", tmpl.name),
+                    ));
+                }
+                module.kernel_templates.push(tmpl);
+            }
+            ItemKind::Export => {
+                let item = parser.parse_export(src)?;
+                module.exports.push(item.clone());
+                deferred_exports.push((item, span));
+            }
+            ItemKind::Mod | ItemKind::Import | ItemKind::Prelude => {
+                let (kw, what) = match kind {
+                    ItemKind::Import => ("import", "`import` directives"),
+                    ItemKind::Mod => ("mod", "`mod` declarations"),
+                    _ => ("prelude", "`prelude` definitions"),
+                };
+                reject_attrs_on(&attrs, what, span)?;
+                match parser.parse_module_item(kw, items.as_mut())? {
+                    ModuleItem::Import(path) => module.imports.push(path),
+                    ModuleItem::Mod(name) => module.mods.push(name),
+                    ModuleItem::Prelude(def) => {
+                        let pkey = format!("{}::{}", def.backend, def.name);
+                        if prelude_spans.insert(pkey, span).is_some() {
+                            return Err(ParseError::new(
+                                span,
+                                format!(
+                                    "duplicate `prelude {}` definition `{}`",
+                                    def.backend, def.name
+                                ),
+                            ));
+                        }
+                        module.preludes.push(def);
+                    }
+                }
+            }
+            ItemKind::Alias => {
+                reject_attrs_on(&attrs, "`type` alias declarations", span)?;
+                let alias = parser.parse_module_alias()?;
                 module.type_aliases.push(alias);
             }
-            TokenKind::Ident(kw) if kw == "kernel" => {
+            ItemKind::Kernel => {
                 let idx = module.kernels.len();
                 let prog = parser.parse_kernel_with_attrs(attrs)?;
                 known_kernel_names.insert(prog.name.clone());
@@ -195,30 +295,30 @@ fn parse_module_unresolved_with_spans_v2(
                         name: prog.name.clone(),
                         entry_symbol: prog.entry_symbol.clone(),
                         file: source_file.map(ToOwned::to_owned),
-                        line: tok.span.line,
-                        col: tok.span.col,
+                        line: span.line,
+                        col: span.col,
                         template: None,
                         template_line: None,
                         bound_args: Vec::new(),
                     },
                 );
                 module.kernels.push(prog);
-                kernel_use_spans.push((idx, tok.span));
+                kernel_use_spans.push((idx, span));
             }
-            TokenKind::Ident(kw) if kw == "graph" => {
+            ItemKind::Graph => {
                 module.graphs.push(parser.parse_graph_with_attrs(attrs)?);
             }
-            TokenKind::Ident(kw) if kw == "rewrite" => {
+            ItemKind::Rewrite => {
                 module
                     .rewrites
                     .push(parser.parse_rewrite_with_attrs(attrs)?);
             }
-            _ => {
+            ItemKind::Unknown => {
                 return Err(ParseError::new(
-                    tok.span,
+                    span,
                     format!(
                         "expected `mod`, `import`, `prelude`, `type`, `fn`, `uniform fn`, `comptime fn`, `codec`, `kernel`, `export`, `for comptime`, `comptime if`, `graph`, or `rewrite`, found {}",
-                        tok.kind.describe()
+                        parser.peek().kind.describe()
                     ),
                 ));
             }
@@ -330,7 +430,8 @@ pub fn parse_module_with_preludes(
     source_file: Option<&str>,
     extra_preludes: &[PreludeDef],
 ) -> Result<LamModule, ParseError> {
-    let (mut module, kernel_use_spans) = parse_module_unresolved_with_spans(src, source_file)?;
+    let (mut module, kernel_use_spans) =
+        parse_module_unresolved_with_spans(src, source_file, None)?;
     resolve_preludes_with_spans(&mut module, &kernel_use_spans, extra_preludes)?;
     Ok(module)
 }
@@ -347,7 +448,7 @@ pub fn parse_module_with_file(
 pub fn parse_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
     let mut state = ImportLoaderState::new();
     for &(file, src) in files {
-        let (parsed, spans) = parse_module_unresolved_with_spans(src, Some(file))
+        let (parsed, spans) = parse_module_unresolved_with_spans(src, Some(file), None)
             .map_err(|err| ParseError::new(err.span, format!("{file}: {}", err.message)))?;
         state.merge_parsed(file, parsed, spans)?;
     }
@@ -646,8 +747,7 @@ impl<'a, F: Fn(&str) -> Option<&'a str>> ImportSource for VfsSource<'a, F> {
     }
 }
 
-fn prescan_mod_and_import_directives(src: &str) -> Result<(Vec<String>, Vec<String>), ParseError> {
-    let tokens = tokenize(src)?;
+fn prescan_mod_and_import_directives(tokens: &[Token]) -> (Vec<String>, Vec<String>) {
     let mut mods = Vec::new();
     let mut imports = Vec::new();
     let mut i = 0usize;
@@ -682,7 +782,7 @@ fn prescan_mod_and_import_directives(src: &str) -> Result<(Vec<String>, Vec<Stri
         }
         i += 1;
     }
-    Ok((mods, imports))
+    (mods, imports)
 }
 
 fn load_imports_recursive<S: ImportSource>(
@@ -690,6 +790,7 @@ fn load_imports_recursive<S: ImportSource>(
     id: &S::Id,
     is_root: bool,
     state: &mut ImportLoaderState,
+    frontend: Option<&Frontend<'_>>,
 ) -> Result<(), ParseError> {
     let key = source.key(id);
     if let Some(pos) = state.visiting.iter().position(|p| p == &key) {
@@ -708,8 +809,13 @@ fn load_imports_recursive<S: ImportSource>(
     }
     let src = source.read(id)?;
     let label = source.label(id);
-    let (mods, imports) = prescan_mod_and_import_directives(&src)
-        .map_err(|err| ParseError::new(err.span, format!("{label}: {}", err.message)))?;
+    let with_file =
+        |err: ParseError| ParseError::new(err.span, format!("{label}: {}", err.message));
+    let (tokens, items) = frontend::read_module(&src, frontend).map_err(with_file)?;
+    let (mods, imports) = items.as_ref().map_or_else(
+        || prescan_mod_and_import_directives(&tokens),
+        frontend::directives,
+    );
 
     if is_root {
         state.merged.mods.clone_from(&mods);
@@ -719,17 +825,18 @@ fn load_imports_recursive<S: ImportSource>(
     state.visiting.push(key.clone());
     for mod_name in &mods {
         let target = source.resolve_mod(id, &label, mod_name)?;
-        load_imports_recursive(source, &target, false, state)?;
+        load_imports_recursive(source, &target, false, state, frontend)?;
     }
     for rel in &imports {
         let target = source.resolve_import(id, &label, rel)?;
-        load_imports_recursive(source, &target, false, state)?;
+        load_imports_recursive(source, &target, false, state, frontend)?;
     }
     state.visiting.pop();
 
-    let inherited_v2 = V2Registry::from_items(&state.merged.functions, &state.merged.codecs);
-    let (parsed, spans) = parse_module_unresolved_with_spans_v2(&src, Some(&label), &inherited_v2)
-        .map_err(|err| ParseError::new(err.span, format!("{label}: {}", err.message)))?;
+    let registry = V2Registry::from_items(&state.merged.functions, &state.merged.codecs);
+    let (parsed, spans) =
+        parse_module_tokens(&src, Some(&label), tokens, items, frontend, registry)
+            .map_err(with_file)?;
 
     state.visited.insert(key);
     state.merge_parsed(&label, parsed, spans)
@@ -738,14 +845,40 @@ fn load_imports_recursive<S: ImportSource>(
 /// Parses a `.lam` file from disk, recursively resolving `mod` / `import` without preludes.
 pub fn parse_module_with_imports_unresolved(path: &Path) -> Result<LamModule, ParseError> {
     let mut state = ImportLoaderState::new();
-    load_imports_recursive(&FsSource, &path.to_path_buf(), true, &mut state)?;
+    load_imports_recursive(&FsSource, &path.to_path_buf(), true, &mut state, None)?;
+    Ok(state.merged)
+}
+
+/// Parses a disk module without resolving preludes. Each file reached through
+/// `mod` or `import` is lexed once. Nested expansions also use `lex`.
+pub fn parse_module_with_imports_unresolved_using(
+    path: &Path,
+    lex: &Tokenizer<'_>,
+) -> Result<LamModule, ParseError> {
+    parse_module_with_imports_unresolved_with_frontend(path, Frontend::new(lex))
+}
+
+/// Parse a disk module and its dependencies using the same frontend for
+/// each file. Discovery and parsing share one set of module items per file.
+pub fn parse_module_with_imports_unresolved_with_frontend(
+    path: &Path,
+    frontend: Frontend<'_>,
+) -> Result<LamModule, ParseError> {
+    let mut state = ImportLoaderState::new();
+    load_imports_recursive(
+        &FsSource,
+        &path.to_path_buf(),
+        true,
+        &mut state,
+        Some(&frontend),
+    )?;
     Ok(state.merged)
 }
 
 /// Parses a `.lam` file from disk, recursively resolving `mod`, `import`, and `uses` preludes.
 pub fn parse_module_with_imports(path: &Path) -> Result<LamModule, ParseError> {
     let mut state = ImportLoaderState::new();
-    load_imports_recursive(&FsSource, &path.to_path_buf(), true, &mut state)?;
+    load_imports_recursive(&FsSource, &path.to_path_buf(), true, &mut state, None)?;
     resolve_preludes_with_spans(&mut state.merged, &state.kernel_use_spans, &[])?;
     Ok(state.merged)
 }
@@ -765,6 +898,7 @@ where
         &entry_path.to_owned(),
         true,
         &mut state,
+        None,
     )?;
     resolve_preludes_with_spans(&mut state.merged, &state.kernel_use_spans, extra_preludes)?;
     Ok(state.merged)
@@ -778,12 +912,26 @@ pub fn parse_module_with_imports_vfs_unresolved<'a, F>(
 where
     F: Fn(&str) -> Option<&'a str>,
 {
+    parse_module_with_imports_vfs_unresolved_with_frontend(entry_path, lookup, None)
+}
+
+/// Parse a virtual module and all its imports with the selected frontend.
+/// Leave preludes unresolved so symbol indexing can report original locations.
+pub fn parse_module_with_imports_vfs_unresolved_with_frontend<'a, F>(
+    entry_path: &str,
+    lookup: F,
+    frontend: Option<&Frontend<'_>>,
+) -> Result<LamModule, ParseError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     let mut state = ImportLoaderState::new();
     load_imports_recursive(
         &VfsSource(lookup, std::marker::PhantomData),
         &entry_path.to_owned(),
         true,
         &mut state,
+        frontend,
     )?;
     Ok(state.merged)
 }
@@ -797,33 +945,15 @@ pub fn parse_programs(src: &str) -> Result<Vec<KernelProgram>, ParseError> {
 // Core Parser State & Shared Helpers
 // ============================================================================
 
-pub(super) struct Parser {
+pub(super) struct Parser<'a> {
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
     pub(super) source_file: Option<String>,
     pub(super) module_type_aliases: BTreeMap<String, TypeAliasDef>,
-    pub(super) v2_registry: V2Registry,
+    pub(super) v2_registry: ExpansionRegistry<'a>,
 }
 
 #[derive(Default)]
-pub(super) struct KernelAttrs {
-    pub(super) doc: Option<String>,
-    pub(super) entry: Option<String>,
-    pub(super) op_doc: Option<String>,
-    pub(super) pdl: Option<PdlPolicy>,
-    pub(super) occupancy: Option<OccupancyContract>,
-}
-
-impl KernelAttrs {
-    const fn has_any(&self) -> bool {
-        self.doc.is_some()
-            || self.entry.is_some()
-            || self.op_doc.is_some()
-            || self.pdl.is_some()
-            || self.occupancy.is_some()
-    }
-}
-
 pub(super) struct ParsedParams {
     pub(super) args: Vec<KernelArgSpec>,
     pub(super) scalar_params: Vec<(String, String)>,
@@ -831,14 +961,36 @@ pub(super) struct ParsedParams {
     pub(super) raw_order: Vec<bool>,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>, source_file: Option<String>) -> Self {
+impl Parser<'_> {
+    pub(super) fn parse_module_alias(&mut self) -> Result<TypeAliasDef, ParseError> {
+        let site = self.peek().span;
+        let scope = self.module_type_aliases.clone();
+        let alias = self.parse_type_alias(&scope)?;
+        if self
+            .module_type_aliases
+            .insert(alias.name.clone(), alias.clone())
+            .is_some()
+        {
+            return Err(ParseError::new(
+                site,
+                format!("duplicate top-level `type` alias `{}`", alias.name),
+            ));
+        }
+        Ok(alias)
+    }
+
+    pub(super) fn parse_host_graph(&mut self) -> Result<GraphDef, ParseError> {
+        let attrs = self.parse_attrs()?;
+        self.parse_graph_with_attrs(attrs)
+    }
+
+    pub(super) fn new(tokens: Vec<Token>, source_file: Option<String>) -> Self {
         Self {
             tokens,
             pos: 0,
             source_file,
             module_type_aliases: BTreeMap::new(),
-            v2_registry: V2Registry::default(),
+            v2_registry: ExpansionRegistry::default(),
         }
     }
 
@@ -885,44 +1037,6 @@ impl Parser {
         Ok(())
     }
 
-    /// Parses positional or `key = value` call arguments inside `(...)` (caller consumes `(` and `)`).
-    pub(super) fn parse_call_args(
-        &mut self,
-        what: &str,
-        span: Span,
-        positional_keys: &[&str],
-        mut handle: impl FnMut(&mut Self, &str, Span) -> Result<(), ParseError>,
-    ) -> Result<(), ParseError> {
-        let mut pos_idx = 0usize;
-        while !self.at(&TokenKind::RParen) {
-            if matches!(&self.peek().kind, TokenKind::Ident(_))
-                && self.peek_next().kind == TokenKind::Eq
-            {
-                let (key, kspan) = self.cur().expect_ident(what)?;
-                self.cur().expect(&TokenKind::Eq)?;
-                handle(self, &key, kspan)?;
-            } else {
-                let &key = positional_keys.get(pos_idx).ok_or_else(|| {
-                    ParseError::new(
-                        span,
-                        format!(
-                            "`{what}` expects at most {} argument(s)",
-                            positional_keys.len()
-                        ),
-                    )
-                })?;
-                handle(self, key, span)?;
-                pos_idx += 1;
-            }
-            if self.at(&TokenKind::Comma) {
-                self.cur().bump();
-            } else {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     fn parse_prelude(&mut self) -> Result<PreludeDef, ParseError> {
         self.cur().expect_keyword("prelude")?;
         let (backend, bspan) = self
@@ -948,343 +1062,19 @@ impl Parser {
         })
     }
 
-    fn parse_attrs(&mut self) -> Result<KernelAttrs, ParseError> {
-        let mut attrs = KernelAttrs::default();
-        while self.at(&TokenKind::Hash) {
-            self.cur().bump();
-            self.cur().expect(&TokenKind::LBracket)?;
-            let (attr_name, attr_span) = self.cur().expect_ident("attribute name")?;
-            match attr_name.as_str() {
-                "doc" | "entry" | "op_doc" => {
-                    self.cur().expect(&TokenKind::LParen)?;
-                    let (s, _) = self.cur().expect_string(&format!("{attr_name} string"))?;
-                    self.cur().expect(&TokenKind::RParen)?;
-                    let slot = match attr_name.as_str() {
-                        "doc" => &mut attrs.doc,
-                        "entry" => &mut attrs.entry,
-                        _ => &mut attrs.op_doc,
-                    };
-                    if slot.is_some() {
-                        return Err(ParseError::new(
-                            attr_span,
-                            format!("duplicate `#[{attr_name}(...)]` attribute"),
-                        ));
-                    }
-                    *slot = Some(s);
-                }
-                "pdl" => {
-                    if attrs.pdl.is_some() {
-                        return Err(ParseError::new(
-                            attr_span,
-                            "duplicate `#[pdl(...)]` attribute",
-                        ));
-                    }
-                    attrs.pdl = Some(self.parse_pdl_attr()?);
-                }
-                "occupancy" => {
-                    if attrs.occupancy.is_some() {
-                        return Err(ParseError::new(
-                            attr_span,
-                            "duplicate `#[occupancy(...)]` attribute",
-                        ));
-                    }
-                    attrs.occupancy = Some(self.parse_occupancy_attr()?);
-                }
-                other => {
-                    return Err(ParseError::new(
-                        attr_span,
-                        format!(
-                            "unknown attribute `#[{other}]`; expected `doc`, `entry`, `op_doc`, `pdl`, or `occupancy`"
-                        ),
-                    ));
-                }
-            }
-            self.cur().expect(&TokenKind::RBracket)?;
-        }
-        Ok(attrs)
-    }
-
-    fn parse_pdl_attr(&mut self) -> Result<PdlPolicy, ParseError> {
-        let mut policy = PdlPolicy {
-            enabled: true,
-            wait_after_preload: false,
-            trigger: PdlTrigger::None,
-        };
-        if !self.at(&TokenKind::LParen) {
-            return Ok(policy);
-        }
-        self.cur().bump();
-        let (mut enabled, mut wait, mut trigger) = (None, None, None);
-        self.parse_kv_until_rparen("pdl option", |p, key, kspan| {
-            match key {
-                "enabled" => set_once(&mut enabled, p.cur().expect_bool("pdl enabled")?, "enabled", kspan)?,
-                "wait_after_preload" => set_once(
-                    &mut wait,
-                    p.cur().expect_bool("wait_after_preload")?,
-                    "wait_after_preload",
-                    kspan,
-                )?,
-                "trigger" => set_once(&mut trigger, p.parse_pdl_trigger()?, "trigger", kspan)?,
-                other => {
-                    return Err(ParseError::new(
-                        kspan,
-                        format!(
-                            "unknown `#[pdl]` option `{other}`; expected `enabled`, `wait_after_preload`, or `trigger`"
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        self.cur().expect(&TokenKind::RParen)?;
-        if let Some(v) = enabled {
-            policy.enabled = v;
-        }
-        if let Some(v) = wait {
-            policy.wait_after_preload = v;
-        }
-        if let Some(v) = trigger {
-            policy.trigger = v;
-        }
-        Ok(policy)
-    }
-
-    fn parse_pdl_trigger(&mut self) -> Result<PdlTrigger, ParseError> {
-        let (ident, span) = self.cur().expect_ident("pdl trigger")?;
-        match ident.as_str() {
-            "none" => Ok(PdlTrigger::None),
-            "before_epilogue" => Ok(PdlTrigger::BeforeEpilogue),
-            "after_store" => Ok(PdlTrigger::AfterStore),
-            "early_stage" => {
-                self.cur().expect(&TokenKind::LParen)?;
-                let stage = self.cur().expect_u8("early_stage index")?;
-                self.cur().expect(&TokenKind::RParen)?;
-                Ok(PdlTrigger::EarlyStage(stage))
-            }
-            other => Err(ParseError::new(
-                span,
-                format!(
-                    "unknown pdl trigger `{other}`; expected `none`, `early_stage(N)`, `before_epilogue`, or `after_store`"
-                ),
-            )),
-        }
-    }
-
-    fn parse_occupancy_attr(&mut self) -> Result<OccupancyContract, ParseError> {
-        let mut contract = OccupancyContract::default();
-        self.cur().expect(&TokenKind::LParen)?;
-        let (mut blocks, mut regs, mut spills, mut smem, mut carveout) =
-            (None, None, None, None, None);
-        self.parse_kv_until_rparen("occupancy field", |p, key, kspan| {
-            match key {
-                "min_blocks" => {
-                    set_once(&mut blocks, p.cur().expect_u32("min_blocks")?, "min_blocks", kspan)?;
-                }
-                "max_regs" => {
-                    let v = if p.cur().at_ident("none") {
-                        p.cur().bump();
-                        None
-                    } else {
-                        Some(p.cur().expect_u32("max_regs")?)
-                    };
-                    set_once(&mut regs, v, "max_regs", kspan)?;
-                }
-                "max_spills" => {
-                    set_once(&mut spills, p.cur().expect_u32("max_spills")?, "max_spills", kspan)?;
-                }
-                "max_smem" => {
-                    set_once(&mut smem, p.cur().expect_usize("max_smem")?, "max_smem", kspan)?;
-                }
-                "smem_carveout" => {
-                    let v = if p.cur().at_ident("none") {
-                        p.cur().bump();
-                        None
-                    } else {
-                        Some(p.cur().expect_u32("smem_carveout")?)
-                    };
-                    set_once(&mut carveout, v, "smem_carveout", kspan)?;
-                }
-                other => {
-                    return Err(ParseError::new(
-                        kspan,
-                        format!(
-                            "unknown `#[occupancy]` field `{other}`; expected `min_blocks`, `max_regs`, `max_spills`, `max_smem`, or `smem_carveout`"
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        self.cur().expect(&TokenKind::RParen)?;
-        if let Some(v) = blocks {
-            contract.min_blocks_per_sm = v;
-        }
-        if let Some(v) = regs {
-            contract.max_registers = v;
-        }
-        if let Some(v) = spills {
-            contract.max_spills = v;
-        }
-        if let Some(v) = smem {
-            contract.max_dynamic_smem = v;
-        }
-        if let Some(v) = carveout {
-            contract.smem_carveout = v;
-        }
-        Ok(contract)
-    }
-
-    pub(super) fn parse_param_list(&mut self) -> Result<ParsedParams, ParseError> {
-        self.cur().expect(&TokenKind::LParen)?;
-        let mut args = Vec::new();
-        let mut scalars = Vec::new();
-        let mut raw_order = Vec::new();
-        while !self.at(&TokenKind::RParen) {
-            let (role_kw, role_span) = self.cur().expect_ident(
-                "parameter role (`weight`, `act`, `out`, `scratch`, `state`, `meta`, or `param`)",
-            )?;
-            if role_kw == "param" {
-                let (pname, _) = self.cur().expect_ident("scalar parameter name")?;
-                self.cur().expect(&TokenKind::Colon)?;
-                let pty = self.parse_scalar_type()?;
-                scalars.push((pty, pname));
-                raw_order.push(false);
-            } else {
-                let role = parse_arg_role(&role_kw, role_span)?;
-                let mut read_only = default_read_only(role);
-                let mut layout = MemLayout::RowMajor;
-                if self.at(&TokenKind::LParen) {
-                    self.cur().bump();
-                    while !self.at(&TokenKind::RParen) {
-                        let (m, m_span) = self.cur().expect_ident("argument modifier")?;
-                        match m.as_str() {
-                            "const" => read_only = true,
-                            "mut" => read_only = false,
-                            "row_major" => layout = MemLayout::RowMajor,
-                            "col_major" => layout = MemLayout::ColMajor,
-                            "paired_mma" => layout = MemLayout::PairedMma,
-                            "paged_kv" => layout = MemLayout::PagedKv,
-                            other => {
-                                return Err(ParseError::new(
-                                    m_span,
-                                    format!(
-                                        "unknown argument modifier `{other}`; expected `const`, `mut`, `row_major`, `col_major`, `paired_mma`, or `paged_kv`"
-                                    ),
-                                ));
-                            }
-                        }
-                        if self.at(&TokenKind::Comma) {
-                            self.cur().bump();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.cur().expect(&TokenKind::RParen)?;
-                }
-                let (aname, _) = self.cur().expect_ident("argument name")?;
-                self.cur().expect(&TokenKind::Colon)?;
-                let (encoding, shape) = self.parse_buffer_type_spec()?;
-                args.push(KernelArgSpec {
-                    name: aname,
-                    role,
-                    encoding,
-                    layout,
-                    read_only,
-                    shape,
-                });
-                raw_order.push(true);
-            }
-            if self.at(&TokenKind::Comma) {
-                self.cur().bump();
-            } else {
-                break;
-            }
-        }
-        self.cur().expect(&TokenKind::RParen)?;
-        let saw_scalar_before_ptr = raw_order.windows(2).any(|w| !w[0] && w[1]);
-        let param_order = if saw_scalar_before_ptr {
-            raw_order.clone()
-        } else {
-            Vec::new()
-        };
-        Ok(ParsedParams {
-            args,
-            scalar_params: scalars,
-            param_order,
-            raw_order,
-        })
-    }
-
-    fn parse_buffer_type_spec(
-        &mut self,
-    ) -> Result<(QuantEncoding, Option<Vec<DimExpr>>), ParseError> {
-        if self.cur().at_ident("Tensor") {
-            let tt = self.parse_tensor_type()?;
-            return Ok((tt.dtype, Some(tt.shape)));
-        }
-        let enc = self.expect_encoding()?;
-        let shape = if self.at(&TokenKind::LBracket) {
-            self.cur().bump();
-            let mut dims = Vec::new();
-            while !self.at(&TokenKind::RBracket) {
-                dims.push(self.cur().parse_dim_expr()?);
-                if self.at(&TokenKind::Comma) {
-                    self.cur().bump();
-                } else {
-                    break;
-                }
-            }
-            self.cur().expect(&TokenKind::RBracket)?;
-            Some(dims)
-        } else {
-            None
-        };
-        Ok((enc, shape))
-    }
-
-    fn parse_scalar_type(&mut self) -> Result<String, ParseError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Ident(s) => {
-                self.cur().bump();
-                Ok(lam_scalar_to_c_type(&s).to_owned())
-            }
-            TokenKind::String(s) => {
-                self.cur().bump();
-                Ok(s)
-            }
-            _ => Err(ParseError::new(
-                tok.span,
-                format!("expected scalar type, found {}", tok.kind.describe()),
-            )),
-        }
-    }
-
-    pub(super) fn parse_dim_params(&mut self) -> Result<Vec<DimParam>, ParseError> {
-        self.cur().expect(&TokenKind::Lt)?;
-        let mut params = Vec::new();
-        while !self.at(&TokenKind::Gt) {
-            let (name, _) = self.cur().expect_ident("symbolic dimension name")?;
-            self.cur().expect(&TokenKind::Colon)?;
-            self.cur().expect_keyword("dim")?;
-            let default = if self.at(&TokenKind::Eq) {
-                self.cur().bump();
-                Some(self.cur().expect_u64("dimension default value")?.0)
-            } else {
-                None
-            };
-            params.push(DimParam { name, default });
-            if self.at(&TokenKind::Comma) {
-                self.cur().bump();
-            } else {
-                break;
-            }
-        }
-        self.cur().expect(&TokenKind::Gt)?;
-        Ok(params)
-    }
-
     pub(super) fn parse_tensor_type(&mut self) -> Result<TensorType, ParseError> {
+        if let Some(parse) = self.v2_registry.types
+            && self.cur().at_ident("Tensor")
+        {
+            return self.cur().parse_type_with(
+                parse,
+                TypeRequest::Reference,
+                |result| match result {
+                    ParsedType::Reference(super::GraphTypeRef::Tensor(ty)) => Some(ty),
+                    _ => None,
+                },
+            );
+        }
         self.cur().expect_keyword("Tensor")?;
         self.cur().expect(&TokenKind::Lt)?;
         self.cur().expect(&TokenKind::LBracket)?;
@@ -1305,14 +1095,18 @@ impl Parser {
     }
 }
 
-pub(super) const fn default_read_only(role: ArgRole) -> bool {
+/// Whether this role defaults to read-only access without a modifier.
+#[must_use]
+pub const fn default_read_only(role: ArgRole) -> bool {
     matches!(
         role,
         ArgRole::ReadOnlyWeight | ArgRole::ActivationIn | ArgRole::Metadata
     )
 }
 
-fn lam_scalar_to_c_type(ty: &str) -> &str {
+/// Convert a scalar type identifier to its C spelling. Quoted types are already verbatim.
+#[must_use]
+pub fn lam_scalar_to_c_type(ty: &str) -> &str {
     match ty {
         "i32" => "int",
         "f32" => "float",

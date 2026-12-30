@@ -1,5 +1,7 @@
 //! Expression, literal, and intrinsic call parsers for `BlockIr`.
 
+pub(super) mod events;
+
 use crate::dsl::block_ir::{
     AlignProof, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockQuantAccess, BlockReduceOp, BlockType,
     BlockUnaryOp, CodecConvertOp, QuantDecodeMode, ScalarType, VecLoadStore,
@@ -7,11 +9,16 @@ use crate::dsl::block_ir::{
 
 use super::{
     super::{ParseError, Span, lexer::TokenKind},
-    BlockParser, infer_default_access_scope, parse_scalar_type_opt, parse_vector_type_opt,
+    BlockParser, BufferBinding, TokenCursor, infer_default_access_scope, parse_scalar_type_opt,
+    parse_vector_type_opt,
 };
 
 impl BlockParser<'_> {
     pub(super) fn parse_expr(&mut self) -> Result<BlockExpr, ParseError> {
+        if let Some(parse) = self.v2_registry.block_exprs {
+            let syntax = parse(&self.cur.tokens[*self.cur.pos..])?;
+            return self.resolve_expression(syntax);
+        }
         self.parse_bin_expr(1)
     }
 
@@ -25,32 +32,7 @@ impl BlockParser<'_> {
             self.parse_unary()?
         };
 
-        loop {
-            let (op, prec, tok_count) = match self.cur.peek().kind {
-                TokenKind::OrOr => (BlockBinaryOp::Or, 1, 1),
-                TokenKind::AndAnd => (BlockBinaryOp::And, 2, 1),
-                TokenKind::EqEq => (BlockBinaryOp::Eq, 3, 1),
-                TokenKind::BangEq => (BlockBinaryOp::Ne, 3, 1),
-                TokenKind::Le => (BlockBinaryOp::Le, 3, 1),
-                TokenKind::Ge => (BlockBinaryOp::Ge, 3, 1),
-                TokenKind::Lt if self.cur.at_adjacent_shift(&TokenKind::Lt) => {
-                    (BlockBinaryOp::Shl, 7, 2)
-                }
-                TokenKind::Gt if self.cur.at_adjacent_shift(&TokenKind::Gt) => {
-                    (BlockBinaryOp::Shr, 7, 2)
-                }
-                TokenKind::Lt => (BlockBinaryOp::Lt, 3, 1),
-                TokenKind::Gt => (BlockBinaryOp::Gt, 3, 1),
-                TokenKind::Pipe => (BlockBinaryOp::BitOr, 4, 1),
-                TokenKind::Caret => (BlockBinaryOp::BitXor, 5, 1),
-                TokenKind::Amp => (BlockBinaryOp::BitAnd, 6, 1),
-                TokenKind::Plus => (BlockBinaryOp::Add, 8, 1),
-                TokenKind::Minus => (BlockBinaryOp::Sub, 8, 1),
-                TokenKind::Star => (BlockBinaryOp::Mul, 9, 1),
-                TokenKind::Slash => (BlockBinaryOp::Div, 9, 1),
-                TokenKind::Percent => (BlockBinaryOp::Rem, 9, 1),
-                _ => break,
-            };
+        while let Some((op, prec, tok_count)) = Self::binary_operator(&self.cur) {
             if prec < min_prec {
                 break;
             }
@@ -61,6 +43,30 @@ impl BlockParser<'_> {
             lhs = lhs.bin(op, rhs);
         }
         Ok(lhs)
+    }
+
+    fn binary_operator(cur: &TokenCursor<'_>) -> Option<(BlockBinaryOp, u8, usize)> {
+        Some(match cur.peek().kind {
+            TokenKind::OrOr => (BlockBinaryOp::Or, 1, 1),
+            TokenKind::AndAnd => (BlockBinaryOp::And, 2, 1),
+            TokenKind::EqEq => (BlockBinaryOp::Eq, 3, 1),
+            TokenKind::BangEq => (BlockBinaryOp::Ne, 3, 1),
+            TokenKind::Le => (BlockBinaryOp::Le, 3, 1),
+            TokenKind::Ge => (BlockBinaryOp::Ge, 3, 1),
+            TokenKind::Lt if cur.at_adjacent_shift(&TokenKind::Lt) => (BlockBinaryOp::Shl, 7, 2),
+            TokenKind::Gt if cur.at_adjacent_shift(&TokenKind::Gt) => (BlockBinaryOp::Shr, 7, 2),
+            TokenKind::Lt => (BlockBinaryOp::Lt, 3, 1),
+            TokenKind::Gt => (BlockBinaryOp::Gt, 3, 1),
+            TokenKind::Pipe => (BlockBinaryOp::BitOr, 4, 1),
+            TokenKind::Caret => (BlockBinaryOp::BitXor, 5, 1),
+            TokenKind::Amp => (BlockBinaryOp::BitAnd, 6, 1),
+            TokenKind::Plus => (BlockBinaryOp::Add, 8, 1),
+            TokenKind::Minus => (BlockBinaryOp::Sub, 8, 1),
+            TokenKind::Star => (BlockBinaryOp::Mul, 9, 1),
+            TokenKind::Slash => (BlockBinaryOp::Div, 9, 1),
+            TokenKind::Percent => (BlockBinaryOp::Rem, 9, 1),
+            _ => return None,
+        })
     }
 
     fn try_parse_target_or_dtype_predicate(&mut self) -> Result<Option<BlockExpr>, ParseError> {
@@ -167,45 +173,7 @@ impl BlockParser<'_> {
     fn parse_postfix(&mut self, mut expr: BlockExpr) -> Result<BlockExpr, ParseError> {
         loop {
             if self.cur.at(&TokenKind::Dot) && !self.cur.at_range_dots() {
-                self.cur.bump();
-                let tok = self.cur.bump();
-                let lane = match tok.kind {
-                    TokenKind::Int(n) if n < 8 => n as u8,
-                    TokenKind::Ident(ref s) => match s.as_str() {
-                        "x" => 0,
-                        "y" => 1,
-                        "z" => 2,
-                        "w" => 3,
-                        other => {
-                            return Err(ParseError::new(
-                                tok.span,
-                                format!(
-                                    "invalid vector lane `.{other}`; expected `.0`..`.7` or `.x`/`.y`/`.z`/`.w`"
-                                ),
-                            ));
-                        }
-                    },
-                    other => {
-                        return Err(ParseError::new(
-                            tok.span,
-                            format!(
-                                "expected vector lane index after `.`, found {}",
-                                other.describe()
-                            ),
-                        ));
-                    }
-                };
-                let elem_ty = match self.infer_expr_type(&expr) {
-                    BlockType::Vector { elem, .. }
-                    | BlockType::Scalar(elem)
-                    | BlockType::Array { elem, .. }
-                    | BlockType::TileFragment { elem, .. } => elem,
-                };
-                expr = BlockExpr::VecExtract {
-                    vec: Box::new(expr),
-                    elem_ty,
-                    lane,
-                };
+                expr = self.vector_lane(expr)?;
                 continue;
             }
             if self.cur.at_ident("as") {
@@ -217,6 +185,48 @@ impl BlockParser<'_> {
             break;
         }
         Ok(expr)
+    }
+
+    fn vector_lane(&mut self, expr: BlockExpr) -> Result<BlockExpr, ParseError> {
+        self.cur.bump();
+        let tok = self.cur.bump();
+        let lane = match tok.kind {
+            TokenKind::Int(n) if n < 8 => n as u8,
+            TokenKind::Ident(ref s) => match s.as_str() {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                "w" => 3,
+                other => {
+                    return Err(ParseError::new(
+                        tok.span,
+                        format!(
+                            "invalid vector lane `.{other}`; expected `.0`..`.7` or `.x`/`.y`/`.z`/`.w`"
+                        ),
+                    ));
+                }
+            },
+            other => {
+                return Err(ParseError::new(
+                    tok.span,
+                    format!(
+                        "expected vector lane index after `.`, found {}",
+                        other.describe()
+                    ),
+                ));
+            }
+        };
+        let elem_ty = match self.infer_expr_type(&expr) {
+            BlockType::Vector { elem, .. }
+            | BlockType::Scalar(elem)
+            | BlockType::Array { elem, .. }
+            | BlockType::TileFragment { elem, .. } => elem,
+        };
+        Ok(BlockExpr::VecExtract {
+            vec: Box::new(expr),
+            elem_ty,
+            lane,
+        })
     }
 
     fn parse_primary(&mut self) -> Result<BlockExpr, ParseError> {
@@ -258,7 +268,7 @@ impl BlockParser<'_> {
                     )
                 {
                     self.cur.bump();
-                    self.parse_generic_expr_call(&name, tok.span)
+                    self.parse_generic_expr_call(&name, tok.span, Self::parse_expr)
                 } else if next_kind == TokenKind::LParen {
                     self.cur.bump();
                     self.parse_call_expr(&name, tok.span)
@@ -268,20 +278,7 @@ impl BlockParser<'_> {
                     self.cur.expect(&TokenKind::LBracket)?;
                     let index = self.parse_expr()?;
                     self.cur.expect(&TokenKind::RBracket)?;
-                    let scope = infer_default_access_scope(
-                        binding.space,
-                        &index,
-                        &self.tid_vars,
-                        self.in_single_thread,
-                    );
-                    Ok(BlockExpr::Load {
-                        space: binding.space,
-                        buf: name,
-                        elem_ty: binding.elem_ty,
-                        index: Box::new(index),
-                        scope,
-                        align: AlignProof::Unaligned,
-                    })
+                    Ok(self.index_load(name, binding, index))
                 } else {
                     self.cur.bump();
                     Ok(BlockExpr::Var(name))
@@ -291,6 +288,23 @@ impl BlockParser<'_> {
                 tok.span,
                 format!("expected BlockIr expression, found {}", other.describe()),
             )),
+        }
+    }
+
+    fn index_load(&self, name: String, binding: BufferBinding, index: BlockExpr) -> BlockExpr {
+        let scope = infer_default_access_scope(
+            binding.space,
+            &index,
+            &self.tid_vars,
+            self.in_single_thread,
+        );
+        BlockExpr::Load {
+            space: binding.space,
+            buf: name,
+            elem_ty: binding.elem_ty,
+            index: Box::new(index),
+            scope,
+            align: AlignProof::Unaligned,
         }
     }
 
@@ -380,6 +394,7 @@ impl BlockParser<'_> {
         &mut self,
         fn_name: &str,
         span: Span,
+        mut nested: impl FnMut(&mut Self) -> Result<BlockExpr, ParseError>,
     ) -> Result<BlockExpr, ParseError> {
         self.cur.expect(&TokenKind::Lt)?;
         match fn_name {
@@ -395,7 +410,7 @@ impl BlockParser<'_> {
                 let (buf, buf_span) = self.cur.expect_ident("vec_load buffer")?;
                 let binding = self.lookup_buffer(&buf, buf_span)?;
                 self.cur.expect(&TokenKind::Comma)?;
-                let index = self.parse_expr()?;
+                let index = nested(self)?;
                 let default_align =
                     AlignProof::StaticMultiple(elem_ty.byte_size() * usize::from(lanes));
                 let (align, label) =
@@ -416,7 +431,7 @@ impl BlockParser<'_> {
                 let elem_ty = self.expect_scalar_type("vec_extract element type")?;
                 self.cur.expect(&TokenKind::Gt)?;
                 self.cur.expect(&TokenKind::LParen)?;
-                let vec = self.parse_expr()?;
+                let vec = nested(self)?;
                 self.cur.expect(&TokenKind::Comma)?;
                 let lane = self.cur.expect_const_u8("vec_extract lane")?;
                 self.cur.expect(&TokenKind::RParen)?;
@@ -434,7 +449,7 @@ impl BlockParser<'_> {
                 self.cur.expect(&TokenKind::Comma)?;
                 let (buf, _) = self.cur.expect_ident("load buffer")?;
                 self.cur.expect(&TokenKind::Comma)?;
-                let index = self.parse_expr()?;
+                let index = nested(self)?;
                 let mut scope = infer_default_access_scope(
                     space,
                     &index,
@@ -476,15 +491,15 @@ impl BlockParser<'_> {
                 self.cur.expect(&TokenKind::Comma)?;
                 let (scale_buf, _) = self.cur.expect_ident("quant_read scale buffer")?;
                 self.cur.expect(&TokenKind::Comma)?;
-                let data_base = self.parse_expr()?;
+                let data_base = nested(self)?;
                 self.cur.expect(&TokenKind::Comma)?;
-                let scale_base = self.parse_expr()?;
+                let scale_base = nested(self)?;
                 self.cur.expect(&TokenKind::Comma)?;
-                let block_index = self.parse_expr()?;
+                let block_index = nested(self)?;
                 self.cur.expect(&TokenKind::Comma)?;
-                let n_blocks = self.parse_expr()?;
+                let n_blocks = nested(self)?;
                 self.cur.expect(&TokenKind::Comma)?;
-                let elem_in_block = self.parse_expr()?;
+                let elem_in_block = nested(self)?;
 
                 let mut outer_scale = None;
                 let mut decode_mode = QuantDecodeMode::LutF32;
@@ -492,7 +507,7 @@ impl BlockParser<'_> {
                 let mut label = format!("quant_read_{data_buf}");
                 self.parse_optional_kv_args("quant_read option", |p, opt, ospan| {
                     match opt {
-                        "outer_scale" => outer_scale = Some(Box::new(p.parse_expr()?)),
+                        "outer_scale" => outer_scale = Some(Box::new(nested(p)?)),
                         "decode" => {
                             let (m, mspan) = p.cur.expect_ident("quant decode mode")?;
                             decode_mode = match m.as_str() {
@@ -543,10 +558,6 @@ impl BlockParser<'_> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses all builtin BlockIr expression calls and codec/math intrinsics."
-    )]
     fn parse_call_expr(&mut self, fn_name: &str, span: Span) -> Result<BlockExpr, ParseError> {
         self.cur.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
@@ -560,6 +571,19 @@ impl BlockParser<'_> {
         }
         self.cur.expect(&TokenKind::RParen)?;
 
+        self.resolve_call(fn_name, span, args)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Resolves all builtin BlockIr expression calls and codec/math intrinsics."
+    )]
+    fn resolve_call(
+        &mut self,
+        fn_name: &str,
+        span: Span,
+        mut args: Vec<BlockExpr>,
+    ) -> Result<BlockExpr, ParseError> {
         let expect_arity = |want: usize| -> Result<(), ParseError> {
             if args.len() == want {
                 Ok(())

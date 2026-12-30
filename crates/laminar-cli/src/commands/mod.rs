@@ -13,7 +13,12 @@ use laminar_core::{
     dsl::{KernelBody, KernelProgram, KernelStdlib, TargetArch},
     lang::{
         LamModule, PreludeDef, parse_lam_module_unresolved,
-        parse_lam_module_with_imports_unresolved, resolve_lam_preludes, typecheck_module,
+        parse_lam_module_with_imports_unresolved,
+        parser::{
+            Frontend, parse_module_unresolved_with_frontend,
+            parse_module_with_imports_unresolved_with_frontend,
+        },
+        resolve_lam_preludes, typecheck_module,
     },
 };
 
@@ -22,6 +27,8 @@ pub(crate) mod autotune;
 pub(crate) mod bench_metal;
 pub(crate) mod emit_build;
 pub(crate) mod graph_solve;
+pub(crate) mod host;
+pub(crate) mod host_tools;
 pub(crate) mod inspect_manifest;
 pub(crate) mod lsp;
 pub(crate) mod prove;
@@ -114,11 +121,25 @@ fn file_declares_any_prelude(src: &str, wanted: &BTreeSet<String>) -> bool {
     false
 }
 
+fn parse_lam_source(
+    path: &Path,
+    text: &str,
+    frontend: Option<&Frontend<'_>>,
+) -> anyhow::Result<LamModule> {
+    let label = path.display().to_string();
+    match frontend {
+        Some(frontend) => parse_module_unresolved_with_frontend(text, Some(&label), *frontend),
+        None => parse_lam_module_unresolved(text, Some(&label)),
+    }
+    .map_err(|err| anyhow::anyhow!("{label}:{err}"))
+}
+
 /// Discovers preludes from sibling `*_common.lam` (and any other sibling `*.lam` defining a
 /// requested prelude name) in the parent directories of `paths`.
-pub(crate) fn discover_sibling_preludes(
+fn discover_sibling_preludes(
     paths: &[PathBuf],
     missing: &BTreeSet<String>,
+    frontend: Option<&Frontend<'_>>,
 ) -> anyhow::Result<Vec<PreludeDef>> {
     if missing.is_empty() {
         return Ok(Vec::new());
@@ -179,8 +200,7 @@ pub(crate) fn discover_sibling_preludes(
         if !file_declares_any_prelude(&text, &remaining) {
             continue;
         }
-        let parsed = parse_lam_module_unresolved(&text, Some(&candidate.display().to_string()))
-            .map_err(|err| anyhow::anyhow!("{}:{err}", candidate.display()))?;
+        let parsed = parse_lam_source(&candidate, &text, frontend)?;
         for def in parsed.preludes {
             if missing.contains(&def.name) {
                 remaining.remove(&def.name);
@@ -208,36 +228,44 @@ pub(crate) fn load_program(
     }
     let path = Path::new(spec);
     if path.is_file() {
-        let programs = parse_lam_file(path)?;
-        ensure!(
-            !programs.is_empty(),
-            "{}: file contains no `kernel` definitions",
-            path.display()
-        );
-        if let Some(target_name) = kernel_name {
-            return programs
-                .into_iter()
-                .find(|p| p.name == target_name || kernel_entry_symbol(p) == target_name)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{}: kernel `{target_name}` not found in file",
-                        path.display()
-                    )
-                });
-        }
-        if programs.len() == 1 {
-            return Ok(programs.into_iter().next().expect("single program"));
-        }
-        let names: Vec<&str> = programs.iter().map(|p| p.name.as_str()).collect();
-        bail!(
-            "{} defines {} kernels ({}); pass `--kernel <name>` to select one",
-            path.display(),
-            names.len(),
-            names.join(", ")
-        );
+        return load_file_program(path, kernel_name, None);
     }
     bail!(
         "unknown stdlib kernel or missing .lam file {spec:?}; run `laminar list` to see available programs"
+    );
+}
+
+pub(crate) fn load_file_program(
+    path: &Path,
+    kernel_name: Option<&str>,
+    frontend: Option<&Frontend<'_>>,
+) -> anyhow::Result<KernelProgram> {
+    let programs = parse_file(path, frontend)?.kernels;
+    ensure!(
+        !programs.is_empty(),
+        "{}: file contains no `kernel` definitions",
+        path.display()
+    );
+    if let Some(target_name) = kernel_name {
+        return programs
+            .into_iter()
+            .find(|p| p.name == target_name || kernel_entry_symbol(p) == target_name)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: kernel `{target_name}` not found in file",
+                    path.display()
+                )
+            });
+    }
+    if programs.len() == 1 {
+        return Ok(programs.into_iter().next().expect("single program"));
+    }
+    let names: Vec<&str> = programs.iter().map(|p| p.name.as_str()).collect();
+    bail!(
+        "{} defines {} kernels ({}); pass `--kernel <name>` to select one",
+        path.display(),
+        names.len(),
+        names.join(", ")
     );
 }
 
@@ -263,10 +291,17 @@ pub(crate) fn load_recipe_context(
 }
 
 pub(crate) fn parse_lam_module_file(path: &Path) -> anyhow::Result<LamModule> {
-    let mut module = parse_lam_module_with_imports_unresolved(path)
-        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+    parse_file(path, None)
+}
+
+fn parse_file(path: &Path, frontend: Option<&Frontend<'_>>) -> anyhow::Result<LamModule> {
+    let mut module = match frontend {
+        Some(frontend) => parse_module_with_imports_unresolved_with_frontend(path, *frontend),
+        None => parse_lam_module_with_imports_unresolved(path),
+    }
+    .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
     let missing = collect_unresolved_prelude_names(std::slice::from_ref(&module), &[]);
-    let extra = discover_sibling_preludes(&[path.to_path_buf()], &missing)?;
+    let extra = discover_sibling_preludes(&[path.to_path_buf()], &missing, frontend)?;
     resolve_lam_preludes(&mut module, &extra)
         .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
     Ok(module)
@@ -275,18 +310,24 @@ pub(crate) fn parse_lam_module_file(path: &Path) -> anyhow::Result<LamModule> {
 /// Parses multiple `.lam` files (recursively resolving `mod`/`import` statements per file) while
 /// sharing top-level `prelude` blocks across all files (and falling back to sibling `*_common.lam`
 /// discovery for any remaining external preludes).
-pub(crate) fn parse_lam_module_files(files: &[PathBuf]) -> anyhow::Result<Vec<LamModule>> {
+fn parse_lam_module_files(
+    files: &[PathBuf],
+    frontend: Option<&Frontend<'_>>,
+) -> anyhow::Result<Vec<LamModule>> {
     let mut modules = Vec::with_capacity(files.len());
     let mut all_preludes = Vec::new();
     for path in files {
-        let parsed = parse_lam_module_with_imports_unresolved(path)
-            .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+        let parsed = match frontend {
+            Some(frontend) => parse_module_with_imports_unresolved_with_frontend(path, *frontend),
+            None => parse_lam_module_with_imports_unresolved(path),
+        }
+        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
         all_preludes.extend(parsed.preludes.iter().cloned());
         modules.push(parsed);
     }
     let missing = collect_unresolved_prelude_names(&modules, &all_preludes);
     if !missing.is_empty() {
-        all_preludes.extend(discover_sibling_preludes(files, &missing)?);
+        all_preludes.extend(discover_sibling_preludes(files, &missing, frontend)?);
     }
     for (path, module) in files.iter().zip(&mut modules) {
         resolve_lam_preludes(module, &all_preludes)
@@ -303,7 +344,7 @@ pub(crate) fn parse_lam_modules(
     let mut merged = LamModule::default();
     let mut seen_kernels: BTreeSet<String> = BTreeSet::new();
     let mut seen_preludes: BTreeSet<String> = BTreeSet::new();
-    for mut parsed in parse_lam_module_files(files)? {
+    for mut parsed in parse_lam_module_files(files, None)? {
         for p in parsed.preludes {
             let key = format!("{}::{}", p.backend, p.name);
             if seen_preludes.insert(key) {

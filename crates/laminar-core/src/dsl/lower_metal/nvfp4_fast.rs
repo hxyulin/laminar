@@ -349,7 +349,8 @@ static inline void run_m4_sk_8x16x64(
     ulong k_u64 = ulong(p.k);
     ulong k_packed = k_u64 >> 1u;
     ulong k_sc = k_u64 >> 4u;
-    uint k_tiles = (p.k + 63u) >> 6u;
+    // Only complete activation tiles are safe for a 64-wide MPP read.
+    uint k_tiles = p.k >> 6u;
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         8, 16, 64, false, true, true,
@@ -417,7 +418,7 @@ static inline void run_m4_sk_8x16x64(
             for (uint blk = 0u; blk < 2u; ++blk) {
                 uint kb = k_base + blk * 16u;
                 threadgroup half* bdst = dst + blk * 16u;
-                if (row_ok && kb < p.k) {
+                if (row_ok) {
                     uint2 wv = *reinterpret_cast<device const uint2*>(w_u8 + w_row + ulong(kb >> 1u));
                     half sf = half(e4m3_f32_lut(sc_u8[s_row + ulong(kb >> 4u)]));
                     *reinterpret_cast<threadgroup half4*>(bdst + 0u)  = decode_u16_q(wv.x) * sf;
@@ -458,6 +459,16 @@ static inline void run_m4_sk_8x16x64(
             #pragma unroll
             for (uint s = 0u; s < NSG; ++s) {
                 sum += s_red[s * 128u + lid];
+            }
+            // Finish partial tiles in complete NVFP4 groups of 16.
+            for (uint k = k_tiles * 64u; k < p.k; k += 16u) {
+                half scale = half(e4m3_f32_lut(sc_u8[ulong(out_row) * k_sc + (k >> 4u)]));
+                device const bfloat4* a = reinterpret_cast<device const bfloat4*>(x + ulong(m0 + tm) * k_u64 + k);
+                device const ushort* b = reinterpret_cast<device const ushort*>(w_u8 + ulong(out_row) * k_packed + (k >> 1u));
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    sum += dot(float4(a[j]), float4(decode_u16_q(b[j]) * scale));
+                }
             }
             float val = sum * (4.0f * p.gs2);
             ulong idx = ulong(m0 + tm) * ulong(p.n) + ulong(out_row);

@@ -7,6 +7,8 @@
 //! - [`MoeSpec`] (`RouterTopK` SigmoidBias/Softmax, `ExpertW1Act`, `ExpertGateUp`, `ExpertDownCombine`)
 //! - [`DflashSpec`] (`ConvApply`, `TopkVocab`, `SelectorScore`, `PackTaps`, `SampleTopkpVerify`)
 
+mod trellis;
+
 use std::fmt::Write as _;
 
 use crate::dsl::{
@@ -2065,7 +2067,7 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits Vulkan GLSL 4.60 CSR Gate+Up+SwiGLU for NVFP4-PE, MXFP4, AbsVQ-4D256, and AbsVQ-8D4096."
+    reason = "Emits Vulkan GLSL 4.60 CSR Gate+Up+SwiGLU for NVFP4-PE, MXFP4, AbsVQ, QTIP and T16."
 )]
 fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
     let clamp_stmt = if spec.activation == MoeActivation::ClampedSwiGlu {
@@ -2148,10 +2150,13 @@ fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
                  }}"
             );
         }
-        enc if enc.is_absvq() => {
-            let q = enc.quant_decode_spec().expect("absvq decode spec");
-            let ch_bytes = q.chunk_bytes;
-            let lane_body = vk_absvq_gate_up_lane_body(q, "lane", "xmul");
+        enc if enc.is_absvq() || enc.is_qtip_v2() || enc.is_t16() => {
+            let (ch_bytes, lane_body) = if enc.is_absvq() {
+                let q = enc.quant_decode_spec().expect("absvq decode spec");
+                (q.chunk_bytes, vk_absvq_gate_up_lane_body(q, "lane", "xmul"))
+            } else {
+                trellis::lane_body(out, enc, spec.op)
+            };
             let _ = writeln!(
                 out,
                 "shared float s_rot[256];\n\
@@ -2211,7 +2216,7 @@ fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits Vulkan GLSL 4.60 0-atomic deterministic CSR W2+Combine for NVFP4-PE, MXFP4, and AbsVQ."
+    reason = "Emits Vulkan GLSL 4.60 0-atomic deterministic CSR W2+Combine for NVFP4-PE, MXFP4, AbsVQ, QTIP and T16."
 )]
 fn emit_vk_moe_w2_combine_csr(out: &mut String, spec: &MoeSpec) {
     match spec.weight_enc {
@@ -2287,10 +2292,13 @@ fn emit_vk_moe_w2_combine_csr(out: &mut String, spec: &MoeSpec) {
                  }}"
             );
         }
-        enc if enc.is_absvq() => {
-            let q = enc.quant_decode_spec().expect("absvq decode spec");
-            let ch_bytes = q.chunk_bytes;
-            let lane_body = vk_absvq_w2_lane_body(q, "lane", "xmul");
+        enc if enc.is_absvq() || enc.is_qtip_v2() || enc.is_t16() => {
+            let (ch_bytes, lane_body) = if enc.is_absvq() {
+                let q = enc.quant_decode_spec().expect("absvq decode spec");
+                (q.chunk_bytes, vk_absvq_w2_lane_body(q, "lane", "xmul"))
+            } else {
+                trellis::lane_body(out, enc, spec.op)
+            };
             let _ = writeln!(
                 out,
                 "shared float s_tot[4][8];\n\

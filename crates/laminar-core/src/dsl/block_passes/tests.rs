@@ -71,6 +71,7 @@ mod unit {
             pdl: PdlPolicy::disabled(),
             shared_allocs: vec![SharedAlloc::new("s_buf", ScalarType::F32, 256, 0)],
             body: Vec::new(),
+            grid_exprs: None,
             scalar_source: None,
         };
         k.populate_pdl_readonly_from_abi();
@@ -189,6 +190,44 @@ mod unit {
             panic!("expected Sync");
         };
         assert_eq!(sync.synthesized.cuda_drain_async_groups, Some(0));
+    }
+
+    #[test]
+    fn async_copy_checks_each_element_offset_in_bytes() {
+        let check = |bytes, src, dst, src_global: &str, dst_shared: &str| {
+            let mut kernel = base_kernel("transfer");
+            kernel.body.push(BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                label: "transfer".to_owned(),
+                dst_shared: dst_shared.to_owned(),
+                dst_index: BlockExpr::u32_lit(dst),
+                src_global: src_global.to_owned(),
+                src_index: BlockExpr::u32_lit(src),
+                bytes,
+                align: AlignProof::StaticMultiple(bytes),
+            }));
+            crate::dsl::verify_alignment_bounds_and_codecs(&kernel)
+        };
+        // x stores bf16, s_buf stores f32. Both starting addresses are aligned.
+        for (width, src, dst) in [(4, 2, 1), (8, 4, 2), (16, 8, 4)] {
+            assert_eq!(check(width, src, dst, "x", "s_buf").unwrap().0, 1);
+        }
+        for (src, dst) in [(7, 4), (8, 3)] {
+            assert!(matches!(
+                check(16, src, dst, "x", "s_buf"),
+                Err(BlockPassError::AlignmentProofFailed { .. })
+            ));
+        }
+        for (width, from, to) in [
+            (0, "x", "s_buf"),
+            (12, "x", "s_buf"),
+            (4, "unknown", "s_buf"),
+            (4, "x", "unknown"),
+        ] {
+            assert!(matches!(
+                check(width, 0, 0, from, to),
+                Err(BlockPassError::InvalidAsyncCopy { .. })
+            ));
+        }
     }
 
     #[test]
@@ -313,6 +352,7 @@ mod unit {
                 },
                 BlockStmt::Pdl(PdlOp::Wait),
             ],
+            grid_exprs: None,
             scalar_source: None,
         };
         run_block_passes(&mut good_ro).expect("read-only PDL kernel early return is exempt");

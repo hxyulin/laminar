@@ -339,6 +339,16 @@ pub(crate) fn build_expert_group(
     mk_kernel(name, abi, launch, shared, body)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "backend-cuda",
+    feature = "backend-keel",
+    feature = "backend-metal",
+    feature = "backend-vulkan",
+    feature = "backend-rocm",
+    feature = "backend-cpu-cpp",
+    feature = "backend-level-zero",
+    feature = "backend-wgsl"
+))]
 #[path = "lower_to_block_ir_phase4_tests.rs"]
 mod tests;

@@ -818,6 +818,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "backend-metal")),
+        ignore = "requires backend-cuda, backend-metal"
+    )]
     #[test]
     fn mistral5_suite_emits_metal_and_cuda_bundles() {
         let progs = mistral5_suite_programs();

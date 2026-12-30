@@ -1,0 +1,154 @@
+mod text {
+    fn part(kind: u32, start: u32, end: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(kind)?;
+        out.push(start - 3)?;
+        out.push(end - 3)?;
+        return end;
+    }
+
+    fn expression_end(data: &[u8], start: u32) -> u32 {
+        let mut depth = 1;
+        let mut i = start;
+        while i < data.len() {
+            depth = depth + (data[i] == 123) - (data[i] == 125);
+            if depth == 0 {
+                return i;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn scan(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        out.push(TextResult::Parts)?;
+        let mut i = 3;
+        let mut start = i;
+        while i < data.len() {
+            let c = data[i];
+            if (c == 123) + (c == 125) {
+                if i > start {
+                    part(TextPart::Literal, start, i, &mut out);
+                }
+                let mut doubled = 0;
+                if i + 1 < data.len() {
+                    doubled = data[i + 1] == c;
+                }
+                if doubled {
+                    i = part(TextPart::Escape, i, i + 2, &mut out);
+                } else {
+                    if c == 125 {
+                        part(TextPart::Unmatched, i, i + 1, &mut out);
+                        return out.len();
+                    }
+                    let end = expression_end(&data, i + 1);
+                    if end == data.len() {
+                        part(TextPart::Unterminated, i, end, &mut out);
+                        return out.len();
+                    }
+                    i = part(TextPart::Expression, i + 1, end, &mut out) + 1;
+                }
+                start = i;
+            } else {
+                i = i + 1;
+            }
+        }
+        if i > start {
+            part(TextPart::Literal, start, i, &mut out);
+        }
+        return out.len();
+    }
+
+    fn decimal(data: &[u8], pos: u32, out: &mut Vec<u32>) -> u32 {
+        let negative = data[pos + 7] >= 128;
+        if negative {
+            out.push(45)?;
+        }
+        let start = out.len();
+        out.push(48)?;
+        let mut i = 8;
+        while i > 0 {
+            i = i - 1;
+            let mut carry = data[pos + i];
+            if negative {
+                carry = 255 - carry + (i == 0);
+            }
+            let mut j = start;
+            while j < out.len() {
+                carry = carry + (out[j] - 48) * 256;
+                out[j] = 48 + carry % 10;
+                carry = carry / 10;
+                j = j + 1;
+            }
+            while carry {
+                out.push(48 + carry % 10)?;
+                carry = carry / 10;
+            }
+        }
+        let mut left = start;
+        let mut right = out.len() - 1;
+        while left < right {
+            let digit = out[left];
+            out[left] = out[right];
+            out[right] = digit;
+            left = left + 1;
+            right = right - 1;
+        }
+        return out.len();
+    }
+
+    fn render(data: &[u8], pos: u32, end: u32, out: &mut Vec<u32>) -> u32 {
+        let kind = data[pos];
+        let start = pos + 5;
+        if kind == ConstantKind::Int {
+            return decimal(&data, start, &mut out);
+        }
+        if kind == ConstantKind::Bool {
+            if data[start] {
+                out.push_str("true")?;
+            } else {
+                out.push_str("false")?;
+            }
+            return out.len();
+        }
+        let mut i = start;
+        while i < end {
+            out.push(data[i])?;
+            i = i + 1;
+        }
+        return out.len();
+    }
+
+    fn plan(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 3, 413, data.len())?;
+        let op = data[2];
+        ensure(op <= TextOp::Alias, 413, 2)?;
+        out.push(28)?;
+        if op == TextOp::Scan {
+            return scan(&data, &mut out);
+        }
+        let mut end = values::operand_end(&data, 3);
+        if op == TextOp::Name {
+            ensure(data[3] == ConstantKind::Str, 413, 3)?;
+        } else {
+            ensure(end == data.len(), 413, end)?;
+        }
+        if (op == TextOp::Alias) * (data[3] < ConstantKind::Str) {
+            out.push(TextResult::Incompatible)?;
+            return out.len();
+        }
+        out.push(TextResult::Text)?;
+        render(&data, 3, end, &mut out);
+        while end < data.len() {
+            let pos = end;
+            end = values::operand_end(&data, pos);
+            out.push(95)?;
+            render(&data, pos, end, &mut out);
+        }
+        if op != TextOp::Render {
+            if values::valid_identifier(&out, 2) == 0 {
+                out[1] = TextResult::InvalidName;
+            }
+        }
+        return out.len();
+    }
+}

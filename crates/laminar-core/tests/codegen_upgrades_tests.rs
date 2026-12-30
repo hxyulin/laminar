@@ -140,6 +140,7 @@ fn stage_to_3_stages_emits_overlapped_wait_group_and_passes_4_passes() {
         pdl_readonly_buffers: BTreeSet::new(),
         shared_allocs: Vec::new(),
         body: Vec::new(),
+        grid_exprs: None,
         scalar_source: None,
     };
     let transforms = vec![
@@ -335,6 +336,7 @@ fn make_tiled_gemm_kernel(
                 guard: None,
             }),
         ],
+        grid_exprs: None,
         scalar_source: None,
     }
 }

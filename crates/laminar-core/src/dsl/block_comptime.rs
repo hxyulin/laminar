@@ -1538,16 +1538,7 @@ mod tests {
         },
         block_ir::{LaunchGeometry, SharedAlloc},
         block_passes::{BlockPassError, run_block_passes, verify_uniformity},
-        emit_block_cpu::emit_block_kernel_cpu,
-        emit_block_cuda::emit_block_kernel_cuda,
-        emit_block_keel::emit_block_kernel_keel,
-        emit_block_l0::emit_block_kernel_l0,
-        emit_block_metal::emit_block_kernel_metal,
-        emit_block_vulkan::emit_block_kernel_vulkan,
-        emit_block_wgsl::emit_block_kernel_wgsl,
-        eval_block_ir::{EvalPrecision, EvalScalar, eval_block_ir},
         memory_model::AccessScope,
-        scalar_codec::f64_to_f16,
         spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
     };
 
@@ -1818,6 +1809,35 @@ mod tests {
         assert!(matches!(err, BlockPassError::MemoryModelViolation { .. }));
     }
 
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan",
+        feature = "backend-cpu-cpp",
+        feature = "backend-level-zero",
+        feature = "backend-wgsl"
+    ))]
+    use crate::dsl::{
+        emit_block_cpu::emit_block_kernel_cpu,
+        emit_block_cuda::emit_block_kernel_cuda,
+        emit_block_keel::emit_block_kernel_keel,
+        emit_block_l0::emit_block_kernel_l0,
+        emit_block_metal::emit_block_kernel_metal,
+        emit_block_vulkan::emit_block_kernel_vulkan,
+        emit_block_wgsl::emit_block_kernel_wgsl,
+        eval_block_ir::{EvalPrecision, EvalScalar, eval_block_ir},
+        scalar_codec::f64_to_f16,
+    };
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan",
+        feature = "backend-cpu-cpp",
+        feature = "backend-level-zero",
+        feature = "backend-wgsl"
+    ))]
     #[test]
     #[expect(
         clippy::many_single_char_names,

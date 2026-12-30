@@ -1,0 +1,1493 @@
+enum Kind { Eof, Ident, Int, Float, String, Hash, LBracket, RBracket, LParen, RParen, LBrace, RBrace, Comma, Colon, Semi, Eq, Plus, Minus, Star, Slash, Percent, Dot, Bang, EqEq, BangEq, Lt, Le, Gt, Ge, AndAnd, OrOr, Amp, Pipe, Caret, Arrow, FatArrow, Question, Module, Import, Prelude, Backend, Type, Tensor, Role, CeilDiv, BlockQuant, Doc, Entry, OpDoc, Pdl, Occupancy, Enabled, Wait, Trigger, True, False, None, BeforeEpilogue, AfterStore, EarlyStage, MinBlocks, MaxRegs, MaxSpills, MaxSmem, Carveout, Scalar, Modifier, Dim, Encoding, Rewrite, Where, Bool, Dtype, Rank, MaxAbsErr, Fn, Comptime, Uniform, Mut, Buffer, Frag, Codec, Storage, GroupSize, Elems, Companions, Else, Suffix, SizeSuffix, SignedSuffix, If, Kernel, Export, As, For, In, Interp, Graph, Let, Return, CodecParam, Block, Map, ReduceRows, Contract, TiledGemm, Scan, AttentionDesc, UtilityDesc, MoeDesc, Schedule, Epilogue, Tune, Uses, Grid, Smem, Intrinsic, Cuda, Metal, Vulkan, Cpu, Arch, MinSm, Includes, Extensions, Target, Manual, Auto, Off, Helper, Body, Once, Atomic, RoundTo, RoundTarget, Zero, IntSuffix, ShiftLeft, ShiftRight, Default, SimpleOp, QuantizeOut, Clamp, Min, Max, TileField, TileType, Vectorize, Proof, StaticMultiple, RuntimeGuarded, Reduce, Cluster, L2Swizzle, RowGroup, ColGroup, WarpSpec, ProducerConsumer, Threads, Mode, ModeArg, Weight, Act, Out, RoundExpert, StateEnc, KvEnc, InEnc, OutEnc, ActEnc, TileOne, TileTwo, TileThree, TileFour, TileLoad, OptLoad, PtrLoad, FloatIdx, LoadIdx, PtrIdx, SelectIdx, NonNull, Shared, TileView, UniformIf, UniformFor, LaneIf, LaneFor, Sync, PdlWait, PdlTrigger, AsyncCopy, AsyncCommit, AsyncWait, MmaTile, CopyTile, FragZero, MmaAccum, FragStore, Local, ComptimeIf, ComptimeFor, AtomicAdd, VecStore, Store, Comment, SharedTile, Align, Offset, VecLoad, VecExtract, Load, QuantRead, Scope, OuterScale, Decode, Predicated, Label, Unaligned, Step, Shr, Unroll, Swizzle, Xor, Limit, OperandType, OperandSwizzle, DirectDst, Dynamic, Fast, Guard, Subtile, Stages, BTransposed }
+
+enum Item { None, Module, Import, Prelude, Alias, Function, Codec, Template, Export, Kernel, Graph, Rewrite }
+
+enum Issue { None, ModuleName, ImportPath, Semi, Backend, UnknownBackend, PreludeName, Open, Code, Close }
+
+enum Request { Items, Dimension, Reference, Alias, Buffer, Attributes, Parameters, Dimensions, Signature, Bindings, Return, Statement, Attribute, Rewrite, Function, Codec, Template, Export, Expression, Loop, Graph, Route, KernelHeader, KernelMember, Map, ReduceRows, ValueBody, VoidBody, Epilogue, Tune, TileSchedule, BlockSchedule, Contract, TiledGemm, Scan, Attention, Utility, Moe, TileExpr, TopStmt, BlockStmt, LaneStmt, BlockLet, BlockLocal, BlockShared, BlockExpr, FlowFor, FlowComptimeFor, FlowUniformIf, FlowLaneIf, FlowComptimeIf, FlowUniformElse, FlowLaneElse, FlowComptimeElse, MemAssign, MemIndexedStore, MemAtomicAdd, MemStore, MemVecStore, MemAsyncCopy, CopyTile, FragZero, MmaAccum, FragStore, MmaTile, MmaClause, SharedTile, TileView, CopyTileSugar, MmaAccumSugar, FragStoreSugar, FragZeroLet, HelperCall, HelperValue, HelperVoid, Inline, InlinePlan, CheckSignature, Constant, Value, Specialize, Text, Expand }
+
+enum Event { None, Int, Sym, Add, Sub, Mul, Div, CeilDiv, AliasName, Parameter, Role, RefName, Tensor, Encoding, BlockQuant, Format, Group, Shape, Doc, Entry, OpDoc, Pdl, Enabled, Wait, Trigger, Stage, Occupancy, MinBlocks, MaxRegs, MaxSpills, MaxSmem, Carveout, ScalarName, ScalarType, BufferRole, Modifier, BufferName, BufferEnd, DimName, Default, GraphParam, TypeEnd, Arrow, Binding, ReturnValue, Operator, Argument, Plus, Star, Key, String, Float, Negative, Bool, ValueEnd, RewriteName, BoolParam, Variable, CallEnd, FatArrow, Where, Tolerance, Dtype, Rank, And, Or, Begin, Attr, DocText, Inline, Uniform, Comptime, Name, Param, Amp, Mut, Scalar, Buffer, Frag, Element, Rows, Cols, ParamEnd, ReturnType, Open, Close, Codec, Storage, GroupSize, Elems, Companions, UnknownField, StorageType, Constant, CompanionRole, CompanionName, CompanionType, Kernel, Kind, Dimension, Args, ArgsEnd, Expr, ExprEnd, LiteralInt, LiteralString, LiteralBool, Ident, Assoc, Call, EndCall, Unary, Binary, Conditional, Interp, Export, Alias, Semi, For, If, Else, BindingName, Tuple, TupleEnd, In, List, ListEnd, TupleList, Exclusive, Inclusive, Dimensions, Signature, LocalAlias, Let, Bindings, Expression, Return, Values, SegmentEnd, Params, Block, Map, ReduceRows, Contract, TiledGemm, Scan, AttentionDesc, UtilityDesc, MoeDesc, Schedule, Epilogue, Tune, Uses, Grid, Smem, Intrinsic, Axis, Backend, Arch, MinSm, PdlMode, Includes, Extensions, Target, Helper, Body }
+
+enum Expected { None, Dimension, Comma, RParen, Lt, LBracket, RBracket, Gt, Encoding, Format, Group, Reference, Type, AliasName, Reserved, Parameter, Duplicate, Eq, Semi, LParen, Colon, AttrName, DocString, EntryString, OpDocString, UnknownAttr, DuplicateAttr, PdlOption, UnknownPdl, Enabled, EnabledValue, Wait, WaitValue, Trigger, UnknownTrigger, Stage, OccupancyField, UnknownOccupancy, MinBlocks, MaxRegs, MaxSpills, MaxSmem, Carveout, DuplicateField, Role, UnknownRole, Modifier, UnknownModifier, Argument, ScalarName, ScalarType, DimName, Dim, Default, Hash, GraphParam, Arrow, Binding, ReturnValue, Operator, RightOperand, TensorArg, Negative, DuplicateKey, RewriteKeyword, RewriteName, RewriteParam, RewriteParamType, TensorKeyword, LBrace, Pattern, FatArrow, RBrace, Predicate, UnknownPredicate, Le, Tolerance, Variable, DtypeOp, DtypeEncoding, RankOp, RankValue, GraphKeyword, GraphName, GraphOpen, GraphStatement, TypeAfterReturn, LetAfterReturn, DuplicateReturn, MissingReturn, KernelKeyword, KernelName, KernelMember, UnknownMember, PreludeName, SmemBytes, Backend, UnknownBackend, Option, UnknownOption, Arch, MinSm, PdlMode, UnknownMode, Include, Extension, Target, IntrinsicMember, UnknownIntrinsicMember, HelperCode, BodyCode, MissingBody }
+
+enum DefIssue { None, Comma, RParen, Lt, LBracket, RBracket, Gt, LParen, Colon, AttrName, DocString, Fn, Name, Param, ParamType, BufferType, FragType, ReturnType, LBrace, FnBody, Codec, CodecName, CodecBody, Field, StorageType, Role, Companion, CompanionType, KernelKeyword, TemplateName, GenericParam, GenericKind, DimDefault, FnReturn, UnterminatedArgs, BodyOpen, UnterminatedBody, Expression, RBrace, ElseKeyword, Member, Semi, ExportItem, ComptimeKeyword, IfKeyword, LoopName, InKeyword, Dot }
+
+enum ScalarEvent { None, Axis, Bound, Open, Close, Let, LetMut, Assign, Store, Atomic, For, Once, If, Else, EndIf, StatementCall, EndStatementCall, Semi, Return, Tail, Int, Float, NegativeFloat, Bool, Variable, Load, Index1, Index2, Unary, Binary, Shift, Select, Call, EndCall, Assoc, Round, RewindCall }
+
+enum ScalarIssue { None, MapIndex, ReduceAxis, ReduceSecond, ReduceColumn, In, Zero, Dot, Comma, LBrace, RBrace, LocalName, LocalType, Eq, Semi, LoopIndex, LParen, AtomicBuffer, LBracket, RBracket, RParen, Statement, Assignment, Expression, Member, RoundTarget, BadRoundTarget, Else, TailClose }
+
+enum TuneEvent { None, Open, Close, Param, Value, NegativeValue, Default, Where, Literal, Reference, Target, Unary, Binary, Semi }
+
+enum TuneIssue { None, LBrace, Param, In, LBracket, RBracket, Value, NegativeValue, Expression, Property, RParen, Semi }
+
+enum EpEvent { None, Open, Close, Op, Bound, Number, Encoding, Semi }
+
+enum DescEvent { None, Kind, Open, Key, Value, Triple, Argument, EndValue, Close, Semi }
+
+enum DescIssue { None, Kind, LParen, RParen, Key, Eq, Value, Gt, Encoding, Format, Group, Comma, Semi, Member, UnknownMember, Duplicate, LBrace, RBrace, Expression, Index, Compare, Intrinsic, Buffer, IndexBuffer }
+
+enum MemEvent { None, Head, Type, Space, Buffer, Bytes, Option, Dest, Semi }
+
+enum MemIssue { None, Head, Lt, Type, Gt, LParen, Space, Comma, Buffer, LBracket, RBracket, Eq, RParen, Option, Value, Dest, Semi, Bytes }
+
+enum BTileEvent { None, Head, Ident, Constant, Bool, Option, Label, DirectDst, Dynamic, Fast, Guard, Open, Semi }
+
+enum BTileIssue { None, Head, Lt, Gt, Comma, Colon, Frag, LParen, RParen, Eq, Else, Open, Semi, Ident, Constant, Bool, Option, Value, Label }
+
+enum ViewEvent { None, Head, Ident, Constant, Option, Subtile, Align, Offset, Semi }
+
+enum ViewIssue { None, Head, Lt, Gt, Comma, Colon, LParen, RParen, Eq, Dot, Subtile, Semi, Ident, Constant, Option, Value, View }
+
+enum HelperEvent { None, Call, Member, Open, Close, Semi, Return, End, Statement }
+
+enum HelperIssue { None, Head, Member, Open, Close, Semi, End }
+
+enum FlowEvent { None, Var, Type, Step, Shr, Unroll, Factor, Body, Return, Else, ElseIf }
+
+enum FlowIssue { None, Var, ComptimeVar, Type, In, Dot, Body, Semi, Close, EarlyElse, Else }
+
+enum BExprEvent { None, Begin, End, Number, Negative, Bool, Name, Predicate, Assoc, Unary, Binary, Cast, Lane, Group, CloseGroup, Call, CloseCall, Index, CloseIndex, Select, CloseSelect, Generic, CloseGeneric }
+
+enum BExprIssue { None, Expression, RParen, RBracket, LBrace, RBrace, Else, Member, Cast, Lane, Arch, Backend, Generic }
+
+enum BlockEvent { None, Shared, TileView, Let, UniformIf, UniformFor, LaneIf, LaneFor, Sync, PdlWait, PdlTrigger, AsyncCopy, AsyncCommit, AsyncWait, MmaTile, CopyTile, CopyTileSugar, FragZero, MmaAccum, MmaAccumSugar, FragStore, FragStoreSugar, Local, ComptimeIf, ComptimeFor, AtomicAdd, VecStore, Store, Comment, Assign, IndexedStore, Scope, Space, SyncKind, Pending, Text }
+
+enum BlockIssue { None, Statement, Unexpected, Collective, LParen, RParen, Semi, Comma, Text, Scope, Space, SyncKind }
+
+enum BindEvent { None, Let, Local, Shared, Mut, Name, Type, Array, Frag, Element, Length, Rows, Cols, EndArray, EndFrag, Align, Offset, Integer, Init, Value, EndInit, Eq, Semi, SharedTile }
+
+enum BindIssue { None, Keyword, Name, Colon, Type, LBracket, Element, Semi, Length, RBracket, Eq, Comma, Gt, Align, Offset, Value }
+
+enum TileEvent { None, Semi, Open, Epilogue, Body, Int, Float, Name, Unary, Binary, Buffer, Encoding, IndexInt, IndexName, IndexNeg, IndexBinary, IndexCall, NonNull, Compare, Logic, Call, EndBody, Close, Group }
+
+enum ScheduleEvent { None, Open, Close, Field, Transform, Key, Positional, Value, EndArgs, EndValue, Triple, Expr, EndExpr }
+
+enum ScheduleIssue { None, LBrace, Field, Colon, RBrace, LParen, RParen, Comma, Semi, Lt, Gt, RBracket, Value }
+
+enum EpIssue { None, LBrace, Name, LParen, RParen, Semi, UnknownOp, Gt, Encoding, Format, Group, Key, Eq, UnknownKey, Min, Max, DuplicateMin, DuplicateMax, MissingMin, MissingMax }
+
+enum InlineRegion { None, Scalar, Block, Lane }
+
+enum InlineKind { None, Inline, Uniform, Comptime }
+
+enum InlineUse { StatementHead, Statement, Value }
+
+enum InlineFormal { None, Scalar, MutScalar, BufRef, FragRef }
+
+enum InlineActual { None, Expression, Variable }
+
+enum InlineIssue { None, Uniform, Void, Depth, Arity, Reference }
+
+enum InlineBinding { None, Temporary, Alias }
+
+enum SignatureIssue { None, Uniform, Arity, Parameter, Return, Unknown }
+
+enum ConstantOp { Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, Eq, Ne, Lt, Le, Gt, Ge, And, Or }
+
+enum ConstantKind { None, Int, Bool, Str, Dtype, Codec, FnRef, Ident }
+
+enum ValueOp { Neg, Not, Coerce, Builtin, Ident, TemplateEq, TemplateNe, And, Or }
+
+enum ValueIssue { None, Incompatible, Range, UnknownBuiltin, CastArity, MinMaxArity, InvalidCast, InvalidMinMax, InvalidIdent, NeedRhs }
+
+enum ValueName { None, U32, I32, U64, I64, U16, I16, U8, I8, Bool, Str, Dtype, Ident, Min, Max }
+
+enum SpecialOp { Arguments, Coerce, Iterable, Range }
+
+enum SpecialResult { Arguments, TooMany, Value, Incompatible, OutOfRange, BindingMismatch, Bounds, Rows, Integers, Limit }
+
+enum GenericKind { None, Dtype, Codec, U32, I64, Bool, Str, Ident, Fn }
+
+enum TextOp { Scan, Render, Name, Alias }
+
+enum TextPart { Literal, Escape, Expression, Unmatched, Unterminated }
+
+enum TextResult { Parts, Text, InvalidName, Incompatible }
+
+enum ExpandOp { Scan, Emit, Branch }
+
+enum ExpandStep { Copy, Bound, Interpolate, Condition, Loop, Value, Ident, Codec }
+
+enum BranchTest { False, True, Target, Else }
+
+enum BranchAction { Skip, Inline, Else, Defer, ElseDefer }
+
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut keywords = Vec::new();
+    let mut tokens = Vec::new();
+    let mut names = Vec::new();
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    let mut request = Request::Items;
+    ensure(src.len() > 0, 404, 0)?;
+    if src[0] == 255 {
+        ensure(src.len() >= 2, 405, 1)?;
+        request = src[1];
+        ensure((request >= Request::Dimension) * (request <= Request::Expand), 405, 1)?;
+        if (request <= Request::Buffer) + (request == Request::Parameters) + (request == Request::Signature) + (request == Request::Bindings) {
+            input::type_keywords(&mut keywords);
+        }
+        if request == Request::Graph {
+            graph_items::keywords(&mut keywords);
+        } else {
+            if (request >= Request::Function) * (request <= Request::Route) {
+                definitions::keywords(&mut keywords);
+                if request >= Request::Template {
+                    generics::keywords(&mut keywords);
+                }
+            } else {
+                if (request >= Request::Statement) * (request <= Request::Rewrite) {
+                    input::expression_keywords(&mut keywords);
+                }
+            }
+        }
+        if (request >= Request::Map) * (request <= Request::VoidBody) {
+            scalars::keywords(&mut keywords);
+        }
+        if request == Request::Epilogue {
+            epilogue::keywords(&mut keywords);
+        }
+        if request == Request::Tune {
+            tuning::keywords(&mut keywords);
+        }
+        if (request >= Request::TileSchedule) * (request <= Request::BlockSchedule) {
+            schedules::keywords(&mut keywords);
+        }
+        if (request >= Request::Contract) * (request <= Request::TileExpr) {
+            input::type_operators(&mut keywords);
+            if request == Request::TileExpr {
+                tiles::keywords(&mut keywords);
+            } else {
+                descriptors::keywords(&mut keywords);
+            }
+        }
+        if (request >= Request::TopStmt) * (request <= Request::LaneStmt) {
+            blocks::keywords(&mut keywords);
+        }
+        if (request >= Request::BlockLet) * (request <= Request::BlockShared) {
+            bindings::keywords(&mut keywords);
+        }
+        if request == Request::Inline {
+            inline::keywords(&mut keywords);
+        }
+        if (request >= Request::BlockExpr) * (request <= Request::HelperVoid) {
+            block_exprs::keywords(&mut keywords);
+            block_calls::keywords(&mut keywords);
+            if (request >= Request::FlowFor) * (request <= Request::FlowComptimeElse) {
+                block_flow::keywords(&mut keywords);
+            }
+            if (request >= Request::MemAssign) * (request <= Request::MemAsyncCopy) {
+                block_memory::keywords(&mut keywords);
+            }
+            if (request >= Request::CopyTile) * (request <= Request::FragZeroLet) {
+                block_tiles::keywords(&mut keywords);
+            }
+            if (request >= Request::SharedTile) * (request <= Request::FragZeroLet) {
+                block_views::keywords(&mut keywords);
+            }
+            if request >= Request::HelperCall {
+                blocks::keywords(&mut keywords);
+            }
+        }
+        if request == Request::KernelHeader {
+            input::type_keywords(&mut keywords);
+            input::parameter_keywords(&mut keywords);
+            keywords.push(Kind::Kernel)?;
+            keywords.push_str("kernel\0")?;
+        }
+        if request == Request::KernelMember {
+            kernels::keywords(&mut keywords);
+        }
+        if request == Request::Route {
+            routing::keywords(&mut keywords);
+        }
+        if request == Request::Rewrite {
+            input::rewrite_keywords(&mut keywords);
+        }
+        if request == Request::Parameters {
+            input::parameter_keywords(&mut keywords);
+        }
+        if request == Request::Attributes {
+            input::attribute_keywords(&mut keywords);
+        }
+        if (request == Request::Dimensions) + (request == Request::Graph) + (request == Request::KernelHeader) {
+            keywords.push(Kind::Dim)?;
+            keywords.push_str("dim\0")?;
+        }
+    } else {
+        input::keywords(&mut keywords);
+    }
+    if request == Request::InlinePlan {
+        inline_plan::plan(&src, &mut out);
+    }
+    if request == Request::CheckSignature {
+        signatures::check(&src, &mut out);
+    }
+    if request == Request::Constant {
+        constant::evaluate(&src, &mut out);
+    }
+    if request == Request::Value {
+        values::evaluate(&src, &mut out);
+    }
+    if request == Request::Specialize {
+        specialize::plan(&src, &mut out);
+    }
+    if request == Request::Text {
+        text::plan(&src, &mut out);
+    }
+    if request == Request::Expand {
+        expand::plan(&src, &mut keywords, &mut tokens, &mut names, &mut seen, &mut out);
+    }
+    if request <= Request::Inline {
+        input::decode(&src, &keywords, 2 * (request != 0), &mut tokens, &mut names);
+    }
+    if request == Request::Items {
+        out.push(29)?;
+        items::scan(&tokens, &mut out);
+    }
+    if request == Request::Inline {
+        inline::expand(&src, &tokens, &names, &mut seen, &mut out);
+    }
+    if (request >= Request::HelperCall) * (request <= Request::HelperVoid) {
+        out.push(22)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let end = block_helpers::parse(request, &tokens, &mut out);
+        out[1] = end;
+    }
+    if (request >= Request::SharedTile) * (request <= Request::FragZeroLet) {
+        out.push(21)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let end = block_views::parse(request, &tokens, &mut out);
+        out[1] = end;
+    }
+    if (request >= Request::CopyTile) * (request <= Request::MmaClause) {
+        out.push(20)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let end = block_tiles::parse(request, &tokens, &mut out);
+        out[1] = end;
+    }
+    if (request >= Request::MemAssign) * (request <= Request::MemAsyncCopy) {
+        out.push(19)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let end = block_memory::parse(request, &tokens, &mut out);
+        out[1] = end;
+    }
+    if (request >= Request::FlowFor) * (request <= Request::FlowComptimeElse) {
+        out.push(18)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let end = block_flow::parse(request, &tokens, &mut out);
+        out[1] = end;
+    }
+    if request == Request::BlockExpr {
+        out.push(17)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let end = block_exprs::parse(&tokens, 0, &mut out);
+        out[1] = end;
+    }
+    if (request >= Request::TopStmt) * (request <= Request::BlockShared) {
+        out.push(16)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let mut end = 0;
+        if request >= Request::BlockLet {
+            end = bindings::parse(request, &tokens, &mut out);
+        } else {
+            end = blocks::parse(request, &tokens, &mut out);
+        }
+        out[1] = end;
+    }
+    if request == Request::Route {
+        out.push(10)?;
+        routing::parse(&tokens, &mut out);
+    }
+    if (request >= Request::KernelHeader) * (request <= Request::VoidBody) {
+        out.push(11 + (request >= Request::Map))?;
+        out.push(0)?;
+        out.push(Expected::None)?;
+        out.push(0)?;
+        let mut last = 0;
+        if request >= Request::Map {
+            last = scalars::parse(request, &tokens, &names, &mut out);
+        } else {
+            last = kernels::parse(request, &tokens, &mut out);
+        }
+        out[1] = last;
+    }
+    if (request >= Request::Contract) * (request <= Request::TileExpr) {
+        out.push(15)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let mut end = 0;
+        if request == Request::TileExpr {
+            end = tiles::parse(&tokens, &mut out);
+        } else {
+            end = descriptors::parse(request, &tokens, &mut out);
+        }
+        out[1] = end;
+    }
+    if (request >= Request::TileSchedule) * (request <= Request::BlockSchedule) {
+        out.push(14)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let end = schedules::parse(request, &tokens, &mut out);
+        out[1] = end;
+    }
+    if (request >= Request::Epilogue) * (request <= Request::Tune) {
+        out.push(13)?;
+        out.push(0)?;
+        out.push(0)?;
+        out.push(0)?;
+        let mut end = 0;
+        if request == Request::Epilogue {
+            end = epilogue::parse(&tokens, &mut out);
+        } else {
+            end = tuning::parse(&tokens, &mut out);
+        }
+        out[1] = end;
+    }
+    if (request > Request::Items) * (request < Request::Route) {
+        let declarations = (request >= Request::Attributes) + (request >= Request::Signature);
+        let graphs = (request >= Request::Statement) + (request >= Request::Rewrite);
+        let version = 2 + declarations + graphs + (request >= Request::Function) + (request >= Request::Template) + (request == Request::Graph);
+        out.push(version)?;
+        out.push(0)?;
+        out.push(Expected::None)?;
+        if (version == 3) + (version >= 5) {
+            out.push(0)?;
+        }
+        let mut end = 0;
+        if version == 2 {
+            end = types::parse(request, &src, &tokens, &names, &mut out);
+        }
+        if version == 3 {
+            end = declarations::parse(request, &tokens, &mut seen, &mut out);
+        }
+        if version == 4 {
+            end = graphs::parse(request, &tokens, 0, &mut out);
+        }
+        if version == 5 {
+            end = expressions::parse(request, &src, &tokens, &names, &mut seen, 0, &mut out);
+        }
+        if version == 6 {
+            end = rewrites::parse(&src, &tokens, &names, &mut seen, &mut out);
+        }
+        if version == 7 {
+            end = definitions::parse(request, &tokens, &mut out);
+        }
+        if version == 8 {
+            end = generics::parse(request, &tokens, &mut out);
+        }
+        if version == 9 {
+            end = graph_items::parse(&src, &tokens, &names, &mut seen, &mut out);
+        }
+        out[1] = end;
+    }
+    Ok(out)
+}
+
+mod input {
+    fn booleans(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::True)?;
+        words.push_str("true\0")?;
+        words.push(Kind::False)?;
+        words.push_str("false\0")?;
+        return words.len();
+    }
+
+    fn type_operators(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::CeilDiv)?;
+        words.push_str("ceil_div\0")?;
+        words.push(Kind::BlockQuant)?;
+        words.push_str("BlockQuant\0")?;
+        return words.len();
+    }
+
+    fn expression_keywords(words: &mut Vec<u32>) -> u32 {
+        type_operators(&mut words);
+        return literals(&mut words);
+    }
+
+    fn literals(words: &mut Vec<u32>) -> u32 {
+        booleans(&mut words);
+        words.push(Kind::Encoding)?;
+        words.push_str("f64\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("f32\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("bf16\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("f16\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("fp8_e4m3\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("int8\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("i8\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("mxfp8\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("nvfp4\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("int4_g32\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("int4_g64\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("u8\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("u16\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("i32\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("u32\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("i64\0")?;
+        words.push(Kind::Encoding)?;
+        words.push_str("u64\0")?;
+        return words.len();
+    }
+
+    fn rewrite_keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Rewrite)?;
+        words.push_str("rewrite\0")?;
+        words.push(Kind::Tensor)?;
+        words.push_str("Tensor\0")?;
+        words.push(Kind::Bool)?;
+        words.push_str("bool\0")?;
+        words.push(Kind::Where)?;
+        words.push_str("where\0")?;
+        words.push(Kind::MaxAbsErr)?;
+        words.push_str("max_abs_err\0")?;
+        words.push(Kind::Dtype)?;
+        words.push_str("dtype\0")?;
+        words.push(Kind::Rank)?;
+        words.push_str("rank\0")?;
+        return words.len();
+    }
+
+    fn attribute_keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Doc)?;
+        words.push_str("doc\0")?;
+        words.push(Kind::Entry)?;
+        words.push_str("entry\0")?;
+        words.push(Kind::OpDoc)?;
+        words.push_str("op_doc\0")?;
+        words.push(Kind::Pdl)?;
+        words.push_str("pdl\0")?;
+        words.push(Kind::Occupancy)?;
+        words.push_str("occupancy\0")?;
+        words.push(Kind::Enabled)?;
+        words.push_str("enabled\0")?;
+        words.push(Kind::Wait)?;
+        words.push_str("wait_after_preload\0")?;
+        words.push(Kind::Trigger)?;
+        words.push_str("trigger\0")?;
+        booleans(&mut words);
+        words.push(Kind::None)?;
+        words.push_str("none\0")?;
+        words.push(Kind::BeforeEpilogue)?;
+        words.push_str("before_epilogue\0")?;
+        words.push(Kind::AfterStore)?;
+        words.push_str("after_store\0")?;
+        words.push(Kind::EarlyStage)?;
+        words.push_str("early_stage\0")?;
+        words.push(Kind::MinBlocks)?;
+        words.push_str("min_blocks\0")?;
+        words.push(Kind::MaxRegs)?;
+        words.push_str("max_regs\0")?;
+        words.push(Kind::MaxSpills)?;
+        words.push_str("max_spills\0")?;
+        words.push(Kind::MaxSmem)?;
+        words.push_str("max_smem\0")?;
+        words.push(Kind::Carveout)?;
+        words.push_str("smem_carveout\0")?;
+        return words.len();
+    }
+
+    fn parameter_keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Scalar)?;
+        words.push_str("param\0")?;
+        words.push(Kind::Modifier)?;
+        words.push_str("const\0")?;
+        words.push(Kind::Modifier)?;
+        words.push_str("mut\0")?;
+        words.push(Kind::Modifier)?;
+        words.push_str("row_major\0")?;
+        words.push(Kind::Modifier)?;
+        words.push_str("col_major\0")?;
+        words.push(Kind::Modifier)?;
+        words.push_str("paired_mma\0")?;
+        words.push(Kind::Modifier)?;
+        words.push_str("paged_kv\0")?;
+        return words.len();
+    }
+
+    fn type_keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Type)?;
+        words.push_str("type\0")?;
+        words.push(Kind::Tensor)?;
+        words.push_str("Tensor\0")?;
+        type_operators(&mut words);
+        words.push(Kind::Role)?;
+        words.push_str("act\0")?;
+        words.push(Kind::Role)?;
+        words.push_str("weight\0")?;
+        words.push(Kind::Role)?;
+        words.push_str("out\0")?;
+        words.push(Kind::Role)?;
+        words.push_str("state\0")?;
+        words.push(Kind::Role)?;
+        words.push_str("scratch\0")?;
+        words.push(Kind::Role)?;
+        words.push_str("meta\0")?;
+        return words.len();
+    }
+
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Module)?;
+        words.push_str("mod\0")?;
+        words.push(Kind::Import)?;
+        words.push_str("import\0")?;
+        words.push(Kind::Prelude)?;
+        words.push_str("prelude\0")?;
+        words.push(Kind::Backend)?;
+        words.push_str("cuda\0")?;
+        words.push(Kind::Backend)?;
+        words.push_str("metal\0")?;
+        words.push(Kind::Backend)?;
+        words.push_str("vulkan\0")?;
+        words.push(Kind::Backend)?;
+        words.push_str("cpu\0")?;
+        return words.len();
+    }
+
+    fn matches(data: &[u8], offset: u32, words: &[u32], start: u32) -> u32 {
+        let mut i = 0;
+        while words[start + i] {
+            if words[start + i] != data[offset + i] {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return data[offset + i] == 0;
+    }
+
+    fn classify(data: &[u8], begin: u32, words: &[u32]) -> u32 {
+        let mut i = 0;
+        while i < words.len() {
+            if matches(&data, begin, &words, i + 1) {
+                return words[i];
+            }
+            i = i + 1;
+            while words[i] {
+                i = i + 1;
+            }
+            i = i + 1;
+        }
+        return Kind::Ident;
+    }
+
+    fn terminator(data: &[u8], begin: u32) -> u32 {
+        let mut i = begin;
+        while i < data.len() {
+            if data[i] == 0 {
+                return i;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn decode(data: &[u8], words: &[u32], offset: u32, tokens: &mut Vec<u32>, names: &mut Vec<u32>) -> u32 {
+        let mut i = offset;
+        while i < data.len() {
+            let mut tag = data[i];
+            let callable = tag == 40;
+            if tag >= 40 {
+                ensure(offset == 2, 401, i)?;
+                let scalar = (data[1] >= Request::Map) * (data[1] <= Request::VoidBody);
+                let block = (data[1] >= Request::BlockExpr) * (data[1] <= Request::HelperVoid) * (tag >= 42);
+                ensure((scalar + block) * (tag <= 44), 401, i)?;
+                if callable {
+                    tag = Kind::Ident;
+                } else {
+                    tag = Kind::Zero + (tag - 41);
+                }
+            } else {
+                if (tag >= 37) * (tag <= 39) {
+                    ensure(offset == 2, 401, i)?;
+                    ensure((data[1] >= Request::Function) * (data[1] <= Request::Loop), 401, i)?;
+                    tag = Kind::Suffix + (tag - 37);
+                } else {
+                    ensure(tag <= Kind::Question, 401, i)?;
+                }
+            }
+            i = i + 1;
+            if offset {
+                if (data[1] >= Request::Map) * (data[1] <= Request::VoidBody) {
+                    names.push(callable)?;
+                } else {
+                    names.push(i)?;
+                }
+            }
+            if tag == Kind::Ident {
+                let begin = i;
+                i = terminator(&data, begin);
+                ensure((begin < i) * (i < data.len()), 402, begin)?;
+                tokens.push(classify(&data, begin, &words))?;
+                i = i + 1;
+            } else {
+                tokens.push(tag)?;
+                if tag == Kind::Eof {
+                    ensure(i == data.len(), 403, i)?;
+                    return tokens.len();
+                }
+            }
+        }
+        ensure(0, 404, i)?;
+        return 0;
+    }
+}
+
+mod items {
+    fn scan(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut i = 0;
+        let mut depth = 0;
+        while tokens[i] != Kind::Eof {
+            let tag = tokens[i];
+            let mut next = i + 1;
+            if depth == 0 {
+                if tag == Kind::Module {
+                    next = directive(&tokens, i, Item::Module, &mut out);
+                }
+                if tag == Kind::Import {
+                    next = directive(&tokens, i, Item::Import, &mut out);
+                }
+                if tag == Kind::Prelude {
+                    next = prelude(&tokens, i, &mut out);
+                }
+            }
+            if (tag == Kind::LBrace) + (tag == Kind::LBracket) + (tag == Kind::LParen) {
+                depth = depth + 1;
+            }
+            if (tag == Kind::RBrace) + (tag == Kind::RBracket) + (tag == Kind::RParen) {
+                if depth {
+                    depth = depth - 1;
+                }
+            }
+            i = next;
+        }
+        return i;
+    }
+
+    fn ident(tag: u32) -> u32 {
+        return (tag == Kind::Ident) + (tag >= Kind::Module);
+    }
+
+    fn record(item: u32, start: u32, position: u32, issue: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(item)?;
+        out.push(start)?;
+        out.push(position)?;
+        out.push(issue)?;
+        if issue {
+            return start + 1;
+        }
+        return position;
+    }
+
+    fn directive(tokens: &[u32], i: u32, item: u32, out: &mut Vec<u32>) -> u32 {
+        let name = tokens[i + 1];
+        if (item == Item::Module) * (ident(name) == 0) {
+            return record(item, i, i + 1, Issue::ModuleName, &mut out);
+        }
+        if (item == Item::Import) * (name != Kind::String) {
+            return record(item, i, i + 1, Issue::ImportPath, &mut out);
+        }
+        if tokens[i + 2] != Kind::Semi {
+            return record(item, i, i + 2, Issue::Semi, &mut out);
+        }
+        return record(item, i, i + 3, Issue::None, &mut out);
+    }
+
+    fn prelude(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        let backend = tokens[i + 1];
+        if ident(backend) == 0 {
+            return record(Item::Prelude, i, i + 1, Issue::Backend, &mut out);
+        }
+        if backend != Kind::Backend {
+            return record(Item::Prelude, i, i + 1, Issue::UnknownBackend, &mut out);
+        }
+        if ident(tokens[i + 2]) == 0 {
+            return record(Item::Prelude, i, i + 2, Issue::PreludeName, &mut out);
+        }
+        if tokens[i + 3] != Kind::LBrace {
+            return record(Item::Prelude, i, i + 3, Issue::Open, &mut out);
+        }
+        if tokens[i + 4] != Kind::String {
+            return record(Item::Prelude, i, i + 4, Issue::Code, &mut out);
+        }
+        if tokens[i + 5] != Kind::Semi {
+            return record(Item::Prelude, i, i + 5, Issue::Semi, &mut out);
+        }
+        if tokens[i + 6] != Kind::RBrace {
+            return record(Item::Prelude, i, i + 6, Issue::Close, &mut out);
+        }
+        return record(Item::Prelude, i, i + 7, Issue::None, &mut out);
+    }
+}
+
+mod routing {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        input::keywords(&mut words);
+        words.push(Kind::Type)?;
+        words.push_str("type\0")?;
+        words.push(Kind::Graph)?;
+        words.push_str("graph\0")?;
+        words.push(Kind::Rewrite)?;
+        words.push_str("rewrite\0")?;
+        words.push(Kind::Dtype)?;
+        words.push_str("dtype\0")?;
+        words.push(Kind::CodecParam)?;
+        words.push_str("Codec\0")?;
+        return words.len();
+    }
+
+    fn route(item: u32, keyword: u32, lookahead: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(item)?;
+        out.push(keyword)?;
+        out.push(lookahead)?;
+        return lookahead;
+    }
+
+    fn parse(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let i = definitions::keyword(&tokens, 0);
+        let tag = tokens[i];
+        if tag == Kind::Kernel {
+            return kernel(&tokens, i, &mut out);
+        }
+        if (tag == Kind::Uniform) + (tag == Kind::Comptime) + (tag == Kind::For) {
+            let next = tokens[i + 1];
+            if (tag != Kind::For) * (next == Kind::Fn) {
+                return route(Item::Function, i, i + 1, &mut out);
+            }
+            if (tag == Kind::For) * (next == Kind::Comptime) + (tag == Kind::Comptime) * (next == Kind::If) {
+                return route(Item::Export, i, i + 1, &mut out);
+            }
+            return route(Item::None, i, i + 1, &mut out);
+        }
+        return route(simple(tag), i, i + (tag == Kind::Hash), &mut out);
+    }
+
+    fn simple(tag: u32) -> u32 {
+        if tag == Kind::Module {
+            return Item::Module;
+        }
+        if tag == Kind::Import {
+            return Item::Import;
+        }
+        if tag == Kind::Prelude {
+            return Item::Prelude;
+        }
+        if tag == Kind::Type {
+            return Item::Alias;
+        }
+        if tag == Kind::Fn {
+            return Item::Function;
+        }
+        if tag == Kind::Codec {
+            return Item::Codec;
+        }
+        if tag == Kind::Export {
+            return Item::Export;
+        }
+        if tag == Kind::Graph {
+            return Item::Graph;
+        }
+        if tag == Kind::Rewrite {
+            return Item::Rewrite;
+        }
+        return Item::None;
+    }
+
+    fn kernel(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if items::ident(tokens[start + 1]) == 0 {
+            return route(Item::Kernel, start, start + 1, &mut out);
+        }
+        if tokens[start + 2] != Kind::Lt {
+            return route(Item::Kernel, start, start + 2, &mut out);
+        }
+        let mut i = start + 3;
+        let mut angles = 1;
+        let mut parens = 0;
+        let mut braces = 0;
+        while tokens[i] != Kind::Eof {
+            let tag = tokens[i];
+            if (parens + braces) == 0 {
+                if angles == 1 {
+                    if (tag == Kind::Dtype) + (tag == Kind::Comptime) + (tag == Kind::CodecParam) {
+                        return route(Item::Template, start, i, &mut out);
+                    }
+                    if tag == Kind::Gt {
+                        return route(Item::Kernel, start, i, &mut out);
+                    }
+                }
+                angles = angles + (tag == Kind::Lt) - (tag == Kind::Gt);
+            }
+            parens = parens + (tag == Kind::LParen) - (tag == Kind::RParen) * (parens > 0);
+            braces = braces + (tag == Kind::LBrace) - (tag == Kind::RBrace) * (braces > 0);
+            i = i + 1;
+        }
+        return route(Item::Kernel, start, i, &mut out);
+    }
+}
+
+mod syntax {
+    fn fail(index: u32, issue: u32, out: &mut Vec<u32>) -> u32 {
+        out[2] = issue;
+        if (out[0] == 3) + (out[0] >= 5) {
+            out[3] = index;
+        }
+        return index;
+    }
+
+    fn report(end: u32, site: u32, issue: u32, out: &mut Vec<u32>) -> u32 {
+        out[2] = issue;
+        out[3] = site;
+        return end;
+    }
+
+    fn emit(event: u32, index: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(event)?;
+        out.push(index)?;
+        return index + 1;
+    }
+}
+
+mod dimension {
+    fn atom(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        if tag == Kind::Int {
+            return syntax::emit(Event::Int, start, &mut out);
+        }
+        if items::ident(tag) {
+            if (tag != Kind::CeilDiv) + (tokens[start + 1] != Kind::LParen) {
+                return syntax::emit(Event::Sym, start, &mut out);
+            }
+            let mut i = expr(&tokens, start + 2, 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::Comma, &mut out);
+            }
+            i = expr(&tokens, i + 1, 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            i = i + (tokens[i] == Kind::Comma);
+            if tokens[i] != Kind::RParen {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            syntax::emit(Event::CeilDiv, start, &mut out);
+            return i + 1;
+        }
+        if tag == Kind::LParen {
+            let end = expr(&tokens, start + 1, 1, &mut out);
+            if out[2] {
+                return end;
+            }
+            if tokens[end] != Kind::RParen {
+                return syntax::fail(end, Expected::RParen, &mut out);
+            }
+            return end + 1;
+        }
+        return syntax::fail(start, Expected::Dimension, &mut out);
+    }
+
+    fn precedence(tag: u32) -> u32 {
+        if (tag == Kind::Plus) + (tag == Kind::Minus) {
+            return 1;
+        }
+        return 2 * ((tag == Kind::Star) + (tag == Kind::Slash));
+    }
+
+    fn operation(tag: u32) -> u32 {
+        if tag == Kind::Plus {
+            return Event::Add;
+        }
+        if tag == Kind::Minus {
+            return Event::Sub;
+        }
+        if tag == Kind::Star {
+            return Event::Mul;
+        }
+        return Event::Div;
+    }
+
+    fn expr(tokens: &[u32], start: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = atom(&tokens, start, &mut out);
+        while out[2] == 0 {
+            let prec = precedence(tokens[i]);
+            if prec < minimum {
+                return i;
+            }
+            let op = i;
+            i = expr(&tokens, i + 1, prec + 1, &mut out);
+            if out[2] == 0 {
+                syntax::emit(operation(tokens[op]), op, &mut out);
+            }
+        }
+        return i;
+    }
+
+    fn list(tokens: &[u32], start: u32, close: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while tokens[i] != close {
+            i = expr(&tokens, i, 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == close {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                if close == Kind::Gt {
+                    return syntax::fail(i, Expected::Gt, &mut out);
+                }
+                return syntax::fail(i, Expected::RBracket, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+}
+
+mod types {
+    fn encoding(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, Expected::Encoding, &mut out);
+        }
+        if (tokens[start] != Kind::BlockQuant) + (tokens[start + 1] != Kind::Lt) {
+            return syntax::emit(Event::Encoding, start, &mut out);
+        }
+        syntax::emit(Event::BlockQuant, start, &mut out);
+        let mut i = start + 2;
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, Expected::Format, &mut out);
+        }
+        i = syntax::emit(Event::Format, i, &mut out);
+        if tokens[i] == Kind::Comma {
+            i = i + 1;
+            if tokens[i] != Kind::Int {
+                return syntax::fail(i, Expected::Group, &mut out);
+            }
+            i = syntax::emit(Event::Group, i, &mut out);
+            i = i + (tokens[i] == Kind::Comma);
+        }
+        if (tokens[i] != Kind::Gt) * (tokens[i] != Kind::ShiftRight) {
+            return syntax::fail(i, Expected::Gt, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn shape(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LBracket {
+            return syntax::fail(start, Expected::LBracket, &mut out);
+        }
+        syntax::emit(Event::Shape, start, &mut out);
+        return dimension::list(&tokens, start + 1, Kind::RBracket, &mut out);
+    }
+
+    fn tensor(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = syntax::emit(Event::Tensor, start, &mut out);
+        if tokens[i] != Kind::Lt {
+            return syntax::fail(i, Expected::Lt, &mut out);
+        }
+        i = shape(&tokens, i + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, Expected::Comma, &mut out);
+        }
+        i = encoding(&tokens, i + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Gt {
+            return syntax::fail(i, Expected::Gt, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn reference(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] == Kind::Tensor {
+            return tensor(&tokens, start, &mut out);
+        }
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, Expected::Reference, &mut out);
+        }
+        let i = syntax::emit(Event::RefName, start, &mut out);
+        if tokens[i] == Kind::Lt {
+            return dimension::list(&tokens, i + 1, Kind::Gt, &mut out);
+        }
+        return i;
+    }
+
+    fn same(data: &[u8], left: u32, right: u32) -> u32 {
+        let mut i = 0;
+        while data[left + i] == data[right + i] {
+            if data[left + i] == 0 {
+                return 1;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn parameters(data: &[u8], tokens: &[u32], names: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while tokens[i] != Kind::Gt {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::Parameter, &mut out);
+            }
+            let mut earlier = start;
+            while earlier < i {
+                if same(&data, names[earlier], names[i]) {
+                    return syntax::fail(i, Expected::Duplicate, &mut out);
+                }
+                earlier = earlier + 2;
+            }
+            i = syntax::emit(Event::Parameter, i, &mut out);
+            if tokens[i] == Kind::Gt {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::Gt, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn alias(data: &[u8], tokens: &[u32], names: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::Type {
+            return syntax::fail(start, Expected::Type, &mut out);
+        }
+        let name = start + 1;
+        if items::ident(tokens[name]) == 0 {
+            return syntax::fail(name, Expected::AliasName, &mut out);
+        }
+        if (tokens[name] == Kind::Tensor) + (tokens[name] == Kind::Role) {
+            return syntax::fail(name, Expected::Reserved, &mut out);
+        }
+        let mut i = syntax::emit(Event::AliasName, name, &mut out);
+        if tokens[i] == Kind::Lt {
+            i = parameters(&data, &tokens, &names, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        if tokens[i] != Kind::Eq {
+            return syntax::fail(i, Expected::Eq, &mut out);
+        }
+        i = i + 1;
+        if tokens[i] == Kind::Role {
+            i = syntax::emit(Event::Role, i, &mut out);
+        }
+        i = reference(&tokens, i, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, Expected::Semi, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn parse(request: u32, data: &[u8], tokens: &[u32], names: &[u32], out: &mut Vec<u32>) -> u32 {
+        if request == Request::Dimension {
+            return dimension::expr(&tokens, 0, 1, &mut out);
+        }
+        if request == Request::Reference {
+            return reference(&tokens, 0, &mut out);
+        }
+        if request == Request::Alias {
+            return alias(&data, &tokens, &names, 0, &mut out);
+        }
+        return buffer(&tokens, 0, &mut out);
+    }
+
+    fn buffer(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] == Kind::Tensor {
+            return tensor(&tokens, start, &mut out);
+        }
+        let end = encoding(&tokens, start, &mut out);
+        if (out[2] == 0) * (tokens[end] == Kind::LBracket) {
+            return shape(&tokens, end, &mut out);
+        }
+        return end;
+    }
+}
+
+mod declarations {
+    fn parse(request: u32, tokens: &[u32], seen: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        if request == Request::Attributes {
+            return attributes::parse(&tokens, &mut seen, &mut out);
+        }
+        if request == Request::Parameters {
+            return parameters(&tokens, 0, &mut out);
+        }
+        return dimensions(&tokens, 0, &mut out);
+    }
+
+    fn dimensions(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::Lt {
+            return syntax::fail(start, Expected::Lt, &mut out);
+        }
+        let mut i = start + 1;
+        while tokens[i] != Kind::Gt {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::DimName, &mut out);
+            }
+            i = syntax::emit(Event::DimName, i, &mut out);
+            if tokens[i] != Kind::Colon {
+                return syntax::fail(i, Expected::Colon, &mut out);
+            }
+            i = i + 1;
+            if tokens[i] != Kind::Dim {
+                return syntax::fail(i, Expected::Dim, &mut out);
+            }
+            i = i + 1;
+            if tokens[i] == Kind::Eq {
+                i = i + 1;
+                if tokens[i] != Kind::Int {
+                    return syntax::fail(i, Expected::Default, &mut out);
+                }
+                i = syntax::emit(Event::Default, i, &mut out);
+            }
+            if tokens[i] == Kind::Gt {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::Gt, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn scalar(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, Expected::ScalarName, &mut out);
+        }
+        let mut i = syntax::emit(Event::ScalarName, start, &mut out);
+        if tokens[i] != Kind::Colon {
+            return syntax::fail(i, Expected::Colon, &mut out);
+        }
+        i = i + 1;
+        if (items::ident(tokens[i]) == 0) * (tokens[i] != Kind::String) {
+            return syntax::fail(i, Expected::ScalarType, &mut out);
+        }
+        return syntax::emit(Event::ScalarType, i, &mut out);
+    }
+
+    fn modifiers(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::Modifier, &mut out);
+            }
+            if tokens[i] != Kind::Modifier {
+                return syntax::fail(i, Expected::UnknownModifier, &mut out);
+            }
+            i = syntax::emit(Event::Modifier, i, &mut out);
+            if tokens[i] == Kind::RParen {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn buffer(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::Role {
+            return syntax::fail(start, Expected::UnknownRole, &mut out);
+        }
+        let mut i = syntax::emit(Event::BufferRole, start, &mut out);
+        if tokens[i] == Kind::LParen {
+            i = modifiers(&tokens, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, Expected::Argument, &mut out);
+        }
+        i = syntax::emit(Event::BufferName, i, &mut out);
+        if tokens[i] != Kind::Colon {
+            return syntax::fail(i, Expected::Colon, &mut out);
+        }
+        i = types::buffer(&tokens, i + 1, &mut out);
+        if out[2] == 0 {
+            syntax::emit(Event::BufferEnd, i, &mut out);
+        }
+        return i;
+    }
+
+    fn parameters(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LParen {
+            return syntax::fail(start, Expected::LParen, &mut out);
+        }
+        let mut i = start + 1;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::Role, &mut out);
+            }
+            if tokens[i] == Kind::Scalar {
+                i = scalar(&tokens, i + 1, &mut out);
+            } else {
+                i = buffer(&tokens, i, &mut out);
+            }
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::RParen {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+}
+
+mod attributes {
+    fn parse(tokens: &[u32], seen: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        if tokens[0] != Kind::Hash {
+            return syntax::fail(0, Expected::Hash, &mut out);
+        }
+        while seen.len() <= Kind::Carveout {
+            seen.push(0)?;
+        }
+        let mut i = 0;
+        while tokens[i] == Kind::Hash {
+            i = i + 1;
+            if tokens[i] != Kind::LBracket {
+                return syntax::fail(i, Expected::LBracket, &mut out);
+            }
+            i = i + 1;
+            let tag = tokens[i];
+            if items::ident(tag) == 0 {
+                return syntax::fail(i, Expected::AttrName, &mut out);
+            }
+            if (tag == Kind::Pdl) + (tag == Kind::Occupancy) {
+                if seen[tag] {
+                    return syntax::fail(i, Expected::DuplicateAttr, &mut out);
+                }
+                i = options(&tokens, i, &mut seen, &mut out);
+            } else {
+                if (tag != Kind::Doc) * (tag != Kind::Entry) * (tag != Kind::OpDoc) {
+                    return syntax::fail(i, Expected::UnknownAttr, &mut out);
+                }
+                i = text(&tokens, i, seen[tag], &mut out);
+            }
+            if out[2] {
+                return i;
+            }
+            seen[tag] = 1;
+            if tokens[i] != Kind::RBracket {
+                return syntax::fail(i, Expected::RBracket, &mut out);
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn text(tokens: &[u32], start: u32, duplicate: u32, out: &mut Vec<u32>) -> u32 {
+        let mut event = Event::Doc;
+        let mut issue = Expected::DocString;
+        if tokens[start] == Kind::Entry {
+            event = Event::Entry;
+            issue = Expected::EntryString;
+        }
+        if tokens[start] == Kind::OpDoc {
+            event = Event::OpDoc;
+            issue = Expected::OpDocString;
+        }
+        if tokens[start + 1] != Kind::LParen {
+            return syntax::fail(start + 1, Expected::LParen, &mut out);
+        }
+        if tokens[start + 2] != Kind::String {
+            return syntax::fail(start + 2, issue, &mut out);
+        }
+        if tokens[start + 3] != Kind::RParen {
+            return syntax::fail(start + 3, Expected::RParen, &mut out);
+        }
+        if duplicate {
+            return syntax::report(start + 4, start, Expected::DuplicateAttr, &mut out);
+        }
+        syntax::emit(event, start + 2, &mut out);
+        return start + 4;
+    }
+
+    fn options(tokens: &[u32], start: u32, seen: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let pdl = tokens[start] == Kind::Pdl;
+        let mut i = start + 1;
+        if pdl {
+            syntax::emit(Event::Pdl, start, &mut out);
+            if tokens[i] != Kind::LParen {
+                return i;
+            }
+        } else {
+            syntax::emit(Event::Occupancy, start, &mut out);
+            if tokens[i] != Kind::LParen {
+                return syntax::fail(i, Expected::LParen, &mut out);
+            }
+        }
+        i = i + 1;
+        while tokens[i] != Kind::RParen {
+            let key = tokens[i];
+            let site = i;
+            if items::ident(key) == 0 {
+                if pdl {
+                    return syntax::fail(i, Expected::PdlOption, &mut out);
+                }
+                return syntax::fail(i, Expected::OccupancyField, &mut out);
+            }
+            i = i + 1;
+            if tokens[i] != Kind::Eq {
+                return syntax::fail(i, Expected::Eq, &mut out);
+            }
+            if pdl {
+                i = policy(&tokens, site, &mut out);
+            } else {
+                i = occupancy(&tokens, site, &mut out);
+            }
+            if out[2] {
+                return i;
+            }
+            if seen[key] {
+                return syntax::report(i, site, Expected::DuplicateField, &mut out);
+            }
+            seen[key] = 1;
+            if tokens[i] == Kind::RParen {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn policy(tokens: &[u32], site: u32, out: &mut Vec<u32>) -> u32 {
+        let key = tokens[site];
+        let i = site + 2;
+        let tag = tokens[i];
+        if key == Kind::Trigger {
+            return trigger(&tokens, i, &mut out);
+        }
+        if key == Kind::Enabled {
+            if items::ident(tag) == 0 {
+                return syntax::fail(i, Expected::Enabled, &mut out);
+            }
+            if (tag != Kind::True) * (tag != Kind::False) {
+                return syntax::fail(i, Expected::EnabledValue, &mut out);
+            }
+            return syntax::emit(Event::Enabled, i, &mut out);
+        }
+        if key == Kind::Wait {
+            if items::ident(tag) == 0 {
+                return syntax::fail(i, Expected::Wait, &mut out);
+            }
+            if (tag != Kind::True) * (tag != Kind::False) {
+                return syntax::fail(i, Expected::WaitValue, &mut out);
+            }
+            return syntax::emit(Event::Wait, i, &mut out);
+        }
+        return syntax::report(i, site, Expected::UnknownPdl, &mut out);
+    }
+
+    fn trigger(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[i];
+        if items::ident(tag) == 0 {
+            return syntax::fail(i, Expected::Trigger, &mut out);
+        }
+        if (tag == Kind::BeforeEpilogue) + (tag == Kind::AfterStore) + (tag == Kind::None) {
+            return syntax::emit(Event::Trigger, i, &mut out);
+        }
+        if tag != Kind::EarlyStage {
+            return syntax::fail(i, Expected::UnknownTrigger, &mut out);
+        }
+        syntax::emit(Event::Trigger, i, &mut out);
+        if tokens[i + 1] != Kind::LParen {
+            return syntax::fail(i + 1, Expected::LParen, &mut out);
+        }
+        if tokens[i + 2] != Kind::Int {
+            return syntax::fail(i + 2, Expected::Stage, &mut out);
+        }
+        syntax::emit(Event::Stage, i + 2, &mut out);
+        if tokens[i + 3] != Kind::RParen {
+            return syntax::fail(i + 3, Expected::RParen, &mut out);
+        }
+        return i + 4;
+    }
+
+    fn occupancy(tokens: &[u32], site: u32, out: &mut Vec<u32>) -> u32 {
+        let key = tokens[site];
+        let i = site + 2;
+        let tag = tokens[i];
+        if key == Kind::MinBlocks {
+            if tag != Kind::Int {
+                return syntax::fail(i, Expected::MinBlocks, &mut out);
+            }
+            return syntax::emit(Event::MinBlocks, i, &mut out);
+        }
+        if key == Kind::MaxRegs {
+            if (tag != Kind::Int) * (tag != Kind::None) {
+                return syntax::fail(i, Expected::MaxRegs, &mut out);
+            }
+            return syntax::emit(Event::MaxRegs, i, &mut out);
+        }
+        if key == Kind::MaxSpills {
+            if tag != Kind::Int {
+                return syntax::fail(i, Expected::MaxSpills, &mut out);
+            }
+            return syntax::emit(Event::MaxSpills, i, &mut out);
+        }
+        if key == Kind::MaxSmem {
+            if tag != Kind::Int {
+                return syntax::fail(i, Expected::MaxSmem, &mut out);
+            }
+            return syntax::emit(Event::MaxSmem, i, &mut out);
+        }
+        if key == Kind::Carveout {
+            if (tag != Kind::Int) * (tag != Kind::None) {
+                return syntax::fail(i, Expected::Carveout, &mut out);
+            }
+            return syntax::emit(Event::Carveout, i, &mut out);
+        }
+        return syntax::report(i, site, Expected::UnknownOccupancy, &mut out);
+    }
+}

@@ -261,10 +261,14 @@ fn nvfp4_fast_metal4_sk_8x16x64_fp64_parity() {
         (6, 512, 1024, 302),
         (8, 133, 528, 303),
         (11, 80, 256, 304),
+        (7, 35, 96, 305),
+        (5, 49, 112, 306),
+        (1, 17, 16, 307),
     ];
 
     for &(m, n, k, seed) in shapes {
-        let case = build_nvfp4_case(m, n, k, seed);
+        let mut case = build_nvfp4_case(m, n, k, seed);
+        case.x_bf16.extend([0x7fc0; 64]);
         let x_buf = upload_slice(&rt, &case.x_bf16);
         let w_buf = upload_slice(&rt, &case.w_u8);
         let s_buf = upload_slice(&rt, &case.sc_u8);

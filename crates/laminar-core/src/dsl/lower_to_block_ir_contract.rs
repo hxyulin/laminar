@@ -1402,6 +1402,15 @@ mod tests {
         lang::parse_lam,
     };
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-rocm"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-rocm"
+    )]
     #[test]
     fn all_contract_stdlib_geometries_lower_through_block_ir_and_verify_abi() {
         let mut progs = parse_lam(include_str!("../../../../stdlib/contract_descriptors.lam"))

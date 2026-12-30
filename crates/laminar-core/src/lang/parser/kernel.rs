@@ -1,5 +1,9 @@
 //! Kernel item parser, structured `op` declarations, and unified `intrinsic` backend blocks.
 
+mod items;
+
+pub use items::{KernelMember, KernelParser, KernelRequest, ParsedKernel};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dsl::{
@@ -60,7 +64,7 @@ fn apply_attr_schedule(mut sched: TileSchedule, attrs: &KernelAttrs) -> TileSche
     sched
 }
 
-impl Parser {
+impl Parser<'_> {
     #[expect(
         clippy::too_many_lines,
         reason = "Parses complete kernel declaration including generics, params, body variants, schedule, epilogue, tune, and intrinsics."
@@ -69,37 +73,22 @@ impl Parser {
         &mut self,
         attrs: KernelAttrs,
     ) -> Result<KernelProgram, ParseError> {
-        let kernel_span = self.cur().expect_keyword("kernel")?;
-        let (name, _) = self.cur().expect_ident("kernel name")?;
-
-        let dim_params = if self.at(&TokenKind::Lt) {
-            self.parse_dim_params()?
-        } else {
-            Vec::new()
-        };
-        let (has_param_list, parsed_params) = if self.at(&TokenKind::LParen) {
-            (true, self.parse_param_list()?)
-        } else {
-            (
-                false,
-                ParsedParams {
-                    args: Vec::new(),
-                    scalar_params: Vec::new(),
-                    param_order: Vec::new(),
-                    raw_order: Vec::new(),
-                },
-            )
-        };
+        let kernel_span = self.peek().span;
+        let items::Header {
+            name,
+            dimensions: dim_params,
+            parameters,
+        } = self.parse_kernel_header()?;
+        let has_param_list = parameters.is_some();
         let ParsedParams {
             args,
             scalar_params,
             param_order,
             raw_order,
-        } = parsed_params;
+        } = parameters.unwrap_or_default();
         let scalar_name_set: BTreeSet<String> =
             scalar_params.iter().map(|(_, n)| n.clone()).collect();
 
-        self.cur().expect(&TokenKind::LBrace)?;
         let mut structured: Option<StructuredBody> = None;
         let mut block_schedule: Option<(LaunchGeometry, PdlPolicy)> = None;
         let mut grid_exprs: Option<[DimExpr; 3]> = None;
@@ -128,12 +117,12 @@ impl Parser {
             Ok(())
         };
 
-        while !self.at(&TokenKind::RBrace) {
-            let (kw, kw_span) = self.cur().expect_ident(
-                "kernel member (`block`, `map`, `reduce_rows`, `contract`, `tiled_gemm`, `scan`, `*_desc`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`)",
-            )?;
-            match kw.as_str() {
-                "block" => {
+        loop {
+            let start = self.pos;
+            let kw_span = self.peek().span;
+            match self.parse_kernel_member()? {
+                KernelMember::Close => break,
+                KernelMember::Block => {
                     let tile_params =
                         collect_tile_params(&raw_order, &args, &scalar_params, kernel_span)?;
                     let abi = KernelAbi::from_tile_params(&tile_params);
@@ -149,7 +138,7 @@ impl Parser {
                         kw_span,
                     )?;
                 }
-                "map" => {
+                KernelMember::Map => {
                     let (dom, stmts) = scalar_parser::parse_scalar_map_block_with_v2(
                         &self.tokens,
                         &mut self.pos,
@@ -157,7 +146,7 @@ impl Parser {
                     )?;
                     set_structured(&mut structured, StructuredBody::Scalar(dom, stmts), kw_span)?;
                 }
-                "reduce_rows" => {
+                KernelMember::ReduceRows => {
                     let (dom, stmts) = scalar_parser::parse_scalar_reduce_rows_block_with_v2(
                         &self.tokens,
                         &mut self.pos,
@@ -165,19 +154,19 @@ impl Parser {
                     )?;
                     set_structured(&mut structured, StructuredBody::Scalar(dom, stmts), kw_span)?;
                 }
-                "contract" => {
+                KernelMember::Contract => {
                     let spec = self.parse_contract_block(&scalar_name_set)?;
                     set_structured(&mut structured, StructuredBody::Contract(spec), kw_span)?;
                 }
-                "tiled_gemm" => {
+                KernelMember::TiledGemm => {
                     let spec = self.parse_tiled_gemm_block(&scalar_name_set)?;
                     set_structured(&mut structured, StructuredBody::TiledGemm(spec), kw_span)?;
                 }
-                "scan" => {
+                KernelMember::Scan => {
                     let spec = self.parse_scan_block(&scalar_name_set)?;
                     set_structured(&mut structured, StructuredBody::Scan(spec), kw_span)?;
                 }
-                "attention_desc" => {
+                KernelMember::AttentionDesc => {
                     let spec = self.parse_attention_desc_block(kw_span)?;
                     set_structured(
                         &mut structured,
@@ -185,48 +174,24 @@ impl Parser {
                         kw_span,
                     )?;
                 }
-                "utility_desc" => {
+                KernelMember::UtilityDesc => {
                     let spec = self.parse_utility_desc_block(kw_span)?;
                     set_structured(&mut structured, StructuredBody::UtilityDesc(spec), kw_span)?;
                 }
-                "moe_desc" => {
+                KernelMember::MoeDesc => {
                     let spec = self.parse_moe_desc_block(kw_span)?;
                     set_structured(&mut structured, StructuredBody::MoeDesc(spec), kw_span)?;
                 }
-                "uses" => {
-                    loop {
-                        let (pname, _) = self.cur().expect_ident("prelude name")?;
+                KernelMember::Uses(names) => {
+                    for pname in names {
                         if !uses_preludes.contains(&pname) {
                             uses_preludes.push(pname);
                         }
-                        if self.at(&TokenKind::Comma) {
-                            self.cur().bump();
-                        } else {
-                            break;
-                        }
                     }
-                    self.cur().expect(&TokenKind::Semi)?;
                 }
-                "grid" => {
-                    self.cur().expect(&TokenKind::LParen)?;
-                    let gx = self.cur().parse_dim_expr()?;
-                    self.cur().expect(&TokenKind::Comma)?;
-                    let gy = self.cur().parse_dim_expr()?;
-                    self.cur().expect(&TokenKind::Comma)?;
-                    let gz = self.cur().parse_dim_expr()?;
-                    if self.at(&TokenKind::Comma) {
-                        self.cur().bump();
-                    }
-                    self.cur().expect(&TokenKind::RParen)?;
-                    self.cur().expect(&TokenKind::Semi)?;
-                    set_once(&mut grid_exprs, [gx, gy, gz], "grid", kw_span)?;
-                }
-                "smem" => {
-                    let bytes = self.cur().expect_usize("smem bytes")?;
-                    self.cur().expect(&TokenKind::Semi)?;
-                    set_once(&mut smem, bytes, "smem", kw_span)?;
-                }
-                "schedule" => {
+                KernelMember::Grid(grid) => set_once(&mut grid_exprs, grid, "grid", kw_span)?,
+                KernelMember::Smem(bytes) => set_once(&mut smem, bytes, "smem", kw_span)?,
+                KernelMember::Schedule => {
                     if schedule_parsed.is_some() || block_schedule.is_some() {
                         return Err(ParseError::new(
                             kw_span,
@@ -254,16 +219,21 @@ impl Parser {
                         )?);
                     }
                 }
-                "epilogue" => {
+                KernelMember::Epilogue => {
                     let ep = self.parse_epilogue_block()?;
                     set_once(&mut epilogue, ep, "epilogue", kw_span)?;
                 }
-                "tune" => {
+                KernelMember::Tune => {
                     let ts = self.parse_tune_block()?;
                     set_once(&mut tune_space, ts, "tune", kw_span)?;
                 }
-                "intrinsic" => {
-                    let (key, target, key_span) = self.parse_intrinsic_block()?;
+                KernelMember::Intrinsic { key, mut target } => {
+                    let key_span = self.tokens[start + 1].span;
+                    if let InlineTarget::CudaPtx { source_loc, .. }
+                    | InlineTarget::MetalMsl { source_loc, .. } = &mut target
+                    {
+                        source_loc.file.clone_from(&self.source_file);
+                    }
                     if targets.insert(key.clone(), target).is_some() {
                         return Err(ParseError::new(
                             key_span,
@@ -271,17 +241,8 @@ impl Parser {
                         ));
                     }
                 }
-                other => {
-                    return Err(ParseError::new(
-                        kw_span,
-                        format!(
-                            "unexpected kernel member `{other}`; expected `op`, `map`, `reduce_rows`, `contract`, `tiled_gemm`, `scan`, `*_desc`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
-                        ),
-                    ));
-                }
             }
         }
-        self.cur().expect(&TokenKind::RBrace)?;
 
         if let Some(sb) = structured {
             if !targets.is_empty() || !uses_preludes.is_empty() {
@@ -404,6 +365,7 @@ impl Parser {
                         pdl,
                         shared_allocs,
                         body,
+                        grid_exprs: grid_exprs.map(Box::new),
                         scalar_source: None,
                     };
                     bk.populate_pdl_readonly_from_abi();
@@ -515,7 +477,7 @@ impl Parser {
         clippy::too_many_lines,
         reason = "Unified parser for cuda/metal/vulkan/cpu intrinsic blocks."
     )]
-    fn parse_intrinsic_block(&mut self) -> Result<(String, InlineTarget, Span), ParseError> {
+    fn parse_intrinsic_block(&mut self) -> Result<KernelMember, ParseError> {
         let (family, span) = self
             .cur()
             .expect_ident("intrinsic backend (`cuda`, `metal`, `vulkan`, or `cpu`)")?;
@@ -584,7 +546,7 @@ impl Parser {
             self.parse_intrinsic_body_members(span)?;
         let key = arch_key.unwrap_or_else(|| family.clone());
         let source_loc = SourceLoc {
-            file: self.source_file.clone(),
+            file: None,
             helper_line,
             body_line,
         };
@@ -622,7 +584,7 @@ impl Parser {
                 body_code,
             },
         };
-        Ok((key, target, span))
+        Ok(KernelMember::Intrinsic { key, target })
     }
 
     fn parse_intrinsic_body_members(

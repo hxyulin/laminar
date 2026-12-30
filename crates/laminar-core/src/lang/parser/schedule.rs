@@ -13,20 +13,201 @@ use super::{
         cursor::{require_field, set_once},
         lexer::TokenKind,
     },
-    Parser,
+    Parser, ScheduleEvent as E, ScheduleEvents, ScheduleRequest, Token, TokenCursor,
 };
 
-impl Parser {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses all schedule block fields and schedule transforms."
-    )]
+/// Kernel clause selected by the preceding member keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClauseRequest {
+    /// Ordered post-accumulation operations.
+    Epilogue,
+    /// Parameter domains, defaults and constraints.
+    Tune,
+}
+
+/// A single parsed kernel clause. Its variant must match the request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParsedClause {
+    /// The operations in source order.
+    Epilogue(Vec<EpilogueOp>),
+    /// The kernel's autotuning search space.
+    Tune(TuneSpace),
+}
+
+/// Parse the braced body immediately after an `epilogue` or `tune` keyword.
+/// The input includes following members and EOF. Return the clause and the
+/// token count through its closing brace, including the opening brace.
+pub type ClauseParser<'a> =
+    dyn Fn(&[Token], ClauseRequest) -> Result<(ParsedClause, usize), ParseError> + 'a;
+
+impl Parser<'_> {
     pub(super) fn parse_schedule_block(
         &mut self,
         pdl: PdlPolicy,
         occupancy: OccupancyContract,
     ) -> Result<(TileSchedule, bool, Span), ParseError> {
-        let block_span = self.cur().expect(&TokenKind::LBrace)?;
+        let tokens = &self.tokens[self.pos..];
+        let events = self
+            .v2_registry
+            .schedules
+            .map(|parse| ScheduleEvents::new(tokens, parse(tokens, ScheduleRequest::Tile)?))
+            .transpose()?;
+        let mut pos = 0;
+        let mut reader = TileReader {
+            cur: TokenCursor::new(tokens, &mut pos),
+            events,
+        };
+        let result = reader.schedule(pdl, occupancy)?;
+        self.pos += pos;
+        Ok(result)
+    }
+
+    pub(super) fn parse_tiled_gemm_swizzle(&mut self) -> Result<TiledGemmSwizzle, ParseError> {
+        self.cur().parse_tiled_gemm_swizzle()
+    }
+}
+
+impl TokenCursor<'_> {
+    fn parse_tiled_gemm_swizzle(&mut self) -> Result<TiledGemmSwizzle, ParseError> {
+        let (ident, span) = self.expect_ident("swizzle mode")?;
+        match ident.as_str() {
+            "none" => Ok(TiledGemmSwizzle::None),
+            "xor_128b" => Ok(TiledGemmSwizzle::Xor128B),
+            "pad_16b" => Ok(TiledGemmSwizzle::Pad16B),
+            "l2_raster" => Ok(TiledGemmSwizzle::L2Raster),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown swizzle `{other}`; expected `none`, `xor_128b`, `pad_16b`, or `l2_raster`"
+                ),
+            )),
+        }
+    }
+}
+
+// Laminar selects each field, transform, argument and value. Only the Rust
+// reference path uses lookahead to make those choices. Both paths resolve
+// values in source order so a later syntax error cannot hide a bad argument.
+struct TileReader<'a> {
+    cur: TokenCursor<'a>,
+    events: Option<ScheduleEvents>,
+}
+
+impl<'a> TileReader<'a> {
+    fn take(&mut self, kind: E) -> Result<(), ParseError> {
+        if let Some(events) = &mut self.events {
+            events.take(kind, *self.cur.pos)?;
+        }
+        Ok(())
+    }
+
+    fn value(&mut self) -> Result<&mut TokenCursor<'a>, ParseError> {
+        self.take(E::Value)?;
+        Ok(&mut self.cur)
+    }
+
+    // Punctuation between adjacent events must agree with the source.
+    fn expect(&mut self, kind: &TokenKind) -> Result<Span, ParseError> {
+        if let Some(events) = &self.events
+            && !self.cur.at(kind)
+        {
+            return Err(events.invalid());
+        }
+        self.cur.expect(kind)
+    }
+
+    fn end_value(&mut self) -> Result<(), ParseError> {
+        self.take(E::EndValue)?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(())
+    }
+
+    fn member(&self) -> Result<E, ParseError> {
+        if let Some(events) = &self.events {
+            return match events.peek()? {
+                kind @ (E::Field | E::Transform | E::Close) => Ok(kind),
+                _ => Err(events.invalid()),
+            };
+        }
+        if self.cur.at(&TokenKind::RBrace) {
+            Ok(E::Close)
+        } else if self.cur.peek_next().kind == TokenKind::LParen {
+            Ok(E::Transform)
+        } else {
+            Ok(E::Field)
+        }
+    }
+
+    fn argument(&self) -> Result<E, ParseError> {
+        if let Some(events) = &self.events {
+            return match events.peek()? {
+                kind @ (E::Key | E::Positional | E::EndArgs) => Ok(kind),
+                _ => Err(events.invalid()),
+            };
+        }
+        if self.cur.at(&TokenKind::RParen) {
+            Ok(E::EndArgs)
+        } else if matches!(self.cur.peek().kind, TokenKind::Ident(_))
+            && self.cur.peek_next().kind == TokenKind::Eq
+        {
+            Ok(E::Key)
+        } else {
+            Ok(E::Positional)
+        }
+    }
+
+    /// Parses positional or `key = value` call arguments inside `(...)` (caller consumes `(` and `)`).
+    pub(super) fn parse_call_args(
+        &mut self,
+        what: &str,
+        span: Span,
+        positional_keys: &[&str],
+        mut handle: impl FnMut(&mut Self, &str, Span) -> Result<(), ParseError>,
+    ) -> Result<(), ParseError> {
+        let mut pos_idx = 0usize;
+        loop {
+            let arg = self.argument()?;
+            if arg == E::EndArgs {
+                break;
+            }
+            self.take(arg)?;
+            if arg == E::Key {
+                let (key, kspan) = self.cur.expect_ident(what)?;
+                self.expect(&TokenKind::Eq)?;
+                handle(self, &key, kspan)?;
+            } else {
+                let &key = positional_keys.get(pos_idx).ok_or_else(|| {
+                    ParseError::new(
+                        span,
+                        format!(
+                            "`{what}` expects at most {} argument(s)",
+                            positional_keys.len()
+                        ),
+                    )
+                })?;
+                handle(self, key, span)?;
+                pos_idx += 1;
+            }
+            if self.cur.at(&TokenKind::Comma) {
+                self.cur.bump();
+            } else {
+                break;
+            }
+        }
+        self.take(E::EndArgs)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses all schedule block fields and schedule transforms."
+    )]
+    fn schedule(
+        &mut self,
+        pdl: PdlPolicy,
+        occupancy: OccupancyContract,
+    ) -> Result<(TileSchedule, bool, Span), ParseError> {
+        self.take(E::Open)?;
+        let block_span = self.expect(&TokenKind::LBrace)?;
         let (mut threads, mut rows_per_warp, mut tile, mut split_k, mut vec_bytes, mut unroll) =
             (None, None, None, None, None, None);
         let (mut load, mut stages, mut preload, mut reduce, mut mma) =
@@ -34,47 +215,54 @@ impl Parser {
         let (mut staging, mut k_reduce, mut l2_swizzle, mut warp_spec) = (None, None, None, None);
         let mut transforms = Vec::new();
 
-        while !self.at(&TokenKind::RBrace) {
-            let (field, fspan) = self.cur().expect_ident("schedule field or transform")?;
-            if self.at(&TokenKind::LParen) {
+        loop {
+            let kind = self.member()?;
+            if kind == E::Close {
+                break;
+            }
+            self.take(kind)?;
+            let (field, fspan) = self.cur.expect_ident("schedule field or transform")?;
+            if kind == E::Transform {
                 let tr = self.parse_schedule_transform(&field, fspan)?;
-                self.cur().expect(&TokenKind::Semi)?;
+                self.expect(&TokenKind::Semi)?;
                 transforms.push(tr);
                 continue;
             }
-            self.cur().expect(&TokenKind::Colon)?;
+            self.expect(&TokenKind::Colon)?;
             match field.as_str() {
                 "threads" => set_once(
                     &mut threads,
-                    self.cur().expect_u32("threads")?,
+                    self.value()?.expect_u32("threads")?,
                     "threads",
                     fspan,
                 )?,
                 "rows_per_warp" => set_once(
                     &mut rows_per_warp,
-                    self.cur().expect_u32("rows_per_warp")?,
+                    self.value()?.expect_u32("rows_per_warp")?,
                     "rows_per_warp",
                     fspan,
                 )?,
                 "tile" => {
-                    let is_angle = self.cur().at_ident("Tile");
+                    let is_angle = self.cur.at_ident("Tile");
                     if is_angle {
-                        self.cur().bump();
+                        self.cur.bump();
                     }
-                    self.cur().expect(if is_angle {
+                    self.take(E::Triple)?;
+                    self.expect(if is_angle {
                         &TokenKind::Lt
                     } else {
                         &TokenKind::LParen
                     })?;
-                    let tm = self.cur().expect_u32("tile_m")?;
-                    self.cur().expect(&TokenKind::Comma)?;
-                    let tn = self.cur().expect_u32("tile_n")?;
-                    self.cur().expect(&TokenKind::Comma)?;
-                    let tk = self.cur().expect_u32("tile_k")?;
-                    if self.at(&TokenKind::Comma) {
-                        self.cur().bump();
+                    let tm = self.value()?.expect_u32("tile_m")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let tn = self.value()?.expect_u32("tile_n")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let tk = self.value()?.expect_u32("tile_k")?;
+                    if self.cur.at(&TokenKind::Comma) {
+                        self.cur.bump();
                     }
-                    self.cur().expect(if is_angle {
+                    self.take(E::EndValue)?;
+                    self.expect(if is_angle {
                         &TokenKind::Gt
                     } else {
                         &TokenKind::RParen
@@ -83,32 +271,32 @@ impl Parser {
                 }
                 "split_k" => set_once(
                     &mut split_k,
-                    self.cur().expect_u32("split_k")?,
+                    self.value()?.expect_u32("split_k")?,
                     "split_k",
                     fspan,
                 )?,
                 "vec_bytes" => set_once(
                     &mut vec_bytes,
-                    self.cur().expect_u32("vec_bytes")?,
+                    self.value()?.expect_u32("vec_bytes")?,
                     "vec_bytes",
                     fspan,
                 )?,
                 "unroll" => set_once(
                     &mut unroll,
-                    self.cur().expect_u32("unroll")?,
+                    self.value()?.expect_u32("unroll")?,
                     "unroll",
                     fspan,
                 )?,
                 "load" => set_once(&mut load, self.parse_load_policy()?, "load", fspan)?,
                 "stages" => set_once(
                     &mut stages,
-                    self.cur().expect_u32("stages")?,
+                    self.value()?.expect_u32("stages")?,
                     "stages",
                     fspan,
                 )?,
                 "preload" => set_once(
                     &mut preload,
-                    self.cur().expect_u32("preload")?,
+                    self.value()?.expect_u32("preload")?,
                     "preload",
                     fspan,
                 )?,
@@ -140,13 +328,17 @@ impl Parser {
                     ));
                 }
             }
-            if self.at(&TokenKind::Comma) {
-                self.cur().bump();
-            } else if !self.at(&TokenKind::RBrace) {
+            if self.cur.at(&TokenKind::Comma) {
+                self.cur.bump();
+            } else {
                 break;
             }
         }
-        self.cur().expect(&TokenKind::RBrace)?;
+        self.take(E::Close)?;
+        self.expect(&TokenKind::RBrace)?;
+        if let Some(events) = &self.events {
+            events.finish(*self.cur.pos)?;
+        }
 
         let has_tile = tile.is_some();
         let (tile_m, tile_n, tile_k) = tile.unwrap_or((1, 1, 1));
@@ -187,15 +379,15 @@ impl Parser {
         name: &str,
         span: Span,
     ) -> Result<ScheduleTransform, ParseError> {
-        self.cur().expect(&TokenKind::LParen)?;
+        self.expect(&TokenKind::LParen)?;
         let tr = match name {
             "tile" => {
                 let (mut m, mut n, mut k) = (None, None, None);
                 self.parse_call_args("tile", span, &["m", "n", "k"], |p, key, ksp| {
                     match key {
-                        "m" => set_once(&mut m, p.cur().expect_u32("m")?, "m", ksp)?,
-                        "n" => set_once(&mut n, p.cur().expect_u32("n")?, "n", ksp)?,
-                        "k" => set_once(&mut k, p.cur().expect_u32("k")?, "k", ksp)?,
+                        "m" => set_once(&mut m, p.value()?.expect_u32("m")?, "m", ksp)?,
+                        "n" => set_once(&mut n, p.value()?.expect_u32("n")?, "n", ksp)?,
+                        "k" => set_once(&mut k, p.value()?.expect_u32("k")?, "k", ksp)?,
                         other => {
                             return Err(ParseError::new(
                                 ksp,
@@ -221,11 +413,11 @@ impl Parser {
                     |p, key, ksp| {
                         match key {
                             "space" => {
-                                set_once(&mut space, p.cur().parse_mem_space()?, "space", ksp)?;
+                                set_once(&mut space, p.value()?.parse_mem_space()?, "space", ksp)?;
                             }
                             "buf" => set_once(
                                 &mut buf,
-                                p.cur().expect_ident("buffer name")?.0,
+                                p.value()?.expect_ident("buffer name")?.0,
                                 "buf",
                                 ksp,
                             )?,
@@ -233,14 +425,14 @@ impl Parser {
                             "stages" => {
                                 set_once(
                                     &mut stages,
-                                    p.cur().expect_u32("stages")?,
+                                    p.value()?.expect_u32("stages")?,
                                     "stages",
                                     ksp,
                                 )?;
                             }
                             "swizzle" => set_once(
                                 &mut swizzle,
-                                p.parse_tiled_gemm_swizzle()?,
+                                p.value()?.parse_tiled_gemm_swizzle()?,
                                 "swizzle",
                                 ksp,
                             )?,
@@ -272,12 +464,12 @@ impl Parser {
                         match key {
                             "buf" => set_once(
                                 &mut buf,
-                                p.cur().expect_ident("buffer name")?.0,
+                                p.value()?.expect_ident("buffer name")?.0,
                                 "buf",
                                 ksp,
                             )?,
                             "width" => {
-                                set_once(&mut width, p.cur().expect_u8("width")?, "width", ksp)?;
+                                set_once(&mut width, p.value()?.expect_u8("width")?, "width", ksp)?;
                             }
                             "proof" => {
                                 set_once(
@@ -310,7 +502,7 @@ impl Parser {
                     span,
                     &["mma_label", "cond_var"],
                     |p, key, ksp| {
-                        let (val, _) = p.cur().expect_ident(key)?;
+                        let (val, _) = p.value()?.expect_ident(key)?;
                         match key {
                             "mma_label" => set_once(&mut mma_label, val, "mma_label", ksp)?,
                             "cond_var" => set_once(&mut cond_var, val, "cond_var", ksp)?,
@@ -335,12 +527,12 @@ impl Parser {
                     match key {
                         "loop_var" => set_once(
                             &mut loop_var,
-                            p.cur().expect_ident("loop_var")?.0,
+                            p.value()?.expect_ident("loop_var")?.0,
                             "loop_var",
                             ksp,
                         )?,
                         "factor" => {
-                            set_once(&mut factor, p.cur().expect_u32("factor")?, "factor", ksp)?;
+                            set_once(&mut factor, p.value()?.expect_u32("factor")?, "factor", ksp)?;
                         }
                         other => {
                             return Err(ParseError::new(
@@ -361,7 +553,7 @@ impl Parser {
                 self.parse_call_args("bind", span, &["axis", "dim"], |p, key, ksp| {
                     match key {
                         "axis" => {
-                            set_once(&mut axis, p.cur().expect_ident("axis")?.0, "axis", ksp)?;
+                            set_once(&mut axis, p.value()?.expect_ident("axis")?.0, "axis", ksp)?;
                         }
                         "dim" => set_once(&mut dim, p.parse_bind_axis()?, "dim", ksp)?,
                         other => {
@@ -387,12 +579,12 @@ impl Parser {
                 ));
             }
         };
-        self.cur().expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::RParen)?;
         Ok(tr)
     }
 
     fn parse_stage_copy_kind(&mut self) -> Result<StageCopyKind, ParseError> {
-        let (ident, span) = self.cur().expect_ident("stage copy kind")?;
+        let (ident, span) = self.value()?.expect_ident("stage copy kind")?;
         match ident.as_str() {
             "sync" => Ok(StageCopyKind::Sync),
             "cp_async" => Ok(StageCopyKind::CpAsync),
@@ -404,37 +596,21 @@ impl Parser {
         }
     }
 
-    pub(super) fn parse_tiled_gemm_swizzle(&mut self) -> Result<TiledGemmSwizzle, ParseError> {
-        let (ident, span) = self.cur().expect_ident("swizzle mode")?;
-        match ident.as_str() {
-            "none" => Ok(TiledGemmSwizzle::None),
-            "xor_128b" => Ok(TiledGemmSwizzle::Xor128B),
-            "pad_16b" => Ok(TiledGemmSwizzle::Pad16B),
-            "l2_raster" => Ok(TiledGemmSwizzle::L2Raster),
-            other => Err(ParseError::new(
-                span,
-                format!(
-                    "unknown swizzle `{other}`; expected `none`, `xor_128b`, `pad_16b`, or `l2_raster`"
-                ),
-            )),
-        }
-    }
-
     fn parse_vectorize_proof_hint(&mut self) -> Result<VectorizeProofHint, ParseError> {
-        let (ident, span) = self.cur().expect_ident("vectorize proof hint")?;
+        let (ident, span) = self.value()?.expect_ident("vectorize proof hint")?;
         match ident.as_str() {
             "static_multiple" => {
-                self.cur().expect(&TokenKind::LParen)?;
-                let align = self.cur().expect_usize("alignment")?;
-                self.cur().expect(&TokenKind::RParen)?;
+                self.expect(&TokenKind::LParen)?;
+                let align = self.value()?.expect_usize("alignment")?;
+                self.end_value()?;
                 Ok(VectorizeProofHint::StaticMultiple(align))
             }
             "runtime_guarded" => {
-                self.cur().expect(&TokenKind::LParen)?;
-                let alignment = self.cur().expect_usize("alignment")?;
-                self.cur().expect(&TokenKind::Comma)?;
-                let (guard_expr, _) = self.cur().expect_ident("guard expression")?;
-                self.cur().expect(&TokenKind::RParen)?;
+                self.expect(&TokenKind::LParen)?;
+                let alignment = self.value()?.expect_usize("alignment")?;
+                self.expect(&TokenKind::Comma)?;
+                let (guard_expr, _) = self.value()?.expect_ident("guard expression")?;
+                self.end_value()?;
                 Ok(VectorizeProofHint::RuntimeGuarded {
                     alignment,
                     guard_expr,
@@ -451,7 +627,7 @@ impl Parser {
     }
 
     fn parse_bind_axis(&mut self) -> Result<BindAxis, ParseError> {
-        let (ident, span) = self.cur().expect_ident("bind axis")?;
+        let (ident, span) = self.value()?.expect_ident("bind axis")?;
         match ident.as_str() {
             "block_x" => Ok(BindAxis::BlockX),
             "block_y" => Ok(BindAxis::BlockY),
@@ -469,7 +645,7 @@ impl Parser {
     }
 
     fn parse_staging_mode(&mut self) -> Result<StagingMode, ParseError> {
-        let (ident, span) = self.cur().expect_ident("staging mode")?;
+        let (ident, span) = self.value()?.expect_ident("staging mode")?;
         match ident.as_str() {
             "smem" => Ok(StagingMode::Smem),
             "register_direct" => Ok(StagingMode::RegisterDirect),
@@ -481,7 +657,7 @@ impl Parser {
     }
 
     fn parse_k_reduction_order(&mut self) -> Result<KReductionOrder, ParseError> {
-        let (ident, span) = self.cur().expect_ident("k_reduce mode")?;
+        let (ident, span) = self.value()?.expect_ident("k_reduce mode")?;
         match ident.as_str() {
             "default" => Ok(KReductionOrder::Default),
             "row_invariant_tree" => Ok(KReductionOrder::RowInvariantTree),
@@ -495,19 +671,19 @@ impl Parser {
     }
 
     fn parse_l2_swizzle(&mut self) -> Result<L2Swizzle, ParseError> {
-        let (ident, span) = self.cur().expect_ident("l2_swizzle")?;
+        let (ident, span) = self.value()?.expect_ident("l2_swizzle")?;
         match ident.as_str() {
             "none" => Ok(L2Swizzle::None),
             "row_group" => {
-                self.cur().expect(&TokenKind::LParen)?;
-                let group_m = self.cur().expect_u32("group_m")?;
-                self.cur().expect(&TokenKind::RParen)?;
+                self.expect(&TokenKind::LParen)?;
+                let group_m = self.value()?.expect_u32("group_m")?;
+                self.end_value()?;
                 Ok(L2Swizzle::RowGroup { group_m })
             }
             "col_group" => {
-                self.cur().expect(&TokenKind::LParen)?;
-                let group_n = self.cur().expect_u32("group_n")?;
-                self.cur().expect(&TokenKind::RParen)?;
+                self.expect(&TokenKind::LParen)?;
+                let group_n = self.value()?.expect_u32("group_n")?;
+                self.end_value()?;
                 Ok(L2Swizzle::ColGroup { group_n })
             }
             other => Err(ParseError::new(
@@ -520,15 +696,15 @@ impl Parser {
     }
 
     fn parse_warp_specialize(&mut self) -> Result<WarpSpecialize, ParseError> {
-        let (ident, span) = self.cur().expect_ident("warp_spec")?;
+        let (ident, span) = self.value()?.expect_ident("warp_spec")?;
         match ident.as_str() {
             "none" => Ok(WarpSpecialize::None),
             "producer_consumer" => {
-                self.cur().expect(&TokenKind::LParen)?;
-                let producer_warps = self.cur().expect_u32("producer_warps")?;
-                self.cur().expect(&TokenKind::Comma)?;
-                let consumer_warps = self.cur().expect_u32("consumer_warps")?;
-                self.cur().expect(&TokenKind::RParen)?;
+                self.expect(&TokenKind::LParen)?;
+                let producer_warps = self.value()?.expect_u32("producer_warps")?;
+                self.expect(&TokenKind::Comma)?;
+                let consumer_warps = self.value()?.expect_u32("consumer_warps")?;
+                self.end_value()?;
                 Ok(WarpSpecialize::ProducerConsumer {
                     producer_warps,
                     consumer_warps,
@@ -544,7 +720,7 @@ impl Parser {
     }
 
     fn parse_load_policy(&mut self) -> Result<LoadPolicy, ParseError> {
-        let (ident, span) = self.cur().expect_ident("load policy")?;
+        let (ident, span) = self.value()?.expect_ident("load policy")?;
         match ident.as_str() {
             "cached_ca" => Ok(LoadPolicy::CachedCa),
             "streaming_cs" => Ok(LoadPolicy::StreamingCs),
@@ -559,14 +735,14 @@ impl Parser {
     }
 
     fn parse_reduce_scope(&mut self) -> Result<ReduceScope, ParseError> {
-        let (ident, span) = self.cur().expect_ident("reduce scope")?;
+        let (ident, span) = self.value()?.expect_ident("reduce scope")?;
         match ident.as_str() {
             "warp" => Ok(ReduceScope::Warp),
             "block" => Ok(ReduceScope::Block),
             "cluster" => {
-                self.cur().expect(&TokenKind::LParen)?;
-                let size = self.cur().expect_u8("cluster size")?;
-                self.cur().expect(&TokenKind::RParen)?;
+                self.expect(&TokenKind::LParen)?;
+                let size = self.value()?.expect_u8("cluster size")?;
+                self.end_value()?;
                 Ok(ReduceScope::Cluster { size })
             }
             other => Err(ParseError::new(
@@ -579,7 +755,7 @@ impl Parser {
     }
 
     fn parse_mma_inst(&mut self) -> Result<MmaInst, ParseError> {
-        let (ident, span) = self.cur().expect_ident("mma instruction")?;
+        let (ident, span) = self.value()?.expect_ident("mma instruction")?;
         match ident.as_str() {
             "none" => Ok(MmaInst::None),
             "cuda_m16n8k8_f16" => Ok(MmaInst::CudaM16n8k8F16),
@@ -606,8 +782,37 @@ impl Parser {
             )),
         }
     }
+}
+
+impl Parser<'_> {
+    fn parse_clause_with<T>(
+        &mut self,
+        parse: &ClauseParser<'_>,
+        request: ClauseRequest,
+        extract: impl FnOnce(ParsedClause) -> Option<T>,
+    ) -> Result<T, ParseError> {
+        self.cur().parse_flat_item("kernel clause", |tokens| {
+            let (clause, consumed) = parse(tokens, request)?;
+            if tokens[0].kind != TokenKind::LBrace {
+                return Err(ParseError::new(
+                    tokens[0].span,
+                    "invalid kernel clause start",
+                ));
+            }
+            let value = extract(clause).ok_or_else(|| {
+                ParseError::new(tokens[0].span, "unexpected kernel clause parser result")
+            })?;
+            Ok((value, consumed))
+        })
+    }
 
     pub(super) fn parse_epilogue_block(&mut self) -> Result<Vec<EpilogueOp>, ParseError> {
+        if let Some(parse) = self.v2_registry.clauses {
+            return self.parse_clause_with(parse, ClauseRequest::Epilogue, |clause| match clause {
+                ParsedClause::Epilogue(ops) => Some(ops),
+                ParsedClause::Tune(_) => None,
+            });
+        }
         self.cur().expect(&TokenKind::LBrace)?;
         let mut ops = Vec::new();
         while !self.at(&TokenKind::RBrace) {
@@ -660,6 +865,12 @@ impl Parser {
     }
 
     pub(super) fn parse_tune_block(&mut self) -> Result<TuneSpace, ParseError> {
+        if let Some(parse) = self.v2_registry.clauses {
+            return self.parse_clause_with(parse, ClauseRequest::Tune, |clause| match clause {
+                ParsedClause::Tune(space) => Some(space),
+                ParsedClause::Epilogue(_) => None,
+            });
+        }
         self.cur().expect(&TokenKind::LBrace)?;
         let mut params = Vec::new();
         let mut constraints = Vec::new();

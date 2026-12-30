@@ -1,0 +1,16 @@
+fn square_value(x: f32) -> f32 {
+    x * x
+}
+
+kernel squares(x: f32[N]) -> f32[N] {
+    map i in 0..N { square_value(x[i]) }
+}
+
+fn main(x: f32[N]) -> Result<f32[N]> {
+    let dev = Cpu::new()?;
+    demo(&dev, &x)
+}
+
+fn demo(dev: &Device, x: &f32[N]) -> Result<f32[N]> {
+    dev.run(squares, x)
+}

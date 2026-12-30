@@ -1,0 +1,270 @@
+mod block_exprs {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::True)?;
+        words.push_str("true\0")?;
+        words.push(Kind::False)?;
+        words.push_str("false\0")?;
+        words.push(Kind::Arch)?;
+        words.push_str("arch\0")?;
+        words.push(Kind::Backend)?;
+        words.push_str("backend\0")?;
+        words.push(Kind::As)?;
+        words.push_str("as\0")?;
+        words.push(Kind::If)?;
+        words.push_str("if\0")?;
+        words.push(Kind::Else)?;
+        words.push_str("else\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("bool\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("i8\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("u8\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("fp8_e4m3\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("e4m3\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("i16\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("u16\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("i32\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("u32\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("i64\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("u64\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("f16\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("bf16\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("f32\0")?;
+        words.push(Kind::Scalar)?;
+        words.push_str("f64\0")?;
+        return words.len();
+    }
+
+    fn ident(tag: u32) -> u32 {
+        return items::ident(tag) * (tag != Kind::ShiftLeft) * (tag != Kind::ShiftRight);
+    }
+
+    fn parse(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(BExprEvent::Begin, start, &mut out);
+        let end = binary(&tokens, start, 1, &mut out);
+        if out[2] == 0 {
+            syntax::emit(BExprEvent::End, end, &mut out);
+        }
+        return end;
+    }
+
+    fn predicate(tokens: &[u32], i: u32) -> u32 {
+        let tag = tokens[i];
+        if (tag != Kind::Scalar) * (tag != Kind::Arch) * (tag != Kind::Backend) {
+            return 0;
+        }
+        if (tokens[i + 1] != Kind::EqEq) * (tokens[i + 1] != Kind::BangEq) {
+            return 0;
+        }
+        if tag == Kind::Scalar {
+            if tokens[i + 2] != Kind::Scalar {
+                return 0;
+            }
+            return tokens[i + 3] != Kind::LParen;
+        }
+        return 1;
+    }
+
+    fn binary(tokens: &[u32], start: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        if (minimum <= 3) * predicate(&tokens, start) {
+            syntax::emit(BExprEvent::Predicate, start, &mut out);
+            if (tokens[i] != Kind::Scalar) * (tokens[i + 2] != Kind::String) {
+                return syntax::fail(i + 2, BExprIssue::Arch + (tokens[i] == Kind::Backend), &mut out);
+            }
+            i = i + 3;
+        } else {
+            i = unary(&tokens, i, &mut out);
+        }
+        while out[2] == 0 {
+            let level = scalar_expr::precedence(tokens[i]);
+            if level < minimum {
+                return i;
+            }
+            let op = i;
+            i = binary(&tokens, i + 1 + (level == 7), level + 1, &mut out);
+            if out[2] == 0 {
+                syntax::emit(BExprEvent::Binary, op, &mut out);
+            }
+        }
+        return i;
+    }
+
+    fn number(tag: u32) -> u32 {
+        return (tag == Kind::Int) + (tag == Kind::Float);
+    }
+
+    fn unary(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut first = start;
+        while (tokens[first] == Kind::Minus) + (tokens[first] == Kind::Bang) {
+            first = first + 1;
+        }
+        let mut i = first;
+        if number(tokens[i]) {
+            let mut negative = 0;
+            if first > start {
+                negative = tokens[first - 1] == Kind::Minus;
+            }
+            first = first - negative;
+            syntax::emit(BExprEvent::Number + negative, first, &mut out);
+            i = i + 1 + (tokens[i + 1] == Kind::IntSuffix);
+        } else {
+            i = primary(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        let mut more = 1;
+        while more {
+            more = 0;
+            if tokens[i] == Kind::Dot {
+                if tokens[i + 1] != Kind::Dot {
+                    i = syntax::emit(BExprEvent::Lane, i, &mut out);
+                    if ident(tokens[i]) + (tokens[i] == Kind::Int) == 0 {
+                        return syntax::fail(i, BExprIssue::Lane, &mut out);
+                    }
+                    i = i + 1;
+                    more = 1;
+                }
+            }
+            if tokens[i] == Kind::As {
+                i = syntax::emit(BExprEvent::Cast, i, &mut out);
+                if ident(tokens[i]) == 0 {
+                    return syntax::fail(i, BExprIssue::Cast, &mut out);
+                }
+                i = i + 1;
+                more = 1;
+            }
+        }
+        while first > start {
+            first = first - 1;
+            syntax::emit(BExprEvent::Unary, first, &mut out);
+        }
+        return i;
+    }
+
+    fn primary(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        if tag == Kind::LParen {
+            syntax::emit(BExprEvent::Group, start, &mut out);
+            let end = parse(&tokens, start + 1, &mut out);
+            if out[2] {
+                return end;
+            }
+            if tokens[end] != Kind::RParen {
+                return syntax::fail(end, BExprIssue::RParen, &mut out);
+            }
+            return syntax::emit(BExprEvent::CloseGroup, end, &mut out);
+        }
+        if (tag == Kind::True) + (tag == Kind::False) {
+            return syntax::emit(BExprEvent::Bool, start, &mut out);
+        }
+        if tag == Kind::If {
+            return select_expr(&tokens, start, &mut out);
+        }
+        if ident(tag) == 0 {
+            return syntax::fail(start, BExprIssue::Expression, &mut out);
+        }
+        let mut i = start + 1;
+        if tokens[i] == Kind::LBracket {
+            syntax::emit(BExprEvent::Index, start, &mut out);
+            i = parse(&tokens, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::RBracket {
+                return syntax::fail(i, BExprIssue::RBracket, &mut out);
+            }
+            return syntax::emit(BExprEvent::CloseIndex, i, &mut out);
+        }
+        if block_calls::generic(tag) * ((tokens[i] == Kind::Lt) + (tokens[i] == Kind::ShiftLeft)) {
+            return block_calls::parse(&tokens, start, &mut out);
+        }
+        if tokens[i] == Kind::Colon {
+            if tokens[i + 1] == Kind::Colon {
+                if ident(tokens[i + 2]) == 0 {
+                    return syntax::fail(i + 2, BExprIssue::Member, &mut out);
+                }
+                i = i + 3;
+                if tokens[i] != Kind::LParen {
+                    syntax::emit(BExprEvent::Assoc, start, &mut out);
+                    return i;
+                }
+            }
+        }
+        if tokens[i] != Kind::LParen {
+            return syntax::emit(BExprEvent::Name, start, &mut out);
+        }
+        syntax::emit(BExprEvent::Call, start, &mut out);
+        i = i + 1;
+        while tokens[i] != Kind::RParen {
+            i = parse(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::Comma {
+                i = i + 1;
+            } else {
+                if tokens[i] != Kind::RParen {
+                    return syntax::fail(i, BExprIssue::RParen, &mut out);
+                }
+            }
+        }
+        return syntax::emit(BExprEvent::CloseCall, i, &mut out);
+    }
+
+    fn branch(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LBrace {
+            return syntax::fail(start, BExprIssue::LBrace, &mut out);
+        }
+        let end = parse(&tokens, start + 1, &mut out);
+        if out[2] {
+            return end;
+        }
+        if tokens[end] != Kind::RBrace {
+            return syntax::fail(end, BExprIssue::RBrace, &mut out);
+        }
+        return end + 1;
+    }
+
+    fn select_expr(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(BExprEvent::Select, start, &mut out);
+        let mut i = parse(&tokens, start + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        i = branch(&tokens, i, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Else {
+            return syntax::fail(i, BExprIssue::Else, &mut out);
+        }
+        i = i + 1;
+        if tokens[i] == Kind::If {
+            syntax::emit(BExprEvent::Begin, i, &mut out);
+            i = select_expr(&tokens, i, &mut out);
+            if out[2] == 0 {
+                syntax::emit(BExprEvent::End, i, &mut out);
+            }
+        } else {
+            i = branch(&tokens, i, &mut out);
+        }
+        if out[2] == 0 {
+            syntax::emit(BExprEvent::CloseSelect, i - 1, &mut out);
+        }
+        return i;
+    }
+}

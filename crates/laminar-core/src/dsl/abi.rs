@@ -674,6 +674,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-metal", feature = "backend-vulkan")),
+        ignore = "requires backend-metal, backend-vulkan"
+    )]
     #[test]
     fn generated_canonical_rust_param_structs_match_vulkan_and_metal_abi_sizes() {
         let programs = canonical_core_programs();

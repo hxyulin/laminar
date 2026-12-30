@@ -1,0 +1,546 @@
+mod scalar_expr {
+    fn ident(tag: u32) -> u32 {
+        return items::ident(tag) * (tag < Kind::Zero);
+    }
+
+    fn precedence(tag: u32) -> u32 {
+        if tag == Kind::OrOr {
+            return 1;
+        }
+        if tag == Kind::AndAnd {
+            return 2;
+        }
+        if (tag >= Kind::EqEq) * (tag <= Kind::Ge) {
+            return 3;
+        }
+        if tag == Kind::Pipe {
+            return 4;
+        }
+        if tag == Kind::Caret {
+            return 5;
+        }
+        if tag == Kind::Amp {
+            return 6;
+        }
+        if (tag == Kind::ShiftLeft) + (tag == Kind::ShiftRight) {
+            return 7;
+        }
+        if (tag == Kind::Plus) + (tag == Kind::Minus) {
+            return 8;
+        }
+        if (tag >= Kind::Star) * (tag <= Kind::Percent) {
+            return 9;
+        }
+        return 0;
+    }
+
+    fn parse(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        return binary(&tokens, start, 1, &mut out);
+    }
+
+    fn binary(tokens: &[u32], start: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let end = unary(&tokens, start, &mut out);
+        return operators(&tokens, end, minimum, &mut out);
+    }
+
+    fn operators(tokens: &[u32], start: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while out[2] == 0 {
+            let level = precedence(tokens[i]);
+            if level < minimum {
+                return i;
+            }
+            let op = i;
+            let shift = level == 7;
+            i = binary(&tokens, i + 1 + shift, level + 1, &mut out);
+            if out[2] == 0 {
+                syntax::emit(ScalarEvent::Binary + shift, op, &mut out);
+            }
+        }
+        return i;
+    }
+
+    fn unary(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        if (tag == Kind::Minus) + (tag == Kind::Bang) {
+            if (tag == Kind::Minus) * (tokens[start + 1] == Kind::Float) {
+                return syntax::emit(ScalarEvent::NegativeFloat, start, &mut out) + 1;
+            }
+            let end = unary(&tokens, start + 1, &mut out);
+            if out[2] == 0 {
+                syntax::emit(ScalarEvent::Unary, start, &mut out);
+            }
+            return end;
+        }
+        if (tag == Kind::Zero) + (tag == Kind::Int) {
+            return syntax::emit(ScalarEvent::Int, start, &mut out) + (tokens[start + 1] == Kind::IntSuffix);
+        }
+        if tag == Kind::Float {
+            return syntax::emit(ScalarEvent::Float, start, &mut out);
+        }
+        if (tag == Kind::True) + (tag == Kind::False) {
+            return syntax::emit(ScalarEvent::Bool, start, &mut out);
+        }
+        if tag == Kind::LParen {
+            let mut inner = start + 1;
+            while tokens[inner] == Kind::LParen {
+                inner = inner + 1;
+            }
+            let mut end = unary(&tokens, inner, &mut out);
+            while inner > start {
+                end = operators(&tokens, end, 1, &mut out);
+                end = close(&tokens, end, &mut out);
+                if out[2] {
+                    return end;
+                }
+                inner = inner - 1;
+            }
+            return end;
+        }
+        if tag == Kind::If {
+            return select_expr(&tokens, start, &mut out);
+        }
+        if ident(tag) == 0 {
+            return syntax::fail(start, ScalarIssue::Expression, &mut out);
+        }
+        let mut i = start + 1;
+        if tokens[i] == Kind::LBracket {
+            syntax::emit(ScalarEvent::Load, start, &mut out);
+            return index(&tokens, i, &mut out);
+        }
+        if tokens[i] == Kind::Colon {
+            if tokens[i + 1] == Kind::Colon {
+                if ident(tokens[i + 2]) == 0 {
+                    return syntax::fail(i + 2, ScalarIssue::Member, &mut out);
+                }
+                i = i + 3;
+                if tokens[i] != Kind::LParen {
+                    syntax::emit(ScalarEvent::Assoc, start, &mut out);
+                    return i;
+                }
+            }
+        }
+        if tokens[i] != Kind::LParen {
+            return syntax::emit(ScalarEvent::Variable, start, &mut out);
+        }
+        if (tag == Kind::RoundTo) * (i == start + 1) {
+            return round_expr(&tokens, i + 1, &mut out);
+        }
+        syntax::emit(ScalarEvent::Call, start, &mut out);
+        return args(&tokens, i + 1, ScalarEvent::EndCall, &mut out);
+    }
+
+    fn close(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, ScalarIssue::RParen, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn args(tokens: &[u32], start: u32, event: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while tokens[i] != Kind::RParen {
+            i = parse(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::Comma {
+                i = i + 1;
+            } else {
+                if tokens[i] != Kind::RParen {
+                    return syntax::fail(i, ScalarIssue::RParen, &mut out);
+                }
+            }
+        }
+        return syntax::emit(event, i, &mut out);
+    }
+
+    fn round_expr(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if ident(tokens[start]) == 0 {
+            return syntax::fail(start, ScalarIssue::RoundTarget, &mut out);
+        }
+        if tokens[start] != Kind::RoundTarget {
+            return syntax::fail(start, ScalarIssue::BadRoundTarget, &mut out);
+        }
+        if tokens[start + 1] != Kind::Comma {
+            return syntax::fail(start + 1, ScalarIssue::Comma, &mut out);
+        }
+        let i = parse(&tokens, start + 2, &mut out);
+        if out[2] {
+            return i;
+        }
+        let end = close(&tokens, i + (tokens[i] == Kind::Comma), &mut out);
+        if out[2] == 0 {
+            syntax::emit(ScalarEvent::Round, start, &mut out);
+        }
+        return end;
+    }
+
+    fn index(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LBracket {
+            return syntax::fail(start, ScalarIssue::LBracket, &mut out);
+        }
+        let mut i = parse(&tokens, start + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        let pair = tokens[i] == Kind::Comma;
+        if pair {
+            i = parse(&tokens, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        if tokens[i] != Kind::RBracket {
+            return syntax::fail(i, ScalarIssue::RBracket, &mut out);
+        }
+        return syntax::emit(ScalarEvent::Index1 + pair, i, &mut out);
+    }
+
+    fn branch(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LBrace {
+            return syntax::fail(start, ScalarIssue::LBrace, &mut out);
+        }
+        let i = parse(&tokens, start + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RBrace {
+            return syntax::fail(i, ScalarIssue::RBrace, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn select_expr(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = parse(&tokens, start + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        i = branch(&tokens, i, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Else {
+            return syntax::fail(i, ScalarIssue::Else, &mut out);
+        }
+        if tokens[i + 1] == Kind::If {
+            i = select_expr(&tokens, i + 1, &mut out);
+        } else {
+            i = branch(&tokens, i + 1, &mut out);
+        }
+        if out[2] == 0 {
+            syntax::emit(ScalarEvent::Select, start, &mut out);
+        }
+        return i;
+    }
+}
+
+mod scalars {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        input::booleans(&mut words);
+        words.push(Kind::In)?;
+        words.push_str("in\0")?;
+        words.push(Kind::Let)?;
+        words.push_str("let\0")?;
+        words.push(Kind::Mut)?;
+        words.push_str("mut\0")?;
+        words.push(Kind::If)?;
+        words.push_str("if\0")?;
+        words.push(Kind::Else)?;
+        words.push_str("else\0")?;
+        words.push(Kind::Once)?;
+        words.push_str("once\0")?;
+        words.push(Kind::For)?;
+        words.push_str("for\0")?;
+        words.push(Kind::Return)?;
+        words.push_str("return\0")?;
+        words.push(Kind::Atomic)?;
+        words.push_str("atomic_add\0")?;
+        words.push(Kind::RoundTo)?;
+        words.push_str("round_to\0")?;
+        words.push(Kind::RoundTarget)?;
+        words.push_str("f16\0")?;
+        words.push(Kind::RoundTarget)?;
+        words.push_str("bf16\0")?;
+        return words.len();
+    }
+
+    fn parse(request: u32, tokens: &[u32], calls: &[u32], out: &mut Vec<u32>) -> u32 {
+        if request >= Request::ValueBody {
+            return block(&tokens, &calls, 0, request, &mut out);
+        }
+        let reduce = request == Request::ReduceRows;
+        let mut i = axis(&tokens, 0, ScalarIssue::MapIndex + reduce, &mut out);
+        if out[2] {
+            return i;
+        }
+        if reduce {
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, ScalarIssue::Comma, &mut out);
+            }
+            i = axis(&tokens, i + 1, ScalarIssue::ReduceSecond, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::Comma {
+                i = axis(&tokens, i + 1, ScalarIssue::ReduceColumn, &mut out);
+                if out[2] {
+                    return i;
+                }
+            }
+        }
+        return block(&tokens, &calls, i, 0, &mut out);
+    }
+
+    fn axis(tokens: &[u32], i: u32, issue: u32, out: &mut Vec<u32>) -> u32 {
+        if scalar_expr::ident(tokens[i]) == 0 {
+            return syntax::fail(i, issue, &mut out);
+        }
+        syntax::emit(ScalarEvent::Axis, i, &mut out);
+        return bound(&tokens, i + 1, &mut out);
+    }
+
+    fn bound(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::In {
+            return syntax::fail(start, ScalarIssue::In, &mut out);
+        }
+        if tokens[start + 1] != Kind::Zero {
+            return syntax::fail(start + 1, ScalarIssue::Zero, &mut out);
+        }
+        let mut i = start + 2;
+        while i < start + 4 {
+            if tokens[i] != Kind::Dot {
+                return syntax::fail(i, ScalarIssue::Dot, &mut out);
+            }
+            i = i + 1;
+        }
+        let end = scalar_expr::parse(&tokens, i, &mut out);
+        if out[2] == 0 {
+            syntax::emit(ScalarEvent::Bound, i, &mut out);
+        }
+        return end;
+    }
+
+    fn block(tokens: &[u32], calls: &[u32], start: u32, helper: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LBrace {
+            return syntax::fail(start, ScalarIssue::LBrace, &mut out);
+        }
+        let mut i = syntax::emit(ScalarEvent::Open, start, &mut out);
+        while tokens[i] != Kind::RBrace {
+            if helper {
+                if tokens[i] == Kind::Return {
+                    i = syntax::emit(ScalarEvent::Return, i, &mut out);
+                    if tokens[i] != Kind::Semi {
+                        i = scalar_expr::parse(&tokens, i, &mut out);
+                    }
+                    i = semi(&tokens, i, &mut out);
+                    if out[2] {
+                        return i;
+                    }
+                    if tokens[i] != Kind::RBrace {
+                        return syntax::fail(i, ScalarIssue::RBrace, &mut out);
+                    }
+                    return syntax::emit(ScalarEvent::Close, i, &mut out);
+                }
+                if helper == Request::ValueBody {
+                    if tail(&tokens, i) {
+                        syntax::emit(ScalarEvent::Tail, i, &mut out);
+                        i = scalar_expr::parse(&tokens, i, &mut out);
+                        if out[2] {
+                            return i;
+                        }
+                        if tokens[i] != Kind::RBrace {
+                            return syntax::fail(i, ScalarIssue::TailClose, &mut out);
+                        }
+                        return syntax::emit(ScalarEvent::Close, i, &mut out);
+                    }
+                }
+            }
+            i = statement(&tokens, &calls, i, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        return syntax::emit(ScalarEvent::Close, i, &mut out);
+    }
+
+    fn tail(tokens: &[u32], start: u32) -> u32 {
+        let tag = tokens[start];
+        if scalar_expr::ident(tag) == 0 {
+            return (tag == Kind::Int) + (tag == Kind::Zero) + (tag == Kind::Float) + (tag == Kind::LParen) + (tag == Kind::Minus) + (tag == Kind::Bang);
+        }
+        if (tag == Kind::Let) + (tag == Kind::For) + (tag == Kind::Once) + (tag == Kind::Atomic) {
+            return 0;
+        }
+        let conditional = tag == Kind::If;
+        if (conditional == 0) * (tokens[start + 1] == Kind::Eq) {
+            return 0;
+        }
+        let mut value = conditional == 0;
+        let mut braces = 0;
+        let mut brackets = 0;
+        let mut parens = 0;
+        let mut i = start + 1;
+        while tokens[i] != Kind::Eof {
+            let t = tokens[i];
+            if braces + parens + brackets == 0 {
+                if t == Kind::RBrace {
+                    return value;
+                }
+                if t == Kind::Semi {
+                    return 0;
+                }
+                if t == Kind::Else {
+                    value = 1;
+                }
+            }
+            braces = braces + (t == Kind::LBrace) - ((t == Kind::RBrace) * (braces > 0));
+            if conditional == 0 {
+                brackets = brackets + (t == Kind::LBracket) - ((t == Kind::RBracket) * (brackets > 0));
+                parens = parens + (t == Kind::LParen) - ((t == Kind::RParen) * (parens > 0));
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn semi(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, ScalarIssue::Semi, &mut out);
+        }
+        return syntax::emit(ScalarEvent::Semi, i, &mut out);
+    }
+
+    fn statement(tokens: &[u32], calls: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        let mut i = start + 1;
+        if calls[start] {
+            syntax::emit(ScalarEvent::StatementCall, start, &mut out);
+            if tokens[i] == Kind::Colon {
+                i = i + 3;
+            }
+            ensure(i < tokens.len(), 406, start)?;
+            ensure(tokens[i] == Kind::LParen, 406, start)?;
+            i = scalar_expr::args(&tokens, i + 1, ScalarEvent::EndStatementCall, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::Semi {
+                return syntax::emit(ScalarEvent::Semi, i, &mut out);
+            }
+            let keyword = (tag == Kind::If) + (tag == Kind::Once) + (tag == Kind::For) + (tag == Kind::Atomic) + (tag == Kind::Let);
+            if keyword == 0 {
+                return syntax::report(i, start, ScalarIssue::Assignment, &mut out);
+            }
+            let end_event = out.len() - 2;
+            out[end_event] = ScalarEvent::RewindCall;
+            i = start + 1;
+        }
+        if tag == Kind::If {
+            return conditional(&tokens, &calls, start, &mut out);
+        }
+        if tag == Kind::Once {
+            syntax::emit(ScalarEvent::Once, start, &mut out);
+            return block(&tokens, &calls, i, 0, &mut out);
+        }
+        if tag == Kind::For {
+            if scalar_expr::ident(tokens[i]) == 0 {
+                return syntax::fail(i, ScalarIssue::LoopIndex, &mut out);
+            }
+            syntax::emit(ScalarEvent::For, i, &mut out);
+            i = bound(&tokens, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            return block(&tokens, &calls, i, 0, &mut out);
+        }
+        if tag == Kind::Atomic {
+            return atomic(&tokens, i, &mut out);
+        }
+        if tag == Kind::Let {
+            let mutable = tokens[i] == Kind::Mut;
+            i = i + mutable;
+            if scalar_expr::ident(tokens[i]) == 0 {
+                return syntax::fail(i, ScalarIssue::LocalName, &mut out);
+            }
+            i = syntax::emit(ScalarEvent::Let + mutable, i, &mut out);
+            if tokens[i] == Kind::Colon {
+                if scalar_expr::ident(tokens[i + 1]) == 0 {
+                    return syntax::fail(i + 1, ScalarIssue::LocalType, &mut out);
+                }
+                i = i + 2;
+            }
+        } else {
+            if scalar_expr::ident(tag) == 0 {
+                return syntax::fail(start, ScalarIssue::Statement, &mut out);
+            }
+            if tokens[i] == Kind::LBracket {
+                syntax::emit(ScalarEvent::Store, start, &mut out);
+                i = scalar_expr::index(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+            } else {
+                if tokens[i] != Kind::Eq {
+                    return syntax::report(i, start, ScalarIssue::Assignment, &mut out);
+                }
+                syntax::emit(ScalarEvent::Assign, start, &mut out);
+            }
+        }
+        if tokens[i] != Kind::Eq {
+            return syntax::fail(i, ScalarIssue::Eq, &mut out);
+        }
+        i = scalar_expr::parse(&tokens, i + 1, &mut out);
+        return semi(&tokens, i, &mut out);
+    }
+
+    fn atomic(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LParen {
+            return syntax::fail(start, ScalarIssue::LParen, &mut out);
+        }
+        if scalar_expr::ident(tokens[start + 1]) == 0 {
+            return syntax::fail(start + 1, ScalarIssue::AtomicBuffer, &mut out);
+        }
+        syntax::emit(ScalarEvent::Atomic, start + 1, &mut out);
+        let mut i = scalar_expr::index(&tokens, start + 2, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, ScalarIssue::Comma, &mut out);
+        }
+        i = scalar_expr::parse(&tokens, i + 1, &mut out);
+        i = scalar_expr::close(&tokens, i, &mut out);
+        return semi(&tokens, i, &mut out);
+    }
+
+    fn conditional(tokens: &[u32], calls: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(ScalarEvent::If, start, &mut out);
+        let mut i = scalar_expr::parse(&tokens, start + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        i = block(&tokens, &calls, i, 0, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] == Kind::Else {
+            i = syntax::emit(ScalarEvent::Else, i, &mut out);
+            if tokens[i] == Kind::If {
+                i = conditional(&tokens, &calls, i, &mut out);
+            } else {
+                i = block(&tokens, &calls, i, 0, &mut out);
+            }
+        }
+        if out[2] == 0 {
+            syntax::emit(ScalarEvent::EndIf, start, &mut out);
+        }
+        return i;
+    }
+}

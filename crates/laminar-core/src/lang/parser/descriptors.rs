@@ -13,12 +13,12 @@ use super::{
     super::{
         ParseError, Span,
         cursor::{require_field, set_once},
-        lexer::TokenKind,
     },
-    Parser,
+    DescriptorRequest, Parser,
+    descriptor_events::DescriptorReader,
 };
 
-impl Parser {
+impl Parser<'_> {
     #[expect(
         clippy::similar_names,
         clippy::too_many_lines,
@@ -28,10 +28,10 @@ impl Parser {
         &mut self,
         scalar_params: &BTreeSet<String>,
     ) -> Result<ContractSpec, ParseError> {
-        let (geom_kw, geom_span) = self.cur().expect_ident(
+        let mut args = DescriptorReader::new(self, DescriptorRequest::Contract)?;
+        let (geom_kw, geom_span) = args.kind(
             "contract geometry (`dense_gemv`, `grouped_moe_gate_up`, `grouped_moe_down_combine`, `tiled_gemm`, or `conv2d`)",
         )?;
-        self.cur().expect(&TokenKind::LParen)?;
 
         let (mut m, mut n, mut k, mut hidden, mut intermediate, mut top_k) =
             (None, None, None, None, None, None);
@@ -41,25 +41,25 @@ impl Parser {
         let (mut weight_enc, mut act_enc, mut out_enc, mut round_expert, mut absvq_variant) =
             (None, None, None, None, None);
 
-        self.parse_kv_until_rparen("contract parameter name", |p, f, sp| {
+        args.arguments("contract parameter name", |p, f, sp| {
             match f {
-                "m" => set_once(&mut m, p.cur().expect_usize("m")?, "m", sp)?,
-                "n" => set_once(&mut n, p.cur().expect_usize("n")?, "n", sp)?,
-                "k" => set_once(&mut k, p.cur().expect_usize("k")?, "k", sp)?,
-                "hidden" => set_once(&mut hidden, p.cur().expect_usize("hidden")?, "hidden", sp)?,
-                "intermediate" => set_once(&mut intermediate, p.cur().expect_usize("intermediate")?, "intermediate", sp)?,
-                "top_k" => set_once(&mut top_k, p.cur().expect_usize("top_k")?, "top_k", sp)?,
-                "in_ch" => set_once(&mut in_ch, p.cur().expect_usize("in_ch")?, "in_ch", sp)?,
-                "out_ch" => set_once(&mut out_ch, p.cur().expect_usize("out_ch")?, "out_ch", sp)?,
-                "in_h" => set_once(&mut in_h, p.cur().expect_usize("in_h")?, "in_h", sp)?,
-                "in_w" => set_once(&mut in_w, p.cur().expect_usize("in_w")?, "in_w", sp)?,
-                "kernel_h" => set_once(&mut kernel_h, p.cur().expect_usize("kernel_h")?, "kernel_h", sp)?,
-                "kernel_w" => set_once(&mut kernel_w, p.cur().expect_usize("kernel_w")?, "kernel_w", sp)?,
-                "stride" => set_once(&mut stride, p.cur().expect_usize("stride")?, "stride", sp)?,
-                "pad" => set_once(&mut pad, p.cur().expect_usize("pad")?, "pad", sp)?,
-                "packed_weights" => set_once(&mut packed_weights, p.cur().expect_bool("packed_weights")?, "packed_weights", sp)?,
+                "m" => set_once(&mut m, p.value()?.expect_usize("m")?, "m", sp)?,
+                "n" => set_once(&mut n, p.value()?.expect_usize("n")?, "n", sp)?,
+                "k" => set_once(&mut k, p.value()?.expect_usize("k")?, "k", sp)?,
+                "hidden" => set_once(&mut hidden, p.value()?.expect_usize("hidden")?, "hidden", sp)?,
+                "intermediate" => set_once(&mut intermediate, p.value()?.expect_usize("intermediate")?, "intermediate", sp)?,
+                "top_k" => set_once(&mut top_k, p.value()?.expect_usize("top_k")?, "top_k", sp)?,
+                "in_ch" => set_once(&mut in_ch, p.value()?.expect_usize("in_ch")?, "in_ch", sp)?,
+                "out_ch" => set_once(&mut out_ch, p.value()?.expect_usize("out_ch")?, "out_ch", sp)?,
+                "in_h" => set_once(&mut in_h, p.value()?.expect_usize("in_h")?, "in_h", sp)?,
+                "in_w" => set_once(&mut in_w, p.value()?.expect_usize("in_w")?, "in_w", sp)?,
+                "kernel_h" => set_once(&mut kernel_h, p.value()?.expect_usize("kernel_h")?, "kernel_h", sp)?,
+                "kernel_w" => set_once(&mut kernel_w, p.value()?.expect_usize("kernel_w")?, "kernel_w", sp)?,
+                "stride" => set_once(&mut stride, p.value()?.expect_usize("stride")?, "stride", sp)?,
+                "pad" => set_once(&mut pad, p.value()?.expect_usize("pad")?, "pad", sp)?,
+                "packed_weights" => set_once(&mut packed_weights, p.value()?.expect_bool("packed_weights")?, "packed_weights", sp)?,
                 "variant" => {
-                    let (vkw, vspan) = p.cur().expect_ident("AbsVQ variant (`absvq_4d256`, `absvq_8d16`, or `absvq_256`)")?;
+                    let (vkw, vspan) = p.value()?.expect_ident("AbsVQ variant (`absvq_4d256`, `absvq_8d16`, or `absvq_256`)")?;
                     let parsed = AbsVqVariant::from_keyword(&vkw).ok_or_else(|| {
                         ParseError::new(
                             vspan,
@@ -76,7 +76,6 @@ impl Parser {
             }
             Ok(())
         })?;
-        self.cur().expect(&TokenKind::RParen)?;
 
         let c = format!("contract {geom_kw}");
         let geometry = match geom_kw.as_str() {
@@ -162,7 +161,7 @@ impl Parser {
         scalar_params: &BTreeSet<String>,
     ) -> Result<TiledGemmSpec, ParseError> {
         let block_span = self.peek().span;
-        self.cur().expect(&TokenKind::LParen)?;
+        let args = DescriptorReader::new(self, DescriptorRequest::TiledGemm)?;
 
         let (mut m, mut n, mut k, mut bm, mut bn, mut bk) = (None, None, None, None, None, None);
         let (mut weight_enc, mut act_enc, mut out_enc, mut stages, mut swizzle, mut output_fusion) =
@@ -171,36 +170,27 @@ impl Parser {
             (None, None, None, None);
         let (mut scalar_outer_scale, mut u32_dims, mut strided_io) = (None, None, None);
 
-        self.parse_kv_until_rparen("tiled_gemm parameter name", |p, f, sp| {
+        args.arguments("tiled_gemm parameter name", |p, f, sp| {
             match f {
-                "m" => set_once(&mut m, p.cur().expect_usize("m")?, "m", sp)?,
-                "n" => set_once(&mut n, p.cur().expect_usize("n")?, "n", sp)?,
-                "k" => set_once(&mut k, p.cur().expect_usize("k")?, "k", sp)?,
+                "m" => set_once(&mut m, p.value()?.expect_usize("m")?, "m", sp)?,
+                "n" => set_once(&mut n, p.value()?.expect_usize("n")?, "n", sp)?,
+                "k" => set_once(&mut k, p.value()?.expect_usize("k")?, "k", sp)?,
                 "tile" => {
-                    p.cur().expect(&TokenKind::LParen)?;
-                    let t_m = p.cur().expect_u32("tile.bm")?;
-                    p.cur().expect(&TokenKind::Comma)?;
-                    let t_n = p.cur().expect_u32("tile.bn")?;
-                    p.cur().expect(&TokenKind::Comma)?;
-                    let t_k = p.cur().expect_u32("tile.bk")?;
-                    if p.at(&TokenKind::Comma) {
-                        p.cur().bump();
-                    }
-                    p.cur().expect(&TokenKind::RParen)?;
+                    let [t_m, t_n, t_k] = p.triple()?;
                     set_once(&mut bm, t_m, "bm", sp)?;
                     set_once(&mut bn, t_n, "bn", sp)?;
                     set_once(&mut bk, t_k, "bk", sp)?;
                 }
-                "bm" => set_once(&mut bm, p.cur().expect_u32("bm")?, "bm", sp)?,
-                "bn" => set_once(&mut bn, p.cur().expect_u32("bn")?, "bn", sp)?,
-                "bk" => set_once(&mut bk, p.cur().expect_u32("bk")?, "bk", sp)?,
+                "bm" => set_once(&mut bm, p.value()?.expect_u32("bm")?, "bm", sp)?,
+                "bn" => set_once(&mut bn, p.value()?.expect_u32("bn")?, "bn", sp)?,
+                "bk" => set_once(&mut bk, p.value()?.expect_u32("bk")?, "bk", sp)?,
                 "weight" => set_once(&mut weight_enc, p.expect_encoding()?, "weight", sp)?,
                 "act" => set_once(&mut act_enc, p.expect_encoding()?, "act", sp)?,
                 "out" => set_once(&mut out_enc, p.expect_encoding()?, "out", sp)?,
-                "stages" => set_once(&mut stages, p.cur().expect_u32("stages")?, "stages", sp)?,
-                "swizzle" => set_once(&mut swizzle, p.parse_tiled_gemm_swizzle()?, "swizzle", sp)?,
+                "stages" => set_once(&mut stages, p.value()?.expect_u32("stages")?, "stages", sp)?,
+                "swizzle" => set_once(&mut swizzle, p.swizzle()?, "swizzle", sp)?,
                 "fusion" | "output_fusion" => {
-                    let (fu, fu_sp) = p.cur().expect_ident("output_fusion mode")?;
+                    let (fu, fu_sp) = p.value()?.expect_ident("output_fusion mode")?;
                     let parsed = match fu.as_str() {
                         "single" => OutputFusion::Single,
                         "dual_swiglu" => OutputFusion::DualSwiGlu,
@@ -216,38 +206,48 @@ impl Parser {
                     set_once(&mut output_fusion, parsed, "fusion", sp)?;
                 }
                 "trans_a" => {
-                    set_once(&mut trans_a, p.cur().expect_bool("trans_a")?, "trans_a", sp)?;
+                    set_once(
+                        &mut trans_a,
+                        p.value()?.expect_bool("trans_a")?,
+                        "trans_a",
+                        sp,
+                    )?;
                 }
                 "trans_b" => {
-                    set_once(&mut trans_b, p.cur().expect_bool("trans_b")?, "trans_b", sp)?;
+                    set_once(
+                        &mut trans_b,
+                        p.value()?.expect_bool("trans_b")?,
+                        "trans_b",
+                        sp,
+                    )?;
                 }
                 "accumulate" => set_once(
                     &mut accumulate,
-                    p.cur().expect_bool("accumulate")?,
+                    p.value()?.expect_bool("accumulate")?,
                     "accumulate",
                     sp,
                 )?,
                 "interleaved_scales" => set_once(
                     &mut interleaved_scales,
-                    p.cur().expect_bool("interleaved_scales")?,
+                    p.value()?.expect_bool("interleaved_scales")?,
                     "interleaved_scales",
                     sp,
                 )?,
                 "scalar_outer_scale" => set_once(
                     &mut scalar_outer_scale,
-                    p.cur().expect_bool("scalar_outer_scale")?,
+                    p.value()?.expect_bool("scalar_outer_scale")?,
                     "scalar_outer_scale",
                     sp,
                 )?,
                 "u32_dims" => set_once(
                     &mut u32_dims,
-                    p.cur().expect_bool("u32_dims")?,
+                    p.value()?.expect_bool("u32_dims")?,
                     "u32_dims",
                     sp,
                 )?,
                 "strided_io" => set_once(
                     &mut strided_io,
-                    p.cur().expect_bool("strided_io")?,
+                    p.value()?.expect_bool("strided_io")?,
                     "strided_io",
                     sp,
                 )?,
@@ -260,7 +260,6 @@ impl Parser {
             }
             Ok(())
         })?;
-        self.cur().expect(&TokenKind::RParen)?;
 
         let epilogue = self.parse_optional_epilogue_block(
             "tiled_gemm",
@@ -292,23 +291,6 @@ impl Parser {
         })
     }
 
-    fn parse_batch_axis_opt(&mut self) -> Result<bool, ParseError> {
-        if !self.at(&TokenKind::LParen) {
-            return Ok(true);
-        }
-        self.cur().bump();
-        let (axis, aspan) = self.cur().expect_ident("batch axis (`y` or `x`)")?;
-        self.cur().expect(&TokenKind::RParen)?;
-        match axis.as_str() {
-            "y" => Ok(true),
-            "x" => Ok(false),
-            other => Err(ParseError::new(
-                aspan,
-                format!("expected `x` or `y`, found `{other}`"),
-            )),
-        }
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "Parses all scan descriptor kinds, execution modes, buffer bindings, and epilogue."
@@ -317,9 +299,9 @@ impl Parser {
         &mut self,
         scalar_params: &BTreeSet<String>,
     ) -> Result<ScanSpec, ParseError> {
-        let (kind_kw, kind_span) = self
-            .cur()
-            .expect_ident("scan kind (`causal_conv1d`, `linear_recurrence`, or `delta_rule`)")?;
+        let mut args = DescriptorReader::new(self, DescriptorRequest::Scan)?;
+        let (kind_kw, kind_span) =
+            args.kind("scan kind (`causal_conv1d`, `linear_recurrence`, or `delta_rule`)")?;
         let kind = match kind_kw.as_str() {
             "causal_conv1d" => ScanKind::CausalConv1d,
             "linear_recurrence" => ScanKind::LinearRecurrence,
@@ -333,7 +315,6 @@ impl Parser {
                 ));
             }
         };
-        self.cur().expect(&TokenKind::LParen)?;
 
         let (mut mode, mut kernel_size, mut dilation, mut state_enc, mut householder_rank) =
             (None, None, None, None, None);
@@ -346,30 +327,25 @@ impl Parser {
             (None, None, None, None);
         let (mut input_stride_param, mut save_snapshots_param) = (None, None);
 
-        self.parse_kv_until_rparen("scan parameter name", |p, f, sp| {
+        args.arguments("scan parameter name", |p, f, sp| {
             match f {
                 "mode" => {
-                    let (mkw, mspan) = p.cur().expect_ident("scan mode")?;
+                    let (mkw, mspan) = p.value()?.expect_ident("scan mode")?;
                     let parsed = match mkw.as_str() {
                         "sequential" => ScanExecMode::Sequential,
                         "parallel" => {
-                            let rows_per_block = if p.at(&TokenKind::LParen) {
-                                p.cur().bump();
-                                let v = p.cur().expect_u32("rows_per_block")?;
-                                p.cur().expect(&TokenKind::RParen)?;
-                                v
-                            } else {
-                                32
-                            };
+                            let rows_per_block = p
+                                .argument(|cur| cur.expect_u32("rows_per_block"))?
+                                .unwrap_or(32);
                             ScanExecMode::Parallel { rows_per_block }
                         }
                         "update_state" => ScanExecMode::UpdateStateOnly,
                         "verify_history" => ScanExecMode::VerifyHistory,
                         "batch_indirect" => ScanExecMode::BatchIndirect {
-                            batch_on_y: p.parse_batch_axis_opt()?,
+                            batch_on_y: p.batch_axis()?,
                         },
                         "batch_verify_indirect" => ScanExecMode::BatchVerifyIndirect {
-                            batch_on_y: p.parse_batch_axis_opt()?,
+                            batch_on_y: p.batch_axis()?,
                         },
                         "in_place_snapshots" => ScanExecMode::InPlaceSnapshots,
                         "verify_record" => ScanExecMode::VerifyRecord,
@@ -387,107 +363,122 @@ impl Parser {
                 }
                 "kernel_size" => set_once(
                     &mut kernel_size,
-                    p.cur().expect_usize("kernel_size")?,
+                    p.value()?.expect_usize("kernel_size")?,
                     "kernel_size",
                     sp,
                 )?,
                 "dilation" => set_once(
                     &mut dilation,
-                    p.cur().expect_usize("dilation")?,
+                    p.value()?.expect_usize("dilation")?,
                     "dilation",
                     sp,
                 )?,
                 "state_enc" => set_once(&mut state_enc, p.expect_encoding()?, "state_enc", sp)?,
                 "householder_rank" => set_once(
                     &mut householder_rank,
-                    p.cur().expect_u32("householder_rank")?,
+                    p.value()?.expect_u32("householder_rank")?,
                     "householder_rank",
                     sp,
                 )?,
                 "nominal_channels" => set_once(
                     &mut nominal_channels,
-                    p.cur().expect_usize("nominal_channels")?,
+                    p.value()?.expect_usize("nominal_channels")?,
                     "nominal_channels",
                     sp,
                 )?,
                 "nominal_rows" => set_once(
                     &mut nominal_rows,
-                    p.cur().expect_usize("nominal_rows")?,
+                    p.value()?.expect_usize("nominal_rows")?,
                     "nominal_rows",
                     sp,
                 )?,
                 "input" => set_once(
                     &mut input_buf,
-                    p.cur().expect_ident("input")?.0,
+                    p.value()?.expect_ident("input")?.0,
                     "input",
                     sp,
                 )?,
                 "weight" => set_once(
                     &mut weight_buf,
-                    p.cur().expect_ident("weight")?.0,
+                    p.value()?.expect_ident("weight")?.0,
                     "weight",
                     sp,
                 )?,
                 "decay" => set_once(
                     &mut decay_buf,
-                    p.cur().expect_ident("decay")?.0,
+                    p.value()?.expect_ident("decay")?.0,
                     "decay",
                     sp,
                 )?,
                 "state" => set_once(
                     &mut state_buf,
-                    p.cur().expect_ident("state")?.0,
+                    p.value()?.expect_ident("state")?.0,
                     "state",
                     sp,
                 )?,
                 "output" => set_once(
                     &mut output_buf,
-                    p.cur().expect_ident("output")?.0,
+                    p.value()?.expect_ident("output")?.0,
                     "output",
                     sp,
                 )?,
-                "hist" => set_once(&mut hist_buf, p.cur().expect_ident("hist")?.0, "hist", sp)?,
-                "ptrs" => set_once(&mut ptrs_buf, p.cur().expect_ident("ptrs")?.0, "ptrs", sp)?,
+                "hist" => set_once(
+                    &mut hist_buf,
+                    p.value()?.expect_ident("hist")?.0,
+                    "hist",
+                    sp,
+                )?,
+                "ptrs" => set_once(
+                    &mut ptrs_buf,
+                    p.value()?.expect_ident("ptrs")?.0,
+                    "ptrs",
+                    sp,
+                )?,
                 "slot_ids" => set_once(
                     &mut slot_ids_buf,
-                    p.cur().expect_ident("slot_ids")?.0,
+                    p.value()?.expect_ident("slot_ids")?.0,
                     "slot_ids",
                     sp,
                 )?,
                 "branch_parent" => set_once(
                     &mut branch_parent_buf,
-                    p.cur().expect_ident("branch_parent")?.0,
+                    p.value()?.expect_ident("branch_parent")?.0,
                     "branch_parent",
                     sp,
                 )?,
                 "channels" => set_once(
                     &mut channels_param,
-                    p.cur().expect_ident("channels")?.0,
+                    p.value()?.expect_ident("channels")?.0,
                     "channels",
                     sp,
                 )?,
-                "rows" => set_once(&mut rows_param, p.cur().expect_ident("rows")?.0, "rows", sp)?,
+                "rows" => set_once(
+                    &mut rows_param,
+                    p.value()?.expect_ident("rows")?.0,
+                    "rows",
+                    sp,
+                )?,
                 "batch" => set_once(
                     &mut batch_param,
-                    p.cur().expect_ident("batch")?.0,
+                    p.value()?.expect_ident("batch")?.0,
                     "batch",
                     sp,
                 )?,
                 "window" => set_once(
                     &mut window_param,
-                    p.cur().expect_ident("window")?.0,
+                    p.value()?.expect_ident("window")?.0,
                     "window",
                     sp,
                 )?,
                 "input_stride" => set_once(
                     &mut input_stride_param,
-                    p.cur().expect_ident("input_stride")?.0,
+                    p.value()?.expect_ident("input_stride")?.0,
                     "input_stride",
                     sp,
                 )?,
                 "save_snapshots" => set_once(
                     &mut save_snapshots_param,
-                    p.cur().expect_ident("save_snapshots")?.0,
+                    p.value()?.expect_ident("save_snapshots")?.0,
                     "save_snapshots",
                     sp,
                 )?,
@@ -500,7 +491,6 @@ impl Parser {
             }
             Ok(())
         })?;
-        self.cur().expect(&TokenKind::RParen)?;
 
         let epilogue = self.parse_optional_epilogue_block("scan", &["acc"], scalar_params)?;
         Ok(ScanSpec {
@@ -540,16 +530,16 @@ impl Parser {
         &mut self,
         block_span: Span,
     ) -> Result<AttentionSpec, ParseError> {
-        self.cur().expect(&TokenKind::LParen)?;
+        let args = DescriptorReader::new(self, DescriptorRequest::Attention)?;
         let (mut op, mut kv_enc, mut pos_enc, mut mask, mut qk_norm, mut output_gate) =
             (None, None, None, None, None, None);
         let (mut batch_mode, mut head_dim, mut num_q_heads, mut num_kv_heads, mut num_splits) =
             (None, None, None, None, None);
 
-        self.parse_kv_until_rparen("attention_desc parameter name", |p, f, sp| {
+        args.arguments("attention_desc parameter name", |p, f, sp| {
             match f {
                 "op" => {
-                    let (kw, ksp) = p.cur().expect_ident("attention_desc op")?;
+                    let (kw, ksp) = p.value()?.expect_ident("attention_desc op")?;
                     let parsed = match kw.as_str() {
                         "qk_norm_kv_append" => AttentionOp::QkNormKvAppend,
                         "gqa_attn" => AttentionOp::GqaAttn,
@@ -577,7 +567,7 @@ impl Parser {
                 }
                 "kv_enc" => set_once(&mut kv_enc, p.expect_encoding()?, "kv_enc", sp)?,
                 "pos_enc" => {
-                    let (kw, ksp) = p.cur().expect_ident("pos_enc")?;
+                    let (kw, ksp) = p.value()?.expect_ident("pos_enc")?;
                     let parsed = match kw.as_str() {
                         "none" => PosEncKind::None,
                         "rope_half_split" => PosEncKind::RopeHalfSplit,
@@ -589,7 +579,7 @@ impl Parser {
                     set_once(&mut pos_enc, parsed, "pos_enc", sp)?;
                 }
                 "mask" => {
-                    let (kw, ksp) = p.cur().expect_ident("mask")?;
+                    let (kw, ksp) = p.value()?.expect_ident("mask")?;
                     let parsed = match kw.as_str() {
                         "causal" => AttentionMaskKind::Causal,
                         "sliding_window" => AttentionMaskKind::SlidingWindow,
@@ -601,7 +591,7 @@ impl Parser {
                     set_once(&mut mask, parsed, "mask", sp)?;
                 }
                 "qk_norm" => {
-                    let (kw, ksp) = p.cur().expect_ident("qk_norm")?;
+                    let (kw, ksp) = p.value()?.expect_ident("qk_norm")?;
                     let parsed = match kw.as_str() {
                         "none" => QkNormKind::None,
                         "weightless" => QkNormKind::Weightless,
@@ -614,7 +604,7 @@ impl Parser {
                     set_once(&mut qk_norm, parsed, "qk_norm", sp)?;
                 }
                 "output_gate" => {
-                    let (kw, ksp) = p.cur().expect_ident("output_gate")?;
+                    let (kw, ksp) = p.value()?.expect_ident("output_gate")?;
                     let parsed = match kw.as_str() {
                         "none" => OutputGateKind::None,
                         "sigmoid_gate" => OutputGateKind::SigmoidGate,
@@ -628,7 +618,7 @@ impl Parser {
                     set_once(&mut output_gate, parsed, "output_gate", sp)?;
                 }
                 "batch_mode" => {
-                    let (kw, ksp) = p.cur().expect_ident("batch_mode")?;
+                    let (kw, ksp) = p.value()?.expect_ident("batch_mode")?;
                     let parsed = match kw.as_str() {
                         "single_slot" => AttentionBatchMode::SingleSlot,
                         "batched_indirect" => AttentionBatchMode::BatchedIndirect,
@@ -643,25 +633,25 @@ impl Parser {
                 }
                 "head_dim" => set_once(
                     &mut head_dim,
-                    p.cur().expect_usize("head_dim")?,
+                    p.value()?.expect_usize("head_dim")?,
                     "head_dim",
                     sp,
                 )?,
                 "num_q_heads" => set_once(
                     &mut num_q_heads,
-                    p.cur().expect_usize("num_q_heads")?,
+                    p.value()?.expect_usize("num_q_heads")?,
                     "num_q_heads",
                     sp,
                 )?,
                 "num_kv_heads" => set_once(
                     &mut num_kv_heads,
-                    p.cur().expect_usize("num_kv_heads")?,
+                    p.value()?.expect_usize("num_kv_heads")?,
                     "num_kv_heads",
                     sp,
                 )?,
                 "num_splits" => set_once(
                     &mut num_splits,
-                    p.cur().expect_usize("num_splits")?,
+                    p.value()?.expect_usize("num_splits")?,
                     "num_splits",
                     sp,
                 )?,
@@ -674,8 +664,6 @@ impl Parser {
             }
             Ok(())
         })?;
-        self.cur().expect(&TokenKind::RParen)?;
-        self.cur().expect(&TokenKind::Semi)?;
 
         Ok(AttentionSpec {
             op: require_field(op, "op", "attention_desc", block_span)?,
@@ -697,13 +685,13 @@ impl Parser {
         &mut self,
         block_span: Span,
     ) -> Result<UtilitySpec, ParseError> {
-        self.cur().expect(&TokenKind::LParen)?;
+        let args = DescriptorReader::new(self, DescriptorRequest::Utility)?;
         let (mut op, mut in_enc, mut out_enc) = (None, None, None);
 
-        self.parse_kv_until_rparen("utility_desc parameter name", |p, f, sp| {
+        args.arguments("utility_desc parameter name", |p, f, sp| {
             match f {
                 "op" => {
-                    let (kw, ksp) = p.cur().expect_ident("utility_desc op")?;
+                    let (kw, ksp) = p.value()?.expect_ident("utility_desc op")?;
                     let parsed = parse_utility_op(&kw, ksp)?;
                     set_once(&mut op, parsed, "op", sp)?;
                 }
@@ -718,8 +706,6 @@ impl Parser {
             }
             Ok(())
         })?;
-        self.cur().expect(&TokenKind::RParen)?;
-        self.cur().expect(&TokenKind::Semi)?;
 
         let op_val = require_field(op, "op", "utility_desc", block_span)?;
         let (default_in, default_out) = op_val.default_encodings();
@@ -736,16 +722,16 @@ impl Parser {
         reason = "Parses all moe_desc op, weight encoding, router mode, activation, and shape fields."
     )]
     pub(super) fn parse_moe_desc_block(&mut self, block_span: Span) -> Result<MoeSpec, ParseError> {
-        self.cur().expect(&TokenKind::LParen)?;
+        let args = DescriptorReader::new(self, DescriptorRequest::Moe)?;
         let (mut op, mut weight_enc, mut router_mode, mut activation, mut act_enc, mut out_enc) =
             (None, None, None, None, None, None);
         let (mut num_experts, mut top_k, mut hidden_dim, mut intermediate_dim, mut batch_mode) =
             (None, None, None, None, None);
 
-        self.parse_kv_until_rparen("moe_desc parameter name", |p, f, sp| {
+        args.arguments("moe_desc parameter name", |p, f, sp| {
             match f {
                 "op" => {
-                    let (kw, ksp) = p.cur().expect_ident("moe_desc op")?;
+                    let (kw, ksp) = p.value()?.expect_ident("moe_desc op")?;
                     let parsed = match kw.as_str() {
                         "router_topk" => MoeOp::RouterTopK,
                         "expert_w1_act" => MoeOp::ExpertW1Act,
@@ -763,7 +749,7 @@ impl Parser {
                     set_once(&mut op, parsed, "op", sp)?;
                 }
                 "weight" | "weight_enc" => {
-                    let (kw, ksp) = p.cur().expect_ident("moe_desc weight")?;
+                    let (kw, ksp) = p.value()?.expect_ident("moe_desc weight")?;
                     let parsed = match kw.as_str() {
                         "bf16" => MoeWeightEnc::Bf16,
                         "fp8_e4m3" => MoeWeightEnc::Fp8E4m3,
@@ -799,7 +785,7 @@ impl Parser {
                     set_once(&mut weight_enc, parsed, "weight", sp)?;
                 }
                 "router" | "router_mode" => {
-                    let (kw, ksp) = p.cur().expect_ident("moe_desc router")?;
+                    let (kw, ksp) = p.value()?.expect_ident("moe_desc router")?;
                     let parsed = match kw.as_str() {
                         "sigmoid_bias" => MoeRouterMode::SigmoidBias,
                         "softmax" => MoeRouterMode::Softmax,
@@ -815,7 +801,7 @@ impl Parser {
                     set_once(&mut router_mode, parsed, "router", sp)?;
                 }
                 "activation" => {
-                    let (kw, ksp) = p.cur().expect_ident("moe_desc activation")?;
+                    let (kw, ksp) = p.value()?.expect_ident("moe_desc activation")?;
                     let parsed = match kw.as_str() {
                         "none" => MoeActivation::None,
                         "swiglu" => MoeActivation::SwiGlu,
@@ -835,25 +821,25 @@ impl Parser {
                 "out" | "out_enc" => set_once(&mut out_enc, p.expect_encoding()?, "out_enc", sp)?,
                 "num_experts" => set_once(
                     &mut num_experts,
-                    p.cur().expect_usize("num_experts")?,
+                    p.value()?.expect_usize("num_experts")?,
                     "num_experts",
                     sp,
                 )?,
-                "top_k" => set_once(&mut top_k, p.cur().expect_usize("top_k")?, "top_k", sp)?,
+                "top_k" => set_once(&mut top_k, p.value()?.expect_usize("top_k")?, "top_k", sp)?,
                 "hidden_dim" => set_once(
                     &mut hidden_dim,
-                    p.cur().expect_usize("hidden_dim")?,
+                    p.value()?.expect_usize("hidden_dim")?,
                     "hidden_dim",
                     sp,
                 )?,
                 "intermediate_dim" => set_once(
                     &mut intermediate_dim,
-                    p.cur().expect_usize("intermediate_dim")?,
+                    p.value()?.expect_usize("intermediate_dim")?,
                     "intermediate_dim",
                     sp,
                 )?,
                 "batch_mode" => {
-                    let (kw, ksp) = p.cur().expect_ident("moe_desc batch_mode")?;
+                    let (kw, ksp) = p.value()?.expect_ident("moe_desc batch_mode")?;
                     let parsed = match kw.as_str() {
                         "token_parallel" => MoeBatchMode::TokenParallel,
                         "grouped" => MoeBatchMode::Grouped,
@@ -876,8 +862,6 @@ impl Parser {
             }
             Ok(())
         })?;
-        self.cur().expect(&TokenKind::RParen)?;
-        self.cur().expect(&TokenKind::Semi)?;
 
         Ok(MoeSpec {
             op: require_field(op, "op", "moe_desc", block_span)?,

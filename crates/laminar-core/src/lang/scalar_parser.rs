@@ -2,7 +2,8 @@
 //! - `map idx in 0..n_elems { ... }`
 //! - `reduce_rows [g in 0..groups,] r in 0..rows, c in 0..cols { ... }`
 
-use std::collections::BTreeMap;
+mod events;
+pub use events::{ScalarEvent, ScalarGrammar, ScalarRequest, ScalarSyntax};
 
 use crate::dsl::{
     ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex, ScalarReduceOp, ScalarStmt,
@@ -15,15 +16,16 @@ use super::{
     generics::ComptimeValue,
     lexer::{Token, TokenKind},
     v2::{
-        FnDef, FnKind, FnParamType, V2Registry,
+        ExpansionRegistry, FnKind,
         eval_comptime::eval_codec_assoc,
-        inline::{MAX_INLINE_DEPTH, alpha_rename_fn_body_tokens, try_eval_comptime_fn_call},
+        inline::try_eval_comptime_fn_call,
+        plan::{InlineCall, InlineRegion},
     },
 };
 
 struct ScalarParser<'a> {
     cur: TokenCursor<'a>,
-    v2_registry: &'a V2Registry,
+    v2_registry: &'a ExpansionRegistry<'a>,
     pending_stmts: Vec<ScalarStmt>,
     inline_counter: &'a mut usize,
     inline_depth: usize,
@@ -33,7 +35,7 @@ impl<'a> ScalarParser<'a> {
     const fn new(
         tokens: &'a [Token],
         pos: &'a mut usize,
-        v2_registry: &'a V2Registry,
+        v2_registry: &'a ExpansionRegistry<'a>,
         inline_counter: &'a mut usize,
     ) -> Self {
         Self {
@@ -59,7 +61,11 @@ impl<'a> ScalarParser<'a> {
         self.cur.expect(&TokenKind::Dot)?;
         self.cur.expect(&TokenKind::Dot)?;
         let expr_span = self.cur.peek().span;
-        match self.parse_expr()? {
+        Self::bound(self.parse_expr()?, expr_span)
+    }
+
+    fn bound(expr: ScalarExpr, expr_span: Span) -> Result<ScalarBound, ParseError> {
+        match expr {
             ScalarExpr::Var(ref name) if name == "grid_rows" => Ok(ScalarBound::GridX),
             ScalarExpr::Var(ref name) if name == "grid_groups" => Ok(ScalarBound::GridY),
             ScalarExpr::Var(name) => Ok(ScalarBound::Param(name)),
@@ -220,7 +226,11 @@ impl<'a> ScalarParser<'a> {
         if self.cur.at_adjacent_shift(&TokenKind::Gt) {
             return Some((ScalarBinaryOp::Shr, 7, 2));
         }
-        let (op, prec) = match self.cur.peek().kind {
+        Self::binary_op(&self.cur.peek().kind).map(|(op, prec)| (op, prec, 1))
+    }
+
+    fn binary_op(kind: &TokenKind) -> Option<(ScalarBinaryOp, u8)> {
+        Some(match kind {
             TokenKind::OrOr => (ScalarBinaryOp::Or, 1),
             TokenKind::AndAnd => (ScalarBinaryOp::And, 2),
             TokenKind::EqEq => (ScalarBinaryOp::Eq, 3),
@@ -238,8 +248,7 @@ impl<'a> ScalarParser<'a> {
             TokenKind::Slash => (ScalarBinaryOp::Div, 9),
             TokenKind::Percent => (ScalarBinaryOp::Rem, 9),
             _ => return None,
-        };
-        Some((op, prec, 1))
+        })
     }
 
     fn parse_expr(&mut self) -> Result<ScalarExpr, ParseError> {
@@ -354,24 +363,22 @@ impl<'a> ScalarParser<'a> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses all builtin ScalarKernel function calls and reductions."
-    )]
+    fn round_op(enc: &str, span: Span) -> Result<ScalarUnaryOp, ParseError> {
+        match enc {
+            "bf16" => Ok(ScalarUnaryOp::RoundToBf16),
+            "f16" => Ok(ScalarUnaryOp::RoundToF16),
+            other => Err(ParseError::new(
+                span,
+                format!("`round_to` target must be `bf16` or `f16`, found `{other}`"),
+            )),
+        }
+    }
+
     fn parse_call(&mut self, fn_name: &str, span: Span) -> Result<ScalarExpr, ParseError> {
         self.cur.expect(&TokenKind::LParen)?;
         if fn_name == "round_to" {
             let (enc, enc_span) = self.cur.expect_ident("rounding target (`bf16` or `f16`)")?;
-            let op = match enc.as_str() {
-                "bf16" => ScalarUnaryOp::RoundToBf16,
-                "f16" => ScalarUnaryOp::RoundToF16,
-                other => {
-                    return Err(ParseError::new(
-                        enc_span,
-                        format!("`round_to` target must be `bf16` or `f16`, found `{other}`"),
-                    ));
-                }
-            };
+            let op = Self::round_op(&enc, enc_span)?;
             self.cur.expect(&TokenKind::Comma)?;
             let inner = self.parse_expr()?;
             if self.cur.at(&TokenKind::Comma) {
@@ -395,6 +402,19 @@ impl<'a> ScalarParser<'a> {
         }
         self.cur.expect(&TokenKind::RParen)?;
 
+        self.resolve_call(fn_name, span, args)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Resolves all builtin ScalarKernel function calls and reductions."
+    )]
+    fn resolve_call(
+        &mut self,
+        fn_name: &str,
+        span: Span,
+        mut args: Vec<ScalarExpr>,
+    ) -> Result<ScalarExpr, ParseError> {
         let expect_arity = |want: usize| -> Result<(), ParseError> {
             if args.len() == want {
                 Ok(())
@@ -555,23 +575,36 @@ impl<'a> ScalarParser<'a> {
         })
     }
 
+    fn scalar_statement<'b>(
+        &self,
+        name: &'b str,
+        span: Span,
+    ) -> Result<Option<InlineCall<'b>>, ParseError>
+    where
+        'a: 'b,
+    {
+        let call =
+            self.v2_registry
+                .resolve_call(name, span, InlineRegion::Scalar, self.inline_depth);
+        if let Some(call) = &call {
+            call.check_head()?;
+        }
+        Ok(call)
+    }
+
     fn try_inline_call_expr(
         &mut self,
         fn_name: &str,
         args: Vec<ScalarExpr>,
         span: Span,
     ) -> Result<Option<ScalarExpr>, ParseError> {
-        let Some(def) = self.v2_registry.lookup_fn(fn_name).cloned() else {
+        let Some(call) =
+            self.v2_registry
+                .resolve_call(fn_name, span, InlineRegion::Scalar, self.inline_depth)
+        else {
             return Ok(None);
         };
-        if def.kind == FnKind::Uniform {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "cannot call `uniform fn {fn_name}` inside `map` / `reduce_rows`; `uniform fn` is only valid at CTA-uniform level inside `block {{ ... }}`"
-                ),
-            ));
-        }
+        let def = call.def;
         if def.kind == FnKind::Comptime {
             let const_args = try_extract_scalar_ct_args(&args);
             if let Some(val) =
@@ -580,16 +613,7 @@ impl<'a> ScalarParser<'a> {
                 return Ok(Some(comptime_val_to_scalar_expr(&val, span)?));
             }
         }
-        if def.ret_type.is_none() {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "`{} {fn_name}` returns `()` and cannot be used as an expression",
-                    def.kind.as_str()
-                ),
-            ));
-        }
-        let (mut stmts, ret_expr) = self.inline_scalar_fn(&def, args, span, true)?;
+        let (mut stmts, ret_expr) = self.inline_scalar_fn(call, args, true)?;
         self.pending_stmts.append(&mut stmts);
         let Some(expr) = ret_expr else {
             return Err(ParseError::new(
@@ -620,17 +644,9 @@ impl<'a> ScalarParser<'a> {
         } else {
             return Ok(None);
         };
-        let Some(def) = self.v2_registry.lookup_fn(&fn_name).cloned() else {
+        let Some(call) = self.scalar_statement(&fn_name, span)? else {
             return Ok(None);
         };
-        if def.kind == FnKind::Uniform {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "cannot call `uniform fn {fn_name}` inside `map` / `reduce_rows`; `uniform fn` is only valid at CTA-uniform level inside `block {{ ... }}`"
-                ),
-            ));
-        }
         self.cur.bump();
         if fn_name.contains("::") {
             self.cur.bump_colon_colon()?;
@@ -652,80 +668,39 @@ impl<'a> ScalarParser<'a> {
             return Ok(None);
         }
         self.cur.bump();
-        let (stmts, _) = self.inline_scalar_fn(&def, args, span, false)?;
+        let (stmts, _) = self.inline_scalar_fn(call, args, false)?;
         Ok(Some(stmts))
     }
 
     fn inline_scalar_fn(
         &mut self,
-        def: &FnDef,
+        call: InlineCall<'_>,
         args: Vec<ScalarExpr>,
-        span: Span,
         expect_value: bool,
     ) -> Result<(Vec<ScalarStmt>, Option<ScalarExpr>), ParseError> {
-        if self.inline_depth >= MAX_INLINE_DEPTH {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "inline expansion depth limit ({MAX_INLINE_DEPTH}) exceeded while inlining `{}`",
-                    def.name
-                ),
-            ));
-        }
-        if args.len() != def.params.len() {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "`{} {}` expects {} argument(s), got {}",
-                    def.kind.as_str(),
-                    def.name,
-                    def.params.len(),
-                    args.len()
-                ),
-            ));
-        }
-
-        let inline_id = *self.inline_counter;
-        *self.inline_counter += 1;
-        let mut param_renames = BTreeMap::new();
-        let mut preamble = Vec::new();
-
-        for (param, arg_expr) in def.params.iter().zip(args) {
-            match &param.ty {
-                FnParamType::BufRef { .. }
-                | FnParamType::FragRef { .. }
-                | FnParamType::MutScalar(_) => {
-                    let ScalarExpr::Var(actual_name) = arg_expr else {
-                        return Err(ParseError::new(
-                            span,
-                            format!(
-                                "by-reference parameter `{}` of `{}` requires a variable or buffer identifier",
-                                param.name, def.name
-                            ),
-                        ));
-                    };
-                    param_renames.insert(param.name.clone(), actual_name);
-                }
-                FnParamType::Scalar(_) => {
-                    let tmp_name = format!("__inl{inline_id}_{}", param.name);
-                    preamble.push(ScalarStmt::Let {
-                        name: tmp_name.clone(),
-                        expr: arg_expr,
-                    });
-                    param_renames.insert(param.name.clone(), tmp_name);
-                }
-            }
-        }
-
-        let renamed_tokens = alpha_rename_fn_body_tokens(def, inline_id, &param_renames)?;
+        let expansion = call.expand(args, expect_value, self.inline_counter, |arg| match arg {
+            ScalarExpr::Var(name) => Some(name),
+            _ => None,
+        })?;
+        let mut preamble: Vec<_> = expansion
+            .temporaries
+            .into_iter()
+            .map(|(name, _, expr)| ScalarStmt::Let { name, expr })
+            .collect();
         let mut child_pos = 0usize;
         let mut child = ScalarParser {
-            cur: TokenCursor::new(&renamed_tokens, &mut child_pos),
+            cur: TokenCursor::new(&expansion.tokens, &mut child_pos),
             v2_registry: self.v2_registry,
             pending_stmts: Vec::new(),
             inline_counter: self.inline_counter,
             inline_depth: self.inline_depth + 1,
         };
+
+        if let Some(grammar) = self.v2_registry.scalars {
+            let (body, value) = child.helper_events(grammar, expect_value)?;
+            preamble.extend(body);
+            return Ok((preamble, value));
+        }
 
         child.cur.expect(&TokenKind::LBrace)?;
         let mut body_stmts = Vec::new();
@@ -869,10 +844,13 @@ fn comptime_val_to_scalar_expr(val: &ComptimeValue, span: Span) -> Result<Scalar
 pub(super) fn parse_scalar_map_block_with_v2(
     tokens: &[Token],
     pos: &mut usize,
-    v2_registry: &V2Registry,
+    v2_registry: &ExpansionRegistry<'_>,
 ) -> Result<(ScalarDomain, Vec<ScalarStmt>), ParseError> {
     let mut inline_counter = 0usize;
     let mut p = ScalarParser::new(tokens, pos, v2_registry, &mut inline_counter);
+    if let Some(grammar) = v2_registry.scalars {
+        return p.kernel_events(grammar, ScalarRequest::Map);
+    }
     let (var, _) = p.cur.expect_ident("map index variable")?;
     p.cur.expect_keyword("in")?;
     let bound = p.parse_zero_to_bound()?;
@@ -884,10 +862,13 @@ pub(super) fn parse_scalar_map_block_with_v2(
 pub(super) fn parse_scalar_reduce_rows_block_with_v2(
     tokens: &[Token],
     pos: &mut usize,
-    v2_registry: &V2Registry,
+    v2_registry: &ExpansionRegistry<'_>,
 ) -> Result<(ScalarDomain, Vec<ScalarStmt>), ParseError> {
     let mut inline_counter = 0usize;
     let mut p = ScalarParser::new(tokens, pos, v2_registry, &mut inline_counter);
+    if let Some(grammar) = v2_registry.scalars {
+        return p.kernel_events(grammar, ScalarRequest::ReduceRows);
+    }
     let (var1, _) = p.cur.expect_ident("reduce_rows axis variable")?;
     p.cur.expect_keyword("in")?;
     let bound1 = p.parse_zero_to_bound()?;

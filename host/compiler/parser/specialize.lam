@@ -1,0 +1,199 @@
+mod specialize {
+    fn word(data: &[u8], i: u32) -> u32 {
+        return data[i] + data[i + 1] * 256 + data[i + 2] * 65536 + data[i + 3] * 16777216;
+    }
+
+    fn header(result: u32, out: &mut Vec<u32>) -> u32 {
+        out.push(27)?;
+        out.push(result)?;
+        return out.len();
+    }
+
+    fn arguments(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 7, 412, data.len())?;
+        let supplied = word(&data, 3);
+        let count = data.len() - 7;
+        header(SpecialResult::Arguments, &mut out);
+        let mut i = 0;
+        while i < count {
+            let has_default = data[7 + i];
+            ensure(has_default <= 1, 412, 7 + i)?;
+            if i < supplied {
+                out.push(1)?;
+            } else {
+                out.push(3 - has_default)?;
+            }
+            i = i + 1;
+        }
+        if supplied > count {
+            out.truncate(0)?;
+            return header(SpecialResult::TooMany, &mut out);
+        }
+        return out.len();
+    }
+
+    fn value(kind: u32, out: &mut Vec<u32>) -> u32 {
+        header(SpecialResult::Value, &mut out);
+        out.push(kind)?;
+        return out.len();
+    }
+
+    fn coerce(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 5, 412, data.len())?;
+        let param = data[3];
+        let kind = data[4];
+        ensure((param >= GenericKind::Dtype) * (param <= GenericKind::Fn), 412, 3)?;
+        ensure((kind >= ConstantKind::Int) * (kind <= ConstantKind::Ident), 412, 4)?;
+        if kind == ConstantKind::Int {
+            ensure(data.len() == 13, 412, 5)?;
+            if param == GenericKind::U32 {
+                if values::fits_32(&data, 5, 0) == 0 {
+                    return header(SpecialResult::OutOfRange, &mut out);
+                }
+                return value(kind, &mut out);
+            }
+            if param == GenericKind::I64 {
+                return value(kind, &mut out);
+            }
+        }
+        if kind == ConstantKind::Bool {
+            ensure(data.len() == 6, 412, 5)?;
+            ensure(data[5] <= 1, 412, 5)?;
+            if param == GenericKind::Bool {
+                return value(kind, &mut out);
+            }
+        }
+        if (kind == ConstantKind::Str) * (param == GenericKind::Str) {
+            return value(kind, &mut out);
+        }
+        if (kind >= ConstantKind::Dtype) * (param == GenericKind::Ident) {
+            return value(ConstantKind::Ident, &mut out);
+        }
+        if param == GenericKind::Dtype {
+            if kind == ConstantKind::Dtype {
+                return value(kind, &mut out);
+            }
+            if kind == ConstantKind::Ident {
+                if values::valid_dtype(&data, 5, &mut out) {
+                    return value(ConstantKind::Dtype, &mut out);
+                }
+            }
+        }
+        if (param == GenericKind::Codec) * ((kind == ConstantKind::Codec) + (kind == ConstantKind::Ident)) {
+            return value(ConstantKind::Codec, &mut out);
+        }
+        if (param == GenericKind::Fn) * ((kind == ConstantKind::FnRef) + (kind == ConstantKind::Ident)) {
+            return value(ConstantKind::FnRef, &mut out);
+        }
+        return header(SpecialResult::Incompatible, &mut out);
+    }
+
+    fn iterable(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 13, 412, data.len())?;
+        let tuple = data[3];
+        let domain = data[4];
+        let width = word(&data, 5);
+        let count = word(&data, 9);
+        ensure(tuple <= 1, 412, 3)?;
+        ensure(domain <= 2, 412, 4)?;
+        ensure(width > 0, 412, 5)?;
+        if tuple == 0 {
+            ensure(width == 1, 412, 5)?;
+        }
+        if domain == 0 {
+            ensure(count == 0, 412, 9)?;
+        }
+        let bytes = data.len() - 13;
+        ensure((bytes % 4 == 0) * (bytes / 4 == count * (domain == 2)), 412, 13)?;
+        if tuple != (domain == 2) {
+            return header(SpecialResult::BindingMismatch, &mut out);
+        }
+        if domain == 0 {
+            return header(SpecialResult::Bounds, &mut out);
+        }
+        let mut rows = count;
+        if tuple {
+            let mut i = 0;
+            while i < rows {
+                if word(&data, 13 + 4 * i) != width {
+                    rows = i;
+                }
+                i = i + 1;
+            }
+        }
+        header(SpecialResult::Rows, &mut out);
+        out.push(rows)?;
+        return out.len();
+    }
+
+    fn range_length(data: &[u8]) -> u32 {
+        if constant::less(&data, 13, 5) {
+            return 0;
+        }
+        let mut count = data[4];
+        let mut scale = 1;
+        let mut carry = 1;
+        let mut i = 0;
+        while i < 8 {
+            carry = carry + data[13 + i] + 255 - data[5 + i];
+            let digit = carry % 256;
+            if i < 2 {
+                count = count + digit * scale;
+                scale = scale * 256;
+            } else {
+                if digit != 0 {
+                    return 4097;
+                }
+            }
+            carry = carry / 256;
+            i = i + 1;
+        }
+        return count;
+    }
+
+    fn integers(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() == 21, 412, data.len())?;
+        ensure(data[3] <= 1, 412, 3)?;
+        ensure(data[4] <= 1, 412, 4)?;
+        let mut count = range_length(&data);
+        if data[3] {
+            if count > 64 {
+                count = 64;
+            }
+        } else {
+            if count > 4096 {
+                return header(SpecialResult::Limit, &mut out);
+            }
+        }
+        header(SpecialResult::Integers, &mut out);
+        let mut index = 0;
+        while index < count {
+            let mut carry = index;
+            let mut i = 0;
+            while i < 8 {
+                carry = carry + data[5 + i];
+                out.push(carry % 256)?;
+                carry = carry / 256;
+                i = i + 1;
+            }
+            index = index + 1;
+        }
+        return out.len();
+    }
+
+    fn plan(data: &[u8], out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 3, 412, data.len())?;
+        let op = data[2];
+        if op == SpecialOp::Arguments {
+            return arguments(&data, &mut out);
+        }
+        if op == SpecialOp::Coerce {
+            return coerce(&data, &mut out);
+        }
+        if op == SpecialOp::Iterable {
+            return iterable(&data, &mut out);
+        }
+        ensure(op == SpecialOp::Range, 412, 2)?;
+        return integers(&data, &mut out);
+    }
+}

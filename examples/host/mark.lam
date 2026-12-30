@@ -1,0 +1,8 @@
+kernel mark(src: u8[N]) -> u32[N] {
+    map i in 0..N { select(src[i] == 32u, 0u, 1u) }
+}
+
+fn main(src: u8[N]) -> Result<u32[N]> {
+    let cpu = Cpu::new()?;
+    cpu.run(mark, &src)
+}

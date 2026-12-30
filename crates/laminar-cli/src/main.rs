@@ -8,6 +8,7 @@ use clap::{Arg, ArgAction, Command, ValueHint, parser::ValueSource, value_parser
 use laminar_core::{TargetSpec, codegen_rust::HostCodegenTarget, dsl::TargetArch, graph};
 
 mod commands;
+use commands::host_tools;
 
 use commands::{
     GraphPlanOptions, SolveCliOptions, audit_command, auto_schedule_command, autotune_command,
@@ -34,10 +35,11 @@ fn command() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands(vec![
+            commands::host::command(),
             Command::new("list")
                 .about("List registered KernelStdlib programs and supported target architectures")
                 .arg(stdlib_arg()),
-            Command::new("emit")
+            commands::host::frontend_options(Command::new("emit"))
                 .about("Lower a stdlib kernel or .lam file to backend source code")
                 .arg(
                     Arg::new("spec")
@@ -100,8 +102,9 @@ fn command() -> Command {
                         .action(ArgAction::SetTrue)
                         .help("Emit full EmittedKernelSource metadata + source as JSON"),
                 )
-                .arg(stdlib_arg()),
-            Command::new("check")
+                .arg(stdlib_arg().conflicts_with("lexer-bytecode")),
+            commands::host::frontend_options(Command::new("check"))
+                .arg(host_tools::entry_arg().conflicts_with_all(["arch", "verify_lowered", "stdlib", "lexer-bytecode"]))
                 .alias("validate")
                 .about("Parse and validate .lam file(s) or stdlib kernels with line:col diagnostics")
                 .arg(
@@ -124,8 +127,9 @@ fn command() -> Command {
                         .action(ArgAction::SetTrue)
                         .help("Additionally lower each kernel and run the post-lowering static source verifier across supported backends"),
                 )
-                .arg(stdlib_arg()),
-            Command::new("fmt")
+                .arg(stdlib_arg().conflicts_with("lexer-bytecode")),
+            commands::host::frontend_options(Command::new("fmt"))
+                .arg(host_tools::entry_arg().conflicts_with("lexer-bytecode"))
                 .about("Format .lam kernel source file(s) canonically")
                 .arg(
                     Arg::new("files")
@@ -141,7 +145,7 @@ fn command() -> Command {
                         .short('w')
                         .long("write")
                         .action(ArgAction::SetTrue)
-                        .conflicts_with("check")
+                        .conflicts_with_all(["check", "lexer-bytecode"])
                         .help("Write formatted output back to files in place"),
                 )
                 .arg(
@@ -318,8 +322,8 @@ fn command() -> Command {
             verify_command(),
             prove_command(),
             bench_metal_command(),
-            symbols_command(),
-            expand_command(),
+            commands::host::frontend_options(symbols_command()).arg(host_tools::entry_arg().requires("paths").conflicts_with_all(["templates", "lexer-bytecode"])),
+            commands::host::frontend_options(expand_command()).arg(host_tools::entry_arg().conflicts_with("lexer-bytecode")),
             lsp_command(),
         ])
 }
@@ -336,6 +340,7 @@ fn main() -> ExitCode {
         .expect("a subcommand is required");
 
     let result = match sub.as_str() {
+        "host" => commands::host::run(&sub_m),
         "list" => {
             let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
             load_stdlib(stdlib_dir.as_deref()).map(|stdlib| run_list(&stdlib))
@@ -356,13 +361,29 @@ fn main() -> ExitCode {
             let out_path = sub_m.remove_one::<PathBuf>("out");
             let adapt = sub_m.get_flag("adapt");
             let json = sub_m.get_flag("json");
-            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+            let program = if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
+                commands::host::with_frontend(
+                    &sub_m,
+                    path,
+                    std::slice::from_ref(&spec),
+                    |frontend| {
+                        commands::load_file_program(
+                            std::path::Path::new(&spec),
+                            kernel_name.as_deref(),
+                            Some(frontend),
+                        )
+                    },
+                )
+            } else {
+                load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                    commands::load_program(&stdlib, &spec, kernel_name.as_deref())
+                })
+            };
+            program.and_then(|program| {
                 if emit_keel {
                     run_emit_keel(
-                        &stdlib,
-                        &spec,
+                        &program,
                         arch.unwrap_or(TargetArch::CpuNeon),
-                        kernel_name.as_deref(),
                         out_path.as_deref(),
                     )
                 } else {
@@ -377,12 +398,10 @@ fn main() -> ExitCode {
                             .arch
                     };
                     run_emit(
-                        &stdlib,
-                        &spec,
+                        program,
                         resolved_arch,
                         target_preset.as_deref(),
                         &recipe_files,
-                        kernel_name.as_deref(),
                         out_path.as_deref(),
                         adapt,
                         json,
@@ -398,8 +417,23 @@ fn main() -> ExitCode {
                 .collect();
             let arch = sub_m.remove_one::<TargetArch>("arch");
             let verify_lowered = sub_m.get_flag("verify_lowered");
-            load_stdlib(stdlib_dir.as_deref())
-                .and_then(|stdlib| run_check_with_options(&stdlib, &specs, arch, verify_lowered))
+            if let Some(entry) = sub_m.get_one::<String>("host-entry") {
+                host_tools::check(&specs, entry)
+            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
+                commands::host::with_frontend(&sub_m, path, &specs, |frontend| {
+                    run_check_with_options(None, &specs, arch, verify_lowered, Some(frontend))
+                })
+            } else if stdlib_dir.is_none()
+                && specs
+                    .iter()
+                    .all(|spec| std::path::Path::new(spec).is_file())
+            {
+                run_check_with_options(None, &specs, arch, verify_lowered, None)
+            } else {
+                load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                    run_check_with_options(Some(&stdlib), &specs, arch, verify_lowered, None)
+                })
+            }
         }
         "fmt" => {
             let files: Vec<PathBuf> = sub_m
@@ -408,7 +442,15 @@ fn main() -> ExitCode {
                 .collect();
             let write = sub_m.get_flag("write");
             let check = sub_m.get_flag("check");
-            run_fmt(&files, write, check)
+            if let Some(entry) = sub_m.get_one::<String>("host-entry") {
+                commands::emit_build::format_files(&files, write, check, Some(entry), None)
+            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
+                commands::host::with_frontend(&sub_m, path, &files, |frontend| {
+                    commands::emit_build::format_files(&files, false, check, None, Some(frontend))
+                })
+            } else {
+                run_fmt(&files, write, check)
+            }
         }
         "export-stdlib" => {
             let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
@@ -1087,7 +1129,16 @@ fn main() -> ExitCode {
                 .unwrap_or_default();
             let templates = sub_m.get_flag("templates");
             let json = sub_m.get_flag("json");
-            run_symbols(pattern.as_deref(), &paths, templates, json)
+            if let Some(entry) = sub_m.get_one::<String>("host-entry") {
+                host_tools::symbols(pattern.as_deref(), &paths, entry, json)
+            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
+                // The indexer accepts directories and an embedded stdlib as well as files.
+                commands::host::with_frontend(&sub_m, path, &[] as &[PathBuf], |frontend| {
+                    run_symbols(pattern.as_deref(), &paths, templates, json, Some(frontend))
+                })
+            } else {
+                run_symbols(pattern.as_deref(), &paths, templates, json, None)
+            }
         }
         "expand" => {
             let file = sub_m
@@ -1095,7 +1146,15 @@ fn main() -> ExitCode {
                 .expect("FILE is required");
             let kernel = sub_m.remove_one::<String>("kernel");
             let out = sub_m.remove_one::<PathBuf>("out");
-            run_expand(&file, kernel.as_deref(), out.as_deref())
+            if let Some(entry) = sub_m.get_one::<String>("host-entry") {
+                host_tools::expand(&file, kernel.as_deref(), out.as_deref(), entry)
+            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
+                commands::host::with_frontend(&sub_m, path, &[&file], |frontend| {
+                    run_expand(&file, kernel.as_deref(), out.as_deref(), Some(frontend))
+                })
+            } else {
+                run_expand(&file, kernel.as_deref(), out.as_deref(), None)
+            }
         }
         "lsp" => run_lsp(),
         other => unreachable!("clap accepted unknown subcommand {other}"),
@@ -1406,13 +1465,13 @@ mod tests {
 
         // Verify emitting directly from a .lam file works.
         let out_path = dir.path().join("gemv_sm89.cu");
+        let program = load_program(&reloaded, spec_path.to_str().expect("utf8 path"), None)
+            .expect("load program from file");
         run_emit(
-            &reloaded,
-            spec_path.to_str().expect("utf8 path"),
+            program,
             TargetArch::CudaSm89,
             None,
             &[],
-            None,
             Some(&out_path),
             true,
             false,

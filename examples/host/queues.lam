@@ -1,0 +1,14 @@
+kernel square(x: f32[N]) -> f32[N] {
+    map i in 0..N { x[i] * x[i] }
+}
+
+fn main(x: f32[N], y: f32[N]) -> Result<f32[N]> {
+    let gpu = Gpu::new(0)?;
+    let left = gpu.queue()?;
+    let right = gpu.queue()?;
+    let a = left.submit(square, &x)?;
+    let b = right.submit(square, &y)?;
+    let u = a.join()?;
+    let v = b.join()?;
+    gpu.zip(&u, &v, |p, q| p + q)
+}

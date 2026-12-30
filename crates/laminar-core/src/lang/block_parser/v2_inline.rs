@@ -1,8 +1,6 @@
 //! Hygienic `.lam` v2 function inlining (`comptime fn`, `fn`, `uniform fn`) and codec
 //! associated-const / method evaluation inside `BlockParser`.
 
-use std::collections::BTreeMap;
-
 use crate::dsl::block_ir::{BlockExpr, BlockStmt, BlockType, LaneStmt, ScalarType};
 
 use super::{
@@ -11,16 +9,110 @@ use super::{
         generics::ComptimeValue,
         lexer::TokenKind,
         v2::{
-            FnDef, FnKind, FnParamType,
+            FnKind,
             eval_comptime::eval_codec_assoc,
-            inline::{
-                MAX_INLINE_DEPTH, alpha_rename_fn_body_tokens, lane_stmt_to_block_stmt,
-                try_eval_comptime_fn_call,
-            },
+            inline::{lane_stmt_to_block_stmt, try_eval_comptime_fn_call},
+            plan::{InlineCall, InlineRegion},
         },
     },
-    BlockParser, parse_scalar_type_opt,
+    BlockExprSyntax, BlockParser, Token, parse_scalar_type_opt,
+    statement_events::{Events, StatementEvent},
+    stmts::StmtFactory,
 };
+
+/// Which part of a registered helper to parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockHelperRequest {
+    /// A potential statement call, after name lookup and uniformity checks.
+    Call,
+    /// One body item where a trailing expression may supply a value.
+    Value,
+    /// One body item in a call used as a statement.
+    Void,
+}
+
+/// Syntax markers for a helper call or a single item in its inlined body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockHelperEvent {
+    /// First identifier of the callee path.
+    Call,
+    /// Method identifier in a qualified call.
+    Member,
+    /// Opening parenthesis.
+    Open,
+    /// Argument, explicit return value or trailing expression.
+    Expr(BlockExprSyntax),
+    /// Closing parenthesis.
+    Close,
+    /// Statement terminator.
+    Semi,
+    /// Explicit return keyword.
+    Return,
+    /// Closing brace immediately after a trailing expression.
+    End,
+    /// Delegate to statement dispatch without advancing the cursor.
+    Statement,
+}
+
+/// Helper syntax or the prefix preceding a grammar diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockHelperSyntax {
+    /// Length including any terminator. For `Statement`, the positive lookahead length.
+    pub consumed: usize,
+    /// Markers with token offsets relative to the requested suffix.
+    pub events: Vec<(BlockHelperEvent, usize)>,
+    /// Report after resolving earlier expressions in the current scope.
+    pub error: Option<ParseError>,
+}
+
+/// Parse a helper fragment from a token suffix including EOF.
+pub type BlockHelperParser<'a> =
+    dyn Fn(&[Token], BlockHelperRequest) -> Result<BlockHelperSyntax, ParseError> + 'a;
+
+use BlockHelperEvent as E;
+use BlockHelperRequest as R;
+
+impl StatementEvent for E {
+    const NAME: &'static str = "helper";
+
+    fn into_expr(self) -> Option<BlockExprSyntax> {
+        match self {
+            Self::Expr(expr) => Some(expr),
+            _ => None,
+        }
+    }
+}
+
+type Helper = Events<E>;
+
+impl Helper {
+    fn begin(p: &BlockParser<'_>, request: R) -> Result<Self, ParseError> {
+        let Some(parse) = p.v2_registry.block_helpers else {
+            return Ok(Self::Rust);
+        };
+        let reply = parse(&p.cur.tokens[*p.cur.pos..], request)?;
+        Self::saved(&p.cur, reply.consumed, reply.events, reply.error)
+    }
+
+    fn is_statement(&self, p: &BlockParser<'_>, expect_value: bool) -> Result<bool, ParseError> {
+        if !self.at(&p.cur, &E::Statement, || {
+            !expect_value || !p.looks_like_tail_expr()
+        })? {
+            return Ok(false);
+        }
+        if let Self::Saved {
+            consumed,
+            events,
+            error,
+            ..
+        } = self
+            && (*consumed == 0 || events.as_slice() != [(E::Statement, 0)] || error.is_some())
+        {
+            return Err(self.invalid(&p.cur));
+        }
+        Ok(true)
+    }
+}
 
 /// Result of inlining a `.lam` v2 function body into `BlockIr`.
 pub(super) struct InlinedBlockStmts {
@@ -102,10 +194,19 @@ impl BlockParser<'_> {
         args: Vec<BlockExpr>,
         span: Span,
     ) -> Result<Option<BlockExpr>, ParseError> {
-        let Some(def) = self.v2_registry.lookup_fn(fn_name).cloned() else {
+        let caller = if self.in_lane_region {
+            InlineRegion::Lane
+        } else {
+            InlineRegion::Block
+        };
+        let Some(call) = self
+            .v2_registry
+            .resolve_call(fn_name, span, caller, self.inline_depth)
+        else {
             return Ok(None);
         };
 
+        let def = call.def;
         if def.kind == FnKind::Comptime {
             let const_args = try_extract_comptime_args(&args);
             if let Some(val) =
@@ -120,26 +221,7 @@ impl BlockParser<'_> {
             // Runtime args passed to a `comptime fn` (e.g. `cdiv(k, BK)`): inline cleanly!
         }
 
-        if def.kind == FnKind::Uniform && self.in_lane_region {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "cannot call `uniform fn {fn_name}` inside a lane-divergent region (`lane_if` / `lane_for` / plain `fn`); CTA-collective helpers require uniform control flow"
-                ),
-            ));
-        }
-
-        if def.ret_type.is_none() {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "`{} {fn_name}` returns `()` and cannot be used as an expression",
-                    def.kind.as_str()
-                ),
-            ));
-        }
-
-        let inlined = self.inline_fn_impl(&def, args, span, true)?;
+        let inlined = self.inline_fn_impl(call, args, true)?;
         if self.in_lane_region {
             self.pending_lane_stmts.extend(inlined.lane_stmts);
         } else {
@@ -185,142 +267,89 @@ impl BlockParser<'_> {
             return Ok(None);
         };
 
-        let Some(def) = self.v2_registry.lookup_fn(&fn_name).cloned() else {
+        let caller = if is_lane || self.in_lane_region {
+            InlineRegion::Lane
+        } else {
+            InlineRegion::Block
+        };
+        let Some(call) = self
+            .v2_registry
+            .resolve_call(&fn_name, span, caller, self.inline_depth)
+        else {
             return Ok(None);
         };
+        call.check_head()?;
 
-        if def.kind == FnKind::Uniform && (is_lane || self.in_lane_region) {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "cannot call `uniform fn {fn_name}` inside a lane-divergent region (`lane_if` / `lane_for` / plain `fn`); CTA-collective helpers require uniform control flow"
-                ),
-            ));
-        }
-
-        // Consume callee path (`name` or `Codec::method`).
+        let mut events = Helper::begin(self, R::Call)?;
+        events.take(&self.cur, E::Call)?;
         self.cur.bump();
         if fn_name.contains("::") {
             self.cur.bump_colon_colon()?;
+            events.take(&self.cur, E::Member)?;
             self.cur.bump();
         }
+        events.take(&self.cur, E::Open)?;
         self.cur.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
         while !self.cur.at(&TokenKind::RParen) {
-            args.push(self.parse_expr()?);
+            args.push(events.expr(self)?);
             if self.cur.at(&TokenKind::Comma) {
                 self.cur.bump();
             } else {
                 break;
             }
         }
+        events.take(&self.cur, E::Close)?;
         self.cur.expect(&TokenKind::RParen)?;
         if !self.cur.at(&TokenKind::Semi) {
+            events.finish(&self.cur, *self.cur.pos)?;
             *self.cur.pos = saved_pos;
             return Ok(None);
         }
-        self.cur.bump(); // `;`
+        events.semi(self, E::Semi)?;
 
-        let inlined = self.inline_fn_impl(&def, args, span, false)?;
+        let inlined = self.inline_fn_impl(call, args, false)?;
         Ok(Some(inlined))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Binds parameters hygienically, alpha-renames body tokens, and parses inlined BlockStmt or LaneStmt body."
-    )]
     fn inline_fn_impl(
         &mut self,
-        def: &FnDef,
+        call: InlineCall<'_>,
         args: Vec<BlockExpr>,
-        span: Span,
         expect_value: bool,
     ) -> Result<InlinedBlockStmts, ParseError> {
-        if self.inline_depth >= MAX_INLINE_DEPTH {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "inline expansion depth limit ({MAX_INLINE_DEPTH}) exceeded while inlining `{}` (check for recursive `fn` calls)",
-                    def.name
-                ),
-            ));
-        }
-        if args.len() != def.params.len() {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "`{} {}` expects {} argument(s), got {}",
-                    def.kind.as_str(),
-                    def.name,
-                    def.params.len(),
-                    args.len()
-                ),
-            ));
-        }
-
-        let inline_id = *self.inline_counter;
-        *self.inline_counter += 1;
-
-        let mut param_renames = BTreeMap::new();
+        let expansion = call.expand(args, expect_value, self.inline_counter, |arg| match arg {
+            BlockExpr::Var(name) => Some(name),
+            _ => None,
+        })?;
+        let child_in_lane = expansion.region == InlineRegion::Lane;
         let mut preamble_block = Vec::new();
         let mut preamble_lane = Vec::new();
         let mut child_var_types = self.var_types.clone();
         let mut child_tid_vars = self.tid_vars.clone();
 
-        for (param, arg_expr) in def.params.iter().zip(args) {
-            match &param.ty {
-                FnParamType::BufRef { .. }
-                | FnParamType::FragRef { .. }
-                | FnParamType::MutScalar(_) => {
-                    let BlockExpr::Var(actual_name) = arg_expr else {
-                        return Err(ParseError::new(
-                            span,
-                            format!(
-                                "by-reference parameter `{}: {}` of `{}` requires a variable or buffer identifier",
-                                param.name,
-                                param.ty.canonical_label(),
-                                def.name
-                            ),
-                        ));
-                    };
-                    param_renames.insert(param.name.clone(), actual_name);
+        for (name, ty_name, expr) in expansion.temporaries {
+            let scalar_ty = parse_scalar_type_opt(ty_name).unwrap_or_else(|| {
+                match self.infer_expr_type(&expr) {
+                    BlockType::Scalar(st) => st,
+                    _ => ScalarType::F32,
                 }
-                FnParamType::Scalar(ty_name) => {
-                    let tmp_name = format!("__inl{inline_id}_{}", param.name);
-                    let scalar_ty = parse_scalar_type_opt(ty_name).unwrap_or_else(|| {
-                        match self.infer_expr_type(&arg_expr) {
-                            BlockType::Scalar(st) => st,
-                            _ => ScalarType::F32,
-                        }
-                    });
-                    let bty = BlockType::Scalar(scalar_ty);
-                    child_var_types.insert(tmp_name.clone(), bty);
-                    if super::expr_is_disjoint_tid_index(&arg_expr, &self.tid_vars) {
-                        child_tid_vars.insert(tmp_name.clone());
-                    }
-                    if self.in_lane_region || def.kind != FnKind::Uniform {
-                        preamble_lane.push(LaneStmt::Let {
-                            name: tmp_name.clone(),
-                            ty: bty,
-                            expr: arg_expr,
-                        });
-                    } else {
-                        preamble_block.push(BlockStmt::Let {
-                            name: tmp_name.clone(),
-                            ty: bty,
-                            expr: arg_expr,
-                        });
-                    }
-                    param_renames.insert(param.name.clone(), tmp_name);
-                }
+            });
+            let ty = BlockType::Scalar(scalar_ty);
+            child_var_types.insert(name.clone(), ty);
+            if super::expr_is_disjoint_tid_index(&expr, &self.tid_vars) {
+                child_tid_vars.insert(name.clone());
+            }
+            if child_in_lane {
+                preamble_lane.push(LaneStmt::Let { name, ty, expr });
+            } else {
+                preamble_block.push(BlockStmt::Let { name, ty, expr });
             }
         }
 
-        let renamed_tokens = alpha_rename_fn_body_tokens(def, inline_id, &param_renames)?;
         let mut child_pos = 0usize;
-        let child_in_lane = self.in_lane_region || def.kind != FnKind::Uniform;
         let mut child = BlockParser {
-            cur: super::super::cursor::TokenCursor::new(&renamed_tokens, &mut child_pos),
+            cur: super::super::cursor::TokenCursor::new(&expansion.tokens, &mut child_pos),
             buffers: self.buffers.clone(),
             shared_names: self.shared_names.clone(),
             shared_tiles: self.shared_tiles.clone(),
@@ -339,7 +368,7 @@ impl BlockParser<'_> {
         };
 
         if child_in_lane {
-            let (mut body_lane, ret_expr) = child.parse_inlined_lane_fn_body(expect_value)?;
+            let (mut body_lane, ret_expr) = child.parse_inlined_body::<LaneStmt>(expect_value)?;
             preamble_lane.append(&mut body_lane);
             let block_stmts = if self.in_lane_region {
                 Vec::new()
@@ -356,7 +385,7 @@ impl BlockParser<'_> {
                 lane_stmts: preamble_lane,
             })
         } else {
-            let (mut body_block, ret_expr) = child.parse_inlined_block_fn_body(expect_value)?;
+            let (mut body_block, ret_expr) = child.parse_inlined_body::<BlockStmt>(expect_value)?;
             preamble_block.append(&mut body_block);
             Ok(InlinedBlockStmts {
                 ret_expr,
@@ -366,77 +395,45 @@ impl BlockParser<'_> {
         }
     }
 
-    fn parse_inlined_lane_fn_body(
+    fn parse_inlined_body<S: StmtFactory>(
         &mut self,
         expect_value: bool,
-    ) -> Result<(Vec<LaneStmt>, Option<BlockExpr>), ParseError> {
+    ) -> Result<(Vec<S>, Option<BlockExpr>), ParseError> {
         self.cur.expect(&TokenKind::LBrace)?;
+        let request = if expect_value { R::Value } else { R::Void };
         let mut stmts = Vec::new();
         let mut ret_expr = None;
         while !self.cur.at(&TokenKind::RBrace) {
+            let mut events = Helper::begin(self, request)?;
             if self.cur.at_ident("return") {
+                events.take(&self.cur, E::Return)?;
                 self.cur.bump();
-                if self.cur.at(&TokenKind::Semi) {
-                    self.cur.bump();
-                } else {
-                    let e = self.parse_expr()?;
-                    stmts.append(&mut self.pending_lane_stmts);
-                    self.cur.expect(&TokenKind::Semi)?;
-                    ret_expr = Some(e);
+                if !self.cur.at(&TokenKind::Semi) {
+                    ret_expr = Some(events.expr(self)?);
+                    S::flush_pending(self, &mut stmts);
                 }
+                events.semi(self, E::Semi)?;
                 break;
             }
-            if expect_value && self.looks_like_tail_expr() {
-                let e = self.parse_expr()?;
-                stmts.append(&mut self.pending_lane_stmts);
-                if self.cur.at(&TokenKind::RBrace) {
-                    ret_expr = Some(e);
-                    break;
-                }
+            if events.is_statement(self, expect_value)? {
+                S::parse_into(self, &mut stmts)?;
+                continue;
+            }
+            if !expect_value {
+                return Err(events.invalid(&self.cur));
+            }
+            ret_expr = Some(events.expr(self)?);
+            S::flush_pending(self, &mut stmts);
+            if !self.cur.at(&TokenKind::RBrace) {
+                let kind = if S::IS_LANE { "fn" } else { "uniform fn" };
                 return Err(ParseError::new(
                     self.cur.peek().span,
-                    "expected `}` after tail return expression in `fn` body",
+                    format!("expected `}}` after tail return expression in `{kind}` body"),
                 ));
             }
-            self.parse_lane_stmt_into(&mut stmts)?;
-        }
-        self.cur.expect(&TokenKind::RBrace)?;
-        Ok((stmts, ret_expr))
-    }
-
-    fn parse_inlined_block_fn_body(
-        &mut self,
-        expect_value: bool,
-    ) -> Result<(Vec<BlockStmt>, Option<BlockExpr>), ParseError> {
-        self.cur.expect(&TokenKind::LBrace)?;
-        let mut stmts = Vec::new();
-        let mut ret_expr = None;
-        while !self.cur.at(&TokenKind::RBrace) {
-            if self.cur.at_ident("return") {
-                self.cur.bump();
-                if self.cur.at(&TokenKind::Semi) {
-                    self.cur.bump();
-                } else {
-                    let e = self.parse_expr()?;
-                    stmts.append(&mut self.pending_block_stmts);
-                    self.cur.expect(&TokenKind::Semi)?;
-                    ret_expr = Some(e);
-                }
-                break;
-            }
-            if expect_value && self.looks_like_tail_expr() {
-                let e = self.parse_expr()?;
-                stmts.append(&mut self.pending_block_stmts);
-                if self.cur.at(&TokenKind::RBrace) {
-                    ret_expr = Some(e);
-                    break;
-                }
-                return Err(ParseError::new(
-                    self.cur.peek().span,
-                    "expected `}` after tail return expression in `uniform fn` body",
-                ));
-            }
-            self.parse_block_stmt_into(&mut stmts)?;
+            events.take(&self.cur, E::End)?;
+            events.finish(&self.cur, *self.cur.pos + 1)?;
+            break;
         }
         self.cur.expect(&TokenKind::RBrace)?;
         Ok((stmts, ret_expr))

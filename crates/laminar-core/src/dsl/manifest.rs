@@ -767,6 +767,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        not(all(feature = "backend-cuda", feature = "backend-metal")),
+        ignore = "requires backend-cuda, backend-metal"
+    )]
     #[test]
     fn manifest_from_programs_roundtrips_json_and_emits_rust_dispatch() {
         let progs = vec![presets::qwen4_nvfp4_gemv_cluster16_sm120()];

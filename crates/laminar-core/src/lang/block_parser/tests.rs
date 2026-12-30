@@ -9,6 +9,7 @@ use crate::{
 };
 
 fn check_all_backends_emit(kernel: &BlockKernel) {
+    assert_ne!(kernel.name, "");
     #[cfg(feature = "backend-cuda")]
     {
         let mut cuda = String::new();

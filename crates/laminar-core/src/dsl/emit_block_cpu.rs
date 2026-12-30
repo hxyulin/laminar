@@ -14,9 +14,10 @@ use crate::dsl::emit_block_common::c_swizzle_offset as cpu_swizzle_offset;
 use crate::dsl::{
     abi::KernelAbiParam,
     block_ir::{
-        AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt,
-        BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep, FragStoreOp, LaneStmt,
-        MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, TileMmaCompute,
+        AsyncCopyOp, AtomicOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp,
+        BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, CopyTileOp, ForStep, FragStoreOp,
+        LaneStmt, MemSpace, MmaAccumOp, MmaTailGuard, MmaTileOp, ScalarType, TileMmaCompute,
+        VecLoadStore,
     },
     scalar_ir::{
         ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarKernelSpec, ScalarUnaryOp,
@@ -24,6 +25,13 @@ use crate::dsl::{
     schedule::ReduceScope,
     spec::QuantEncoding,
 };
+
+/// The schedule limit applies to the product, including Y and Z lanes.
+pub(super) fn block_thread_count([x, y, z]: [u32; 3]) -> Option<u32> {
+    x.checked_mul(y)?
+        .checked_mul(z)
+        .filter(|n| (1..=1024).contains(n))
+}
 
 /// Emits a verified [`BlockKernel`] as an `extern "C" void` C++20 CPU function into `out`.
 ///
@@ -35,6 +43,12 @@ pub fn emit_block_kernel_cpu(
     kernel: &BlockKernel,
     grid_exprs: [&str; 3],
 ) -> [u32; 3] {
+    let block_dim = kernel.launch.block_dim;
+    let Some(threads) = block_thread_count(block_dim) else {
+        // Direct callers can bypass the fallible CPU lowering entry point.
+        out.push_str("\n#error Laminar CPU block must contain 1 to 1024 threads\n");
+        return kernel.launch.default_grid;
+    };
     let mut scalar_vars: BTreeSet<String> = BTreeSet::new();
     let mut var_types: BTreeMap<String, ScalarType> = BTreeMap::new();
     let mut sig_params = Vec::with_capacity(kernel.abi.params.len());
@@ -61,7 +75,12 @@ pub fn emit_block_kernel_cpu(
         }
     }
 
-    let threads = kernel.launch.block_dim[0].max(1);
+    // A zero inner extent must not leave a potentially large outer loop.
+    let empty_grid_guard = if kernel.grid_exprs.is_some() {
+        "if (_gx == 0u || _gy == 0u || _gz == 0u) return;\n"
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
         "\n// Lowered via Laminar BlockIr -> C++20 CPU (4-pass verified)\n\
@@ -70,7 +89,7 @@ pub fn emit_block_kernel_cpu(
              const uint32_t _gx = static_cast<uint32_t>({});\n\
              const uint32_t _gy = static_cast<uint32_t>({});\n\
              const uint32_t _gz = static_cast<uint32_t>({});\n\
-             (void)_kThreads;\n\
+             {empty_grid_guard}(void)_kThreads;\n\
          #if defined(LAMINAR_HAS_ROW_SLICE)\n\
              const uint32_t _bx_lo = (tl_row_slice.row_lo >= 0) ? static_cast<uint32_t>(tl_row_slice.row_lo) : 0u;\n\
              const uint32_t _bx_hi = (tl_row_slice.row_lo >= 0) ? std::min(static_cast<uint32_t>(tl_row_slice.row_hi), _gx) : _gx;\n\
@@ -115,7 +134,7 @@ pub fn emit_block_kernel_cpu(
     let mut ctx = CpuPrinter {
         scalar_vars,
         var_types,
-        threads,
+        block_dim,
         tmp_id: 0,
     };
     ctx.emit_block_stmts(out, &kernel.body, 4);
@@ -246,7 +265,7 @@ fn format_scalar_bound_expr_cpp(expr: &ScalarExpr) -> String {
 struct CpuPrinter {
     scalar_vars: BTreeSet<String>,
     var_types: BTreeMap<String, ScalarType>,
-    threads: u32,
+    block_dim: [u32; 3],
     tmp_id: usize,
 }
 
@@ -266,13 +285,9 @@ impl CpuPrinter {
         for stmt in stmts {
             match stmt {
                 BlockStmt::Let { name, ty, expr } => {
-                    let st = match ty {
-                        BlockType::Scalar(s) => *s,
-                        _ => ScalarType::F32,
-                    };
+                    let (cty, st) = cpu_local_type(*ty);
                     self.var_types.insert(name.clone(), st);
                     self.scalar_vars.remove(name);
-                    let cty = cpu_scalar_type(st);
                     let sname = cpp_safe_ident(name);
                     let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname}[_kThreads];");
                     self.emit_per_lane_write(out, &sname, st, expr, indent);
@@ -550,10 +565,35 @@ impl CpuPrinter {
                 BlockStmt::FragStore(fs) => {
                     self.emit_frag_store(out, fs, indent);
                 }
+                BlockStmt::VecStore(vs) => {
+                    let store = self.emit_vec_store(vs);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {store}"
+                    );
+                }
+                // Lockstep execution finishes every lane's copy before the next
+                // statement. Group commit and wait therefore have no work left.
+                BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                    dst_shared,
+                    dst_index,
+                    src_global,
+                    src_index,
+                    bytes,
+                    ..
+                }) => {
+                    let dst = cpp_safe_ident(dst_shared);
+                    let src = cpp_safe_ident(src_global);
+                    let di = self.emit_expr(dst_index, true);
+                    let si = self.emit_expr(src_index, true);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) std::memcpy(&{dst}[{di}], &{src}[{si}], {bytes}u);"
+                    );
+                }
                 BlockStmt::Sync(_)
-                | BlockStmt::AsyncCopy(_)
+                | BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
                 | BlockStmt::Pdl(_)
-                | BlockStmt::VecStore(_)
                 | BlockStmt::ComptimeIf { .. }
                 | BlockStmt::ComptimeFor { .. }
                 | BlockStmt::Comment(_) => {}
@@ -636,38 +676,14 @@ impl CpuPrinter {
         for stmt in stmts {
             match stmt {
                 LaneStmt::Let { name, ty, expr } => {
-                    if let (BlockType::Vector { elem, lanes }, BlockExpr::VecLoad(vl)) = (ty, expr)
-                    {
-                        let existed = self.scalar_vars.contains(name);
-                        self.scalar_vars.insert(name.clone());
-                        self.var_types.insert(name.clone(), *elem);
-                        scoped_scalars.push((name.clone(), existed));
-                        let cty = cpu_scalar_type(*elem);
-                        let sname = cpp_safe_ident(name);
-                        let sbuf = cpp_safe_ident(&vl.buf);
-                        let idx = self.emit_expr(&vl.index, true);
-                        let elems: Vec<String> = (0..*lanes)
-                            .map(|i| format!("{sbuf}[({idx}) + {i}u]"))
-                            .collect();
-                        let _ = writeln!(
-                            out,
-                            "{pad}[[maybe_unused]] {cty} {sname}[{lanes}] = {{ {} }};",
-                            elems.join(", ")
-                        );
-                    } else {
-                        let st = match ty {
-                            BlockType::Scalar(s) => *s,
-                            _ => ScalarType::F32,
-                        };
-                        let rhs = self.emit_expr(expr, true);
-                        let existed = self.scalar_vars.contains(name);
-                        self.scalar_vars.insert(name.clone());
-                        self.var_types.insert(name.clone(), st);
-                        scoped_scalars.push((name.clone(), existed));
-                        let cty = cpu_scalar_type(st);
-                        let sname = cpp_safe_ident(name);
-                        let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname} = {rhs};");
-                    }
+                    let (cty, st) = cpu_local_type(*ty);
+                    let rhs = self.emit_expr(expr, true);
+                    let existed = self.scalar_vars.contains(name);
+                    self.scalar_vars.insert(name.clone());
+                    self.var_types.insert(name.clone(), st);
+                    scoped_scalars.push((name.clone(), existed));
+                    let sname = cpp_safe_ident(name);
+                    let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname} = {rhs};");
                 }
                 LaneStmt::LocalArray { name, elem_ty, len } => {
                     let existed = self.scalar_vars.contains(name);
@@ -780,8 +796,10 @@ impl CpuPrinter {
                         self.scalar_vars.remove(var);
                     }
                 }
-                LaneStmt::VecStore(_)
-                | LaneStmt::ComptimeIf { .. }
+                LaneStmt::VecStore(vs) => {
+                    let _ = writeln!(out, "{pad}{}", self.emit_vec_store(vs));
+                }
+                LaneStmt::ComptimeIf { .. }
                 | LaneStmt::ComptimeFor { .. }
                 | LaneStmt::Comment(_) => {}
             }
@@ -1063,6 +1081,32 @@ impl CpuPrinter {
         );
     }
 
+    fn vector_address(&self, v: &VecLoadStore, in_lane: bool) -> String {
+        let buf = cpp_safe_ident(&v.buf);
+        let idx = self.emit_expr(&v.index, in_lane);
+        if v.space == MemSpace::Register && !self.scalar_vars.contains(&v.buf) {
+            let lane = if in_lane { "_tid" } else { "0" };
+            format!("&{buf}[{lane}][{idx}]")
+        } else {
+            format!("&{buf}[{idx}]")
+        }
+    }
+
+    // Materialize the value before writing so even overlapping source and
+    // destination ranges have load-then-store semantics. The fixed array type
+    // checks the width without assuming a SIMD alignment or aliasing type.
+    fn emit_vec_store(&self, v: &VecLoadStore) -> String {
+        let Some(value) = &v.value else {
+            return "static_assert(false, \"Laminar vector store requires a value\");".to_owned();
+        };
+        let dst = self.vector_address(v, true);
+        let ty = cpu_vector_type(v.elem_ty, v.lanes);
+        let rhs = self.emit_expr(value, true);
+        format!(
+            "[](auto* _dst, {ty} _v) {{ std::copy(_v.begin(), _v.end(), _dst); }}({dst}, {rhs});"
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Directly prints every BlockExpr variant into C++20."
@@ -1090,9 +1134,24 @@ impl CpuPrinter {
                 BlockBuiltin::BlockIdxX => "_bx".to_owned(),
                 BlockBuiltin::BlockIdxY => "_by".to_owned(),
                 BlockBuiltin::BlockIdxZ => "_bz".to_owned(),
-                BlockBuiltin::ThreadIdxX => if in_lane { "_tid" } else { "0u" }.to_owned(),
-                BlockBuiltin::ThreadIdxY | BlockBuiltin::ThreadIdxZ => "0u".to_owned(),
-                BlockBuiltin::BlockDimX => format!("{}u", self.threads),
+                // Storage, warps and lanes use linear _tid. Only the coordinate
+                // builtins unpack it, with X varying fastest.
+                BlockBuiltin::ThreadIdxX if in_lane => match self.block_dim {
+                    [_, 1, 1] => "_tid".to_owned(),
+                    [x, _, _] => format!("(_tid % {x}u)"),
+                },
+                BlockBuiltin::ThreadIdxY if in_lane && self.block_dim[1] > 1 => {
+                    let [x, y, _] = self.block_dim;
+                    format!("((_tid / {x}u) % {y}u)")
+                }
+                BlockBuiltin::ThreadIdxZ if in_lane && self.block_dim[2] > 1 => {
+                    let [x, y, _] = self.block_dim;
+                    format!("(_tid / {}u)", x * y)
+                }
+                BlockBuiltin::ThreadIdxX | BlockBuiltin::ThreadIdxY | BlockBuiltin::ThreadIdxZ => {
+                    "0u".to_owned()
+                }
+                BlockBuiltin::BlockDimX => format!("{}u", self.block_dim[0]),
                 BlockBuiltin::GridDimX => "_gx".to_owned(),
                 BlockBuiltin::GridDimY => "_gy".to_owned(),
                 BlockBuiltin::WarpId => if in_lane { "(_tid >> 5u)" } else { "0u" }.to_owned(),
@@ -1246,11 +1305,29 @@ impl CpuPrinter {
             BlockExpr::VecExtract { vec, lane, .. } => {
                 format!("(({})[{lane}])", self.emit_expr(vec, in_lane))
             }
-            BlockExpr::VecLoad(_)
-            | BlockExpr::QuantRead(_)
+            BlockExpr::VecLoad(v) => {
+                let src = self.vector_address(v, in_lane);
+                let ty = cpu_vector_type(v.elem_ty, v.lanes);
+                format!(
+                    "([](const auto* _src) {{ {ty} _v; std::copy_n(_src, _v.size(), _v.begin()); return _v; }}({src}))"
+                )
+            }
+            BlockExpr::QuantRead(_)
             | BlockExpr::WarpShuffleXor { .. }
             | BlockExpr::WarpReduce { .. } => "0.0f".to_owned(),
         }
+    }
+}
+
+fn cpu_vector_type(elem: ScalarType, lanes: u8) -> String {
+    format!("std::array<{}, {lanes}>", cpu_scalar_type(elem))
+}
+
+fn cpu_local_type(ty: BlockType) -> (String, ScalarType) {
+    match ty {
+        BlockType::Vector { elem, lanes } => (cpu_vector_type(elem, lanes), elem),
+        BlockType::Scalar(s) => (cpu_scalar_type(s).to_owned(), s),
+        _ => ("float".to_owned(), ScalarType::F32),
     }
 }
 
@@ -1333,7 +1410,7 @@ const fn cpu_scalar_type(ty: ScalarType) -> &'static str {
     }
 }
 
-fn cpp_safe_ident(name: &str) -> String {
+pub(super) fn cpp_safe_ident(name: &str) -> String {
     match name {
         "alignas" | "alignof" | "and" | "and_eq" | "asm" | "auto" | "bitand" | "bitor" | "bool"
         | "break" | "case" | "catch" | "char" | "class" | "compl" | "const" | "constexpr"
@@ -1345,5 +1422,65 @@ fn cpp_safe_ident(name: &str) -> String {
         | "throw" | "true" | "try" | "typedef" | "typename" | "union" | "unsigned" | "using"
         | "virtual" | "void" | "volatile" | "while" | "xor" => format!("l_{name}"),
         _ => name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emit_block_kernel_cpu;
+    use crate::dsl::{
+        KernelAbi, LaunchGeometry,
+        block_dsl::{bdim_x, lane_id, let_u32, mk_kernel, tid_x, tid_y, tid_z, warp_id},
+    };
+
+    fn emit(block_dim: [u32; 3]) -> String {
+        let kernel = mk_kernel(
+            "coordinates",
+            KernelAbi::default(),
+            LaunchGeometry {
+                block_dim,
+                ..LaunchGeometry::default()
+            },
+            vec![],
+            vec![
+                let_u32("x", tid_x()),
+                let_u32("y", tid_y()),
+                let_u32("z", tid_z()),
+                let_u32("width", bdim_x()),
+                let_u32("warp", warp_id()),
+                let_u32("lane", lane_id()),
+            ],
+        );
+        let mut out = String::new();
+        emit_block_kernel_cpu(&mut out, &kernel, ["1u"; 3]);
+        out
+    }
+
+    #[test]
+    fn coordinates_unpack_linear_lanes_with_x_fastest() {
+        let cpp = emit([4, 8, 3]);
+        for fragment in [
+            "_kThreads = 96u;",
+            "x[_tid] = (_tid % 4u);",
+            "y[_tid] = ((_tid / 4u) % 8u);",
+            "z[_tid] = (_tid / 32u);",
+            "width[_tid] = 4u;",
+            "warp[_tid] = (_tid >> 5u);",
+            "lane[_tid] = (_tid & 31u);",
+        ] {
+            assert!(cpp.contains(fragment), "{fragment}");
+        }
+        let linear = emit([32, 1, 1]);
+        assert!(linear.contains("x[_tid] = _tid;"));
+        assert!(linear.contains("y[_tid] = 0u;"));
+        assert!(linear.contains("z[_tid] = 0u;"));
+    }
+
+    #[test]
+    fn direct_emission_rejects_invalid_block_sizes() {
+        assert!(emit([16, 16, 4]).contains("_kThreads = 1024u;"));
+        for dims in [[0, 1, 1], [4, 0, 1], [16, 16, 5], [u32::MAX, 2, 2]] {
+            assert!(emit(dims).contains("#error"));
+        }
     }
 }

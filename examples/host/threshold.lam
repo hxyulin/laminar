@@ -1,0 +1,9 @@
+fn main(x: f32[N]) -> Result<f32[N]> {
+    let value = read_one(&x)?;
+    if value > 0.0 {
+        let cpu = Cpu::new()?;
+        cpu.map(&x, |v| v * value)
+    } else {
+        Ok(x)
+    }
+}

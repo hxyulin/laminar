@@ -112,6 +112,9 @@ impl BlockPrinter {
             }
         }
         self.out.push_str(") {\n");
+        if let Some([gx, gy, gz]) = kernel.grid_exprs.as_deref() {
+            let _ = writeln!(self.out, "    grid ({gx}, {gy}, {gz});");
+        }
         self.out.push_str("    block {\n");
 
         // Print shared allocations with minimal `align` / `offset` annotations.

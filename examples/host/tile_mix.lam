@@ -1,0 +1,48 @@
+kernel tile_mix(
+    act x: f32,
+    out y: f32,
+    param rows: u32,
+    param cols: u32,
+) {
+    grid (ceil_div(cols, 8), ceil_div(rows, 8), 1);
+    block {
+        shared stage: [f32; 72];
+        shared squares: [f32; 64];
+
+        let ty: u32 = tid_y();
+        let tx: u32 = tid_x();
+        let row: u32 = ty + 8u * bid_y();
+        let col: u32 = tx + 8u * bid_x();
+        let slot: u32 = tx + ty * 9u;
+        lane_if (col < cols && row < rows) {
+            stage[slot] = x[row * cols + col];
+        }
+        sync(cta, shared);
+        let other_row: u32 = bid_x() * 8u + ty;
+        let other_col: u32 = bid_y() * 8u + tx;
+        let reverse: u32 = tx * 9u + ty;
+        for_uniform pass in 0u..2u {
+            lane_if (other_row < cols && other_col < rows) {
+                squares[ty * 8u + tx] = stage[reverse] * stage[reverse];
+            }
+            sync(cta, shared);
+            lane_if (row < rows && col < cols) {
+                stage[slot] = squares[tx * 8u + ty] + x[row * cols + col];
+            }
+            sync(cta, shared);
+        }
+        lane_if (row < rows && col < cols) {
+            y[row * cols + col] = stage[slot];
+        }
+    }
+    schedule {
+        threads: [8, 8, 1];
+    }
+}
+
+fn main(x: f32[R, C]) -> Result<f32[R, C]> {
+    let cpu = Cpu::new()?;
+    let mut y = zeros::<f32>(R, C)?;
+    cpu.run(tile_mix, &x, &mut y, R, C)?;
+    Ok(y)
+}

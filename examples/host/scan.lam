@@ -1,0 +1,9 @@
+fn main(x: u32[N]) -> Result<u32[N]> {
+    let cpu = Cpu::new()?;
+    cpu.exclusive_scan(&x)
+}
+
+fn inclusive(x: u32[N]) -> Result<u32[N]> {
+    let cpu = Cpu::new()?;
+    cpu.inclusive_scan(&x)
+}

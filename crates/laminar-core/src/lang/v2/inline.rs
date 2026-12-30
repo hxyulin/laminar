@@ -9,13 +9,14 @@ use crate::dsl::{
 };
 
 use super::{
-    CodecDef, FnDef, FnKind, FnTypeSig, V2Registry,
+    CodecDef, ExpansionRegistry, FnDef, FnKind, FnTypeSig,
     eval_comptime::{eval_codec_assoc, eval_comptime_fn_call},
 };
 use crate::lang::{
     ParseError, Span,
     generics::ComptimeValue,
-    lexer::{Token, TokenKind, tokenize},
+    lexer::{Token, TokenKind},
+    parser::{InlineRenamer, InlineSource},
 };
 
 /// Maximum nested inline expansion depth to prevent cyclic recursion in device `fn` / `uniform fn`.
@@ -30,54 +31,94 @@ pub(crate) struct CodecParamBinding {
     pub(crate) companion_names: Vec<String>,
 }
 
+/// Outcome of matching a function argument against its required signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureDecision {
+    /// Accept the function argument.
+    Match,
+    /// A uniform helper cannot fill a non-uniform parameter.
+    Uniform,
+    /// The number of parameters differs.
+    Arity,
+    /// Zero-based index of the first mismatched parameter.
+    Parameter(usize),
+    /// The return type differs.
+    Return,
+    /// No user definition or compatible builtin exists.
+    Unknown,
+}
+
+/// Resolve a signature mismatch. The optional user definition takes precedence over builtins.
+pub type SignatureChecker<'a> =
+    dyn Fn(&str, &FnTypeSig, Option<&FnDef>) -> Result<SignatureDecision, ParseError> + 'a;
+
 /// Validates that candidate function name `fn_name` satisfies the higher-order signature `sig`.
 pub(crate) fn validate_fn_arg_matches_sig(
     fn_name: &str,
     sig: &FnTypeSig,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
 ) -> Result<(), ParseError> {
-    if let Some(def) = registry.lookup_fn(fn_name) {
+    use SignatureDecision as D;
+    let def = registry.items.lookup_fn(fn_name);
+    let decision = match registry.signature_checker {
+        Some(check) => check(fn_name, sig, def)?,
+        None => check_signature(fn_name, sig, def),
+    };
+    let invalid = || ParseError::new(span, "invalid higher-order signature decision");
+    let message = match (decision, def) {
+        (D::Match, _) => return Ok(()),
+        (D::Uniform, Some(_)) => {
+            format!("cannot pass `uniform fn {fn_name}` to non-uniform function parameter `{sig}`")
+        }
+        (D::Arity, Some(def)) => format!(
+            "function `{fn_name}` takes {} parameter(s), but `{sig}` requires {}",
+            def.params.len(),
+            sig.params.len()
+        ),
+        (D::Parameter(idx), Some(def)) => {
+            let actual = def
+                .params
+                .get(idx)
+                .ok_or_else(invalid)?
+                .ty
+                .canonical_label();
+            let expected = sig.params.get(idx).ok_or_else(invalid)?;
+            format!(
+                "function `{fn_name}` parameter #{idx} has type `{actual}`, expected `{expected}` for `{sig}`"
+            )
+        }
+        (D::Return, Some(def)) => format!(
+            "function `{fn_name}` returns `{}`, expected `{}` for `{sig}`",
+            def.ret_type.as_deref().unwrap_or("()"),
+            sig.ret.as_deref().unwrap_or("()")
+        ),
+        (D::Unknown, None) => format!(
+            "unknown function `{fn_name}` for higher-order parameter `{sig}` (declare `fn {fn_name}(...)` or pass a matching built-in)"
+        ),
+        _ => return Err(invalid()),
+    };
+    Err(ParseError::new(span, message))
+}
+
+fn check_signature(fn_name: &str, sig: &FnTypeSig, def: Option<&FnDef>) -> SignatureDecision {
+    use SignatureDecision as D;
+    if let Some(def) = def {
         if def.kind == FnKind::Uniform && !sig.is_uniform {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "cannot pass `uniform fn {fn_name}` to non-uniform function parameter `{sig}`"
-                ),
-            ));
+            return D::Uniform;
         }
         if def.params.len() != sig.params.len() {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "function `{fn_name}` takes {} parameter(s), but `{sig}` requires {}",
-                    def.params.len(),
-                    sig.params.len()
-                ),
-            ));
+            return D::Arity;
         }
-        for (idx, (p, expected)) in def.params.iter().zip(sig.params.iter()).enumerate() {
-            let actual = p.ty.canonical_label();
-            if actual != *expected {
-                return Err(ParseError::new(
-                    span,
-                    format!(
-                        "function `{fn_name}` parameter #{idx} has type `{actual}`, expected `{expected}` for `{sig}`"
-                    ),
-                ));
+        for (idx, (p, expected)) in def.params.iter().zip(&sig.params).enumerate() {
+            if p.ty.canonical_label() != *expected {
+                return D::Parameter(idx);
             }
         }
         if def.ret_type != sig.ret {
-            return Err(ParseError::new(
-                span,
-                format!(
-                    "function `{fn_name}` returns `{}`, expected `{}` for `{sig}`",
-                    def.ret_type.as_deref().unwrap_or("()"),
-                    sig.ret.as_deref().unwrap_or("()")
-                ),
-            ));
+            return D::Return;
         }
-        return Ok(());
+        return D::Match;
     }
 
     // Built-in pure scalar math functions match `fn(f32, ...) -> f32`.
@@ -94,15 +135,10 @@ pub(crate) fn validate_fn_arg_matches_sig(
         && sig.params.iter().all(|p| p == "f32")
         && sig.ret.as_deref() == Some("f32")
     {
-        return Ok(());
+        D::Match
+    } else {
+        D::Unknown
     }
-
-    Err(ParseError::new(
-        span,
-        format!(
-            "unknown function `{fn_name}` for higher-order parameter `{sig}` (declare `fn {fn_name}(...)` or pass a matching built-in)"
-        ),
-    ))
 }
 
 fn role_keyword(role: ArgRole) -> &'static str {
@@ -128,7 +164,7 @@ fn role_keyword(role: ArgRole) -> &'static str {
 pub(crate) fn expand_codec_param_list_tokens(
     param_tokens: &[Token],
     env: &BTreeMap<String, ComptimeValue>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
 ) -> (Vec<Token>, BTreeMap<String, CodecParamBinding>) {
     let mut out = Vec::with_capacity(param_tokens.len() + 16);
     let mut bindings = BTreeMap::new();
@@ -177,18 +213,18 @@ pub(crate) fn expand_codec_param_list_tokens(
 fn resolve_codec<'a>(
     name: &str,
     env: &BTreeMap<String, ComptimeValue>,
-    registry: &'a V2Registry,
+    registry: &'a ExpansionRegistry<'a>,
 ) -> Option<&'a CodecDef> {
     if let Some(ComptimeValue::Codec(cname)) = env.get(name) {
-        return registry.lookup_codec(cname);
+        return registry.items.lookup_codec(cname);
     }
-    registry.lookup_codec(name)
+    registry.items.lookup_codec(name)
 }
 
 fn expand_single_param_entry(
     entry: &[Token],
     env: &BTreeMap<String, ComptimeValue>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     out: &mut Vec<Token>,
     bindings: &mut BTreeMap<String, CodecParamBinding>,
 ) {
@@ -269,7 +305,7 @@ pub(crate) fn try_expand_codec_path_in_tokens<F>(
     tokens: &[Token],
     i: usize,
     env: &BTreeMap<String, ComptimeValue>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     codec_bindings: &BTreeMap<String, CodecParamBinding>,
     out: &mut Vec<Token>,
     mut expand_arg_slice: F,
@@ -297,7 +333,7 @@ where
     // Method call `W::method(...)`
     if i + 4 < tokens.len() && tokens[i + 4].kind == TokenKind::LParen {
         let qname = format!("{}::{member}", codec.name);
-        let Some(method_def) = registry.lookup_fn(&qname) else {
+        let Some(method_def) = registry.items.lookup_fn(&qname) else {
             return Err(ParseError::new(
                 tokens[i + 3].span,
                 format!("codec `{}` has no method `{member}`", codec.name),
@@ -456,6 +492,60 @@ fn split_call_args_tokens(
     ))
 }
 
+// Check the whole reply against the original spellings. A local declaration
+// can itself be a rename target before its uses appear in the reply.
+fn apply_inline_renames(
+    tokens: &mut [Token],
+    inline_id: usize,
+    param_renames: &BTreeMap<String, String>,
+    rename: &InlineRenamer<'_>,
+) -> Result<(), ParseError> {
+    let params: Vec<_> = param_renames.keys().map(String::as_str).collect();
+    let edits = rename(tokens, &params)?;
+    let mut replacements = Vec::with_capacity(edits.len());
+    let mut next = 0;
+    for edit in edits {
+        let Some(token) = tokens.get(edit.at) else {
+            return Err(ParseError::new(
+                tokens[0].span,
+                "inline rename outside helper body",
+            ));
+        };
+        let TokenKind::Ident(name) = &token.kind else {
+            return Err(ParseError::new(
+                token.span,
+                "inline rename requires an identifier",
+            ));
+        };
+        if edit.at < next {
+            return Err(ParseError::new(
+                token.span,
+                "duplicate or out-of-order inline rename",
+            ));
+        }
+        next = edit.at + 1;
+        let replacement = match edit.source {
+            InlineSource::Parameter(i) if params.get(i).copied() == Some(name.as_str()) => {
+                param_renames[name].clone()
+            }
+            InlineSource::Local(i)
+                if !param_renames.contains_key(name)
+                    && tokens
+                        .get(i)
+                        .is_some_and(|source| source.kind == token.kind) =>
+            {
+                format!("__inl{inline_id}_{name}")
+            }
+            _ => return Err(ParseError::new(token.span, "invalid inline rename source")),
+        };
+        replacements.push((edit.at, replacement));
+    }
+    for (at, replacement) in replacements {
+        tokens[at].kind = TokenKind::Ident(replacement);
+    }
+    Ok(())
+}
+
 /// Tokenizes `def.body_source` and applies hygienic alpha-renaming to all parameters and local
 /// variable declarations so the inlined body can be parsed directly without colliding with any
 /// caller variable names.
@@ -463,14 +553,19 @@ fn split_call_args_tokens(
 /// `param_renames` maps each formal parameter name to its bound target identifier (either the
 /// caller's buffer/variable name for by-ref params or `__inl{id}_{param}` for value params).
 pub(crate) fn alpha_rename_fn_body_tokens(
+    registry: &ExpansionRegistry<'_>,
     def: &FnDef,
     inline_id: usize,
     param_renames: &BTreeMap<String, String>,
 ) -> Result<Vec<Token>, ParseError> {
-    let mut tokens = tokenize(&def.body_source)?;
+    let mut tokens = registry.tokenize(&def.body_source)?;
     let line_offset = def.body_start_line.saturating_sub(1);
     for t in &mut tokens {
         t.span.line += line_offset;
+    }
+    if let Some(rename) = registry.inline_renamer {
+        apply_inline_renames(&mut tokens, inline_id, param_renames, rename)?;
+        return Ok(tokens);
     }
 
     // Collect every locally declared identifier inside the body so nested calls never shadow/collide.
@@ -529,13 +624,16 @@ pub(crate) fn alpha_rename_fn_body_tokens(
             }
             _ => {}
         }
-        let after_dot_or_colon = i > 0 && matches!(tokens[i - 1].kind, TokenKind::Dot)
-            || (i >= 2
-                && tokens[i - 1].kind == TokenKind::Colon
-                && tokens[i - 2].kind == TokenKind::Colon);
+        // A range bound in `start..end` still names a variable.
+        let after_member_dot = i > 0
+            && tokens[i - 1].kind == TokenKind::Dot
+            && (i < 2 || tokens[i - 2].kind != TokenKind::Dot);
+        let after_path = i >= 2
+            && tokens[i - 1].kind == TokenKind::Colon
+            && tokens[i - 2].kind == TokenKind::Colon;
         let is_named_call_arg_key =
             paren_depth > 0 && i + 1 < tokens.len() && tokens[i + 1].kind == TokenKind::Eq;
-        if after_dot_or_colon || is_named_call_arg_key {
+        if after_member_dot || after_path || is_named_call_arg_key {
             continue;
         }
         if let TokenKind::Ident(ref mut name) = tokens[i].kind
@@ -646,7 +744,7 @@ pub(crate) fn lane_stmt_to_block_stmt(stmt: LaneStmt) -> BlockStmt {
 pub(crate) fn try_eval_comptime_fn_call(
     fn_name: &str,
     const_args: Option<Vec<ComptimeValue>>,
-    registry: &V2Registry,
+    registry: &ExpansionRegistry<'_>,
     span: Span,
 ) -> Result<Option<ComptimeValue>, ParseError> {
     let Some(args) = const_args else {

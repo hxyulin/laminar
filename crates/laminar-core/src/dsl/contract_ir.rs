@@ -1560,6 +1560,15 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-cpu-cpp"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-cpu-cpp"
+    )]
     #[test]
     fn contract_descriptors_stdlib_parse_print_roundtrip_and_multi_backend_emit() {
         let src = include_str!("../../../../stdlib/contract_descriptors.lam");
@@ -1639,6 +1648,15 @@ mod tests {
         assert!(gemv_cu.source.contains("\"+r\"(w_pre[0][0].x)"));
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-cpu-cpp"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-cpu-cpp"
+    )]
     #[test]
     fn contract_tiled_gemm_roundtrip_and_emit() {
         let src = r"
@@ -1674,6 +1692,16 @@ kernel contract_demo_tiled_gemm(
         }
     }
 
+    #[cfg_attr(
+        not(all(
+            feature = "backend-cuda",
+            feature = "backend-metal",
+            feature = "backend-vulkan",
+            feature = "backend-cpu-cpp",
+            feature = "backend-level-zero"
+        )),
+        ignore = "requires backend-cuda, backend-metal, backend-vulkan, backend-cpu-cpp, backend-level-zero"
+    )]
     #[test]
     fn vision_lam_stdlib_roundtrip_and_multi_backend_emit() {
         let src = include_str!("../../../../stdlib/vision.lam");

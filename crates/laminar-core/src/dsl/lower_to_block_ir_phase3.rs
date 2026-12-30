@@ -339,16 +339,22 @@ pub(crate) fn build_qk_norm_kv_append_nvfp4_general(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan",
+        feature = "backend-rocm"
+    ))]
     use crate::dsl::{
-        AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, EvalPrecision,
-        EvalScalar, KernelBody, KernelProgram, OutputGateKind, PosEncKind, QkNormKind,
-        QuantEncoding, TargetArch, canonical_core_programs,
+        AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, KernelBody,
+        KernelProgram, OutputGateKind, PosEncKind, QkNormKind, QuantEncoding, TargetArch,
+        canonical_core_programs,
         emit_block_cuda::emit_block_kernel_cuda,
         emit_block_keel::emit_block_kernel_keel,
         emit_block_metal::emit_block_kernel_metal,
         emit_block_rocm::emit_block_kernel_rocm,
         emit_block_vulkan::emit_block_kernel_vulkan,
-        eval_canonical_block_ir,
         lowered_verifier::{LoweredBackend, verify_lowered_source},
         try_lower_to_block_ir,
     };
@@ -358,6 +364,8 @@ mod tests {
         bf16_to_f64, f64_to_bf16, ref_mamba_rmsnorm_gated_bf16, ref_mamba2_conv1d_silu,
         ref_mamba2_ssd_scan,
     };
+    #[cfg(feature = "reference-eval")]
+    use crate::dsl::{EvalPrecision, EvalScalar, eval_canonical_block_ir};
 
     #[cfg(feature = "reference-eval")]
     fn u16_as_bytes(s: &[u16]) -> Vec<u8> {
@@ -387,6 +395,13 @@ mod tests {
             .collect()
     }
 
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan",
+        feature = "backend-rocm"
+    ))]
     #[test]
     fn phase3_mamba2_kernels_lower_verify_and_emit_all_backends() {
         let progs = canonical_core_programs();
@@ -425,6 +440,13 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "backend-cuda",
+        feature = "backend-keel",
+        feature = "backend-metal",
+        feature = "backend-vulkan",
+        feature = "backend-rocm"
+    ))]
     #[test]
     fn phase3_generalized_nvfp4_qk_norm_kv_append_all_modes_verify() {
         for qk_norm in [

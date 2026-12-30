@@ -1,0 +1,14 @@
+kernel square(x: f32[N]) -> f32[N] {
+    map i in 0..N { x[i] * x[i] }
+}
+
+fn main(x: f32[N], gain: f32) -> Result<f32[N]> {
+    let gpu = Gpu::new(0)?;
+    let queue = gpu.queue()?;
+    let input = gpu.upload(&x)?;
+    let job = queue.submit(square, &input)?;
+    let scaled = gpu.map(&input, |v| v * gain)?;
+    let squared = job.join()?;
+    let result = gpu.zip(&squared, &scaled, |a, b| a + b)?;
+    gpu.download(&result)
+}

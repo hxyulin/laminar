@@ -1,0 +1,416 @@
+mod definitions {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::Fn)?;
+        words.push_str("fn\0")?;
+        words.push(Kind::Comptime)?;
+        words.push_str("comptime\0")?;
+        words.push(Kind::Uniform)?;
+        words.push_str("uniform\0")?;
+        words.push(Kind::Mut)?;
+        words.push_str("mut\0")?;
+        words.push(Kind::Buffer)?;
+        words.push_str("global\0")?;
+        words.push(Kind::Buffer)?;
+        words.push_str("shared\0")?;
+        words.push(Kind::Buffer)?;
+        words.push_str("local\0")?;
+        words.push(Kind::Buffer)?;
+        words.push_str("constant\0")?;
+        words.push(Kind::Frag)?;
+        words.push_str("frag\0")?;
+        words.push(Kind::Frag)?;
+        words.push_str("Frag\0")?;
+        words.push(Kind::Codec)?;
+        words.push_str("codec\0")?;
+        words.push(Kind::Storage)?;
+        words.push_str("storage\0")?;
+        words.push(Kind::GroupSize)?;
+        words.push_str("group_size\0")?;
+        words.push(Kind::Elems)?;
+        words.push_str("elems_per_word\0")?;
+        words.push(Kind::Companions)?;
+        words.push_str("companions\0")?;
+        words.push(Kind::Else)?;
+        words.push_str("else\0")?;
+        words.push(Kind::If)?;
+        words.push_str("if\0")?;
+        return words.len();
+    }
+
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if request == Request::Function {
+            return function(&tokens, 0, &mut out);
+        }
+        return codec(&tokens, &mut out);
+    }
+
+    fn begin(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(Event::Begin, start, &mut out);
+        let mut i = start;
+        while tokens[i] == Kind::Hash {
+            if tokens[i + 1] != Kind::LBracket {
+                return syntax::fail(i + 1, DefIssue::LBracket, &mut out);
+            }
+            i = i + 2;
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, DefIssue::AttrName, &mut out);
+            }
+            i = syntax::emit(Event::Attr, i, &mut out);
+            if tokens[i] != Kind::LParen {
+                return syntax::fail(i, DefIssue::LParen, &mut out);
+            }
+            if tokens[i + 1] != Kind::String {
+                return syntax::fail(i + 1, DefIssue::DocString, &mut out);
+            }
+            i = syntax::emit(Event::DocText, i + 1, &mut out);
+            if tokens[i] != Kind::RParen {
+                return syntax::fail(i, DefIssue::RParen, &mut out);
+            }
+            if tokens[i + 1] != Kind::RBracket {
+                return syntax::fail(i + 1, DefIssue::RBracket, &mut out);
+            }
+            i = i + 2;
+        }
+        return i;
+    }
+
+    fn function(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = begin(&tokens, start, &mut out);
+        if out[2] {
+            return i;
+        }
+        let mut kind = Event::Inline;
+        if tokens[i] == Kind::Comptime {
+            kind = Event::Comptime;
+        }
+        if tokens[i] == Kind::Uniform {
+            kind = Event::Uniform;
+        }
+        let keyword = i + (kind != Event::Inline);
+        if tokens[keyword] != Kind::Fn {
+            return syntax::fail(keyword, DefIssue::Fn, &mut out);
+        }
+        syntax::emit(kind, i, &mut out);
+        if items::ident(tokens[keyword + 1]) == 0 {
+            return syntax::fail(keyword + 1, DefIssue::Name, &mut out);
+        }
+        i = syntax::emit(Event::Name, keyword + 1, &mut out);
+        if tokens[i] != Kind::LParen {
+            return syntax::fail(i, DefIssue::LParen, &mut out);
+        }
+        i = i + 1;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, DefIssue::Param, &mut out);
+            }
+            i = syntax::emit(Event::Param, i, &mut out);
+            if tokens[i] != Kind::Colon {
+                return syntax::fail(i, DefIssue::Colon, &mut out);
+            }
+            i = parameter(&tokens, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            syntax::emit(Event::ParamEnd, i, &mut out);
+            if tokens[i] != Kind::RParen {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, DefIssue::RParen, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        i = i + 1;
+        if tokens[i] == Kind::Arrow {
+            if items::ident(tokens[i + 1]) == 0 {
+                return syntax::fail(i + 1, DefIssue::ReturnType, &mut out);
+            }
+            i = syntax::emit(Event::ReturnType, i + 1, &mut out);
+        }
+        if tokens[i] != Kind::LBrace {
+            return syntax::fail(i, DefIssue::LBrace, &mut out);
+        }
+        syntax::emit(Event::Open, i, &mut out);
+        i = balanced(&tokens, i, Kind::LBrace, Kind::RBrace);
+        if tokens[i] == Kind::Eof {
+            return syntax::fail(i, DefIssue::FnBody, &mut out);
+        }
+        return syntax::emit(Event::Close, i, &mut out);
+    }
+
+    fn balanced(tokens: &[u32], start: u32, open: u32, close: u32) -> u32 {
+        let mut depth = 1;
+        let mut i = start + 1;
+        while depth {
+            if tokens[i] == Kind::Eof {
+                return i;
+            }
+            depth = depth + (tokens[i] == open) - (tokens[i] == close);
+            i = i + 1;
+        }
+        return i - 1;
+    }
+
+    fn parameter(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        if tokens[i] == Kind::Amp {
+            i = syntax::emit(Event::Amp, i, &mut out);
+        }
+        if tokens[i] == Kind::Mut {
+            i = syntax::emit(Event::Mut, i, &mut out);
+        }
+        let base = tokens[i];
+        if items::ident(base) == 0 {
+            return syntax::fail(i, DefIssue::ParamType, &mut out);
+        }
+        if (tokens[i + 1] != Kind::Lt) + (base != Kind::Buffer) * (base != Kind::Frag) {
+            return syntax::emit(Event::Scalar, i, &mut out);
+        }
+        let mut issue = DefIssue::BufferType;
+        if base == Kind::Buffer {
+            syntax::emit(Event::Buffer, i, &mut out);
+        } else {
+            syntax::emit(Event::Frag, i, &mut out);
+            issue = DefIssue::FragType;
+        }
+        i = i + 2;
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, issue, &mut out);
+        }
+        i = syntax::emit(Event::Element, i, &mut out);
+        if base == Kind::Frag {
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, DefIssue::Comma, &mut out);
+            }
+            i = constant(&tokens, i + 1, Event::Rows, &mut out);
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, DefIssue::Comma, &mut out);
+            }
+            i = constant(&tokens, i + 1, Event::Cols, &mut out);
+        }
+        if tokens[i] != Kind::Gt {
+            return syntax::fail(i, DefIssue::Gt, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn constant(tokens: &[u32], start: u32, event: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(event, start, &mut out);
+        let mut i = start;
+        if (event == Event::Constant) * (tokens[i] == Kind::If) {
+            return conditional(&tokens, i);
+        }
+        while i < tokens.len() {
+            if event == Event::Constant {
+                while (tokens[i] == Kind::Minus) + (tokens[i] == Kind::Bang) {
+                    i = i + 1;
+                }
+            }
+            let next = atom(&tokens, i, event);
+            if (next == i) + (binary(tokens[next], event) == 0) {
+                return next;
+            }
+            i = next + 1;
+            if (tokens[next] == Kind::Lt) * (tokens[i] == Kind::Lt) {
+                i = i + 1;
+            }
+        }
+        return i;
+    }
+
+    fn atom(tokens: &[u32], start: u32, event: u32) -> u32 {
+        let mut i = start;
+        if tokens[i] == Kind::Int {
+            let suffix = tokens[i + 1];
+            let size = (event != Event::Constant) * (suffix == Kind::SizeSuffix);
+            let signed = (event == Event::Constant) * (suffix == Kind::SignedSuffix);
+            return i + 1 + (suffix == Kind::Suffix) + size + signed;
+        }
+        if event == Event::Constant {
+            if tokens[i] == Kind::String {
+                return i + 1;
+            }
+            if items::ident(tokens[i]) {
+                i = i + 1;
+                if tokens[i] == Kind::Colon {
+                    if tokens[i + 1] == Kind::Colon {
+                        i = i + 2;
+                        if items::ident(tokens[i]) {
+                            i = i + 1;
+                        }
+                    }
+                }
+            }
+        }
+        if tokens[i] == Kind::LParen {
+            i = balanced(&tokens, i, Kind::LParen, Kind::RParen);
+            return i + (tokens[i] == Kind::RParen);
+        }
+        return i;
+    }
+
+    fn conditional(tokens: &[u32], start: u32) -> u32 {
+        let mut i = start;
+        while tokens[i] == Kind::If {
+            i = i + 1;
+            while tokens[i] != Kind::LBrace {
+                if tokens[i] == Kind::Eof {
+                    return i;
+                }
+                if tokens[i] == Kind::LParen {
+                    i = balanced(&tokens, i, Kind::LParen, Kind::RParen);
+                    if tokens[i] == Kind::Eof {
+                        return i;
+                    }
+                }
+                i = i + 1;
+            }
+            i = balanced(&tokens, i, Kind::LBrace, Kind::RBrace);
+            if tokens[i] == Kind::Eof {
+                return i;
+            }
+            i = i + 1;
+            if tokens[i] != Kind::Else {
+                return i;
+            }
+            i = i + 1;
+            if tokens[i] == Kind::LBrace {
+                i = balanced(&tokens, i, Kind::LBrace, Kind::RBrace);
+                return i + (tokens[i] == Kind::RBrace);
+            }
+        }
+        return i;
+    }
+
+    fn binary(tag: u32, event: u32) -> u32 {
+        if (tag >= Kind::Plus) * (tag <= Kind::Percent) {
+            return 1;
+        }
+        if event != Event::Constant {
+            return 0;
+        }
+        if (tag == Kind::Gt) + (tag < Kind::EqEq) + (tag > Kind::Caret) {
+            return 0;
+        }
+        return 1;
+    }
+
+    fn codec(tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut i = begin(&tokens, 0, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Codec {
+            return syntax::fail(i, DefIssue::Codec, &mut out);
+        }
+        i = syntax::emit(Event::Codec, i, &mut out);
+        if items::ident(tokens[i]) == 0 {
+            return syntax::fail(i, DefIssue::CodecName, &mut out);
+        }
+        i = syntax::emit(Event::Name, i, &mut out);
+        if tokens[i] != Kind::LBrace {
+            return syntax::fail(i, DefIssue::LBrace, &mut out);
+        }
+        i = syntax::emit(Event::Open, i, &mut out);
+        while tokens[i] != Kind::RBrace {
+            if tokens[i] == Kind::Eof {
+                return syntax::fail(i, DefIssue::CodecBody, &mut out);
+            }
+            let keyword = method(&tokens, i);
+            if tokens[keyword] == Kind::Fn {
+                i = function(&tokens, i, &mut out);
+            } else {
+                if items::ident(tokens[i]) == 0 {
+                    return syntax::report(keyword, i, DefIssue::Field, &mut out);
+                }
+                i = field(&tokens, i, &mut out);
+                if out[2] == 0 {
+                    i = i + (tokens[i] == Kind::Comma) + (tokens[i] == Kind::Semi);
+                }
+            }
+            if out[2] {
+                return i;
+            }
+        }
+        return syntax::emit(Event::Close, i, &mut out);
+    }
+
+    fn keyword(tokens: &[u32], start: u32) -> u32 {
+        let mut i = start;
+        while tokens[i] == Kind::Hash {
+            if tokens[i + 1] != Kind::LBracket {
+                return i;
+            }
+            i = balanced(&tokens, i + 1, Kind::LBracket, Kind::RBracket);
+            if tokens[i] == Kind::Eof {
+                return i;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    fn method(tokens: &[u32], start: u32) -> u32 {
+        let i = keyword(&tokens, start);
+        return i + (tokens[i] == Kind::Uniform) + (tokens[i] == Kind::Comptime);
+    }
+
+    fn field(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start + 1] != Kind::Colon {
+            return syntax::fail(start + 1, DefIssue::Colon, &mut out);
+        }
+        let tag = tokens[start];
+        let value = start + 2;
+        if tag == Kind::Storage {
+            syntax::emit(Event::Storage, start, &mut out);
+            if items::ident(tokens[value]) == 0 {
+                return syntax::fail(value, DefIssue::StorageType, &mut out);
+            }
+            return syntax::emit(Event::StorageType, value, &mut out);
+        }
+        if tag == Kind::GroupSize {
+            syntax::emit(Event::GroupSize, start, &mut out);
+            return constant(&tokens, value, Event::Constant, &mut out);
+        }
+        if tag == Kind::Elems {
+            syntax::emit(Event::Elems, start, &mut out);
+            return constant(&tokens, value, Event::Constant, &mut out);
+        }
+        if tag == Kind::Companions {
+            syntax::emit(Event::Companions, start, &mut out);
+            return companions(&tokens, value, &mut out);
+        }
+        syntax::emit(Event::UnknownField, start, &mut out);
+        return value;
+    }
+
+    fn companions(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LParen {
+            return syntax::fail(start, DefIssue::LParen, &mut out);
+        }
+        let mut i = start + 1;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, DefIssue::Role, &mut out);
+            }
+            i = syntax::emit(Event::CompanionRole, i, &mut out);
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, DefIssue::Companion, &mut out);
+            }
+            i = syntax::emit(Event::CompanionName, i, &mut out);
+            if tokens[i] != Kind::Colon {
+                return syntax::fail(i, DefIssue::Colon, &mut out);
+            }
+            if items::ident(tokens[i + 1]) == 0 {
+                return syntax::fail(i + 1, DefIssue::CompanionType, &mut out);
+            }
+            i = syntax::emit(Event::CompanionType, i + 1, &mut out);
+            if tokens[i] != Kind::RParen {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, DefIssue::RParen, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        return i + 1;
+    }
+}

@@ -1,0 +1,525 @@
+mod graphs {
+    fn parse(request: u32, tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        if request == Request::Signature {
+            i = inputs(&tokens, start, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::Arrow {
+                return syntax::fail(i, Expected::Arrow, &mut out);
+            }
+            i = syntax::emit(Event::Arrow, i, &mut out);
+        }
+        i = values(request, &tokens, i, &mut out);
+        if out[2] + (request == Request::Signature) {
+            return i;
+        }
+        if request == Request::Bindings {
+            if tokens[i] != Kind::Eq {
+                return syntax::fail(i, Expected::Eq, &mut out);
+            }
+        } else {
+            if tokens[i] != Kind::Semi {
+                return syntax::fail(i, Expected::Semi, &mut out);
+            }
+        }
+        return i + 1;
+    }
+
+    fn inputs(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LParen {
+            return syntax::fail(start, Expected::LParen, &mut out);
+        }
+        let mut i = start + 1;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::GraphParam, &mut out);
+            }
+            i = syntax::emit(Event::GraphParam, i, &mut out);
+            if tokens[i] != Kind::Colon {
+                return syntax::fail(i, Expected::Colon, &mut out);
+            }
+            i = i + 1;
+            if tokens[i] == Kind::Role {
+                i = syntax::emit(Event::Role, i, &mut out);
+            }
+            i = reference(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::RParen {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn reference(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let end = types::reference(&tokens, start, &mut out);
+        if out[2] == 0 {
+            syntax::emit(Event::TypeEnd, end, &mut out);
+        }
+        return end;
+    }
+
+    fn values(request: u32, tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LParen {
+            return value(request, &tokens, start, &mut out);
+        }
+        let mut i = start + 1;
+        while tokens[i] != Kind::RParen {
+            i = value(request, &tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] == Kind::RParen {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn value(request: u32, tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if request == Request::Signature {
+            return reference(&tokens, start, &mut out);
+        }
+        if request == Request::Return {
+            if items::ident(tokens[start]) == 0 {
+                return syntax::fail(start, Expected::ReturnValue, &mut out);
+            }
+            return syntax::emit(Event::ReturnValue, start, &mut out);
+        }
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, Expected::Binding, &mut out);
+        }
+        let i = syntax::emit(Event::Binding, start, &mut out);
+        if tokens[i] == Kind::Colon {
+            return reference(&tokens, i + 1, &mut out);
+        }
+        return i;
+    }
+}
+
+mod expressions {
+    fn parse(request: u32, data: &[u8], tokens: &[u32], names: &[u32], seen: &mut Vec<u32>, start: u32, out: &mut Vec<u32>) -> u32 {
+        if request == Request::Attribute {
+            return value(&tokens, start, &mut out);
+        }
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, Expected::Operator, &mut out);
+        }
+        let mut end = 0;
+        if (tokens[start + 1] == Kind::Plus) + (tokens[start + 1] == Kind::Star) {
+            end = binary(&tokens, start, &mut out);
+        } else {
+            end = call(&data, &tokens, &names, &mut seen, start, &mut out);
+        }
+        if out[2] {
+            return end;
+        }
+        if tokens[end] != Kind::Semi {
+            return syntax::fail(end, Expected::Semi, &mut out);
+        }
+        return end + 1;
+    }
+
+    fn binary(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(Event::Argument, start, &mut out);
+        if tokens[start + 1] == Kind::Plus {
+            syntax::emit(Event::Plus, start + 1, &mut out);
+        } else {
+            syntax::emit(Event::Star, start + 1, &mut out);
+        }
+        if items::ident(tokens[start + 2]) == 0 {
+            return syntax::fail(start + 2, Expected::RightOperand, &mut out);
+        }
+        return syntax::emit(Event::Argument, start + 2, &mut out);
+    }
+
+    fn call(data: &[u8], tokens: &[u32], names: &[u32], seen: &mut Vec<u32>, start: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(Event::Operator, start, &mut out);
+        if tokens[start + 1] != Kind::LParen {
+            return syntax::fail(start + 1, Expected::LParen, &mut out);
+        }
+        let mut i = start + 2;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::TensorArg, &mut out);
+            }
+            if tokens[i + 1] == Kind::Eq {
+                i = named(&data, &tokens, &names, &mut seen, &mut out, i, 0);
+                if out[2] {
+                    return i;
+                }
+            } else {
+                i = syntax::emit(Event::Argument, i, &mut out);
+            }
+            if tokens[i] == Kind::RParen {
+                return i + 1;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, Expected::RParen, &mut out);
+            }
+            i = i + 1;
+        }
+        return i + 1;
+    }
+
+    fn named(data: &[u8], tokens: &[u32], names: &[u32], seen: &mut Vec<u32>, out: &mut Vec<u32>, key: u32, base: u32) -> u32 {
+        syntax::emit(Event::Key, key, &mut out);
+        let end = value(&tokens, key + 2, &mut out);
+        if out[2] {
+            return end;
+        }
+        let mut j = base;
+        while j < seen.len() {
+            if types::same(&data, seen[j], names[key]) {
+                return syntax::report(end, key, Expected::DuplicateKey, &mut out);
+            }
+            j = j + 1;
+        }
+        seen.push(names[key])?;
+        return end;
+    }
+
+    fn value(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let end = literal(&tokens, start, &mut out);
+        if out[2] == 0 {
+            syntax::emit(Event::ValueEnd, end, &mut out);
+        }
+        return end;
+    }
+
+    fn literal(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        if tag == Kind::String {
+            return syntax::emit(Event::String, start, &mut out);
+        }
+        if tag == Kind::Float {
+            return syntax::emit(Event::Float, start, &mut out);
+        }
+        if tag == Kind::Minus {
+            let n = tokens[start + 1];
+            if (n != Kind::Float) * (n != Kind::Int) {
+                return syntax::fail(start + 1, Expected::Negative, &mut out);
+            }
+            return syntax::emit(Event::Negative, start + 1, &mut out);
+        }
+        if (tag == Kind::True) + (tag == Kind::False) {
+            return syntax::emit(Event::Bool, start, &mut out);
+        }
+        if tag == Kind::Encoding {
+            return syntax::emit(Event::Encoding, start, &mut out);
+        }
+        if tag == Kind::BlockQuant {
+            if tokens[start + 1] == Kind::Lt {
+                return types::encoding(&tokens, start, &mut out);
+            }
+        }
+        return dimension::expr(&tokens, start, 1, &mut out);
+    }
+}
+
+mod rewrites {
+    fn parse(data: &[u8], tokens: &[u32], names: &[u32], seen: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        if tokens[0] != Kind::Rewrite {
+            return syntax::fail(0, Expected::RewriteKeyword, &mut out);
+        }
+        if items::ident(tokens[1]) == 0 {
+            return syntax::fail(1, Expected::RewriteName, &mut out);
+        }
+        syntax::emit(Event::RewriteName, 1, &mut out);
+        if tokens[2] != Kind::LParen {
+            return syntax::fail(2, Expected::LParen, &mut out);
+        }
+        let mut i = 3;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::RewriteParam, &mut out);
+            }
+            i = syntax::emit(Event::Parameter, i, &mut out);
+            if tokens[i] != Kind::Colon {
+                return syntax::fail(i, Expected::Colon, &mut out);
+            }
+            i = parameter(&tokens, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::RParen {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, Expected::RParen, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        if tokens[i + 1] != Kind::LBrace {
+            return syntax::fail(i + 1, Expected::LBrace, &mut out);
+        }
+        i = pattern(&data, &tokens, &names, &mut seen, &mut out, i + 2);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::FatArrow {
+            return syntax::fail(i, Expected::FatArrow, &mut out);
+        }
+        syntax::emit(Event::FatArrow, i, &mut out);
+        i = pattern(&data, &tokens, &names, &mut seen, &mut out, i + 1);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] == Kind::Where {
+            syntax::emit(Event::Where, i, &mut out);
+            i = guard(&tokens, i + 1, 1, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, Expected::Semi, &mut out);
+        }
+        if tokens[i + 1] != Kind::RBrace {
+            return syntax::fail(i + 1, Expected::RBrace, &mut out);
+        }
+        return i + 2;
+    }
+
+    fn parameter(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        if tag == Kind::Bool {
+            return syntax::emit(Event::BoolParam, start, &mut out);
+        }
+        if tag == Kind::Encoding {
+            return syntax::emit(Event::Encoding, start, &mut out);
+        }
+        if items::ident(tag) == 0 {
+            return syntax::fail(start, Expected::RewriteParamType, &mut out);
+        }
+        let mut i = start;
+        if tag != Kind::Tensor {
+            i = syntax::emit(Event::Role, start, &mut out);
+            if tokens[i] != Kind::Tensor {
+                return syntax::fail(i, Expected::TensorKeyword, &mut out);
+            }
+        }
+        return graphs::reference(&tokens, i, &mut out);
+    }
+
+    fn pattern(data: &[u8], tokens: &[u32], names: &[u32], seen: &mut Vec<u32>, out: &mut Vec<u32>, start: u32) -> u32 {
+        if items::ident(tokens[start]) == 0 {
+            return syntax::fail(start, Expected::Pattern, &mut out);
+        }
+        if tokens[start + 1] != Kind::LParen {
+            return syntax::emit(Event::Variable, start, &mut out);
+        }
+        syntax::emit(Event::Operator, start, &mut out);
+        let base = seen.len();
+        let mut i = start + 2;
+        while tokens[i] != Kind::RParen {
+            if items::ident(tokens[i]) == 0 {
+                return syntax::fail(i, Expected::Pattern, &mut out);
+            }
+            if tokens[i + 1] == Kind::Eq {
+                i = expressions::named(&data, &tokens, &names, &mut seen, &mut out, i, base);
+            } else {
+                i = pattern(&data, &tokens, &names, &mut seen, &mut out, i);
+            }
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::RParen {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, Expected::RParen, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        seen.truncate(base)?;
+        return syntax::emit(Event::CallEnd, i, &mut out);
+    }
+
+    fn guard(tokens: &[u32], start: u32, minimum: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = predicate(&tokens, start, &mut out);
+        while out[2] == 0 {
+            let prec = (tokens[i] == Kind::OrOr) + 2 * (tokens[i] == Kind::AndAnd);
+            if prec < minimum {
+                return i;
+            }
+            let op = i;
+            i = guard(&tokens, i + 1, prec + 1, &mut out);
+            if out[2] == 0 {
+                let mut event = Event::Or;
+                if prec == 2 {
+                    event = Event::And;
+                }
+                syntax::emit(event, op, &mut out);
+            }
+        }
+        return i;
+    }
+
+    fn predicate(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[start];
+        if tag == Kind::LParen {
+            let end = guard(&tokens, start + 1, 1, &mut out);
+            if out[2] {
+                return end;
+            }
+            if tokens[end] != Kind::RParen {
+                return syntax::fail(end, Expected::RParen, &mut out);
+            }
+            return end + 1;
+        }
+        if items::ident(tag) == 0 {
+            return syntax::fail(start, Expected::Predicate, &mut out);
+        }
+        if tag == Kind::MaxAbsErr {
+            if tokens[start + 1] != Kind::Le {
+                return syntax::fail(start + 1, Expected::Le, &mut out);
+            }
+            let n = tokens[start + 2];
+            if (n != Kind::Float) * (n != Kind::Int) {
+                return syntax::fail(start + 2, Expected::Tolerance, &mut out);
+            }
+            syntax::emit(Event::Tolerance, start, &mut out);
+            return start + 3;
+        }
+        if (tag != Kind::Dtype) * (tag != Kind::Rank) {
+            return syntax::fail(start, Expected::UnknownPredicate, &mut out);
+        }
+        if tokens[start + 1] != Kind::LParen {
+            return syntax::fail(start + 1, Expected::LParen, &mut out);
+        }
+        if items::ident(tokens[start + 2]) == 0 {
+            return syntax::fail(start + 2, Expected::Variable, &mut out);
+        }
+        if tokens[start + 3] != Kind::RParen {
+            return syntax::fail(start + 3, Expected::RParen, &mut out);
+        }
+        let op = tokens[start + 4];
+        if tag == Kind::Dtype {
+            if (op != Kind::EqEq) * (op != Kind::BangEq) {
+                return syntax::fail(start + 4, Expected::DtypeOp, &mut out);
+            }
+            if items::ident(tokens[start + 5]) == 0 {
+                return syntax::fail(start + 5, Expected::DtypeEncoding, &mut out);
+            }
+            syntax::emit(Event::Dtype, start, &mut out);
+        } else {
+            if (op < Kind::EqEq) + (op > Kind::Ge) {
+                return syntax::fail(start + 4, Expected::RankOp, &mut out);
+            }
+            if tokens[start + 5] != Kind::Int {
+                return syntax::fail(start + 5, Expected::RankValue, &mut out);
+            }
+            syntax::emit(Event::Rank, start, &mut out);
+        }
+        return start + 6;
+    }
+}
+
+mod graph_items {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        input::type_keywords(&mut words);
+        input::literals(&mut words);
+        words.push(Kind::Graph)?;
+        words.push_str("graph\0")?;
+        words.push(Kind::Let)?;
+        words.push_str("let\0")?;
+        words.push(Kind::Return)?;
+        words.push_str("return\0")?;
+        return words.len();
+    }
+
+    fn parse(data: &[u8], tokens: &[u32], names: &[u32], seen: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        if tokens[0] != Kind::Graph {
+            return syntax::fail(0, Expected::GraphKeyword, &mut out);
+        }
+        if items::ident(tokens[1]) == 0 {
+            return syntax::fail(1, Expected::GraphName, &mut out);
+        }
+        let mut i = syntax::emit(Event::Name, 1, &mut out);
+        if tokens[i] == Kind::Lt {
+            syntax::emit(Event::Dimensions, i, &mut out);
+            i = declarations::dimensions(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            syntax::emit(Event::SegmentEnd, i, &mut out);
+        }
+        i = fragment(Request::Signature, Event::Signature, &tokens, i, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::LBrace {
+            return syntax::fail(i, Expected::GraphOpen, &mut out);
+        }
+        i = syntax::emit(Event::Open, i, &mut out);
+        while tokens[i] != Kind::RBrace {
+            let tag = tokens[i];
+            if tag == Kind::Return {
+                i = syntax::emit(Event::Return, i, &mut out);
+                i = fragment(Request::Return, Event::Values, &tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+                return finish(&tokens, i, &mut out);
+            }
+            if tag == Kind::Type {
+                syntax::emit(Event::LocalAlias, i, &mut out);
+                i = types::alias(&data, &tokens, &names, i, &mut out);
+            } else {
+                if tag != Kind::Let {
+                    return syntax::fail(i, Expected::GraphStatement, &mut out);
+                }
+                i = syntax::emit(Event::Let, i, &mut out);
+                i = fragment(Request::Bindings, Event::Bindings, &tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+                syntax::emit(Event::Expression, i, &mut out);
+                seen.truncate(0)?;
+                i = expressions::parse(Request::Statement, &data, &tokens, &names, &mut seen, i, &mut out);
+            }
+            if out[2] {
+                return i;
+            }
+            syntax::emit(Event::SegmentEnd, i, &mut out);
+        }
+        return syntax::fail(i, Expected::MissingReturn, &mut out);
+    }
+
+    fn fragment(request: u32, event: u32, tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(event, start, &mut out);
+        let end = graphs::parse(request, &tokens, start, &mut out);
+        if out[2] == 0 {
+            syntax::emit(Event::SegmentEnd, end, &mut out);
+        }
+        return end;
+    }
+
+    fn finish(tokens: &[u32], index: u32, out: &mut Vec<u32>) -> u32 {
+        let tag = tokens[index];
+        if tag == Kind::RBrace {
+            return syntax::emit(Event::Close, index, &mut out);
+        }
+        if tag == Kind::Type {
+            return syntax::fail(index, Expected::TypeAfterReturn, &mut out);
+        }
+        if tag == Kind::Let {
+            return syntax::fail(index, Expected::LetAfterReturn, &mut out);
+        }
+        if tag == Kind::Return {
+            return syntax::fail(index, Expected::DuplicateReturn, &mut out);
+        }
+        return syntax::fail(index, Expected::GraphStatement, &mut out);
+    }
+}

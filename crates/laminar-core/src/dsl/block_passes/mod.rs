@@ -100,6 +100,13 @@ pub enum BlockPassError {
         /// Explanation.
         detail: String,
     },
+    /// Pass 3: Invalid source, destination or byte width for an asynchronous copy.
+    InvalidAsyncCopy {
+        /// Diagnostic label.
+        label: String,
+        /// Explanation.
+        detail: String,
+    },
     /// Pass 3: Wide vector load/store or 16B `cp.async` lacked any alignment proof.
     UnalignedVectorAccess {
         /// Access label.
@@ -237,6 +244,12 @@ impl fmt::Display for BlockPassError {
                 write!(
                     f,
                     "[BlockIr Pass 2] PDL early return before Pdl(Wait) in `{kernel}`: {detail}"
+                )
+            }
+            Self::InvalidAsyncCopy { label, detail } => {
+                write!(
+                    f,
+                    "[BlockIr Pass 3] invalid asynchronous copy `{label}`: {detail}"
                 )
             }
             Self::UnalignedVectorAccess {

@@ -1,0 +1,432 @@
+mod block_tiles {
+    fn keywords(words: &mut Vec<u32>) -> u32 {
+        words.push(Kind::CopyTile)?;
+        words.push_str("copy_tile\0")?;
+        words.push(Kind::FragZero)?;
+        words.push_str("frag_zero\0")?;
+        words.push(Kind::Frag)?;
+        words.push_str("frag\0")?;
+        words.push(Kind::MmaAccum)?;
+        words.push_str("mma_accum\0")?;
+        words.push(Kind::FragStore)?;
+        words.push_str("frag_store\0")?;
+        words.push(Kind::MmaTile)?;
+        words.push_str("mma_tile\0")?;
+        words.push(Kind::Swizzle)?;
+        words.push_str("swizzle\0")?;
+        words.push(Kind::None)?;
+        words.push_str("none\0")?;
+        words.push(Kind::Xor)?;
+        words.push_str("xor\0")?;
+        words.push(Kind::Limit)?;
+        words.push_str("row_limit\0")?;
+        words.push(Kind::Limit)?;
+        words.push_str("col_limit\0")?;
+        words.push(Kind::OperandType)?;
+        words.push_str("a_ty\0")?;
+        words.push(Kind::OperandType)?;
+        words.push_str("b_ty\0")?;
+        words.push(Kind::OperandSwizzle)?;
+        words.push_str("a_swizzle\0")?;
+        words.push(Kind::OperandSwizzle)?;
+        words.push_str("b_swizzle\0")?;
+        words.push(Kind::DirectDst)?;
+        words.push_str("direct_dst\0")?;
+        words.push(Kind::Dynamic)?;
+        words.push_str("dynamic\0")?;
+        words.push(Kind::Fast)?;
+        words.push_str("fast\0")?;
+        words.push(Kind::Guard)?;
+        words.push_str("guard\0")?;
+        return words.len();
+    }
+
+    fn head(request: u32, tag: u32) -> u32 {
+        if request == Request::CopyTile {
+            return tag == Kind::CopyTile;
+        }
+        if request == Request::FragZero {
+            return tag == Kind::FragZero;
+        }
+        if request == Request::MmaAccum {
+            return tag == Kind::MmaAccum;
+        }
+        if request == Request::FragStore {
+            return tag == Kind::FragStore;
+        }
+        return (request == Request::MmaTile) * (tag == Kind::MmaTile);
+    }
+
+    fn parse(request: u32, tokens: &[u32], out: &mut Vec<u32>) -> u32 {
+        if request == Request::MmaClause {
+            return clauses(&tokens, 0, &mut out);
+        }
+        if head(request, tokens[0]) == 0 {
+            return syntax::fail(0, 20 + BTileIssue::Head, &mut out);
+        }
+        let mut i = syntax::emit(30 + BTileEvent::Head, 0, &mut out);
+        if request == Request::FragZero {
+            i = ident(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::Colon {
+                return syntax::fail(i, 20 + BTileIssue::Colon, &mut out);
+            }
+            if tokens[i + 1] != Kind::Frag {
+                return syntax::fail(i + 1, 20 + BTileIssue::Frag, &mut out);
+            }
+            i = i + 2;
+        }
+        i = shape(request, &tokens, i, &mut out);
+        if out[2] {
+            return i;
+        }
+        if request == Request::FragZero {
+            return semi(&tokens, i, &mut out);
+        }
+        if tokens[i] != Kind::LParen {
+            return syntax::fail(i, 20 + BTileIssue::LParen, &mut out);
+        }
+        if request == Request::MmaTile {
+            i = mma(&tokens, i + 1, &mut out);
+        } else {
+            i = arguments(request, &tokens, i + 1, &mut out);
+            if out[2] {
+                return i;
+            }
+            i = options(request, &tokens, i, &mut out);
+        }
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, 20 + BTileIssue::RParen, &mut out);
+        }
+        if request == Request::MmaTile {
+            return clauses(&tokens, i + 1, &mut out);
+        }
+        if (request == Request::FragStore) * (tokens[i + 1] == Kind::Guard) {
+            return guard(&tokens, i + 1, &mut out);
+        }
+        return semi(&tokens, i + 1, &mut out);
+    }
+
+    fn ident(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(30 + BTileEvent::Ident, i, &mut out);
+        if block_exprs::ident(tokens[i]) == 0 {
+            return syntax::fail(i, 20 + BTileIssue::Ident, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn boolean(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        syntax::emit(30 + BTileEvent::Bool, i, &mut out);
+        if (tokens[i] != Kind::True) * (tokens[i] != Kind::False) {
+            return syntax::fail(i, 20 + BTileIssue::Bool, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn shape(request: u32, tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if (tokens[start] != Kind::Lt) * (tokens[start] != Kind::ShiftLeft) {
+            return syntax::fail(start, 20 + BTileIssue::Lt, &mut out);
+        }
+        let mut i = start + 1;
+        let typed = (request != Request::MmaTile) * (request != Request::MmaAccum);
+        if typed {
+            i = name_comma(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        i = constants(&tokens, i, 3 - typed, 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        if (tokens[i] != Kind::Gt) * (tokens[i] != Kind::ShiftRight) {
+            return syntax::fail(i, 20 + BTileIssue::Gt, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn constants(tokens: &[u32], start: u32, count: u32, dimensions: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        let mut remaining = count;
+        while remaining {
+            if dimensions {
+                syntax::emit(30 + BTileEvent::Constant, i, &mut out);
+            }
+            i = block_calls::constant(&tokens, i, &mut out);
+            if out[2] {
+                return syntax::fail(i, 20 + BTileIssue::Constant, &mut out);
+            }
+            remaining = remaining - 1;
+            if remaining {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, 20 + BTileIssue::Comma, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        return i;
+    }
+
+    fn name_comma(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let i = ident(&tokens, start, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, 20 + BTileIssue::Comma, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn pair(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let i = block_exprs::parse(&tokens, start, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, 20 + BTileIssue::Comma, &mut out);
+        }
+        return block_exprs::parse(&tokens, i + 1, &mut out);
+    }
+
+    fn matrix(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let i = name_comma(&tokens, start, &mut out);
+        if out[2] {
+            return i;
+        }
+        return pair(&tokens, i, &mut out);
+    }
+
+    fn arguments(request: u32, tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        if request != Request::CopyTile {
+            i = name_comma(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+        }
+        let mut remaining = 1 + (request != Request::FragStore);
+        while remaining {
+            if request != Request::MmaAccum {
+                i = name_comma(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+            }
+            i = matrix(&tokens, i, &mut out);
+            if out[2] {
+                return i;
+            }
+            remaining = remaining - 1;
+            if remaining + (request == Request::MmaAccum) {
+                if tokens[i] != Kind::Comma {
+                    return syntax::fail(i, 20 + BTileIssue::Comma, &mut out);
+                }
+                i = i + 1;
+            }
+        }
+        if request == Request::MmaAccum {
+            return boolean(&tokens, i, &mut out);
+        }
+        return i;
+    }
+
+    fn mma(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = name_comma(&tokens, start, &mut out);
+        if out[2] {
+            return i;
+        }
+        if block_exprs::ident(tokens[i]) {
+            if tokens[i + 1] == Kind::RParen {
+                return ident(&tokens, i, &mut out);
+            }
+        }
+        i = pair(&tokens, i, &mut out);
+        let mut remaining = 2;
+        while remaining {
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, 20 + BTileIssue::Comma, &mut out);
+            }
+            i = matrix(&tokens, i + 1, &mut out);
+            remaining = remaining - 1;
+        }
+        remaining = 2;
+        while remaining {
+            if out[2] {
+                return i;
+            }
+            if tokens[i] != Kind::Comma {
+                return syntax::fail(i, 20 + BTileIssue::Comma, &mut out);
+            }
+            i = boolean(&tokens, i + 1, &mut out);
+            remaining = remaining - 1;
+        }
+        if out[2] {
+            return i;
+        }
+        return i + (tokens[i] == Kind::Comma);
+    }
+
+    fn options(request: u32, tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while tokens[i] == Kind::Comma {
+            i = i + 1;
+            let key = tokens[i];
+            if key == Kind::RParen {
+                return i;
+            }
+            syntax::emit(30 + BTileEvent::Option, i, &mut out);
+            if block_exprs::ident(key) == 0 {
+                return syntax::fail(i, 20 + BTileIssue::Option, &mut out);
+            }
+            if tokens[i + 1] != Kind::Eq {
+                return syntax::fail(i + 1, 20 + BTileIssue::Eq, &mut out);
+            }
+            i = i + 2;
+            if (request != Request::MmaAccum) * (key == Kind::Limit) {
+                i = block_exprs::parse(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+            } else {
+                i = option(request, key, &tokens, i, &mut out);
+                if out[2] {
+                    return syntax::fail(i, 20 + BTileIssue::Value, &mut out);
+                }
+            }
+        }
+        return i;
+    }
+
+    fn option(request: u32, key: u32, tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if (key == Kind::Label) * (tokens[i] == Kind::String) {
+            return i + 1;
+        }
+        if request == Request::CopyTile {
+            if key == Kind::Align {
+                return block_calls::alignment(&tokens, i, &mut out);
+            }
+            if key == Kind::Swizzle {
+                return swizzle(&tokens, i, &mut out);
+            }
+        }
+        if request == Request::MmaAccum {
+            if (key == Kind::OperandType) * block_exprs::ident(tokens[i]) {
+                return i + 1;
+            }
+            if key == Kind::OperandSwizzle {
+                return swizzle(&tokens, i, &mut out);
+            }
+        }
+        return syntax::fail(i, 20 + BTileIssue::Value, &mut out);
+    }
+
+    fn swizzle(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] == Kind::None {
+            return start + 1;
+        }
+        if tokens[start] != Kind::Xor {
+            return syntax::fail(start, 20 + BTileIssue::Value, &mut out);
+        }
+        if tokens[start + 1] != Kind::LParen {
+            return syntax::fail(start + 1, 20 + BTileIssue::Value, &mut out);
+        }
+        let i = constants(&tokens, start + 2, 3, 0, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, 20 + BTileIssue::Value, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn clauses(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = start;
+        while (tokens[i] == Kind::DirectDst) + (tokens[i] == Kind::Dynamic) + (tokens[i] == Kind::Label) {
+            if tokens[i] == Kind::DirectDst {
+                i = syntax::emit(30 + BTileEvent::DirectDst, i, &mut out);
+                i = destination(&tokens, i, &mut out);
+                if out[2] {
+                    return i;
+                }
+            } else {
+                if tokens[i] == Kind::Dynamic {
+                    i = syntax::emit(30 + BTileEvent::Dynamic, i, &mut out);
+                } else {
+                    i = syntax::emit(30 + BTileEvent::Label, i, &mut out);
+                    if tokens[i] != Kind::String {
+                        return syntax::fail(i, 20 + BTileIssue::Label, &mut out);
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        if tokens[i] == Kind::Fast {
+            i = syntax::emit(30 + BTileEvent::Fast, i, &mut out);
+            return body(&tokens, i, &mut out);
+        }
+        if tokens[i] == Kind::Guard {
+            return guard(&tokens, i, &mut out);
+        }
+        if i == 0 {
+            return syntax::fail(i, 20 + BTileIssue::Head, &mut out);
+        }
+        return semi(&tokens, i, &mut out);
+    }
+
+    fn destination(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[start] != Kind::LParen {
+            return syntax::fail(start, 20 + BTileIssue::LParen, &mut out);
+        }
+        let mut i = matrix(&tokens, start + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Comma {
+            return syntax::fail(i, 20 + BTileIssue::Comma, &mut out);
+        }
+        i = boolean(&tokens, i + 1, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::RParen {
+            return syntax::fail(i, 20 + BTileIssue::RParen, &mut out);
+        }
+        return i + 1;
+    }
+
+    fn guard(tokens: &[u32], start: u32, out: &mut Vec<u32>) -> u32 {
+        let mut i = syntax::emit(30 + BTileEvent::Guard, start, &mut out);
+        i = block_exprs::parse(&tokens, i, &mut out);
+        if out[2] {
+            return i;
+        }
+        if tokens[i] != Kind::Else {
+            return syntax::fail(i, 20 + BTileIssue::Else, &mut out);
+        }
+        return body(&tokens, i + 1, &mut out);
+    }
+
+    fn body(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[i] != Kind::LBrace {
+            return syntax::fail(i, 20 + BTileIssue::Open, &mut out);
+        }
+        return syntax::emit(30 + BTileEvent::Open, i, &mut out);
+    }
+
+    fn semi(tokens: &[u32], i: u32, out: &mut Vec<u32>) -> u32 {
+        if tokens[i] != Kind::Semi {
+            return syntax::fail(i, 20 + BTileIssue::Semi, &mut out);
+        }
+        return syntax::emit(30 + BTileEvent::Semi, i, &mut out);
+    }
+}

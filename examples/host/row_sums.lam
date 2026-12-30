@@ -1,0 +1,10 @@
+kernel row_sums(x: f32[R, C]) -> f32[R] {
+    reduce_rows r in 0..R, c in 0..C {
+        sum(x[r, c])
+    }
+}
+
+fn main(x: f32[R, C]) -> Result<f32[R]> {
+    let cpu = Cpu::new()?;
+    cpu.run(row_sums, &x)
+}

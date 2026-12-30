@@ -1,0 +1,19 @@
+fn main(src: u8[N]) -> Result<u32[_]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut common = 0;
+    while i < src.len() {
+        let value = src[i];
+        common = gcd(common, value);
+        out.push(common)?;
+        i = i + 1;
+    }
+    Ok(out)
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        return a;
+    }
+    return gcd(b, a % b);
+}
