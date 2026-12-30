@@ -26,8 +26,7 @@ graph g<N: dim = 4>(x: Tensor<[N], f32>) -> Tensor<[N], f32> {
 fn check_with(module: &LamModule, checker: &TypeChecker<'_>) -> anyhow::Result<Vec<CheckedGraph>> {
     let checkers = Checkers {
         types: Some(checker),
-        rules: None,
-        specs: None,
+        ..Checkers::default()
     };
     typecheck_module_with(module, checkers)
 }

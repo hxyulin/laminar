@@ -12,6 +12,134 @@ use crate::dsl::{
 
 use super::BlockPassError;
 
+/// The operation that reads memory in a [`BarrierIssue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryRead {
+    /// A scalar load.
+    Load,
+    /// `vec_load`
+    VecLoad,
+    /// The data of `quant_read`.
+    QuantData,
+    /// The scales of `quant_read`.
+    QuantScale,
+    /// An atomic operation of the whole block.
+    Atomic,
+    /// An atomic operation inside a lane statement.
+    LaneAtomic,
+    /// `async_copy`
+    AsyncCopy,
+    /// `mma_tile`
+    MmaTile,
+    /// `copy_tile`
+    CopyTile,
+    /// `mma_accum`
+    MmaAccum,
+}
+
+/// The reason a block kernel breaks the memory rules of Pass 2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BarrierIssue {
+    /// An earlier kernel may still change a buffer that is read before the wait.
+    MutableRead {
+        /// The operation that reads the buffer.
+        read: MemoryRead,
+        /// Label of the operation, or the buffer if it has none.
+        label: String,
+        /// Name of the buffer.
+        buf: String,
+    },
+    /// Shared memory is read while an asynchronous copy may still change it.
+    PendingCopy {
+        /// The operation that reads shared memory.
+        read: MemoryRead,
+        /// Label of the operation, or the buffer if it has none.
+        label: String,
+    },
+    /// A kernel that writes memory can return before the wait.
+    EarlyReturn {
+        /// Name of the kernel.
+        kernel: String,
+    },
+    /// The kernel ends while an asynchronous copy is pending.
+    UnfinishedCopy {
+        /// Name of the kernel.
+        kernel: String,
+    },
+}
+
+impl From<BarrierIssue> for BlockPassError {
+    fn from(issue: BarrierIssue) -> Self {
+        match issue {
+            BarrierIssue::MutableRead { read, label, buf } => {
+                let detail = match read {
+                    MemoryRead::Load => {
+                        format!("global read of mutable buffer `{buf}` occurs before Pdl(Wait)")
+                    }
+                    MemoryRead::VecLoad => format!(
+                        "vector global load `{label}` of mutable buffer `{buf}` occurs before Pdl(Wait)"
+                    ),
+                    MemoryRead::QuantData => format!(
+                        "BlockQuantAccess `{label}` reads mutable data buffer `{buf}` before Pdl(Wait)"
+                    ),
+                    MemoryRead::QuantScale => format!(
+                        "BlockQuantAccess `{label}` reads mutable scale buffer `{buf}` before Pdl(Wait)"
+                    ),
+                    MemoryRead::Atomic => format!(
+                        "global AtomicRmw on mutable buffer `{buf}` occurs before Pdl(Wait)"
+                    ),
+                    MemoryRead::LaneAtomic => format!(
+                        "lane global AtomicRmw on mutable buffer `{buf}` occurs before Pdl(Wait)"
+                    ),
+                    MemoryRead::AsyncCopy => {
+                        format!("cp.async reads mutable buffer `{buf}` before Pdl(Wait)")
+                    }
+                    MemoryRead::MmaTile => format!(
+                        "MmaTile `{label}` reads mutable device tensor `{buf}` before Pdl(Wait)"
+                    ),
+                    MemoryRead::CopyTile => format!(
+                        "CopyTile `{label}` reads mutable global buffer `{buf}` before Pdl(Wait)"
+                    ),
+                    MemoryRead::MmaAccum => {
+                        format!("MmaAccum `{label}` reads mutable buffer `{buf}` before Pdl(Wait)")
+                    }
+                };
+                Self::PdlPreWaitMutableRead { buf, detail }
+            }
+            BarrierIssue::PendingCopy { read, label } => {
+                let pending = "while cp.async copies are still pending";
+                let unwaited = "observes cp.async write without wait_group(0) + CTA Sync";
+                let detail = match read {
+                    MemoryRead::Load => format!("generic shared load from `{label}` {unwaited}"),
+                    MemoryRead::VecLoad => format!("vector shared load `{label}` {unwaited}"),
+                    MemoryRead::Atomic => format!("shared AtomicRmw on `{label}` {unwaited}"),
+                    MemoryRead::LaneAtomic => {
+                        format!("lane shared AtomicRmw on `{label}` {unwaited}")
+                    }
+                    MemoryRead::MmaTile => format!("MmaTile reads shared tile {pending}"),
+                    MemoryRead::CopyTile => format!("CopyTile reads shared tile {pending}"),
+                    MemoryRead::MmaAccum => format!("MmaAccum reads shared tiles {pending}"),
+                    MemoryRead::QuantData | MemoryRead::QuantScale | MemoryRead::AsyncCopy => {
+                        format!("`{label}` reads shared memory {pending}")
+                    }
+                };
+                Self::UnwaitedAsyncCopy { label, detail }
+            }
+            BarrierIssue::EarlyReturn { kernel } => Self::PdlEarlyReturnBeforeWait {
+                kernel,
+                detail:
+                    "UniformEarlyReturn executes before Pdl(Wait) on a non-read-only PDL kernel; \
+                         Pdl(Wait) must dominate every early-return exit path (#5088)"
+                        .to_owned(),
+            },
+            BarrierIssue::UnfinishedCopy { kernel } => Self::UnwaitedAsyncCopy {
+                label: kernel,
+                detail: "kernel exits with uncommitted or in-flight cp.async copies".to_owned(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -72,28 +200,29 @@ impl SynthCtx<'_> {
     fn check_pdl_read(
         &self,
         state: &MemFlowState,
+        read: MemoryRead,
+        label: &str,
         buf: &str,
-        detail: impl FnOnce() -> String,
     ) -> Result<(), BlockPassError> {
         if self.pdl_enabled && !state.pdl_waited && !self.pdl_ro.contains(buf) {
-            return Err(BlockPassError::PdlPreWaitMutableRead {
+            return Err(BarrierIssue::MutableRead {
+                read,
+                label: label.to_owned(),
                 buf: buf.to_owned(),
-                detail: detail(),
-            });
+            }
+            .into());
         }
         Ok(())
     }
 
     fn check_shared_async_ready(
         state: &MemFlowState,
+        read: MemoryRead,
         label: &str,
-        detail: impl FnOnce() -> String,
     ) -> Result<(), BlockPassError> {
         if state.has_pending_async_for_shared_read() {
-            return Err(BlockPassError::UnwaitedAsyncCopy {
-                label: label.to_owned(),
-                detail: detail(),
-            });
+            let label = label.to_owned();
+            return Err(BarrierIssue::PendingCopy { read, label }.into());
         }
         Ok(())
     }
@@ -135,36 +264,20 @@ impl SynthCtx<'_> {
             } => {
                 self.check_expr(index, state)?;
                 if *space == MemSpace::Global {
-                    self.check_pdl_read(state, buf, || {
-                        format!("global read of mutable buffer `{buf}` occurs before Pdl(Wait)")
-                    })?;
+                    self.check_pdl_read(state, MemoryRead::Load, buf, buf)?;
                 }
                 if *space == MemSpace::Shared {
-                    Self::check_shared_async_ready(state, buf, || {
-                        format!(
-                            "generic shared load from `{buf}` observes cp.async write without wait_group(0) + CTA Sync"
-                        )
-                    })?;
+                    Self::check_shared_async_ready(state, MemoryRead::Load, buf)?;
                 }
                 Ok(())
             }
             BlockExpr::VecLoad(vl) => {
                 self.check_expr(&vl.index, state)?;
                 if vl.space == MemSpace::Global {
-                    self.check_pdl_read(state, &vl.buf, || {
-                        format!(
-                            "vector global load `{}` of mutable buffer `{}` occurs before Pdl(Wait)",
-                            vl.label, vl.buf
-                        )
-                    })?;
+                    self.check_pdl_read(state, MemoryRead::VecLoad, &vl.label, &vl.buf)?;
                 }
                 if vl.space == MemSpace::Shared {
-                    Self::check_shared_async_ready(state, &vl.label, || {
-                        format!(
-                            "vector shared load `{}` observes cp.async write without wait_group(0) + CTA Sync",
-                            vl.label
-                        )
-                    })?;
+                    Self::check_shared_async_ready(state, MemoryRead::VecLoad, &vl.label)?;
                 }
                 Ok(())
             }
@@ -182,18 +295,8 @@ impl SynthCtx<'_> {
                 {
                     self.check_expr(e, state)?;
                 }
-                self.check_pdl_read(state, &q.data_buf, || {
-                    format!(
-                        "BlockQuantAccess `{}` reads mutable data buffer `{}` before Pdl(Wait)",
-                        q.label, q.data_buf
-                    )
-                })?;
-                self.check_pdl_read(state, &q.scale_buf, || {
-                    format!(
-                        "BlockQuantAccess `{}` reads mutable scale buffer `{}` before Pdl(Wait)",
-                        q.label, q.scale_buf
-                    )
-                })
+                self.check_pdl_read(state, MemoryRead::QuantData, &q.label, &q.data_buf)?;
+                self.check_pdl_read(state, MemoryRead::QuantScale, &q.label, &q.scale_buf)
             }
         }
     }
@@ -202,9 +305,8 @@ impl SynthCtx<'_> {
         &self,
         leaf: CommonLeafStmtRef<'_>,
         state: &mut MemFlowState,
-        is_lane: bool,
+        read: MemoryRead,
     ) -> Result<(), BlockPassError> {
-        let prefix = if is_lane { "lane " } else { "" };
         match leaf {
             CommonLeafStmtRef::Let { expr, .. } | CommonLeafStmtRef::Assign { expr, .. } => {
                 self.check_expr(expr, state)?;
@@ -220,18 +322,10 @@ impl SynthCtx<'_> {
                 self.check_expr(index, state)?;
                 self.check_expr(value, state)?;
                 if space == MemSpace::Global {
-                    self.check_pdl_read(state, buf, || {
-                        format!(
-                            "{prefix}global AtomicRmw on mutable buffer `{buf}` occurs before Pdl(Wait)"
-                        )
-                    })?;
+                    self.check_pdl_read(state, read, buf, buf)?;
                 }
                 if space == MemSpace::Shared {
-                    Self::check_shared_async_ready(state, buf, || {
-                        format!(
-                            "{prefix}shared AtomicRmw on `{buf}` observes cp.async write without wait_group(0) + CTA Sync"
-                        )
-                    })?;
+                    Self::check_shared_async_ready(state, read, buf)?;
                 }
                 state.mark_dirty(space);
             }
@@ -263,7 +357,7 @@ impl SynthCtx<'_> {
     ) -> Result<(), BlockPassError> {
         for stmt in stmts {
             if let Some(leaf) = stmt.as_common_leaf() {
-                self.synth_common_leaf(leaf, state, true)?;
+                self.synth_common_leaf(leaf, state, MemoryRead::LaneAtomic)?;
                 continue;
             }
             match stmt {
@@ -327,7 +421,7 @@ impl SynthCtx<'_> {
     ) -> Result<(), BlockPassError> {
         for stmt in stmts {
             if let Some(leaf) = stmt.as_common_leaf() {
-                self.synth_common_leaf(leaf, state, false)?;
+                self.synth_common_leaf(leaf, state, MemoryRead::Atomic)?;
                 continue;
             }
             match stmt {
@@ -335,12 +429,8 @@ impl SynthCtx<'_> {
                 BlockStmt::UniformEarlyReturn { cond } => {
                     self.check_expr(cond, state)?;
                     if self.pdl_enabled && !self.is_read_only && !state.pdl_waited {
-                        return Err(BlockPassError::PdlEarlyReturnBeforeWait {
-                            kernel: self.kernel_name.to_owned(),
-                            detail: "UniformEarlyReturn executes before Pdl(Wait) on a non-read-only PDL kernel; \
-                                     Pdl(Wait) must dominate every early-return exit path (#5088)"
-                                .to_owned(),
-                        });
+                        let kernel = self.kernel_name.to_owned();
+                        return Err(BarrierIssue::EarlyReturn { kernel }.into());
                     }
                 }
                 BlockStmt::Pdl(PdlOp::Wait) => {
@@ -348,6 +438,7 @@ impl SynthCtx<'_> {
                 }
                 BlockStmt::AsyncCopy(op) => match op {
                     AsyncCopyOp::Copy {
+                        label,
                         src_global,
                         dst_index,
                         src_index,
@@ -355,9 +446,7 @@ impl SynthCtx<'_> {
                     } => {
                         self.check_expr(dst_index, state)?;
                         self.check_expr(src_index, state)?;
-                        self.check_pdl_read(state, src_global, || {
-                            format!("cp.async reads mutable buffer `{src_global}` before Pdl(Wait)")
-                        })?;
+                        self.check_pdl_read(state, MemoryRead::AsyncCopy, label, src_global)?;
                         state.dirty_shared = true;
                         state.async_uncommitted = true;
                     }
@@ -474,21 +563,13 @@ impl SynthCtx<'_> {
                 BlockStmt::MmaTile(mma) => {
                     for (src, buf) in [(mma.a_src, &mma.a_buf), (mma.b_src, &mma.b_buf)] {
                         if src == MmaSourceKind::DeviceTensor {
-                            self.check_pdl_read(state, buf, || {
-                                format!(
-                                    "MmaTile `{}` reads mutable device tensor `{buf}` before Pdl(Wait)",
-                                    mma.label
-                                )
-                            })?;
+                            self.check_pdl_read(state, MemoryRead::MmaTile, &mma.label, buf)?;
                         }
                     }
                     if mma.a_src == MmaSourceKind::SharedTile
                         || mma.b_src == MmaSourceKind::SharedTile
                     {
-                        Self::check_shared_async_ready(state, &mma.label, || {
-                            "MmaTile reads shared tile while cp.async copies are still pending"
-                                .to_owned()
-                        })?;
+                        Self::check_shared_async_ready(state, MemoryRead::MmaTile, &mma.label)?;
                     }
                     if let Some(comp) = &mma.compute {
                         for e in [
@@ -540,18 +621,10 @@ impl SynthCtx<'_> {
                         self.check_expr(e, state)?;
                     }
                     if ct.src_space == MemSpace::Global {
-                        self.check_pdl_read(state, &ct.src_buf, || {
-                            format!(
-                                "CopyTile `{}` reads mutable global buffer `{}` before Pdl(Wait)",
-                                ct.label, ct.src_buf
-                            )
-                        })?;
+                        self.check_pdl_read(state, MemoryRead::CopyTile, &ct.label, &ct.src_buf)?;
                     }
                     if ct.src_space == MemSpace::Shared {
-                        Self::check_shared_async_ready(state, &ct.label, || {
-                            "CopyTile reads shared tile while cp.async copies are still pending"
-                                .to_owned()
-                        })?;
+                        Self::check_shared_async_ready(state, MemoryRead::CopyTile, &ct.label)?;
                     }
                     state.mark_dirty(ct.dst_space);
                 }
@@ -559,10 +632,7 @@ impl SynthCtx<'_> {
                     for e in [&ma.a_offset, &ma.a_stride, &ma.b_offset, &ma.b_stride] {
                         self.check_expr(e, state)?;
                     }
-                    Self::check_shared_async_ready(state, &ma.label, || {
-                        "MmaAccum reads shared tiles while cp.async copies are still pending"
-                            .to_owned()
-                    })?;
+                    Self::check_shared_async_ready(state, MemoryRead::MmaAccum, &ma.label)?;
                 }
                 BlockStmt::FragStore(fs) => {
                     for e in [
@@ -639,10 +709,8 @@ pub fn synthesize_memory_barriers(
     ctx.synth_block_stmts(&mut kernel.body, &mut state, false)?;
 
     if state.async_uncommitted || state.async_in_flight {
-        return Err(BlockPassError::UnwaitedAsyncCopy {
-            label: kernel.name.clone(),
-            detail: "kernel exits with uncommitted or in-flight cp.async copies".to_owned(),
-        });
+        let kernel = kernel.name.clone();
+        return Err(BarrierIssue::UnfinishedCopy { kernel }.into());
     }
 
     Ok((ctx.barriers_synthesized, ctx.trailing_barriers_inserted))

@@ -1,0 +1,244 @@
+mod barriers {
+    fn stop(out: &mut Vec<u32>, issue: u32, at: u32) -> u32 {
+        out[2] = issue;
+        out[3] = (at - BarrierWord::Steps) / 2;
+        return 0;
+    }
+
+    fn frame(from: u32, state: &mut Vec<u32>) -> u32 {
+        let mut i = 0;
+        while i < BarrierState::Size {
+            let word = state[from + i];
+            state.push(word)?;
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn join(into: u32, from: u32, state: &mut Vec<u32>) -> u32 {
+        let mut i = 0;
+        while i < BarrierState::Size {
+            state[into + i] = uniform::wider(state[into + i], state[from + i]);
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn sync(word: u32, shared: u32, top: u32, state: &mut Vec<u32>) -> u32 {
+        let scope = word % 4;
+        let space = word / 4 % 4;
+        let fence = word / 16 != BarrierKind::Execute;
+        let needs_shared = uniform::wider(state[top + BarrierState::Shared], fence * (space == UniformSpace::Shared));
+        let needs_global = uniform::wider(state[top + BarrierState::Global], fence * (space == UniformSpace::Global));
+        let mut effect = needs_shared + 2 * needs_global;
+        if (effect == 0) * shared * (scope == BarrierScope::Block) {
+            effect = 1;
+        }
+        if (scope == BarrierScope::Block) + (scope == BarrierScope::Cluster) {
+            effect = effect + 4 * uniform::wider(state[top + BarrierState::Queued], state[top + BarrierState::Flying]);
+            state[top + BarrierState::Shared] = 0;
+            state[top + BarrierState::Global] = 0;
+            state[top + BarrierState::Queued] = 0;
+            state[top + BarrierState::Flying] = 0;
+            state[top + BarrierState::Arrived] = 0;
+        }
+        return effect;
+    }
+
+    fn update(tag: u32, word: u32, top: u32, state: &mut Vec<u32>) -> u32 {
+        if tag == BarrierStep::Write {
+            if word <= UniformSpace::Shared {
+                state[top + BarrierState::Global - word] = 1;
+            }
+        }
+        if tag == BarrierStep::Copy {
+            state[top + BarrierState::Shared] = 1;
+            state[top + BarrierState::Queued] = 1;
+        }
+        if (tag == BarrierStep::Commit) * state[top + BarrierState::Queued] {
+            state[top + BarrierState::Queued] = 0;
+            state[top + BarrierState::Flying] = 1;
+            state[top + BarrierState::Groups] = state[top + BarrierState::Groups] + 1;
+        }
+        if tag == BarrierStep::Drain {
+            if (word == 0) + (state[top + BarrierState::Groups] > word) {
+                state[top + BarrierState::Groups] = word;
+                state[top + BarrierState::Flying] = 0;
+                state[top + BarrierState::Arrived] = 1;
+            }
+        }
+        if tag == BarrierStep::Wait {
+            state[top + BarrierState::Early] = 0;
+        }
+        return 1;
+    }
+
+    fn check(tag: u32, word: u32, read_only: u32, top: u32, state: &[u32]) -> u32 {
+        if (tag == BarrierStep::Read) * word * state[top + BarrierState::Early] {
+            return BarrierIssue::Read;
+        }
+        if tag == BarrierStep::Shared {
+            if state[top + BarrierState::Queued] + state[top + BarrierState::Flying] + state[top + BarrierState::Arrived] {
+                return BarrierIssue::Shared;
+            }
+        }
+        if (tag == BarrierStep::Return) * (read_only == 0) * state[top + BarrierState::Early] {
+            return BarrierIssue::Return;
+        }
+        return BarrierIssue::None;
+    }
+
+    fn scan(input: &[u32], counts: &mut Vec<u32>) -> u32 {
+        let mut writes = 0;
+        let mut at = BarrierWord::Steps;
+        while at < input.len() {
+            let tag = input[at];
+            let word = input[at + 1];
+            ensure(tag <= BarrierStep::End, 421, at)?;
+            let mut limit = 1;
+            if tag == BarrierStep::Read {
+                limit = 2;
+            }
+            if tag == BarrierStep::Write {
+                limit = 4;
+                writes = writes + (word == UniformSpace::Global);
+            }
+            if tag == BarrierStep::Sync {
+                limit = 48;
+            }
+            if tag == BarrierStep::Reduce {
+                limit = 2 * counts.len();
+            }
+            ensure((tag == BarrierStep::Drain) + (word < limit), 421, at)?;
+            if tag == BarrierStep::Reduce {
+                counts[word / 2] = counts[word / 2] + 1;
+            }
+            at = at + 2;
+        }
+        let access = input[BarrierWord::Access];
+        return (access == BarrierAccess::Reads) + (access == BarrierAccess::Unknown) * (writes == 0);
+    }
+
+    fn open(tag: u32, start: u32, state: &mut Vec<u32>, scopes: &mut Vec<u32>) -> u32 {
+        let top = state.len() - BarrierState::Size;
+        frame(top, &mut state);
+        scopes.push(tag)?;
+        scopes.push(start)?;
+        scopes.push(0)?;
+        return 1;
+    }
+
+    fn close(tag: u32, at: u32, state: &mut Vec<u32>, scopes: &mut Vec<u32>) -> u32 {
+        let scope = scopes.len() - 3;
+        let kind = scopes[scope];
+        let again = scopes[scope + 2];
+        let top = state.len() - BarrierState::Size;
+        let below = top - BarrierState::Size;
+        if tag == BarrierStep::Else {
+            ensure((kind == BarrierStep::If) * (again == 0), 421, at)?;
+            scopes[scope + 2] = 1;
+            return frame(below, &mut state) * (at + 2);
+        }
+        if (kind == BarrierStep::For) * (again == 0) {
+            join(top, below, &mut state);
+            scopes[scope + 2] = 1;
+            return scopes[scope + 1];
+        }
+        ensure((kind != BarrierStep::If) + again, 421, at)?;
+        join(below, top, &mut state);
+        state.truncate(top)?;
+        if kind == BarrierStep::If {
+            let mut i = 0;
+            while i < BarrierState::Size {
+                state[below - BarrierState::Size + i] = state[below + i];
+                i = i + 1;
+            }
+            state.truncate(below)?;
+        }
+        scopes.truncate(scope)?;
+        return at + 2;
+    }
+
+    fn walk(read_only: u32, input: &mut Vec<u32>, state: &mut Vec<u32>, scopes: &mut Vec<u32>, counts: &[u32], out: &mut Vec<u32>) -> u32 {
+        let mut loops = 0;
+        let mut at = BarrierWord::Steps;
+        while at < input.len() {
+            let tag = input[at];
+            let word = input[at + 1];
+            let top = state.len() - BarrierState::Size;
+            let mut next = at + 2;
+            let issue = check(tag, word, read_only, top, &state);
+            if issue {
+                return stop(&mut out, issue, at);
+            }
+            if tag <= BarrierStep::Wait {
+                update(tag, word, top, &mut state);
+            }
+            if tag == BarrierStep::Sync {
+                let effect = sync(word % 64, input[BarrierWord::Shared], top, &mut state);
+                let drained = word / 256;
+                input[at + 1] = word % 64 + 64 * (effect % 4 + 4 * uniform::wider(effect / 4, drained));
+            }
+            if tag == BarrierStep::Reduce {
+                if loops + (counts[word / 2] > 1) + word % 2 {
+                    input[at + 1] = word / 2 * 2 + 1;
+                    state[top + BarrierState::Shared] = 0;
+                }
+            }
+            if (tag >= BarrierStep::If) * (tag <= BarrierStep::Once) {
+                open(tag, next, &mut state, &mut scopes);
+                loops = loops + (tag == BarrierStep::For);
+            }
+            if tag >= BarrierStep::Else {
+                ensure(scopes.len() > 0, 421, at)?;
+                let depth = scopes.len();
+                let looped = scopes[depth - 3] == BarrierStep::For;
+                next = close(tag, at, &mut state, &mut scopes);
+                loops = loops - looped * (scopes.len() < depth);
+            }
+            at = next;
+        }
+        ensure(scopes.len() == 0, 421, at)?;
+        if state[BarrierState::Queued] + state[BarrierState::Flying] {
+            return stop(&mut out, BarrierIssue::Exit, at);
+        }
+        return 1;
+    }
+
+    fn plan(data: &[u8], input: &mut Vec<u32>, state: &mut Vec<u32>, scopes: &mut Vec<u32>, counts: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        typecheck::decode(&data, &mut input);
+        ensure((input.len() >= BarrierWord::Steps) * (input.len() % 2 == 0), 421, data.len())?;
+        ensure((input[BarrierWord::Early] <= 1) * (input[BarrierWord::Shared] <= 1), 421, 3)?;
+        ensure(input[BarrierWord::Access] <= BarrierAccess::Unknown, 421, 3)?;
+        ensure(input[BarrierWord::Scratches] <= data.len(), 421, 3)?;
+        let mut i = 0;
+        while i < input[BarrierWord::Scratches] {
+            counts.push(0)?;
+            i = i + 1;
+        }
+        i = 0;
+        while i < BarrierState::Size {
+            state.push(input[BarrierWord::Early] * (i == BarrierState::Early))?;
+            i = i + 1;
+        }
+        out.push(38)?;
+        out.push(SpecKind::Barriers)?;
+        out.push(BarrierIssue::None)?;
+        out.push(0)?;
+        let read_only = scan(&input, &mut counts);
+        if walk(read_only, &mut input, &mut state, &mut scopes, &counts, &mut out) == 0 {
+            return 0;
+        }
+        i = BarrierWord::Steps;
+        while i < input.len() {
+            if input[i] == BarrierStep::Sync {
+                out.push(input[i + 1] / 64)?;
+            }
+            if input[i] == BarrierStep::Reduce {
+                out.push(input[i + 1] % 2)?;
+            }
+            i = i + 2;
+        }
+        return 1;
+    }
+}

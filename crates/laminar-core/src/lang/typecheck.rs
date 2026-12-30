@@ -46,8 +46,8 @@ use check::TypeChecker;
 #[cfg(feature = "graph")]
 use check::{attr_dim, attr_encoding};
 use rewrite::RuleChecker;
-use spec::SpecChecker;
 pub use spec::check_program;
+use spec::{BarrierSynthesizer, SpecChecker};
 
 /// Result of statically type-checking a [`GraphDef`].
 #[derive(Clone, Debug)]
@@ -74,6 +74,8 @@ pub struct Checkers<'a> {
     pub rules: Option<&'a RuleChecker<'a>>,
     /// Check descriptors, intrinsic kernels and schedules.
     pub specs: Option<&'a SpecChecker<'a>>,
+    /// Add memory flags to the barriers of block kernels. This follows `specs`.
+    pub barriers: Option<&'a BarrierSynthesizer<'a>>,
 }
 
 /// Like [`typecheck_module`], but with the supplied checkers. Kernel bodies that no
@@ -143,7 +145,7 @@ fn typecheck_kernel_with(program: &KernelProgram, checkers: Checkers<'_>) -> any
         rewrite::check_tune(&program.name, tune, checkers.rules)?;
     }
     let KernelBody::Custom(custom) = &program.body else {
-        spec::check_spec(program, checkers.specs)?;
+        spec::check_spec(program, checkers)?;
         return program.validate_structural();
     };
     check::check_kernel(&program.name, custom, checkers.types)

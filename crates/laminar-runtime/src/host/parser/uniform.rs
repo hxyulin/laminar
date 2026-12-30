@@ -236,7 +236,7 @@ fn push_block<'a>(stmts: &'a [BlockStmt], steps: &mut Vec<Step<'a>>) -> Result<(
     Ok(())
 }
 
-fn unspecialized() -> ParseError {
+pub(super) fn unspecialized() -> ParseError {
     ParseError::new(START, "block kernel still has compile-time statements")
 }
 

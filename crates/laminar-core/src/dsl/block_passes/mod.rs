@@ -23,7 +23,7 @@ use crate::dsl::{
 };
 
 pub use pass1::{GuardedOp, UniformityIssue, verify_uniformity};
-pub use pass2::synthesize_memory_barriers;
+pub use pass2::{BarrierIssue, MemoryRead, synthesize_memory_barriers};
 pub use pass3::verify_alignment_bounds_and_codecs;
 pub use pass4::{required_reduce_slots, verify_shared_memory_epochs};
 

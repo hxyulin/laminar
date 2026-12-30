@@ -27,9 +27,8 @@ use random::Random;
 
 fn outcome(module: &LamModule, rules: Option<&RuleChecker<'_>>) -> Result<(), String> {
     let checkers = Checkers {
-        types: None,
         rules,
-        specs: None,
+        ..Checkers::default()
     };
     match typecheck_module_with(module, checkers) {
         Ok(_) => Ok(()),

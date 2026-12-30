@@ -3,10 +3,15 @@
 use std::cell::{Cell, RefCell};
 
 use laminar_core::{
-    dsl::{ContractIssue, IntrinsicIssue, ScanIssue, TargetArch},
+    dsl::{
+        BarrierIssue, ContractIssue, IntrinsicIssue, ScanIssue, TargetArch, Uniformity,
+        UniformityIssue,
+    },
     lang::{
         Checkers, LamModule, ParseError, Span, check_program,
-        parser::{SpecChecker, SpecIssue, SpecRequest, parse_module_unresolved},
+        parser::{
+            BarrierSynthesizer, SpecChecker, SpecIssue, SpecRequest, parse_module_unresolved,
+        },
         typecheck_module_with,
     },
 };
@@ -36,9 +41,8 @@ fn module(source: &str) -> LamModule {
 
 fn check(module: &LamModule, specs: Option<&SpecChecker<'_>>) -> Option<String> {
     let checkers = Checkers {
-        types: None,
-        rules: None,
         specs,
+        ..Checkers::default()
     };
     let result = typecheck_module_with(module, checkers);
     result.err().map(|err| err.to_string())
@@ -71,6 +75,38 @@ fn checker_receives_every_descriptor_and_schedule() {
     let expected = "x scan block_kernel plain dense_gemv contract 16 tiled_gemm_desc argmax utility_desc \
          16 attention_desc ExpertW1Act moe_desc";
     assert_eq!(requests.borrow().join(" "), expected);
+}
+
+#[test]
+fn barriers_follow_the_block_check() {
+    let module = module(SOURCE);
+    let calls = RefCell::new(Vec::new());
+    let issue = || SpecIssue::Block(UniformityIssue::EarlyReturn(Uniformity::LaneVarying).into());
+    let accept: &SpecChecker<'_> = &|_| Ok(Ok(()));
+    let reject: &SpecChecker<'_> = &|request| match request {
+        SpecRequest::Block(_) => Ok(Err(issue())),
+        _ => Ok(Ok(())),
+    };
+    let synthesize: &BarrierSynthesizer<'_> = &|kernel| {
+        calls.borrow_mut().push(kernel.name.clone());
+        let kernel = kernel.name.clone();
+        Ok(Err(BarrierIssue::UnfinishedCopy { kernel }))
+    };
+    let run = |specs| {
+        let checkers = Checkers {
+            specs,
+            barriers: Some(synthesize),
+            ..Checkers::default()
+        };
+        let result = typecheck_module_with(&module, checkers);
+        result.map(|_| ()).map_err(|error| error.to_string())
+    };
+    assert_eq!(run(Some(reject)), Err(issue().to_string()));
+    assert_eq!(run(None), Ok(()));
+    assert!(calls.borrow().is_empty());
+    let error = run(Some(accept)).expect_err("the kernel has an issue");
+    assert!(error.contains("kernel exits with uncommitted"), "{error}");
+    assert_eq!(*calls.borrow(), ["plain"]);
 }
 
 #[test]

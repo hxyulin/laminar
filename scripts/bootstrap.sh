@@ -66,6 +66,7 @@ cp "$root/host/compiler/parser/bodies.lam" "$work/bodies.lam"
 cp "$root/host/compiler/parser/specs.lam" "$work/specs.lam"
 cp "$root/host/compiler/parser/limits.lam" "$work/limits.lam"
 cp "$root/host/compiler/parser/uniform.lam" "$work/uniform.lam"
+cp "$root/host/compiler/parser/barriers.lam" "$work/barriers.lam"
 "$cli" host "$work/verify.lam" --compiler-bytecode "$work/first.json" --emit-bytecode > "$work/first-verifier.json"
 if (( native )); then
     cp "$root/host/compiler/keel.lam" "$work/keel.lam"
@@ -92,7 +93,7 @@ run_stage() {
             --module "$work/assemble.lam" --module "$work/typecheck.lam" \
             --module "$work/rules.lam" --module "$work/bodies.lam" \
             --module "$work/specs.lam" --module "$work/limits.lam" \
-            --module "$work/uniform.lam" "$@"
+            --module "$work/uniform.lam" --module "$work/barriers.lam" "$@"
     fi
     if (( native )); then
         set -- --lowerer-bytecode "$work/$stage-lowerer.json" "$@"
@@ -606,6 +607,18 @@ fi
 result=$(run_stage third "$work/parser.lam" --input '[255,86,9,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,14,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,11,0,0,0,0,0,0,0,2,0,0,0,10,0,0,0,8,0,0,0,1,0,0,0,18,0,0,0,0,0,0,0]')
 if [[ $result != '[37,9,1,5,2,0,0]' ]]; then
     echo "Unexpected uniformity issue $result" >&2
+    exit 1
+fi
+# Add flags to a barrier in a loop with an asynchronous copy and a reduction.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,10,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,6,0,0,0,0,0,0,0,11,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,8,0,0,0,37,0,0,0,9,0,0,0,0,0,0,0,14,0,0,0,0,0,0,0,10,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,14,0,0,0,0,0,0,0,12,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,14,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,7,0,0,0,0,0,0,0]')
+if [[ $result != '[38,10,0,0,1,1]' ]]; then
+    echo "Unexpected barrier plan $result" >&2
+    exit 1
+fi
+# A read of shared memory before the copy has arrived.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0]')
+if [[ $result != '[38,10,2,1]' ]]; then
+    echo "Unexpected barrier issue $result" >&2
     exit 1
 fi
 

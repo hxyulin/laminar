@@ -4,11 +4,11 @@ use std::fmt;
 
 use super::{super::ParseError, Checkers};
 use crate::dsl::{
-    AttentionIssue, AttentionSpec, BlockKernel, BlockPassError, ContractIssue, ContractSpec,
-    CustomKernelOp, IntrinsicIssue, KernelBody, KernelProgram, MoeIssue, MoeSpec, ScanIssue,
-    ScanSpec, ScheduleIssue, TargetArch, TileSchedule, TiledGemmIssue, TiledGemmSpec, UtilityIssue,
-    UtilitySpec, block_passes::prepare_block_kernel, lower_to_block_ir::build_block_kernel,
-    schedule::validate_body_structural,
+    AttentionIssue, AttentionSpec, BarrierIssue, BlockKernel, BlockPassError, ContractIssue,
+    ContractSpec, CustomKernelOp, IntrinsicIssue, KernelBody, KernelProgram, MoeIssue, MoeSpec,
+    ScanIssue, ScanSpec, ScheduleIssue, TargetArch, TileSchedule, TiledGemmIssue, TiledGemmSpec,
+    UtilityIssue, UtilitySpec, block_passes::prepare_block_kernel,
+    lower_to_block_ir::build_block_kernel, schedule::validate_body_structural,
 };
 
 /// A kernel body or schedule to check.
@@ -86,13 +86,18 @@ impl fmt::Display for SpecIssue {
 pub type SpecChecker<'a> =
     dyn Fn(SpecRequest<'_>) -> Result<Result<(), SpecIssue>, ParseError> + 'a;
 
-/// Run the checker before the Rust rules. Rust still validates an accepted
+/// Replacement for Pass 2 on a lowered block kernel. It adds memory flags to the
+/// barriers of the kernel.
+///
+/// The outer error reports a failure of the synthesizer itself.
+pub type BarrierSynthesizer<'a> =
+    dyn Fn(&mut BlockKernel) -> Result<Result<(), BarrierIssue>, ParseError> + 'a;
+
+/// Run the checkers before the Rust rules. Rust still validates an accepted
 /// body and its schedule. Intrinsic kernels are checked by [`check_program`]
 /// instead.
-pub(super) fn check_spec(
-    program: &KernelProgram,
-    checker: Option<&SpecChecker<'_>>,
-) -> anyhow::Result<()> {
+pub(super) fn check_spec(program: &KernelProgram, checkers: Checkers<'_>) -> anyhow::Result<()> {
+    let checker = checkers.specs;
     let request = match &program.body {
         KernelBody::Scan(spec) => Some(SpecRequest::Scan(spec)),
         KernelBody::Contract(spec) => Some(SpecRequest::Contract(spec)),
@@ -106,12 +111,12 @@ pub(super) fn check_spec(
         run(request, checker)?;
     }
     check_schedule(program, None, checker)?;
-    check_block(program, checker)
+    check_block(program, checkers)
 }
 
 /// Lower a block or scalar kernel and check the result.
-fn check_block(program: &KernelProgram, checker: Option<&SpecChecker<'_>>) -> anyhow::Result<()> {
-    if checker.is_none() || !matches!(program.body, KernelBody::BlockKernel(_)) {
+fn check_block(program: &KernelProgram, checkers: Checkers<'_>) -> anyhow::Result<()> {
+    if checkers.specs.is_none() || !matches!(program.body, KernelBody::BlockKernel(_)) {
         return Ok(());
     }
     let Some(kernel) = build_block_kernel(program) else {
@@ -119,7 +124,11 @@ fn check_block(program: &KernelProgram, checker: Option<&SpecChecker<'_>>) -> an
     };
     let mut kernel = kernel?;
     prepare_block_kernel(&mut kernel)?;
-    run(SpecRequest::Block(&kernel), checker)
+    run(SpecRequest::Block(&kernel), checkers.specs)?;
+    if let Some(synthesize) = checkers.barriers {
+        synthesize(&mut kernel)?.map_err(BlockPassError::from)?;
+    }
+    Ok(())
 }
 
 /// Check what type checking leaves out: the structure and schedule of an

@@ -156,6 +156,9 @@ mod bodies {
         if data[2] == SpecKind::Uniform {
             return uniform::check(&data, &mut input, &mut state, &mut log, &mut marks, &mut out);
         }
+        if data[2] == SpecKind::Barriers {
+            return barriers::plan(&data, &mut input, &mut state, &mut log, &mut marks, &mut out);
+        }
         if data[2] {
             return specs::check(&data, &mut input, &mut state, &mut out);
         }

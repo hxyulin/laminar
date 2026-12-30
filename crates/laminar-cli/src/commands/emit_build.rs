@@ -268,6 +268,7 @@ pub(crate) fn run_check_with_options(
             types: frontend.type_checker,
             rules: frontend.rule_checker,
             specs: frontend.spec_checker,
+            barriers: frontend.barrier_synthesizer,
         });
         let checked_graphs = typecheck_module_with(&module, checkers)?;
 

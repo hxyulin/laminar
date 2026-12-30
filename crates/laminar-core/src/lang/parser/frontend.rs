@@ -1,14 +1,14 @@
 //! Share a module's tokens and indexed declarations between discovery and parsing.
 
 use super::{
-    AssemblyPlanner, BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser,
-    BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser,
-    ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, DimExpr,
-    ExpansionPlanner, ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser,
-    GraphParser, InlinePlanner, ItemRouter, KernelParser, ParseError, Parser, PreludeDef,
-    QuantEncoding, RewriteParser, RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser,
-    SignatureChecker, Span, SpecChecker, TextPlanner, TileParser, Token, TokenCursor, TokenKind,
-    Tokenizer, TypeAliasDef, TypeChecker, ValueEvaluator, tokenize_using,
+    AssemblyPlanner, BarrierSynthesizer, BlockBindingParser, BlockExprParser, BlockFlowParser,
+    BlockHelperParser, BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser,
+    ClauseParser, ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser,
+    DimExpr, ExpansionPlanner, ExpressionParser, GenericParser, GenericPlanner,
+    GraphDefinitionParser, GraphParser, InlinePlanner, ItemRouter, KernelParser, ParseError,
+    Parser, PreludeDef, QuantEncoding, RewriteParser, RuleChecker, ScalarChecker, ScalarGrammar,
+    ScheduleParser, SignatureChecker, Span, SpecChecker, TextPlanner, TileParser, Token,
+    TokenCursor, TokenKind, Tokenizer, TypeAliasDef, TypeChecker, ValueEvaluator, tokenize_using,
 };
 use crate::lang::GraphTypeRef;
 use std::collections::BTreeMap;
@@ -177,6 +177,8 @@ pub struct Frontend<'a> {
     pub rule_checker: Option<&'a RuleChecker<'a>>,
     /// Check descriptor and intrinsic bodies after parsing, in the same way.
     pub spec_checker: Option<&'a SpecChecker<'a>>,
+    /// Add memory flags to the barriers of block kernels after `spec_checker`.
+    pub barrier_synthesizer: Option<&'a BarrierSynthesizer<'a>>,
 }
 
 impl<'a> Frontend<'a> {
@@ -222,6 +224,7 @@ impl<'a> Frontend<'a> {
             type_checker: None,
             rule_checker: None,
             spec_checker: None,
+            barrier_synthesizer: None,
         }
     }
 }

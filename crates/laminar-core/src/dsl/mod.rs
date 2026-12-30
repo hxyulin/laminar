@@ -165,9 +165,9 @@ pub use block_ir::{
     TileMmaDirectDst, Uniformity, VecLoadStore,
 };
 pub use block_passes::{
-    BlockPassError, BlockPassReport, GuardedOp, UniformityIssue, run_block_passes,
-    synthesize_memory_barriers, verify_alignment_bounds_and_codecs, verify_shared_memory_epochs,
-    verify_uniformity,
+    BarrierIssue, BlockPassError, BlockPassReport, GuardedOp, MemoryRead, UniformityIssue,
+    run_block_passes, synthesize_memory_barriers, verify_alignment_bounds_and_codecs,
+    verify_shared_memory_epochs, verify_uniformity,
 };
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use canonical::{

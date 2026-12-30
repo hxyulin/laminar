@@ -30,8 +30,7 @@ type Outcome = Result<Vec<String>, String>;
 fn outcome(module: &LamModule, checker: Option<&TypeChecker<'_>>) -> Outcome {
     let checkers = Checkers {
         types: checker,
-        rules: None,
-        specs: None,
+        ..Checkers::default()
     };
     match typecheck_module_with(module, checkers) {
         Ok(graphs) => Ok(graphs

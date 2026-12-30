@@ -54,7 +54,7 @@ pub use super::typecheck::rewrite::{
     PatternOp, PatternStep, RewriteIssue, RewriteTypes, RuleChecker, RuleDecision, RuleRequest,
     guard_comparisons, pattern_steps,
 };
-pub use super::typecheck::spec::{SpecChecker, SpecIssue, SpecRequest};
+pub use super::typecheck::spec::{BarrierSynthesizer, SpecChecker, SpecIssue, SpecRequest};
 pub use super::types::TypeMismatch;
 pub use super::v2::eval_comptime::{ConstantDecision, ConstantEvaluator, ConstantOp};
 pub use super::v2::inline::{SignatureChecker, SignatureDecision};

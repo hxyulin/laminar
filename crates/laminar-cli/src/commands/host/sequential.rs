@@ -7,13 +7,14 @@ use laminar_core::lang::{
     ParseError,
     host::{Cpu, WordProgram},
     parser::{
-        AssemblyPlanner, BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser,
-        BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser, ClauseParser,
-        ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, ExpansionPlanner,
-        ExpressionParser, Frontend, GenericParser, GenericPlanner, GraphDefinitionParser,
-        GraphParser, InlinePlanner, InlineRenamer, ItemRouter, KernelParser, RewriteParser,
-        RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser, SignatureChecker, SpecChecker,
-        SpecIssue, SpecRequest, TextPlanner, TileParser, TypeChecker, TypeParser, ValueEvaluator,
+        AssemblyPlanner, BarrierSynthesizer, BlockBindingParser, BlockExprParser, BlockFlowParser,
+        BlockHelperParser, BlockMemoryParser, BlockParserFn, BlockTileParser, BlockViewParser,
+        ClauseParser, ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser,
+        ExpansionPlanner, ExpressionParser, Frontend, GenericParser, GenericPlanner,
+        GraphDefinitionParser, GraphParser, InlinePlanner, InlineRenamer, ItemRouter, KernelParser,
+        RewriteParser, RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser, SignatureChecker,
+        SpecChecker, SpecIssue, SpecRequest, TextPlanner, TileParser, TypeChecker, TypeParser,
+        ValueEvaluator,
     },
 };
 use laminar_runtime::KernelCache;
@@ -146,10 +147,19 @@ pub(crate) fn with_frontend<T>(
 ) -> anyhow::Result<T> {
     require_files(files)?;
     let (lexer, parser) = frontend_passes(args)?;
+    match &parser {
+        Some(parser) => with_parser(&lexer, parser, run),
+        None => run(&Frontend::new(&|src: &str| lexer.tokenize(src))),
+    }
+}
+
+/// Select the passes that the version of the parser supports.
+fn with_parser<T>(
+    lexer: &WordExecutable,
+    parser: &WordExecutable,
+    run: impl FnOnce(&Frontend<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let lex = &|src: &str| lexer.tokenize(src);
-    let Some(parser) = &parser else {
-        return run(&Frontend::new(lex));
-    };
     let version = parser.parser_version()?;
     let route: &ItemRouter<'_> = &|tokens| parser.route_item(tokens);
     let types: &TypeParser<'_> = &|tokens, request| parser.parse_type(tokens, request);
@@ -188,6 +198,7 @@ pub(crate) fn with_frontend<T>(
     let rule_checker: &RuleChecker<'_> = &|request| parser.check_rules(request);
     let scalar_checker: &ScalarChecker<'_> = &|spec| parser.check_scalar(spec);
     let spec_checker: &SpecChecker<'_> = &|request| check_spec(parser, version, request);
+    let barrier_synthesizer: &BarrierSynthesizer<'_> = &|kernel| parser.synthesize_barriers(kernel);
     let text_planner: &TextPlanner<'_> = &|request| parser.plan_text(request);
     let generic_planner: &GenericPlanner<'_> = &|request| parser.plan_generic(request);
     let block_flow: &BlockFlowParser<'_> =
@@ -241,6 +252,7 @@ pub(crate) fn with_frontend<T>(
         rule_checker: (version >= 32).then_some(rule_checker),
         scalar_checker: (version >= 33).then_some(scalar_checker),
         spec_checker: (version >= 35).then_some(spec_checker),
+        barrier_synthesizer: (version >= 38).then_some(barrier_synthesizer),
         block_bindings: (version >= 16).then_some(block_bindings),
     })
 }

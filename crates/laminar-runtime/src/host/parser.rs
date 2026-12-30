@@ -1,6 +1,7 @@
 //! Adapt the checked token stream to the module parser in `host/compiler/parser.lam`.
 
 mod assemble;
+mod barriers;
 mod bindings;
 mod block_exprs;
 mod block_flow;
@@ -42,7 +43,7 @@ use laminar_core::lang::{
 
 use super::WordExecutable;
 
-const PARSER_VERSION: u32 = 37;
+const PARSER_VERSION: u32 = 38;
 const START: Span = Span { line: 1, col: 1 };
 const INITIAL_WINDOW: usize = 16;
 const PARSER_LIMITS: WordLimits = WordLimits {
