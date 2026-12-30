@@ -147,7 +147,8 @@ impl BlockParser<'_> {
 
     pub(super) fn parse_assignment<S: StmtFactory>(&mut self) -> Result<S, ParseError> {
         let mut events = Memory::begin(self, R::Assign)?;
-        let (ident, _) = self.cur.expect_ident(S::LABEL)?;
+        let (ident, span) = self.cur.expect_ident(S::LABEL)?;
+        self.check_declared(&ident, span)?;
         self.cur.expect(&K::Eq)?;
         let expr = events.expr(self)?;
         events.semi(self, E::Semi)?;
@@ -215,7 +216,9 @@ impl BlockParser<'_> {
         let dst = if events.at(&self.cur, &E::Dest, || self.cur.at(&K::Arrow))? {
             self.cur.expect(&K::Arrow)?;
             events.take(&self.cur, E::Dest)?;
-            Some(self.cur.expect_ident("atomic destination variable")?.0)
+            let (name, span) = self.cur.expect_ident("atomic destination variable")?;
+            self.check_declared(&name, span)?;
+            Some(name)
         } else {
             None
         };

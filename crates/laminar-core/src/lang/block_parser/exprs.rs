@@ -281,6 +281,7 @@ impl BlockParser<'_> {
                     Ok(self.index_load(name, binding, index))
                 } else {
                     self.cur.bump();
+                    self.check_declared(&name, tok.span)?;
                     Ok(BlockExpr::Var(name))
                 }
             }

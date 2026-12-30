@@ -43,7 +43,7 @@ Dense map of `laminar-core` and `laminar-runtime` for contributors and AI agents
 0. **Pass 0 (`block_comptime.rs`)**: `specialize_block_kernel` evaluates `ComptimeIf` / `ComptimeFor` (with hygienic iteration alpha-renaming) and folds compile-time constants before verification & backend emission.
 1. Type-level barrier legality (`BlockStmt` vs `LaneStmt` — divergent CTA barriers are syntactically unrepresentable; unspecialized comptime rejected).
 2. Deterministic memory-barrier synthesis (`memoryBarrierShared()` / `mem_threadgroup` / `cp.async` waits).
-3. Proof-carrying alignment, quantized access, and Tensor-Core / `TileMmaCompute` tail guards.
+3. Proof-carrying alignment, quantized access, and Tensor-Core / `TileMmaCompute` tail guards. A write to a variable or buffer drops the guards that read it. After a branch or loop, an index keeps only the alignment that holds on every path.
 4. Shared-memory epoch & PDL dataflow safety (`SharedAlloc::init_values` cooperative init + barrier, `TileMmaCompute` shared read/write hazard checks, no mutable global reads before `ACQBULK`).
 
 ---

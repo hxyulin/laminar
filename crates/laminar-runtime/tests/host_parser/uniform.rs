@@ -101,10 +101,10 @@ fn replies_name_the_first_divergent_step() -> anyhow::Result<()> {
         (&[0, 2, 10, 13, 0, 17, 0, 18, 0], [3, 1, 2, 0, 0]),
         // Each bound of a loop.
         (&[1, 2, 9, 0, 0, 2, 4, 14, 0, 18, 0], [4, 3, 1, 0, 2]),
-        // A block count does not decide whether a quantized read varies.
+        // A quantized read varies with its block count.
         (
             &[0, 0, 0, 0, 0, 0, 0, 2, 10, 0, 0, 5, 0, 12, 0, 2, 10, 11, 0],
-            [1, 8, 2, 0, 0],
+            [2, 6, 2, 0, 0],
         ),
         // The second pass over a loop sees the assignment at its end.
         (

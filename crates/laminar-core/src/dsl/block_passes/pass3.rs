@@ -1,6 +1,6 @@
 //! Pass 3 — Alignment, Bounds & Precision-Safety Verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dsl::block_ir::{
     AlignProof, AsyncCopyOp, BlockBinaryOp, BlockExpr, BlockKernel, BlockQuantAccess, BlockStmt,
@@ -10,16 +10,38 @@ use crate::dsl::block_ir::{
 
 use super::BlockPassError;
 
+/// What is known at one point of the kernel. A write ends every fact about the
+/// old value.
 #[derive(Clone)]
 struct ProofEnv<'a> {
     kernel: &'a BlockKernel,
+    /// Every value of the variable is a multiple of its factor.
     known_factors: BTreeMap<String, usize>,
     active_guards: Vec<BlockExpr>,
     in_dynamic_loop: bool,
     fragments: BTreeMap<String, (u8, u8, ScalarType)>,
 }
 
-#[derive(Default)]
+impl ProofEnv<'_> {
+    /// Drop the guards that read a variable or buffer.
+    fn forget(&mut self, name: &str) {
+        self.active_guards.retain(|guard| !expr_reads(guard, name));
+    }
+
+    /// Continue after a nested body that may have run instead of the state in `self`.
+    fn join(&mut self, body: &Self, written: &BTreeSet<&str>) {
+        for (name, factor) in &mut self.known_factors {
+            if let Some(other) = body.known_factors.get(name) {
+                *factor = gcd_usize(*factor, *other);
+            }
+        }
+        for name in written {
+            self.forget(name);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct Pass3Counts {
     vecs: usize,
     quants: usize,
@@ -56,6 +78,7 @@ fn verify_common_leaf(
             verify_expr(expr, env, counts)?;
             let factor = symbolic_factor(expr, &env.known_factors);
             env.known_factors.insert(name.to_owned(), factor);
+            env.forget(name);
         }
         CommonLeafStmtRef::Assign { name, expr } => {
             verify_expr(expr, env, counts)?;
@@ -63,15 +86,23 @@ fn verify_common_leaf(
             let prev = env.known_factors.get(name).copied().unwrap_or(1);
             env.known_factors
                 .insert(name.to_owned(), gcd_usize(prev, factor));
+            env.forget(name);
         }
-        CommonLeafStmtRef::LocalArray { .. } | CommonLeafStmtRef::Comment(_) => {}
+        CommonLeafStmtRef::LocalArray { name, .. } => env.forget(name),
+        CommonLeafStmtRef::Comment(_) => {}
         CommonLeafStmtRef::AtomicRmw {
-            dst, index, value, ..
+            dst,
+            buf,
+            index,
+            value,
+            ..
         } => {
             verify_expr(index, env, counts)?;
             verify_expr(value, env, counts)?;
+            env.forget(buf);
             if let Some(var) = dst {
                 env.known_factors.insert(var.to_owned(), 1);
+                env.forget(var);
             }
         }
         CommonLeafStmtRef::Store {
@@ -85,6 +116,7 @@ fn verify_common_leaf(
             verify_expr(index, env, counts)?;
             verify_expr(value, env, counts)?;
             verify_scalar_align(buf, elem_ty, index, align, env)?;
+            env.forget(buf);
         }
         CommonLeafStmtRef::VecStore(vs) => {
             verify_expr(&vs.index, env, counts)?;
@@ -93,43 +125,72 @@ fn verify_common_leaf(
             }
             verify_vec_align(vs, env)?;
             counts.vecs += 1;
+            env.forget(&vs.buf);
         }
     }
     Ok(())
 }
 
-fn prepare_loop_env<'a>(
-    var: &str,
-    start: &BlockExpr,
-    end: &BlockExpr,
-    step: &ForStep,
-    track_dynamic: bool,
-    env: &ProofEnv<'a>,
+/// The header of a loop.
+struct LoopHeader<'a> {
+    var: &'a str,
+    start: &'a BlockExpr,
+    end: &'a BlockExpr,
+    step: &'a ForStep,
+}
+
+/// Verify a loop. Each iteration starts with what the previous ones left, so the
+/// body is verified again until no factor changes.
+fn verify_loop<'k>(
+    header: &LoopHeader<'_>,
+    written: &BTreeSet<&str>,
+    env: &mut ProofEnv<'k>,
     counts: &mut Pass3Counts,
-) -> Result<ProofEnv<'a>, BlockPassError> {
+    mut verify_body: impl FnMut(&mut ProofEnv<'k>, &mut Pass3Counts) -> Result<(), BlockPassError>,
+) -> Result<(), BlockPassError> {
+    let LoopHeader {
+        var,
+        start,
+        end,
+        step,
+    } = *header;
     verify_expr(start, env, counts)?;
-    verify_expr(end, env, counts)?;
-    if let ForStep::Add(s) = step {
-        verify_expr(s, env, counts)?;
+    let first = symbolic_factor(start, &env.known_factors);
+    // A factor of zero places no limit on the multiple yet.
+    let mut carried = 0;
+    for name in written {
+        env.forget(name);
     }
-    let mut loop_env = env.clone();
-    if track_dynamic {
-        loop_env.in_dynamic_loop |= eval_const_u64(end).is_none();
+    loop {
+        let mut body_env = env.clone();
+        let mut body_counts = *counts;
+        // The bound and the step are evaluated again in each iteration.
+        verify_expr(end, &body_env, &mut body_counts)?;
+        let factor = match step {
+            ForStep::Add(s) => {
+                verify_expr(s, &body_env, &mut body_counts)?;
+                let step = symbolic_factor(s, &body_env.known_factors);
+                gcd_usize(gcd_usize(first, step), carried)
+            }
+            ForStep::Shr(_) => 1,
+        };
+        body_env.known_factors.insert(var.to_owned(), factor);
+        body_env.forget(var);
+        if matches!(step, ForStep::Add(_)) {
+            body_env
+                .active_guards
+                .push(BlockExpr::var(var.to_owned()).bin(BlockBinaryOp::Lt, end.clone()));
+        }
+        verify_body(&mut body_env, &mut body_counts)?;
+        let last = body_env.known_factors[var];
+        let before = env.known_factors.clone();
+        env.join(&body_env, written);
+        if env.known_factors == before && gcd_usize(factor, last) == factor {
+            *counts = body_counts;
+            return Ok(());
+        }
+        carried = gcd_usize(carried, last);
     }
-    let iv_factor = match step {
-        ForStep::Add(s) => gcd_usize(
-            symbolic_factor(start, &env.known_factors),
-            symbolic_factor(s, &env.known_factors),
-        ),
-        ForStep::Shr(_) => 1,
-    };
-    loop_env.known_factors.insert(var.to_owned(), iv_factor);
-    if matches!(step, ForStep::Add(_)) {
-        loop_env
-            .active_guards
-            .push(BlockExpr::var(var.to_owned()).bin(BlockBinaryOp::Lt, end.clone()));
-    }
-    Ok(loop_env)
 }
 
 #[expect(
@@ -148,8 +209,23 @@ fn verify_block_stmts(
         }
         match stmt {
             BlockStmt::Sync(_) | BlockStmt::Pdl(_) => {}
-            BlockStmt::AsyncCopy(copy) => verify_async_copy(copy, env, counts)?,
-            BlockStmt::BlockReduce { value, .. } => verify_expr(value, env, counts)?,
+            BlockStmt::AsyncCopy(copy) => {
+                verify_async_copy(copy, env, counts)?;
+                if let AsyncCopyOp::Copy { dst_shared, .. } = copy {
+                    env.forget(dst_shared);
+                }
+            }
+            BlockStmt::BlockReduce {
+                value,
+                dst,
+                scratch,
+                ..
+            } => {
+                verify_expr(value, env, counts)?;
+                env.known_factors.insert(dst.clone(), 1);
+                env.forget(dst);
+                env.forget(scratch);
+            }
             BlockStmt::UniformEarlyReturn { cond } => {
                 verify_expr(cond, env, counts)?;
                 env.active_guards.push(negate_guard(cond));
@@ -166,6 +242,11 @@ fn verify_block_stmts(
                 let mut else_env = env.clone();
                 else_env.active_guards.push(negate_guard(cond));
                 verify_block_stmts(else_body, &mut else_env, counts)?;
+                let mut written = BTreeSet::new();
+                block_writes(then_body, &mut written);
+                block_writes(else_body, &mut written);
+                env.join(&then_env, &written);
+                env.join(&else_env, &written);
             }
             BlockStmt::UniformFor {
                 var,
@@ -175,28 +256,34 @@ fn verify_block_stmts(
                 body,
                 ..
             } => {
-                let mut loop_env = prepare_loop_env(var, start, end, step, true, env, counts)?;
-                verify_block_stmts(body, &mut loop_env, counts)?;
+                let mut written = BTreeSet::new();
+                block_writes(body, &mut written);
+                let header = LoopHeader {
+                    var,
+                    start,
+                    end,
+                    step,
+                };
+                let dynamic = eval_const_u64(end).is_none();
+                verify_loop(&header, &written, env, counts, |env, counts| {
+                    env.in_dynamic_loop |= dynamic;
+                    verify_block_stmts(body, env, counts)
+                })?;
             }
             BlockStmt::LanePredicated { cond, body } => {
                 verify_expr(cond, env, counts)?;
                 let mut sub = env.clone();
                 sub.active_guards.push(cond.clone());
                 verify_lane_stmts(body, &mut sub, counts)?;
+                let mut written = BTreeSet::new();
+                lane_writes(body, &mut written);
+                env.join(&sub, &written);
             }
             BlockStmt::LaneIf {
                 cond,
                 then_body,
                 else_body,
-            } => {
-                verify_expr(cond, env, counts)?;
-                let mut te = env.clone();
-                te.active_guards.push(cond.clone());
-                verify_lane_stmts(then_body, &mut te, counts)?;
-                let mut ee = env.clone();
-                ee.active_guards.push(negate_guard(cond));
-                verify_lane_stmts(else_body, &mut ee, counts)?;
-            }
+            } => verify_lane_if(cond, then_body, else_body, env, counts)?,
             BlockStmt::LaneFor {
                 var,
                 start,
@@ -205,8 +292,13 @@ fn verify_block_stmts(
                 body,
                 ..
             } => {
-                let mut le = prepare_loop_env(var, start, end, step, false, env, counts)?;
-                verify_lane_stmts(body, &mut le, counts)?;
+                let header = LoopHeader {
+                    var,
+                    start,
+                    end,
+                    step,
+                };
+                verify_lane_for(&header, body, env, counts)?;
             }
             BlockStmt::MmaTile(mma) => {
                 if let Some(comp) = &mma.compute {
@@ -225,11 +317,18 @@ fn verify_block_stmts(
                         verify_expr(&d.c_offset, env, counts)?;
                     }
                 }
+                let before = env.clone();
+                if let Some(buf) = mma_target(mma) {
+                    env.forget(buf);
+                }
                 verify_block_stmts(&mma.fast_body, env, counts)?;
-                verify_mma_tail_guard(mma, env, counts)?;
+                verify_mma_tail_guard(mma, before, env, counts)?;
                 counts.mmas += 1;
             }
-            BlockStmt::CopyTile(ct) => verify_copy_tile(ct, env, counts)?,
+            BlockStmt::CopyTile(ct) => {
+                verify_copy_tile(ct, env, counts)?;
+                env.forget(&ct.dst_buf);
+            }
             BlockStmt::FragZero {
                 name,
                 rows,
@@ -291,15 +390,7 @@ fn verify_lane_stmts(
                 cond,
                 then_body,
                 else_body,
-            } => {
-                verify_expr(cond, env, counts)?;
-                let mut te = env.clone();
-                te.active_guards.push(cond.clone());
-                verify_lane_stmts(then_body, &mut te, counts)?;
-                let mut ee = env.clone();
-                ee.active_guards.push(negate_guard(cond));
-                verify_lane_stmts(else_body, &mut ee, counts)?;
-            }
+            } => verify_lane_if(cond, then_body, else_body, env, counts)?,
             LaneStmt::For {
                 var,
                 start,
@@ -308,8 +399,13 @@ fn verify_lane_stmts(
                 body,
                 ..
             } => {
-                let mut le = prepare_loop_env(var, start, end, step, false, env, counts)?;
-                verify_lane_stmts(body, &mut le, counts)?;
+                let header = LoopHeader {
+                    var,
+                    start,
+                    end,
+                    step,
+                };
+                verify_lane_for(&header, body, env, counts)?;
             }
             LaneStmt::Let { .. }
             | LaneStmt::LocalArray { .. }
@@ -321,6 +417,171 @@ fn verify_lane_stmts(
         }
     }
     Ok(())
+}
+
+fn verify_lane_if(
+    cond: &BlockExpr,
+    then_body: &[LaneStmt],
+    else_body: &[LaneStmt],
+    env: &mut ProofEnv<'_>,
+    counts: &mut Pass3Counts,
+) -> Result<(), BlockPassError> {
+    verify_expr(cond, env, counts)?;
+    let mut then_env = env.clone();
+    then_env.active_guards.push(cond.clone());
+    verify_lane_stmts(then_body, &mut then_env, counts)?;
+    let mut else_env = env.clone();
+    else_env.active_guards.push(negate_guard(cond));
+    verify_lane_stmts(else_body, &mut else_env, counts)?;
+    let mut written = BTreeSet::new();
+    lane_writes(then_body, &mut written);
+    lane_writes(else_body, &mut written);
+    env.join(&then_env, &written);
+    env.join(&else_env, &written);
+    Ok(())
+}
+
+fn verify_lane_for(
+    header: &LoopHeader<'_>,
+    body: &[LaneStmt],
+    env: &mut ProofEnv<'_>,
+    counts: &mut Pass3Counts,
+) -> Result<(), BlockPassError> {
+    let mut written = BTreeSet::new();
+    lane_writes(body, &mut written);
+    verify_loop(header, &written, env, counts, |env, counts| {
+        verify_lane_stmts(body, env, counts)
+    })
+}
+
+/// Verify a fallback that runs instead of a tile operation if its guard fails.
+fn verify_fallback<'k>(
+    guard_cond: &BlockExpr,
+    fallback: &[BlockStmt],
+    before: ProofEnv<'k>,
+    env: &mut ProofEnv<'k>,
+    counts: &mut Pass3Counts,
+) -> Result<(), BlockPassError> {
+    verify_expr(guard_cond, &before, counts)?;
+    let mut fallback_env = before;
+    fallback_env.active_guards.push(negate_guard(guard_cond));
+    verify_block_stmts(fallback, &mut fallback_env, counts)?;
+    let mut written = BTreeSet::new();
+    block_writes(fallback, &mut written);
+    env.join(&fallback_env, &written);
+    Ok(())
+}
+
+/// Collect the variables and buffers that the statements write.
+fn block_writes<'a>(stmts: &'a [BlockStmt], out: &mut BTreeSet<&'a str>) {
+    for stmt in stmts {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            leaf_writes(leaf, out);
+            continue;
+        }
+        match stmt {
+            BlockStmt::BlockReduce { dst, scratch, .. } => {
+                out.extend([dst.as_str(), scratch.as_str()]);
+            }
+            BlockStmt::AsyncCopy(AsyncCopyOp::Copy { dst_shared, .. }) => {
+                out.insert(dst_shared);
+            }
+            BlockStmt::CopyTile(ct) => {
+                out.insert(&ct.dst_buf);
+            }
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                block_writes(then_body, out);
+                block_writes(else_body, out);
+            }
+            BlockStmt::UniformFor { var, body, .. } => {
+                out.insert(var);
+                block_writes(body, out);
+            }
+            BlockStmt::LanePredicated { body, .. } => lane_writes(body, out),
+            BlockStmt::LaneIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                lane_writes(then_body, out);
+                lane_writes(else_body, out);
+            }
+            BlockStmt::LaneFor { var, body, .. } => {
+                out.insert(var);
+                lane_writes(body, out);
+            }
+            BlockStmt::MmaTile(mma) => {
+                out.extend(mma_target(mma));
+                block_writes(&mma.fast_body, out);
+                if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
+                    block_writes(tail_fallback, out);
+                }
+            }
+            BlockStmt::FragStore(fs) => {
+                out.insert(&fs.dst_buf);
+                if let Some(MmaTailGuard::UniformGuarded { tail_fallback, .. }) = &fs.guard {
+                    block_writes(tail_fallback, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lane_writes<'a>(stmts: &'a [LaneStmt], out: &mut BTreeSet<&'a str>) {
+    for stmt in stmts {
+        if let Some(leaf) = stmt.as_common_leaf() {
+            leaf_writes(leaf, out);
+            continue;
+        }
+        match stmt {
+            LaneStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                lane_writes(then_body, out);
+                lane_writes(else_body, out);
+            }
+            LaneStmt::For { var, body, .. } => {
+                out.insert(var);
+                lane_writes(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn leaf_writes<'a>(leaf: CommonLeafStmtRef<'a>, out: &mut BTreeSet<&'a str>) {
+    match leaf {
+        CommonLeafStmtRef::Let { name, .. }
+        | CommonLeafStmtRef::Assign { name, .. }
+        | CommonLeafStmtRef::LocalArray { name, .. } => {
+            out.insert(name);
+        }
+        CommonLeafStmtRef::AtomicRmw { dst, buf, .. } => {
+            out.insert(buf);
+            out.extend(dst);
+        }
+        CommonLeafStmtRef::Store { buf, .. } => {
+            out.insert(buf);
+        }
+        CommonLeafStmtRef::VecStore(vs) => {
+            out.insert(&vs.buf);
+        }
+        CommonLeafStmtRef::Comment(_) => {}
+    }
+}
+
+/// The buffer that a matrix product writes itself.
+fn mma_target(mma: &MmaTileOp) -> Option<&str> {
+    let compute = mma.compute.as_ref()?;
+    let direct = compute.direct_dst.as_ref();
+    Some(direct.map_or(&compute.c_shared, |dst| &dst.dst_buf))
 }
 
 fn verify_expr(
@@ -727,22 +988,22 @@ fn verify_frag_store(
     {
         verify_expr(e, env, counts)?;
     }
+    let before = env.clone();
+    env.forget(&fs.dst_buf);
     if let Some(MmaTailGuard::UniformGuarded {
         guard_cond,
         tail_fallback,
     }) = &fs.guard
     {
-        verify_expr(guard_cond, env, counts)?;
-        let mut fe = env.clone();
-        fe.active_guards.push(negate_guard(guard_cond));
-        verify_block_stmts(tail_fallback, &mut fe, counts)?;
+        verify_fallback(guard_cond, tail_fallback, before, env, counts)?;
     }
     Ok(())
 }
 
-fn verify_mma_tail_guard(
+fn verify_mma_tail_guard<'k>(
     mma: &MmaTileOp,
-    env: &ProofEnv<'_>,
+    before: ProofEnv<'k>,
+    env: &mut ProofEnv<'k>,
     counts: &mut Pass3Counts,
 ) -> Result<(), BlockPassError> {
     let touches_device =
@@ -766,7 +1027,6 @@ fn verify_mma_tail_guard(
             guard_cond,
             tail_fallback,
         } => {
-            verify_expr(guard_cond, env, counts)?;
             if touches_device && dynamic_context && tail_fallback.is_empty() {
                 return Err(BlockPassError::UncheckedMmaTail {
                     label: mma.label.clone(),
@@ -776,9 +1036,7 @@ fn verify_mma_tail_guard(
                     ),
                 });
             }
-            let mut fb_env = env.clone();
-            fb_env.active_guards.push(negate_guard(guard_cond));
-            verify_block_stmts(tail_fallback, &mut fb_env, counts)
+            verify_fallback(guard_cond, tail_fallback, before, env, counts)
         }
     }
 }
@@ -986,5 +1244,51 @@ fn expr_mentions_var(expr: &BlockExpr, name: &str) -> bool {
             expr_mentions_var(lhs, name) || expr_mentions_var(rhs, name)
         }
         _ => false,
+    }
+}
+
+/// Whether the value of an expression depends on a variable or a buffer.
+fn expr_reads(expr: &BlockExpr, name: &str) -> bool {
+    let reads = |expr: &BlockExpr| expr_reads(expr, name);
+    match expr {
+        BlockExpr::IntLit(..)
+        | BlockExpr::UIntLit(..)
+        | BlockExpr::FloatLit(..)
+        | BlockExpr::BoolLit(_)
+        | BlockExpr::Builtin(_) => false,
+        BlockExpr::Var(var) => var == name,
+        BlockExpr::Cast { expr, .. }
+        | BlockExpr::CodecConvert { expr, .. }
+        | BlockExpr::Unary { expr, .. }
+        | BlockExpr::WarpReduce { value: expr, .. }
+        | BlockExpr::VecExtract { vec: expr, .. } => reads(expr),
+        BlockExpr::Binary { lhs, rhs, .. }
+        | BlockExpr::WarpShuffleXor {
+            value: lhs,
+            mask: rhs,
+        } => reads(lhs) || reads(rhs),
+        BlockExpr::Fma { a, b, c }
+        | BlockExpr::Dot4I8 { a, b, acc: c }
+        | BlockExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => reads(a) || reads(b) || reads(c),
+        BlockExpr::Load { buf, index, .. } => buf == name || reads(index),
+        BlockExpr::VecLoad(load) => load.buf == name || reads(&load.index),
+        BlockExpr::QuantRead(q) => {
+            q.data_buf == name
+                || q.scale_buf == name
+                || [
+                    &q.data_base,
+                    &q.scale_base,
+                    &q.block_index,
+                    &q.n_blocks,
+                    &q.elem_in_block,
+                ]
+                .into_iter()
+                .chain(&q.outer_scale)
+                .any(|expr| reads(expr))
+        }
     }
 }

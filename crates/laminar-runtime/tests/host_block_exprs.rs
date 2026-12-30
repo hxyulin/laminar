@@ -31,10 +31,14 @@ fn compare(parser: &WordExecutable, src: &str, valid: bool, expressions: usize) 
     assert_eq!(calls.get(), expressions, "{src}");
 }
 
+/// Parameters that the expressions read, some with the name of a builtin or type.
+const NAMES: &str = "a b c d e f g h i j v load vec_extract vec_load quant_read u32 f32";
+
 // Nested expressions, including generic arguments, belong to a single request.
 fn expression(parser: &WordExecutable, expr: &str, valid: bool) {
+    let params = NAMES.replace(' ', ": u32, param ");
     let src = format!(
-        "kernel k(act x: f32, act scales: f32, param n: u32) {{ block {{ let v = {expr}; }} }}"
+        "kernel k(act x: f32, act scales: f32, param n: u32, param {params}: u32) {{ block {{ let v = {expr}; }} }}"
     );
     compare(parser, &src, valid, 1);
 }
@@ -159,7 +163,7 @@ fn window_boundaries_keep_lookahead_and_stop_before_range_dots() -> anyhow::Resu
             expression(&parser, &format!("{prefix}{tail}"), true);
         }
         let src = format!(
-            "kernel k() {{ block {{ for_uniform i in {prefix}n..128u {{ comment(\"loop\"); }} }} }}"
+            "kernel k(param n: u32) {{ block {{ for_uniform i in {prefix}n..128u {{ comment(\"loop\"); }} }} }}"
         );
         compare(&parser, &src, true, 2);
         // The last token visible is i32. Its next token determines whether

@@ -182,11 +182,29 @@ mod unit {
         assert!(matches!(err, BlockPassError::UnwaitedAsyncCopy { .. }));
 
         let mut good = base_kernel("synced_async");
-        good.body.push(copy);
+        good.body.push(copy.clone());
         good.body.push(BlockStmt::Sync(SyncOp::cta_shared()));
-        good.body.push(read);
+        good.body.push(read.clone());
         run_block_passes(&mut good).expect("synced cp.async must pass all 4 passes");
         let BlockStmt::Sync(sync) = &good.body[1] else {
+            panic!("expected Sync");
+        };
+        assert_eq!(sync.synthesized.cuda_drain_async_groups, Some(0));
+
+        // A wait that leaves the second copy pending.
+        let commit = BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup);
+        let mut partial = base_kernel("partial_wait");
+        partial.body = vec![copy.clone(), commit.clone(), copy, commit];
+        partial
+            .body
+            .push(BlockStmt::AsyncCopy(AsyncCopyOp::WaitGroup { pending: 1 }));
+        let mut unfinished = partial.clone();
+        let err = run_block_passes(&mut unfinished).expect_err("a copy is still pending");
+        assert!(matches!(err, BlockPassError::UnwaitedAsyncCopy { .. }));
+        partial.body.push(BlockStmt::Sync(SyncOp::cta_shared()));
+        partial.body.push(read);
+        run_block_passes(&mut partial).expect("the barrier waits for the second copy");
+        let BlockStmt::Sync(sync) = &partial.body[5] else {
             panic!("expected Sync");
         };
         assert_eq!(sync.synthesized.cuda_drain_async_groups, Some(0));

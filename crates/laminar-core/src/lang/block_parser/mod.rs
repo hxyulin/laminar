@@ -630,6 +630,24 @@ impl<'a> BlockParser<'a> {
         })
     }
 
+    /// Check that a variable is in scope. A buffer may be passed to a helper by name.
+    /// Target constants such as `warp_size` are replaced later. The parser consumes
+    /// `arch` and `backend` with their comparisons.
+    pub(super) fn check_declared(&self, name: &str, span: Span) -> Result<(), ParseError> {
+        let declared = self.var_types.contains_key(name)
+            || self.buffers.contains_key(name)
+            || self.tile_views.contains_key(name)
+            || self.pending_type(name).is_some()
+            || (crate::dsl::block_comptime::is_target_comptime_ident(name)
+                && !matches!(name, "arch" | "backend"));
+        if declared {
+            Ok(())
+        } else {
+            let message = format!("undeclared variable `{name}`");
+            Err(ParseError::new(span, message))
+        }
+    }
+
     pub(super) fn register_local_var(&mut self, name: &str, ty: BlockType, expr: &BlockExpr) {
         self.var_types.insert(name.to_owned(), ty);
         self.update_tid_var_on_assign(name, expr);

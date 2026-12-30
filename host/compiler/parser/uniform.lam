@@ -43,9 +43,7 @@ mod uniform {
         }
         if tag == UniformStep::Quant {
             ensure(word <= 1, 420, word)?;
-            let mut found = take(&mut values, 1 + word);
-            take(&mut values, 1);
-            found = wider(found, take(&mut values, 3));
+            let found = take(&mut values, 5 + word);
             values.push(found)?;
             return 1;
         }

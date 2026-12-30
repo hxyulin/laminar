@@ -174,16 +174,14 @@ fn expr_uniformity(expr: &BlockExpr, env: &BTreeMap<String, Uniformity>) -> Unif
         } => expr_uniformity(cond, env)
             .join(expr_uniformity(then_val, env))
             .join(expr_uniformity(else_val, env)),
-        BlockExpr::Load { space, index, .. } => match space {
-            MemSpace::Register => Uniformity::LaneVarying,
-            MemSpace::Global | MemSpace::Shared | MemSpace::Constant => expr_uniformity(index, env),
-        },
-        BlockExpr::VecLoad(v) => expr_uniformity(&v.index, env),
+        BlockExpr::Load { space, index, .. } => load_uniformity(*space, index, env),
+        BlockExpr::VecLoad(v) => load_uniformity(v.space, &v.index, env),
         BlockExpr::VecExtract { vec, .. } => expr_uniformity(vec, env),
         BlockExpr::QuantRead(q) => {
             let mut u = expr_uniformity(&q.data_base, env)
                 .join(expr_uniformity(&q.scale_base, env))
                 .join(expr_uniformity(&q.block_index, env))
+                .join(expr_uniformity(&q.n_blocks, env))
                 .join(expr_uniformity(&q.elem_in_block, env));
             if let Some(outer) = &q.outer_scale {
                 u = u.join(expr_uniformity(outer, env));
@@ -197,6 +195,18 @@ fn expr_uniformity(expr: &BlockExpr, env: &BTreeMap<String, Uniformity>) -> Unif
             Uniformity::CtaUniform => Uniformity::CtaUniform,
             Uniformity::WarpUniform | Uniformity::LaneVarying => Uniformity::WarpUniform,
         },
+    }
+}
+
+/// Each thread has its own copy of a register array.
+fn load_uniformity(
+    space: MemSpace,
+    index: &BlockExpr,
+    env: &BTreeMap<String, Uniformity>,
+) -> Uniformity {
+    match space {
+        MemSpace::Register => Uniformity::LaneVarying,
+        MemSpace::Global | MemSpace::Shared | MemSpace::Constant => expr_uniformity(index, env),
     }
 }
 

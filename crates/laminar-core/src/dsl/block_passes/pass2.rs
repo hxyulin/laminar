@@ -463,8 +463,8 @@ impl SynthCtx<'_> {
                             state.async_in_flight = false;
                             state.async_waited_needs_sync = true;
                         } else if state.async_committed_groups > (*pending as usize) {
+                            // The newest groups are still in flight.
                             state.async_committed_groups = *pending as usize;
-                            state.async_in_flight = false;
                             state.async_waited_needs_sync = true;
                         }
                     }
@@ -851,6 +851,7 @@ fn synthesize_one_sync(op: &mut SyncOp, state: &mut MemFlowState, has_shared: bo
             op.synthesized.cuda_drain_async_groups = Some(0);
             state.async_uncommitted = false;
             state.async_in_flight = false;
+            state.async_committed_groups = 0;
             state.async_waited_needs_sync = false;
         } else if state.async_waited_needs_sync {
             state.async_waited_needs_sync = false;

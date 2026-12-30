@@ -111,7 +111,7 @@ fn typed_and_inferred_loops_keep_bounds_steps_and_unroll_factors() -> anyhow::Re
         "lane_for j in x[n]..max(n, 4u) step (n << 2) + 1u {}",
         "lane_for j in tid_x()..n { for i: u64 in 16u64..0u64 shr 1u unroll {} }",
         "lane_for j in 1u..if n > 1u { n } else { 2u } step 2u {}",
-        "for_uniform shr in step..unroll step shr + 1u unroll {}",
+        "let step = 1u; let unroll = 8u; let shr = 2u; for_uniform shr in step..unroll step shr + 1u unroll {}",
         "for_uniform i in vec_extract<u32>(vec_load<u32x4>(x, n), 2)..n {}",
     ] {
         compare(&parser, body, true);

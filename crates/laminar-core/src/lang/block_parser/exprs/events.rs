@@ -220,7 +220,8 @@ impl BlockParser<'_> {
                 Ok(BlockExpr::BoolLit(value))
             }
             E::Name => {
-                let (name, _) = self.cur.expect_ident("variable name")?;
+                let (name, span) = self.cur.expect_ident("variable name")?;
+                self.check_declared(&name, span)?;
                 Ok(BlockExpr::Var(name))
             }
             E::Predicate => self

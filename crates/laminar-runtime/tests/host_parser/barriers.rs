@@ -79,6 +79,13 @@ fn barrier_plans_cover_every_path() -> anyhow::Result<()> {
         (&[0, 0, 0, 0, 11, 0, 8, 5, 2, 0, 14, 0], &[0, 0, 2]),
         // A barrier waits for a copy that is still pending.
         (&[0, 0, 0, 0, 3, 0, 8, 5], &[0, 0, 5]),
+        // Wait for the first of two copies. The barrier waits for the second one.
+        (
+            &[0, 0, 0, 0, 3, 0, 4, 0, 3, 0, 4, 0, 5, 1, 8, 5, 1, 0],
+            &[0, 0, 5],
+        ),
+        (&[0, 0, 0, 0, 3, 0, 4, 0, 3, 0, 4, 0, 5, 1, 1, 0], &[2, 5]),
+        (&[0, 0, 0, 0, 3, 0, 4, 0, 3, 0, 4, 0, 5, 1], &[4, 5]),
         // Two reductions share a scratch buffer.
         (&[0, 0, 0, 2, 9, 0, 9, 2, 9, 0], &[0, 0, 1, 0, 1]),
         (&[1, 0, 0, 0, 0, 0, 0, 1], &[1, 1]),

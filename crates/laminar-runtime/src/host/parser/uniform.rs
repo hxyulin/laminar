@@ -463,7 +463,10 @@ fn push_expr<'a>(expr: &'a BlockExpr, steps: &mut Vec<Step<'a>>) {
             push_expr(index, steps);
             steps.push(Step::Load(*space));
         }
-        BlockExpr::VecLoad(load) => push_expr(&load.index, steps),
+        BlockExpr::VecLoad(load) => {
+            push_expr(&load.index, steps);
+            steps.push(Step::Load(load.space));
+        }
         BlockExpr::QuantRead(read) => {
             for expr in [
                 &read.data_base,

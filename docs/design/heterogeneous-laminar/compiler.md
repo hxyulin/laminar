@@ -1252,7 +1252,7 @@ laminar check /tmp/copy_block.lam --frontend laminar
 
 The check fails if the condition reads `tid_x()`. The pass also covers `map` and `reduce_rows` kernels, because they become block kernels.
 
-A value has one of three levels. It is the same in the whole block, the same in a warp, or different in each lane. An expression takes the widest level of its operands. An assignment under a lane condition takes the level of the condition too.
+A value has one of three levels. It is the same in the whole block, the same in a warp, or different in each lane. An expression takes the widest level of its operands. An assignment under a lane condition takes the level of the condition too. An element of a `local` array always differs in each lane.
 
 The [runtime](../../../crates/laminar-runtime/src/host/parser/uniform.rs) sends `[255, 86, 9]`, the number of names and a list of steps with two words each. Expressions are in postfix order.
 
@@ -1304,7 +1304,7 @@ laminar check /tmp/reverse.lam --frontend laminar
 The check fails without the `sync` statement, because a thread could read an element before another thread has copied it. The pass rejects four mistakes:
 
 - a read of shared memory while a copy may be pending
-- a kernel that ends with a pending copy
+- a kernel that ends with a pending copy, including one that `async_wait(1)` leaves pending
 - a read of a mutable buffer before `pdl_wait`, when the kernel starts before an earlier kernel ends
 - an early return before `pdl_wait` in such a kernel, if it writes memory
 

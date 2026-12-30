@@ -52,7 +52,7 @@ fn typed_reader_handles_both_statement_regions_and_options() {
         async_copy(tile[0], x[1], 4, align=static(4), label="copy");
         lane_if true {
             y[0] = 1;
-            atomic_add(global, y[0], 2,) -> old;
+            atomic_add(global, y[0], 2,) -> i;
             store<u32>(shared, tile, 1, 2, scope=single, align=unaligned);
             vec_store<u32x2>(y, 0, 2, label="write",);
         }
