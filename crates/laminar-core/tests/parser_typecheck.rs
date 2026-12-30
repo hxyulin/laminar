@@ -2,10 +2,11 @@
 use std::cell::RefCell;
 
 use laminar_core::lang::{
-    DimExpr, LamModule, ParseError, Span, TensorType,
+    CheckedGraph, Checkers, DimExpr, LamModule, ParseError, Span, TensorType,
     parser::{
         CheckDecision as D, CheckRequest as R, GraphIssue as I, GraphTypes, KernelIssue as K,
-        MatchSite, OperatorRule as Rule, TypeMismatch, TypeSite, parse_module_unresolved,
+        MatchSite, OperatorRule as Rule, TypeChecker, TypeMismatch, TypeSite,
+        parse_module_unresolved,
     },
     typecheck_module, typecheck_module_with,
 };
@@ -21,6 +22,14 @@ graph g<N: dim = 4>(x: Tensor<[N], f32>) -> Tensor<[N], f32> {
     let z = add(x, y);
     return z;
 }"##;
+
+fn check_with(module: &LamModule, checker: &TypeChecker<'_>) -> anyhow::Result<Vec<CheckedGraph>> {
+    let checkers = Checkers {
+        types: Some(checker),
+        rules: None,
+    };
+    typecheck_module_with(module, checkers)
+}
 
 fn module() -> LamModule {
     parse_module_unresolved(SOURCE, None).expect("the test module is valid")
@@ -41,7 +50,7 @@ fn check(kernel: &Result<(), K>, values: &[Vec<TensorType>], issue: Option<&I>) 
             }),
         })
     };
-    let result = typecheck_module_with(&module(), Some(&checker));
+    let result = check_with(&module(), &checker);
     result.err().map(|err| err.to_string())
 }
 
@@ -66,7 +75,7 @@ fn checker_receives_kernels_and_resolved_interfaces() -> anyhow::Result<()> {
             }
         })
     };
-    let actual = typecheck_module_with(&module, Some(&checker))?;
+    let actual = check_with(&module, &checker)?;
     let expected = typecheck_module(&module)?;
     assert_eq!(actual[0].env, expected[0].env);
     assert_eq!(actual[0].defaults, expected[0].defaults);
@@ -156,7 +165,7 @@ fn decisions_must_fit_the_definition() {
 #[test]
 fn checker_failures_and_swapped_replies_stop_the_check() {
     let failing = |_: R<'_>| Err(ParseError::new(Span { line: 1, col: 1 }, "stopped"));
-    let error = typecheck_module_with(&module(), Some(&failing)).unwrap_err();
+    let error = check_with(&module(), &failing).unwrap_err();
     assert!(error.to_string().contains("stopped"), "{error}");
     let swapped = |request: R<'_>| {
         Ok(match request {
@@ -169,7 +178,7 @@ fn checker_failures_and_swapped_replies_stop_the_check() {
     };
     let mut module = module();
     for _ in 0..2 {
-        let error = typecheck_module_with(&module, Some(&swapped)).unwrap_err();
+        let error = check_with(&module, &swapped).unwrap_err();
         assert_eq!(error.to_string(), "invalid type checking decision");
         // Reach the graph on the second pass.
         module.kernels.clear();

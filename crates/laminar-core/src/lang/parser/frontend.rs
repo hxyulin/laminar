@@ -6,9 +6,9 @@ use super::{
     ConstantEvaluator, DeclarationParser, DefinitionParser, DescriptorParser, DimExpr,
     ExpansionPlanner, ExpressionParser, GenericParser, GenericPlanner, GraphDefinitionParser,
     GraphParser, InlinePlanner, ItemRouter, KernelParser, ParseError, Parser, PreludeDef,
-    QuantEncoding, RewriteParser, ScalarGrammar, ScheduleParser, SignatureChecker, Span,
-    TextPlanner, TileParser, Token, TokenCursor, TokenKind, Tokenizer, TypeAliasDef, TypeChecker,
-    ValueEvaluator, tokenize_using,
+    QuantEncoding, RewriteParser, RuleChecker, ScalarGrammar, ScheduleParser, SignatureChecker,
+    Span, TextPlanner, TileParser, Token, TokenCursor, TokenKind, Tokenizer, TypeAliasDef,
+    TypeChecker, ValueEvaluator, tokenize_using,
 };
 use crate::lang::GraphTypeRef;
 use std::collections::BTreeMap;
@@ -171,6 +171,8 @@ pub struct Frontend<'a> {
     /// Check graphs and intrinsic kernels after parsing. Pass it to
     /// [`typecheck_module_with`](crate::lang::typecheck_module_with).
     pub type_checker: Option<&'a TypeChecker<'a>>,
+    /// Check rewrites and tuning spaces after parsing, in the same way.
+    pub rule_checker: Option<&'a RuleChecker<'a>>,
 }
 
 impl<'a> Frontend<'a> {
@@ -213,6 +215,7 @@ impl<'a> Frontend<'a> {
             constant_evaluator: None,
             value_evaluator: None,
             type_checker: None,
+            rule_checker: None,
         }
     }
 }

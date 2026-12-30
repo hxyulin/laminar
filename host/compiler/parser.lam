@@ -4,7 +4,7 @@ enum Item { None, Module, Import, Prelude, Alias, Function, Codec, Template, Exp
 
 enum Issue { None, ModuleName, ImportPath, Semi, Backend, UnknownBackend, PreludeName, Open, Code, Close }
 
-enum Request { Items, Dimension, Reference, Alias, Buffer, Attributes, Parameters, Dimensions, Signature, Bindings, Return, Statement, Attribute, Rewrite, Function, Codec, Template, Export, Expression, Loop, Graph, Route, KernelHeader, KernelMember, Map, ReduceRows, ValueBody, VoidBody, Epilogue, Tune, TileSchedule, BlockSchedule, Contract, TiledGemm, Scan, Attention, Utility, Moe, TileExpr, TopStmt, BlockStmt, LaneStmt, BlockLet, BlockLocal, BlockShared, BlockExpr, FlowFor, FlowComptimeFor, FlowUniformIf, FlowLaneIf, FlowComptimeIf, FlowUniformElse, FlowLaneElse, FlowComptimeElse, MemAssign, MemIndexedStore, MemAtomicAdd, MemStore, MemVecStore, MemAsyncCopy, CopyTile, FragZero, MmaAccum, FragStore, MmaTile, MmaClause, SharedTile, TileView, CopyTileSugar, MmaAccumSugar, FragStoreSugar, FragZeroLet, HelperCall, HelperValue, HelperVoid, Inline, InlinePlan, CheckSignature, Constant, Value, Specialize, Text, Expand, Assemble, Check }
+enum Request { Items, Dimension, Reference, Alias, Buffer, Attributes, Parameters, Dimensions, Signature, Bindings, Return, Statement, Attribute, Rewrite, Function, Codec, Template, Export, Expression, Loop, Graph, Route, KernelHeader, KernelMember, Map, ReduceRows, ValueBody, VoidBody, Epilogue, Tune, TileSchedule, BlockSchedule, Contract, TiledGemm, Scan, Attention, Utility, Moe, TileExpr, TopStmt, BlockStmt, LaneStmt, BlockLet, BlockLocal, BlockShared, BlockExpr, FlowFor, FlowComptimeFor, FlowUniformIf, FlowLaneIf, FlowComptimeIf, FlowUniformElse, FlowLaneElse, FlowComptimeElse, MemAssign, MemIndexedStore, MemAtomicAdd, MemStore, MemVecStore, MemAsyncCopy, CopyTile, FragZero, MmaAccum, FragStore, MmaTile, MmaClause, SharedTile, TileView, CopyTileSugar, MmaAccumSugar, FragStoreSugar, FragZeroLet, HelperCall, HelperValue, HelperVoid, Inline, InlinePlan, CheckSignature, Constant, Value, Specialize, Text, Expand, Assemble, Check, Rules }
 
 enum Event { None, Int, Sym, Add, Sub, Mul, Div, CeilDiv, AliasName, Parameter, Role, RefName, Tensor, Encoding, BlockQuant, Format, Group, Shape, Doc, Entry, OpDoc, Pdl, Enabled, Wait, Trigger, Stage, Occupancy, MinBlocks, MaxRegs, MaxSpills, MaxSmem, Carveout, ScalarName, ScalarType, BufferRole, Modifier, BufferName, BufferEnd, DimName, Default, GraphParam, TypeEnd, Arrow, Binding, ReturnValue, Operator, Argument, Plus, Star, Key, String, Float, Negative, Bool, ValueEnd, RewriteName, BoolParam, Variable, CallEnd, FatArrow, Where, Tolerance, Dtype, Rank, And, Or, Begin, Attr, DocText, Inline, Uniform, Comptime, Name, Param, Amp, Mut, Scalar, Buffer, Frag, Element, Rows, Cols, ParamEnd, ReturnType, Open, Close, Codec, Storage, GroupSize, Elems, Companions, UnknownField, StorageType, Constant, CompanionRole, CompanionName, CompanionType, Kernel, Kind, Dimension, Args, ArgsEnd, Expr, ExprEnd, LiteralInt, LiteralString, LiteralBool, Ident, Assoc, Call, EndCall, Unary, Binary, Conditional, Interp, Export, Alias, Semi, For, If, Else, BindingName, Tuple, TupleEnd, In, List, ListEnd, TupleList, Exclusive, Inclusive, Dimensions, Signature, LocalAlias, Let, Bindings, Expression, Return, Values, SegmentEnd, Params, Block, Map, ReduceRows, Contract, TiledGemm, Scan, AttentionDesc, UtilityDesc, MoeDesc, Schedule, Epilogue, Tune, Uses, Grid, Smem, Intrinsic, Axis, Backend, Arch, MinSm, PdlMode, Includes, Extensions, Target, Helper, Body }
 
@@ -128,6 +128,20 @@ enum TypeIssue { None, DuplicateDim, ZeroDefault, DuplicateInput, EmptyShape, Un
 
 enum TypeSite { Input, Output, Binding, Operands, Return }
 
+enum PatternOp { Add, Sub, Mul, SiluMul, Swiglu, Neg, Silu, Gelu, RmsNorm, PostNorm, Linear, LmHead, SwigluLinear, CastQuant, Unknown }
+
+enum PatternStep { Variable, Attributes, Call }
+
+enum RewriteIssue { None, Tolerance, DuplicateParam, EmptyShape, UnboundTensor, UnboundSymbol, Rule, Operands, UnboundResult, GuardTolerance, GuardUnbound, GuardContradiction, Result }
+
+enum GuardKind { Tolerance, Dtype, Rank }
+
+enum CompareOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+enum TuneTag { End, Param, Value, Close, Constraint, Name, Property }
+
+enum SpaceIssue { None, EmptyName, DuplicateParam, NoValues, DefaultOutsideValues, UnknownIdentifier, UnknownTarget }
+
 enum TypeRule { Args, Rank, Hidden, Empty, Attribute, ExpertTypes, Unknown, KernelArgs, KernelDtype }
 
 fn main(src: u8[N]) -> Result<u32[_]> {
@@ -141,7 +155,7 @@ fn main(src: u8[N]) -> Result<u32[_]> {
     if src[0] == 255 {
         ensure(src.len() >= 2, 405, 1)?;
         request = src[1];
-        ensure((request >= Request::Dimension) * (request <= Request::Check), 405, 1)?;
+        ensure((request >= Request::Dimension) * (request <= Request::Rules), 405, 1)?;
         if (request <= Request::Buffer) + (request == Request::Parameters) + (request == Request::Signature) + (request == Request::Bindings) {
             input::type_keywords(&mut keywords);
         }
@@ -262,11 +276,14 @@ fn main(src: u8[N]) -> Result<u32[_]> {
     if request == Request::Check {
         typecheck::check(&src, &mut keywords, &mut tokens, &mut names, &mut seen, &mut out);
     }
+    if request == Request::Rules {
+        rules::check(&src, &mut keywords, &mut tokens, &mut names, &mut seen, &mut out);
+    }
     if request <= Request::Inline {
         input::decode(&src, &keywords, 2 * (request != 0), &mut tokens, &mut names);
     }
     if request == Request::Items {
-        out.push(31)?;
+        out.push(32)?;
         items::scan(&tokens, &mut out);
     }
     if request == Request::Inline {

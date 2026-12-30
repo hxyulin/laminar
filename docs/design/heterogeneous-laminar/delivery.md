@@ -1460,6 +1460,7 @@ The [language tests](../../../crates/laminar-core/tests/host_postfix.rs) cover e
 | [13D. Template expansion](compiler.md#expand-template-tokens-in-laminar) | Resolve token bindings, emit values and select compile-time or deferred branches with version 29 | Compare loop scopes, skipped expressions, codec arguments and diagnostics against Rust and execute nested expansions on Keel |
 | [13E. Template assembly and codecs](compiler.md#assemble-templates-and-resolve-codecs-in-laminar) | Find template parts and resolve codec parameters, method calls and constants with version 30 | Compare damaged parameter lists and calls, companion rules and diagnostic order with Rust and execute codec methods on Keel |
 | [13F. Graph and kernel types](compiler.md#check-graphs-and-kernels-in-laminar) | Infer graph types and check intrinsic kernel shapes with version 31 | Compare generated graphs, first diagnostics and 64-bit dimension arithmetic with Rust |
+| [13G. Rewrites and tuning spaces](compiler.md#check-rewrites-and-tuning-spaces-in-laminar) | Infer pattern types and check guards, value lists and constraint names with version 32 | Compare generated definitions, first diagnostics and the builtin name lists with Rust |
 
 Treat extensions beyond these examples as separate proposals. Mutable subviews require the [additional coherence checks](review.md#can-two-disjoint-writes-lose-data) even after whole-buffer jobs work.
 

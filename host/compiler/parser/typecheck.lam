@@ -796,9 +796,8 @@ mod typecheck {
         return 1;
     }
 
-    fn check(data: &[u8], input: &mut Vec<u32>, nodes: &mut Vec<u32>, env: &mut Vec<u32>, types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+    fn words(data: &[u8], input: &mut Vec<u32>) -> u32 {
         ensure(data.len() >= 7, 416, data.len())?;
-        ensure(data[2] <= 1, 416, 2)?;
         ensure((data.len() - 3) % 4 == 0, 416, data.len())?;
         let mut i = 3;
         while i < data.len() {
@@ -806,7 +805,14 @@ mod typecheck {
             i = i + 4;
         }
         ensure(input[0] < data.len(), 416, 3)?;
-        i = 0;
+        return input[0];
+    }
+
+    fn check(data: &[u8], input: &mut Vec<u32>, nodes: &mut Vec<u32>, env: &mut Vec<u32>, types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 3, 416, data.len())?;
+        ensure(data[2] <= 1, 416, 2)?;
+        words(&data, &mut input);
+        let mut i = 0;
         while i < 3 * input[0] {
             env.push(0)?;
             i = i + 1;

@@ -1,0 +1,494 @@
+mod rules {
+    fn tolerance(lo: u32, hi: u32) -> u32 {
+        if hi / 1048576 % 2048 == 2047 {
+            return 0;
+        }
+        return (hi < 2147483648) + (hi == 2147483648) * (lo == 0);
+    }
+
+    fn mark(input: &[u32], types: &[u32], dim: u32, scale: u32, offset: u32, env: &mut Vec<u32>) -> u32 {
+        let at = types[2 * dim + 1];
+        let end = at + 1 + 3 * input[at];
+        let mut i = at + 1;
+        while i < end {
+            if input[i] == DimNode::Sym {
+                env[scale * input[i + 1] + offset] = 1;
+            }
+            i = i + 3;
+        }
+        return end;
+    }
+
+    fn parameters(input: &[u32], start: u32, env: &mut Vec<u32>, types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let flags = 3 * input[0];
+        let count = input[start];
+        let mut at = start + 1;
+        let mut i = 0;
+        while i < count {
+            let name = input[at];
+            if env[flags + name] {
+                return typecheck::fail(&mut out, RewriteIssue::DuplicateParam, 0, i, 0, 0);
+            }
+            env[flags + name] = 1;
+            if input[at + 1] {
+                let rank = input[at + 3];
+                if rank == 0 {
+                    return typecheck::fail(&mut out, RewriteIssue::EmptyShape, 0, i, 0, 0);
+                }
+                let mut axis = 0;
+                while axis < rank {
+                    mark(&input, &types, input[at + 4] + axis, 3, 1, &mut env);
+                    axis = axis + 1;
+                }
+                env[3 * name] = 1 + typecheck::load(&input, at + 2, &mut types);
+            } else {
+                env[3 * name + 1] = 1;
+            }
+            at = at + 5;
+            i = i + 1;
+        }
+        return at;
+    }
+
+    fn attributes(input: &[u32], at: u32, step: u32, left: u32, types: &[u32], env: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let mut i = 0;
+        while i < input[at + 2] {
+            let dim = input[at + 1] + i;
+            let name = typecheck::undeclared(&input, &env, &types, dim);
+            if name {
+                return typecheck::fail(&mut out, RewriteIssue::UnboundSymbol, 0, step, i, name - 1);
+            }
+            mark(&input, &types, dim, 1, (4 + left) * input[0], &mut env);
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    fn broken(out: &mut Vec<u32>, step: u32, rule: u32) -> u32 {
+        return typecheck::fail(&mut out, RewriteIssue::Rule, rule, step, 0, 0);
+    }
+
+    fn differ(nodes: &[u32], types: &[u32], env: &[u32], base: u32, step: u32, actual: u32, expected: u32, out: &mut Vec<u32>) -> u32 {
+        let bad = typecheck::mismatch(&nodes, &types, env[base + actual], env[base + expected]);
+        if bad {
+            typecheck::fail(&mut out, RewriteIssue::Operands, actual, step, expected, bad);
+        }
+        return bad;
+    }
+
+    fn arity(op: u32, count: u32) -> u32 {
+        if (op == PatternOp::Neg) + (op == PatternOp::Silu) + (op == PatternOp::Gelu) + (op == PatternOp::CastQuant) {
+            return count == 1;
+        }
+        if op == PatternOp::PostNorm {
+            return (count == 3) + (count == 4);
+        }
+        if op == PatternOp::SwigluLinear {
+            return count == 3;
+        }
+        if (op == PatternOp::Linear) + (op == PatternOp::LmHead) {
+            return (count == 2) + (count == 3);
+        }
+        return count == 2;
+    }
+
+    fn call(input: &[u32], at: u32, step: u32, base: u32, env: &[u32], nodes: &[u32], types: &[u32], out: &mut Vec<u32>) -> u32 {
+        let op = input[at + 1];
+        let count = input[at + 2];
+        if op == PatternOp::Unknown {
+            return broken(&mut out, step, TypeRule::Unknown);
+        }
+        if arity(op, count) == 0 {
+            return broken(&mut out, step, TypeRule::Args);
+        }
+        let first = env[base];
+        if op == PatternOp::CastQuant {
+            if input[at + 4] == 0 {
+                return broken(&mut out, step, TypeRule::Attribute);
+            }
+            return typecheck::emit(&mut out, &types, first, types[first + 1], 0, input[at + 4] - 1);
+        }
+        if count == 1 {
+            return typecheck::copy(&mut out, &types, first);
+        }
+        if (op <= PatternOp::Swiglu) + (op == PatternOp::PostNorm) {
+            if differ(&nodes, &types, &env, base, step, 0, 1, &mut out) {
+                return 0;
+            }
+            if op <= PatternOp::Swiglu {
+                return typecheck::copy(&mut out, &types, first);
+            }
+        }
+        let shift = op == PatternOp::PostNorm;
+        let x = env[base + shift];
+        let w = env[base + shift + 1];
+        let rank = types[x + 1];
+        let weight_rank = 1 + (op >= PatternOp::Linear);
+        let mut good = types[w + 1] == weight_rank;
+        if (op == PatternOp::Linear) + (op == PatternOp::LmHead) {
+            good = good * (rank >= 2);
+        }
+        if op == PatternOp::SwigluLinear {
+            good = good * (types[env[base + 2] + 1] == 2);
+        }
+        if good == 0 {
+            return broken(&mut out, step, TypeRule::Rank);
+        }
+        if op == PatternOp::SwigluLinear {
+            if differ(&nodes, &types, &env, base, step, 1, 2, &mut out) {
+                return 0;
+            }
+        }
+        if typecheck::equivalent(&nodes, &types, types[x + 1 + rank], types[w + 1 + weight_rank]) == 0 {
+            return broken(&mut out, step, TypeRule::Hidden);
+        }
+        if count == 4 {
+            if differ(&nodes, &types, &env, base, step, 3, 2, &mut out) {
+                return 0;
+            }
+        }
+        if weight_rank == 1 {
+            return typecheck::copy(&mut out, &types, first);
+        }
+        let mut dtype = types[x];
+        if (op != PatternOp::SwigluLinear) * (input[at + 3] > 0) {
+            dtype = input[at + 3] - 1;
+        }
+        return typecheck::emit(&mut out, &types, x, rank - 1, types[w + 2] + 1, dtype);
+    }
+
+    fn steps(input: &[u32], start: u32, env: &mut Vec<u32>, nodes: &[u32], types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let bottom = env.len();
+        let split = input[start];
+        let count = input[start + 1];
+        ensure(split <= count, 417, start)?;
+        let mut at = start + 2;
+        let mut step = 0;
+        while step < count {
+            let kind = input[at];
+            ensure(kind <= PatternStep::Call, 417, at)?;
+            if step == split {
+                ensure(env.len() == bottom + 1, 417, at)?;
+            }
+            if kind == PatternStep::Variable {
+                let handle = env[3 * input[at + 1]];
+                if handle == 0 {
+                    return typecheck::fail(&mut out, RewriteIssue::UnboundTensor, 0, step, 0, 0);
+                }
+                env.push(handle - 1)?;
+            }
+            if kind == PatternStep::Attributes {
+                if attributes(&input, at, step, step < split, &types, &mut env, &mut out) == 0 {
+                    return 0;
+                }
+            }
+            if kind == PatternStep::Call {
+                ensure(input[at + 1] <= PatternOp::Unknown, 417, at)?;
+                ensure(bottom + input[at + 2] <= env.len(), 417, at)?;
+                let base = env.len() - input[at + 2];
+                let mut result = out.len();
+                if call(&input, at, step, base, &env, &nodes, &types, &mut out) == 0 {
+                    return 0;
+                }
+                env.truncate(base)?;
+                env.push(types.len())?;
+                while result < out.len() {
+                    types.push(out[result])?;
+                    result = result + 1;
+                }
+            }
+            at = at + 5;
+            step = step + 1;
+        }
+        ensure(env.len() == bottom + 2, 417, at)?;
+        let names = input[0];
+        let mut name = 0;
+        while name < names {
+            if env[4 * names + name] * (env[5 * names + name] == 0) * (env[3 * names + name] == 0) {
+                return typecheck::fail(&mut out, RewriteIssue::UnboundResult, 0, 0, 0, name);
+            }
+            name = name + 1;
+        }
+        return at;
+    }
+
+    fn compare(op: u32, a: u32, b: u32) -> u32 {
+        if op == CompareOp::Eq {
+            return a == b;
+        }
+        if op == CompareOp::Ne {
+            return a != b;
+        }
+        if op == CompareOp::Lt {
+            return a < b;
+        }
+        if op == CompareOp::Le {
+            return a <= b;
+        }
+        if op == CompareOp::Gt {
+            return a > b;
+        }
+        return a >= b;
+    }
+
+    fn guard(input: &[u32], start: u32, env: &[u32], types: &[u32], out: &mut Vec<u32>) -> u32 {
+        let count = input[start];
+        let mut at = start + 1;
+        let mut i = 0;
+        while i < count {
+            let kind = input[at];
+            ensure(kind <= GuardKind::Rank, 417, at)?;
+            if kind == GuardKind::Tolerance {
+                if tolerance(input[at + 1], input[at + 2]) == 0 {
+                    return typecheck::fail(&mut out, RewriteIssue::GuardTolerance, 0, i, 0, 0);
+                }
+            } else {
+                ensure(input[at + 2] <= CompareOp::Ge, 417, at)?;
+                let handle = env[3 * input[at + 1]];
+                if handle == 0 {
+                    return typecheck::fail(&mut out, RewriteIssue::GuardUnbound, 0, i, 0, 0);
+                }
+                let actual = types[handle - 1 + (kind == GuardKind::Rank)];
+                if compare(input[at + 2], actual, input[at + 3]) == 0 {
+                    return typecheck::fail(&mut out, RewriteIssue::GuardContradiction, 0, i, 0, 0);
+                }
+            }
+            at = at + 4;
+            i = i + 1;
+        }
+        return at;
+    }
+
+    fn rewrite(data: &[u8], input: &mut Vec<u32>, nodes: &mut Vec<u32>, env: &mut Vec<u32>, types: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        typecheck::words(&data, &mut input);
+        let names = input[0];
+        ensure(input[1] == 0, 417, 1)?;
+        let mut i = 0;
+        while i < 6 * names {
+            env.push(0)?;
+            i = i + 1;
+        }
+        let mut at = typecheck::dimensions(&input, 2, &env, 1, &mut nodes, &mut types);
+        if tolerance(input[at], input[at + 1]) == 0 {
+            return typecheck::fail(&mut out, RewriteIssue::Tolerance, 0, 0, 0, 0);
+        }
+        at = parameters(&input, at + 2, &mut env, &mut types, &mut out);
+        if at == 0 {
+            return 0;
+        }
+        at = steps(&input, at, &mut env, &nodes, &mut types, &mut out);
+        if at == 0 {
+            return 0;
+        }
+        at = guard(&input, at, &env, &types, &mut out);
+        if at == 0 {
+            return 0;
+        }
+        ensure(at == input.len(), 417, at)?;
+        let bad = typecheck::mismatch(&nodes, &types, env[6 * names], env[6 * names + 1]);
+        if bad {
+            return typecheck::fail(&mut out, RewriteIssue::Result, 0, 0, 0, bad);
+        }
+        return 1;
+    }
+
+    fn same(data: &[u8], a: u32, b: u32) -> u32 {
+        let mut i = 0;
+        while data[a + i] {
+            if data[a + i] != data[b + i] {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return data[b + i] == 0;
+    }
+
+    fn seen(data: &[u8], items: &[u32], kind: u32, at: u32) -> u32 {
+        let mut i = 0;
+        while i < items.len() {
+            if data[items[i]] == kind {
+                if same(&data, items[i] + 1, at) {
+                    return 1;
+                }
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn fields(words: &mut Vec<u32>) -> u32 {
+        words.push(TuneTag::Name)?;
+        words.push_str("threads\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("rows_per_warp\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("tile_m\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("tile_n\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("tile_k\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("split_k\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("vec_bytes\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("unroll\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("stages\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("preload\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("min_blocks\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("max_regs\0")?;
+        words.push(TuneTag::Name)?;
+        words.push_str("smem\0")?;
+        return words.len();
+    }
+
+    fn properties(words: &mut Vec<u32>) -> u32 {
+        words.push(TuneTag::Property)?;
+        words.push_str("max_smem\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("sm_count\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("subgroup_size\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("l2_bytes\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("reg_file_per_sm\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("pdl_overlap\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("native_fp4_mma\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("native_fp8_mma\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("cp_async\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("tma\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("unified_memory\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("cooperative_matrix\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("arch\0")?;
+        words.push(TuneTag::Property)?;
+        words.push_str("id\0")?;
+        return words.len();
+    }
+
+    fn known(data: &[u8], tag: u32, at: u32, words: &[u32]) -> u32 {
+        let mut i = 0;
+        while i < words.len() {
+            if words[i] == tag {
+                if input::matches(&data, at, &words, i + 1) {
+                    return 1;
+                }
+            }
+            i = i + 1;
+            while words[i] {
+                i = i + 1;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn tune(data: &[u8], words: &mut Vec<u32>, items: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        fields(&mut words);
+        properties(&mut words);
+        let mut at = 3;
+        let mut params = 0;
+        let mut first = 0;
+        let mut rules = 0;
+        let mut position = 0;
+        let mut property = 0;
+        let mut open = 0;
+        while data[at] != TuneTag::End {
+            let tag = data[at];
+            ensure(tag <= TuneTag::Property, 417, at)?;
+            ensure(open == (tag == TuneTag::Value) + (tag == TuneTag::Close), 417, at)?;
+            if tag == TuneTag::Constraint {
+                rules = rules + 1;
+                property = 0;
+                position = 0;
+                at = at + 1;
+            } else {
+                let mut end = at + 1;
+                while data[end] {
+                    end = end + 1;
+                }
+                if tag <= TuneTag::Close {
+                    ensure(rules == 0, 417, at)?;
+                }
+                if tag == TuneTag::Param {
+                    if end == at + 1 {
+                        return typecheck::fail(&mut out, SpaceIssue::EmptyName, 0, params, 0, 0);
+                    }
+                    if seen(&data, &items, TuneTag::Param, at + 1) {
+                        return typecheck::fail(&mut out, SpaceIssue::DuplicateParam, 0, params, 0, 0);
+                    }
+                    params = params + 1;
+                    open = 1;
+                    items.push(at)?;
+                    first = items.len();
+                }
+                if tag == TuneTag::Value {
+                    items.push(at)?;
+                }
+                if tag == TuneTag::Close {
+                    open = 0;
+                    if first == items.len() {
+                        return typecheck::fail(&mut out, SpaceIssue::NoValues, 0, params - 1, 0, 0);
+                    }
+                    if end > at + 1 {
+                        let mut i = first;
+                        let mut found = 0;
+                        while i < items.len() {
+                            found = found + same(&data, items[i] + 1, at + 1);
+                            i = i + 1;
+                        }
+                        if found == 0 {
+                            return typecheck::fail(&mut out, SpaceIssue::DefaultOutsideValues, 0, params - 1, 0, 0);
+                        }
+                    }
+                }
+                if tag == TuneTag::Name {
+                    ensure((rules > 0) * (property == 0), 417, at)?;
+                    ensure(data[at + 1] == 110, 417, at)?;
+                    if known(&data, tag, at + 2, &words) + seen(&data, &items, TuneTag::Param, at + 2) + seen(&data, &items, TuneTag::Value, at + 1) == 0 {
+                        return typecheck::fail(&mut out, SpaceIssue::UnknownIdentifier, 0, rules - 1, position, 0);
+                    }
+                    position = position + 1;
+                }
+                if tag == TuneTag::Property {
+                    ensure(rules > 0, 417, at)?;
+                    if known(&data, tag, at + 1, &words) == 0 {
+                        return typecheck::fail(&mut out, SpaceIssue::UnknownTarget, 0, rules - 1, property, 0);
+                    }
+                    property = property + 1;
+                }
+                at = end + 1;
+            }
+        }
+        ensure((at + 1 == data.len()) * (open == 0), 417, at)?;
+        return 1;
+    }
+
+    fn check(data: &[u8], keywords: &mut Vec<u32>, tokens: &mut Vec<u32>, names: &mut Vec<u32>, seen: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(data.len() >= 4, 417, data.len())?;
+        ensure(data[2] <= 1, 417, 2)?;
+        out.push(32)?;
+        out.push(data[2])?;
+        let mut i = 0;
+        while i < 5 {
+            out.push(0)?;
+            i = i + 1;
+        }
+        if data[2] {
+            return tune(&data, &mut keywords, &mut tokens, &mut out);
+        }
+        return rewrite(&data, &mut keywords, &mut tokens, &mut names, &mut seen, &mut out);
+    }
+}

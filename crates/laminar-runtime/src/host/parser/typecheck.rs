@@ -59,7 +59,7 @@ impl WordExecutable {
                 (1, &kernel.dim_params)
             }
         };
-        let input = encoder.finish(op, params)?;
+        let input = encoder.finish([255, 84, op], params)?;
         let reply = self.run_parser(&input)?;
         let [31, tag, code, site, a, b, detail, payload @ ..] = reply.as_slice() else {
             return Err(invalid("invalid type checking header"));
@@ -83,23 +83,23 @@ impl WordExecutable {
 }
 
 #[derive(Default)]
-struct Encoder<'a> {
-    body: Vec<u32>,
-    dims: Vec<&'a DimExpr>,
+pub(super) struct Encoder<'a> {
+    pub body: Vec<u32>,
+    pub dims: Vec<&'a DimExpr>,
     symbols: BTreeMap<&'a str, u32>,
 }
 
-fn size(value: usize) -> Result<u32, ParseError> {
+pub(super) fn size(value: usize) -> Result<u32, ParseError> {
     u32::try_from(value).map_err(|_| ParseError::new(START, "definition is too large to check"))
 }
 
 /// Split a 64-bit size into its low and high words.
-fn halves(value: u64) -> [u32; 2] {
+pub(super) fn halves(value: u64) -> [u32; 2] {
     [value as u32, (value >> 32) as u32]
 }
 
 impl<'a> Encoder<'a> {
-    fn symbol(&mut self, name: &'a str) -> Result<u32, ParseError> {
+    pub fn symbol(&mut self, name: &'a str) -> Result<u32, ParseError> {
         let next = size(self.symbols.len())?;
         Ok(*self.symbols.entry(name).or_insert(next))
     }
@@ -110,12 +110,12 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    fn count(&mut self, count: usize) -> Result<(), ParseError> {
+    pub fn count(&mut self, count: usize) -> Result<(), ParseError> {
         self.body.push(size(count)?);
         Ok(())
     }
 
-    fn shape(&mut self, dtype: QuantEncoding, shape: &'a [DimExpr]) -> Result<(), ParseError> {
+    pub fn shape(&mut self, dtype: QuantEncoding, shape: &'a [DimExpr]) -> Result<(), ParseError> {
         let words = [dtype as u32, size(shape.len())?, size(self.dims.len())?];
         self.body.extend(words);
         self.dims.extend(shape);
@@ -256,7 +256,12 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    fn finish(&mut self, op: u8, params: &'a [DimParam]) -> Result<Vec<u8>, ParseError> {
+    /// Encode the header, names, parameters and dimensions before the body.
+    pub fn finish(
+        &mut self,
+        header: [u8; 3],
+        params: &'a [DimParam],
+    ) -> Result<Vec<u8>, ParseError> {
         let mut head = vec![0, size(params.len())?];
         for param in params {
             let [low, high] = halves(param.default.unwrap_or_default());
@@ -271,13 +276,13 @@ impl<'a> Encoder<'a> {
             head[start] = size((head.len() - start - 1) / 3)?;
         }
         head[0] = size(self.symbols.len())?;
-        let mut input = vec![255, 84, op];
+        let mut input = header.to_vec();
         input.extend(head.iter().chain(&self.body).flat_map(|w| w.to_le_bytes()));
         Ok(input)
     }
 
     /// Names in the order of their numbers.
-    fn names(&self) -> Vec<&'a str> {
+    pub fn names(&self) -> Vec<&'a str> {
         let mut names: Vec<_> = self.symbols.iter().map(|(name, id)| (*id, *name)).collect();
         names.sort_unstable();
         names.into_iter().map(|(_, name)| name).collect()
@@ -285,33 +290,36 @@ impl<'a> Encoder<'a> {
 }
 
 fn values(mut payload: &[u32], dims: &[&DimExpr]) -> Result<Vec<Vec<TensorType>>, ParseError> {
-    let short = || invalid("invalid inferred type count");
     let mut statements = Vec::new();
     while let [count, rest @ ..] = payload {
         payload = rest;
-        let mut types = Vec::new();
-        for _ in 0..*count {
-            let [dtype, rank, rest @ ..] = payload else {
-                return Err(short());
-            };
-            let (shape, rest) = rest.split_at_checked(*rank as usize).ok_or_else(short)?;
-            payload = rest;
-            let dtype = *ENCODINGS
-                .get(*dtype as usize)
-                .ok_or_else(|| invalid("invalid inferred encoding"))?;
-            let shape = shape
-                .iter()
-                .map(|&index| dims.get(index as usize).map(|&dim| dim.clone()))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| invalid("invalid inferred dimension"))?;
-            types.push(TensorType::new(shape, dtype));
-        }
-        statements.push(types);
+        let types = (0..*count).map(|_| inferred(&mut payload, dims));
+        statements.push(types.collect::<Result<_, _>>()?);
     }
     Ok(statements)
 }
 
-fn symbol(id: usize, names: &[&str]) -> Result<String, ParseError> {
+/// Take one inferred type from the front of a reply.
+pub(super) fn inferred(payload: &mut &[u32], dims: &[&DimExpr]) -> Result<TensorType, ParseError> {
+    let [dtype, rank, rest @ ..] = *payload else {
+        return Err(invalid("invalid inferred type count"));
+    };
+    let (shape, rest) = rest
+        .split_at_checked(*rank as usize)
+        .ok_or_else(|| invalid("invalid inferred type count"))?;
+    *payload = rest;
+    let dtype = *ENCODINGS
+        .get(*dtype as usize)
+        .ok_or_else(|| invalid("invalid inferred encoding"))?;
+    let shape = shape
+        .iter()
+        .map(|&index| dims.get(index as usize).map(|&dim| dim.clone()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| invalid("invalid inferred dimension"))?;
+    Ok(TensorType::new(shape, dtype))
+}
+
+pub(super) fn symbol(id: usize, names: &[&str]) -> Result<String, ParseError> {
     let name = names.get(id).ok_or_else(|| invalid("invalid name number"));
     name.map(|&name| name.to_owned())
 }
@@ -359,19 +367,23 @@ fn graph_issue(issue: [usize; 5], names: &[&str]) -> Result<Option<GraphIssue>, 
                 (4, 0) => MatchSite::Return(a),
                 _ => return Err(invalid("invalid mismatch position")),
             };
-            let mismatch = match detail {
-                0 => return Err(invalid("invalid type mismatch")),
-                1 => TypeMismatch::Dtype,
-                2 => TypeMismatch::Rank,
-                dim => TypeMismatch::Dim(dim - 3),
-            };
-            I::Mismatch(site, mismatch)
+            I::Mismatch(site, difference(detail)?)
         }
         [10, 0, stmt, binding, 0] => I::DuplicateBinding { stmt, binding },
         [11, 0, 0, 0, 0] => I::ReturnArity,
         [12, 0, a, 0, 0] => I::UndefinedReturn(a),
         _ => return Err(invalid("invalid graph type error")),
     }))
+}
+
+/// Decode the first difference between two types.
+pub(super) fn difference(detail: usize) -> Result<TypeMismatch, ParseError> {
+    Ok(match detail {
+        0 => return Err(invalid("invalid type mismatch")),
+        1 => TypeMismatch::Dtype,
+        2 => TypeMismatch::Rank,
+        dim => TypeMismatch::Dim(dim - 3),
+    })
 }
 
 fn kernel_issue(issue: [usize; 5], names: &[&str]) -> Result<Result<(), KernelIssue>, ParseError> {

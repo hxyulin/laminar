@@ -345,7 +345,7 @@ fn concrete_and_expanded_kernels_use_version_eleven() -> anyhow::Result<()> {
     let custom = format!("{PRELUDE}{KERNEL}");
     // Keep the version 10 router active while rejecting both new requests.
     let legacy = PARSER_SOURCE
-        .replacen("out.push(31)?;", "out.push(10)?;", 1)
+        .replacen("out.push(32)?;", "out.push(10)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 22, 945)?;",
@@ -410,7 +410,7 @@ kernel centered(act x: f32, out y: f32, param rows: u32, param cols: u32) {
     let check = ["check", "root.lam"];
     let saved = [check, LEXER, PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(31)?;", "out.push(11)?;", 1)
+        .replacen("out.push(32)?;", "out.push(11)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 24, 947)?;",
@@ -453,7 +453,7 @@ fn expanded_clauses_require_version_thirteen() -> anyhow::Result<()> {
     let expected = cli(path, &check, true);
     assert!(expected.contains("ok: kernel copy_f32"));
     let legacy = PARSER_SOURCE
-        .replacen("out.push(31)?;", "out.push(12)?;", 1)
+        .replacen("out.push(32)?;", "out.push(12)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 28, 949)?;",
@@ -508,7 +508,7 @@ fn expanded_schedules_require_version_fourteen() -> anyhow::Result<()> {
     let expected = cli(path, &args, true);
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(31)?;", "out.push(13)?;", 1)
+        .replacen("out.push(32)?;", "out.push(13)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 30, 951)?;",
@@ -565,7 +565,7 @@ fn imported_descriptors_and_tile_expressions_require_version_fifteen() -> anyhow
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let expected = cli(path, &args, true);
     let legacy = PARSER_SOURCE
-        .replacen("out.push(31)?;", "out.push(14)?;", 1)
+        .replacen("out.push(32)?;", "out.push(14)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 32, 953)?;",
@@ -665,9 +665,10 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
         (29, 83),
         (30, 84),
         (31, 85),
+        (32, 86),
     ] {
         let source = PARSER_SOURCE
-            .replacen("out.push(31)?;", &format!("out.push({version})?;"), 1)
+            .replacen("out.push(32)?;", &format!("out.push({version})?;"), 1)
             .replacen(
                 "request = src[1];",
                 &format!("request = src[1]; ensure(request < {limit}, 955)?;"),
@@ -732,9 +733,59 @@ fn saved_type_checker_applies_from_version_31() -> anyhow::Result<()> {
     save(path, "parser.json", &blocked, &[])?;
     let error = cli(path, &saved(&good), false);
     assert!(error.contains("check 957 failed"), "{error}");
-    let older = blocked.replacen("out.push(31)?;", "out.push(30)?;", 1);
+    let older = blocked.replacen("out.push(32)?;", "out.push(30)?;", 1);
     save(path, "parser.json", &older, &[])?;
     assert_eq!(cli(path, &saved(&good), true), checked);
+    Ok(())
+}
+
+#[test]
+fn saved_rule_checker_applies_from_version_32() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let rewrite = "rewrite r(x: Tensor<[N], f32>, y: Tensor<[N], f32>) { add(x, y) => add(y, x); }";
+    let kernel = "kernel k(act x: f32, out y: f32, param n: u32) {
+        map i in 0..n { y[i] = x[i]; }
+        tune { threads in [32, 64] default 64; where threads >= target.subgroup_size; }
+    }";
+    let bad = rewrite.replace("=> add(y, x)", "=> cast_quant(x, dtype = bf16)");
+    for (name, good, bad, message) in [
+        ("rewrite", rewrite, bad, "dtype mismatch"),
+        (
+            "tune",
+            kernel,
+            kernel.replace("subgroup_size", "subgroup"),
+            "target.subgroup",
+        ),
+    ] {
+        fs::write(path.join("good.lam"), good)?;
+        fs::write(path.join("bad.lam"), bad)?;
+        let checked = cli(path, &["check", "good.lam"], true);
+        let error = cli(path, &["check", "bad.lam"], false);
+        assert!(error.contains(message), "{error}");
+        let saved = |file| [&["check", file][..], &LEXER, &PARSER].concat();
+        save(
+            path,
+            "lexer.json",
+            include_str!("../../../host/compiler/lexer.lam"),
+            &[],
+        )?;
+        save(path, "parser.json", PARSER_SOURCE, &[])?;
+        assert_eq!(cli(path, &saved("good.lam"), true), checked);
+        assert_eq!(cli(path, &saved("bad.lam"), false), error);
+
+        let blocked = PARSER_SOURCE.replacen(
+            "request = src[1];",
+            "request = src[1]; ensure(request != 85, 958)?;",
+            1,
+        );
+        save(path, "parser.json", &blocked, &[])?;
+        let stopped = cli(path, &saved("good.lam"), false);
+        assert!(stopped.contains("check 958 failed"), "{name} {stopped}");
+        let older = blocked.replacen("out.push(32)?;", "out.push(31)?;", 1);
+        save(path, "parser.json", &older, &[])?;
+        assert_eq!(cli(path, &saved("good.lam"), true), checked, "{name}");
+    }
     Ok(())
 }
 

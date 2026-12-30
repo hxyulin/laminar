@@ -61,6 +61,7 @@ cp "$root/host/compiler/parser/text.lam" "$work/text.lam"
 cp "$root/host/compiler/parser/expand.lam" "$work/expand.lam"
 cp "$root/host/compiler/parser/assemble.lam" "$work/assemble.lam"
 cp "$root/host/compiler/parser/typecheck.lam" "$work/typecheck.lam"
+cp "$root/host/compiler/parser/rules.lam" "$work/rules.lam"
 "$cli" host "$work/verify.lam" --compiler-bytecode "$work/first.json" --emit-bytecode > "$work/first-verifier.json"
 if (( native )); then
     cp "$root/host/compiler/keel.lam" "$work/keel.lam"
@@ -84,7 +85,8 @@ run_stage() {
             --module "$work/inline_plan.lam" --module "$work/signatures.lam" \
             --module "$work/constant.lam" --module "$work/values.lam" \
             --module "$work/specialize.lam" --module "$work/text.lam" --module "$work/expand.lam" \
-            --module "$work/assemble.lam" --module "$work/typecheck.lam" "$@"
+            --module "$work/assemble.lam" --module "$work/typecheck.lam" \
+            --module "$work/rules.lam" "$@"
     fi
     if (( native )); then
         set -- --lowerer-bytecode "$work/$stage-lowerer.json" "$@"
@@ -466,6 +468,18 @@ fi
 result=$(run_stage third "$work/parser.lam" --input '[255,84,0,4,0,0,0,1,0,0,0,2,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,3,0,0,0,1,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,6,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0]')
 if [[ $result != '[31,0,0,0,0,0,0,1,1,1,1]' ]]; then
     echo "Unexpected graph types $result" >&2
+    exit 1
+fi
+# Check neg(x) => x where rank(x) == 1. The call has the type of x.
+result=$(run_stage third "$work/parser.lam" --input '[255,85,0,2,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,2,0,0,0,3,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,5,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,2,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0]')
+if [[ $result != '[32,0,0,0,0,0,0,1,1,0]' ]]; then
+    echo "Unexpected rewrite types $result" >&2
+    exit 1
+fi
+# The constraint uses the declared name knob and the unknown property tmas.
+result=$(run_stage third "$work/parser.lam" --input '[255,85,1,1,107,110,111,98,0,2,105,51,50,0,2,105,54,52,0,3,105,54,52,0,4,5,110,107,110,111,98,0,6,116,109,97,115,0,0]')
+if [[ $result != '[32,1,6,0,0,0,0]' ]]; then
+    echo "Unexpected tuning space check $result" >&2
     exit 1
 fi
 

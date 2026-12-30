@@ -10,10 +10,11 @@
 //!   ([`crate::graph::plan_memory`]).
 
 pub(super) mod check;
+pub(super) mod rewrite;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::ensure;
 
 #[cfg(feature = "graph")]
 use crate::dsl::ArgRole;
@@ -30,22 +31,20 @@ use crate::{
 };
 
 #[cfg(feature = "reference-eval")]
-use super::graph_ast::RewriteVerifyReport;
+use super::graph_ast::{PatternExpr, RewriteParamType, RewriteVerifyReport};
 use super::{
-    graph_ast::{
-        GraphAttrValue, GraphDef, LamModule, PatternExpr, RewriteCmpOp, RewriteDef, RewriteGuard,
-        RewriteParamType,
-    },
+    graph_ast::{GraphDef, LamModule, RewriteDef},
     types::TensorType,
 };
 
 #[cfg(feature = "graph")]
 use super::graph_ast::GraphStmt;
 #[cfg(any(feature = "graph", feature = "reference-eval"))]
-use super::types::DimExpr;
+use super::{graph_ast::GraphAttrValue, types::DimExpr};
 use check::TypeChecker;
 #[cfg(feature = "graph")]
 use check::{attr_dim, attr_encoding};
+use rewrite::RuleChecker;
 
 /// Result of statically type-checking a [`GraphDef`].
 #[derive(Clone, Debug)]
@@ -60,18 +59,27 @@ pub struct CheckedGraph {
 
 /// Type-checks every `type` alias, `kernel`, `graph`, and `rewrite` in a [`LamModule`].
 pub fn typecheck_module(module: &LamModule) -> anyhow::Result<Vec<CheckedGraph>> {
-    typecheck_module_with(module, None)
+    typecheck_module_with(module, Checkers::default())
 }
 
-/// Like [`typecheck_module`], but check graphs and intrinsic kernels with the
-/// supplied checker. Rewrites and tuning spaces always use the Rust rules.
+/// Replacements for parts of the Rust type checker. `None` selects Rust.
+#[derive(Clone, Copy, Default)]
+pub struct Checkers<'a> {
+    /// Check graphs and intrinsic kernels.
+    pub types: Option<&'a TypeChecker<'a>>,
+    /// Check rewrites and tuning spaces.
+    pub rules: Option<&'a RuleChecker<'a>>,
+}
+
+/// Like [`typecheck_module`], but with the supplied checkers. Kernels without an
+/// intrinsic body always use the Rust rules.
 ///
 /// # Errors
 ///
-/// Returns the first error in the module, or a failure of the checker itself.
+/// Returns the first error in the module, or a failure of a checker itself.
 pub fn typecheck_module_with(
     module: &LamModule,
-    checker: Option<&TypeChecker<'_>>,
+    checkers: Checkers<'_>,
 ) -> anyhow::Result<Vec<CheckedGraph>> {
     let mut alias_names = BTreeSet::new();
     for ta in &module.type_aliases {
@@ -89,7 +97,7 @@ pub fn typecheck_module_with(
             "duplicate kernel definition `{}` in module",
             k.name
         );
-        typecheck_kernel_with(k, checker)?;
+        typecheck_kernel_with(k, checkers)?;
     }
 
     let mut graph_names = BTreeSet::new();
@@ -100,7 +108,11 @@ pub fn typecheck_module_with(
             "duplicate graph definition `{}` in module",
             g.name
         );
-        graphs.push(check::check_graph(g, module_abi(&module.kernels), checker)?);
+        graphs.push(check::check_graph(
+            g,
+            module_abi(&module.kernels),
+            checkers.types,
+        )?);
     }
 
     let mut rewrite_names = BTreeSet::new();
@@ -110,7 +122,7 @@ pub fn typecheck_module_with(
             "duplicate rewrite definition `{}` in module",
             rw.name
         );
-        typecheck_rewrite(rw)?;
+        rewrite::check_rewrite(rw, checkers.rules)?;
     }
     Ok(graphs)
 }
@@ -118,20 +130,17 @@ pub fn typecheck_module_with(
 /// Statically type-checks a [`KernelProgram`]'s symbolic dimensions, shaped tensor parameters,
 /// and launch grid expressions.
 pub fn typecheck_kernel(program: &KernelProgram) -> anyhow::Result<()> {
-    typecheck_kernel_with(program, None)
+    typecheck_kernel_with(program, Checkers::default())
 }
 
-fn typecheck_kernel_with(
-    program: &KernelProgram,
-    checker: Option<&TypeChecker<'_>>,
-) -> anyhow::Result<()> {
+fn typecheck_kernel_with(program: &KernelProgram, checkers: Checkers<'_>) -> anyhow::Result<()> {
     if let Some(tune) = &program.tune_space {
-        tune.validate_definitions(&program.name)?;
+        rewrite::check_tune(&program.name, tune, checkers.rules)?;
     }
     let KernelBody::Custom(custom) = &program.body else {
         return program.validate_structural();
     };
-    check::check_kernel(&program.name, custom, checker)
+    check::check_kernel(&program.name, custom, checkers.types)
 }
 
 /// Statically type-checks a [`GraphDef`] against canonical graph operators and optional
@@ -470,302 +479,7 @@ pub fn lower_checked_graph_to_ir(checked: &CheckedGraph) -> anyhow::Result<Model
 ///   (and every tensor variable referenced in `rhs` / `guard` is also bound in `params`/`lhs`).
 /// - Both `lhs` and `rhs` infer well-typed shapes & dtypes that match exactly.
 pub fn typecheck_rewrite(rw: &RewriteDef) -> anyhow::Result<TensorType> {
-    ensure!(
-        rw.max_abs_tol.is_finite() && rw.max_abs_tol >= 0.0,
-        "rewrite `{}`: max_abs_tol must be finite and >= 0.0, found {}",
-        rw.name,
-        rw.max_abs_tol
-    );
-
-    let mut tensor_env: BTreeMap<String, TensorType> = BTreeMap::new();
-    let mut scalar_env: BTreeMap<String, RewriteParamType> = BTreeMap::new();
-    let mut all_params = BTreeSet::new();
-    let mut declared_dims = BTreeSet::new();
-
-    for p in &rw.params {
-        ensure!(
-            all_params.insert(p.name.clone()),
-            "rewrite `{}`: duplicate parameter `{}`",
-            rw.name,
-            p.name
-        );
-        match &p.ty {
-            RewriteParamType::Tensor { ty, .. } => {
-                ensure!(
-                    !ty.shape.is_empty(),
-                    "rewrite `{}`: tensor parameter `{}` has empty shape `[]`",
-                    rw.name,
-                    p.name
-                );
-                for dim in &ty.shape {
-                    let mut syms = Vec::new();
-                    dim.collect_syms(&mut syms);
-                    declared_dims.extend(syms);
-                }
-                tensor_env.insert(p.name.clone(), ty.clone());
-            }
-            RewriteParamType::Scalar(_) | RewriteParamType::Bool => {
-                scalar_env.insert(p.name.clone(), p.ty.clone());
-            }
-        }
-    }
-
-    let mut lhs_vars = BTreeSet::new();
-    let lhs_ty = infer_pattern_type(
-        &rw.name,
-        "lhs",
-        &rw.lhs,
-        &tensor_env,
-        &scalar_env,
-        &declared_dims,
-        &mut lhs_vars,
-    )?;
-
-    let mut rhs_vars = BTreeSet::new();
-    let rhs_ty = infer_pattern_type(
-        &rw.name,
-        "rhs",
-        &rw.rhs,
-        &tensor_env,
-        &scalar_env,
-        &declared_dims,
-        &mut rhs_vars,
-    )?;
-
-    for v in &rhs_vars {
-        ensure!(
-            lhs_vars.contains(v) || all_params.contains(v),
-            "rewrite `{}`: rhs references unbound variable `{v}`",
-            rw.name
-        );
-    }
-
-    if let Some(guard) = &rw.guard {
-        check_rewrite_guard(&rw.name, guard, &tensor_env)?;
-    }
-
-    let defaults = BTreeMap::new();
-    lhs_ty.check_matches(
-        &rhs_ty,
-        &defaults,
-        &format!("rewrite `{}` lhs vs rhs type mismatch", rw.name),
-    )?;
-    Ok(lhs_ty)
-}
-
-fn check_rewrite_guard(
-    rw_name: &str,
-    guard: &RewriteGuard,
-    tensor_env: &BTreeMap<String, TensorType>,
-) -> anyhow::Result<()> {
-    match guard {
-        RewriteGuard::MaxAbsErrLe(tol) => {
-            ensure!(
-                tol.is_finite() && *tol >= 0.0,
-                "rewrite `{rw_name}`: guard `max_abs_err <= {tol}` must be finite and >= 0"
-            );
-            Ok(())
-        }
-        RewriteGuard::DtypeCmp { var, eq, dtype } => {
-            let Some(tt) = tensor_env.get(var) else {
-                bail!("rewrite `{rw_name}`: guard references unbound tensor variable `{var}`");
-            };
-            if *eq && tt.dtype != *dtype {
-                bail!(
-                    "rewrite `{rw_name}`: guard `dtype({var}) == {dtype}` contradicts declared type `{tt}`"
-                );
-            }
-            if !*eq && tt.dtype == *dtype {
-                bail!(
-                    "rewrite `{rw_name}`: guard `dtype({var}) != {dtype}` contradicts declared type `{tt}`"
-                );
-            }
-            Ok(())
-        }
-        RewriteGuard::RankCmp { var, op, rank } => {
-            let Some(tt) = tensor_env.get(var) else {
-                bail!("rewrite `{rw_name}`: guard references unbound tensor variable `{var}`");
-            };
-            let actual = tt.rank();
-            let ok = match op {
-                RewriteCmpOp::Eq => actual == *rank,
-                RewriteCmpOp::Ne => actual != *rank,
-                RewriteCmpOp::Lt => actual < *rank,
-                RewriteCmpOp::Le => actual <= *rank,
-                RewriteCmpOp::Gt => actual > *rank,
-                RewriteCmpOp::Ge => actual >= *rank,
-            };
-            ensure!(
-                ok,
-                "rewrite `{rw_name}`: guard `rank({var}) {} {rank}` contradicts declared rank {actual}",
-                op.as_str()
-            );
-            Ok(())
-        }
-        RewriteGuard::And(a, b) | RewriteGuard::Or(a, b) => {
-            check_rewrite_guard(rw_name, a, tensor_env)?;
-            check_rewrite_guard(rw_name, b, tensor_env)
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Recursive pattern type inference covering canonical algebraic and fusion operators."
-)]
-fn infer_pattern_type(
-    rw_name: &str,
-    side: &str,
-    expr: &PatternExpr,
-    tensor_env: &BTreeMap<String, TensorType>,
-    scalar_env: &BTreeMap<String, RewriteParamType>,
-    declared_dims: &BTreeSet<String>,
-    used_vars: &mut BTreeSet<String>,
-) -> anyhow::Result<TensorType> {
-    match expr {
-        PatternExpr::Var(name) => {
-            let Some(ty) = tensor_env.get(name) else {
-                bail!("rewrite `{rw_name}` ({side}): unbound tensor variable `{name}`");
-            };
-            used_vars.insert(name.clone());
-            Ok(ty.clone())
-        }
-        PatternExpr::Call { op, args, attrs } => {
-            for (k, v) in attrs {
-                if let GraphAttrValue::Dim(dim) = v {
-                    let mut syms = Vec::new();
-                    dim.collect_syms(&mut syms);
-                    for sym in syms {
-                        ensure!(
-                            scalar_env.contains_key(&sym) || declared_dims.contains(&sym),
-                            "rewrite `{rw_name}` ({side}): attribute `{k}` on `{op}` references unbound symbol `{sym}`"
-                        );
-                        used_vars.insert(sym);
-                    }
-                }
-            }
-
-            let mut arg_tys = Vec::with_capacity(args.len());
-            for arg in args {
-                arg_tys.push(infer_pattern_type(
-                    rw_name,
-                    side,
-                    arg,
-                    tensor_env,
-                    scalar_env,
-                    declared_dims,
-                    used_vars,
-                )?);
-            }
-
-            let defaults = BTreeMap::new();
-            let ctx = format!("rewrite `{rw_name}` ({side}) op `{op}`");
-            match op.as_str() {
-                "add" | "sub" | "mul" | "silu_mul" | "swiglu" => {
-                    ensure!(arg_tys.len() == 2, "{ctx}: expects 2 tensor args");
-                    arg_tys[0].check_matches(&arg_tys[1], &defaults, &ctx)?;
-                    Ok(arg_tys[0].clone())
-                }
-                "neg" | "silu" | "gelu" => {
-                    ensure!(arg_tys.len() == 1, "{ctx}: expects 1 tensor arg");
-                    Ok(arg_tys[0].clone())
-                }
-                "rms_norm" => {
-                    ensure!(arg_tys.len() == 2, "{ctx}: expects 2 args (x, w)");
-                    let x = &arg_tys[0];
-                    let w = &arg_tys[1];
-                    ensure!(w.rank() == 1, "{ctx}: weight must be rank-1 `[H]`");
-                    let x_last = x.shape.last().context("empty x shape")?;
-                    ensure!(
-                        x_last.equivalent(&w.shape[0], &defaults),
-                        "{ctx}: hidden dim mismatch: x has `{x_last}`, weight has `{}`",
-                        w.shape[0]
-                    );
-                    Ok(x.clone())
-                }
-                "post_norm_add_rmsnorm" => {
-                    ensure!(
-                        arg_tys.len() == 3 || arg_tys.len() == 4,
-                        "{ctx}: expects 3 args (res, x, w_post) or 4 args (res, x, w_post, w_next)"
-                    );
-                    let res = &arg_tys[0];
-                    let x = &arg_tys[1];
-                    let w = &arg_tys[2];
-                    res.check_matches(x, &defaults, &format!("{ctx}: res vs x mismatch"))?;
-                    ensure!(w.rank() == 1, "{ctx}: weight must be rank-1 `[H]`");
-                    let x_last = x.shape.last().context("empty x shape")?;
-                    ensure!(
-                        x_last.equivalent(&w.shape[0], &defaults),
-                        "{ctx}: hidden dim mismatch: x has `{x_last}`, weight has `{}`",
-                        w.shape[0]
-                    );
-                    if let Some(w_next) = arg_tys.get(3) {
-                        w_next.check_matches(w, &defaults, &format!("{ctx}: w_next mismatch"))?;
-                    }
-                    Ok(res.clone())
-                }
-                "linear" | "lm_head" => {
-                    ensure!(
-                        arg_tys.len() == 2 || arg_tys.len() == 3,
-                        "{ctx}: expects 2 or 3 args (x, w[, bias])"
-                    );
-                    let x = &arg_tys[0];
-                    let w = &arg_tys[1];
-                    ensure!(
-                        x.rank() >= 2 && w.rank() == 2,
-                        "{ctx}: expects x rank >= 2 and weight `[N, K]`"
-                    );
-                    let x_k = x.shape.last().context("empty x shape")?;
-                    ensure!(
-                        x_k.equivalent(&w.shape[1], &defaults),
-                        "{ctx}: inner dim K mismatch: x has `{x_k}`, weight has `{}`",
-                        w.shape[1]
-                    );
-                    let mut out_shape = x.shape[..x.shape.len() - 1].to_vec();
-                    out_shape.push(w.shape[0].clone());
-                    let out_dtype = attrs
-                        .get("out_dtype")
-                        .and_then(|v| match v {
-                            GraphAttrValue::Encoding(e) => Some(*e),
-                            _ => None,
-                        })
-                        .unwrap_or(x.dtype);
-                    Ok(TensorType::new(out_shape, out_dtype))
-                }
-                "swiglu_linear" => {
-                    ensure!(
-                        arg_tys.len() == 3,
-                        "{ctx}: expects 3 args (x, w_gate, w_up)"
-                    );
-                    let x = &arg_tys[0];
-                    let wg = &arg_tys[1];
-                    let wu = &arg_tys[2];
-                    ensure!(
-                        wg.rank() == 2 && wu.rank() == 2,
-                        "{ctx}: weights must be `[I, H]`"
-                    );
-                    wg.check_matches(wu, &defaults, &format!("{ctx}: w_gate vs w_up mismatch"))?;
-                    let x_k = x.shape.last().context("empty x shape")?;
-                    ensure!(
-                        x_k.equivalent(&wg.shape[1], &defaults),
-                        "{ctx}: hidden dim mismatch: x has `{x_k}`, weight has `{}`",
-                        wg.shape[1]
-                    );
-                    let mut out_shape = x.shape[..x.shape.len() - 1].to_vec();
-                    out_shape.push(wg.shape[0].clone());
-                    Ok(TensorType::new(out_shape, x.dtype))
-                }
-                "cast_quant" => {
-                    ensure!(arg_tys.len() == 1, "{ctx}: expects 1 arg");
-                    let Some(GraphAttrValue::Encoding(dst)) = attrs.get("dtype") else {
-                        bail!("{ctx}: requires `dtype = <enc>`");
-                    };
-                    Ok(TensorType::new(arg_tys[0].shape.clone(), *dst))
-                }
-                other => bail!("{ctx}: unsupported pattern operator `{other}`"),
-            }
-        }
-    }
+    rewrite::check_rewrite(rw, None)
 }
 
 #[cfg(feature = "reference-eval")]

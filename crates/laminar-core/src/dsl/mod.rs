@@ -337,8 +337,8 @@ pub use stdlib::{
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
 pub use tiled_gemm_ir::{OutputFusion, TiledGemmSpec, TiledGemmSwizzle};
 pub use tune::{
-    KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
-    TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
+    KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneIssue,
+    TuneParam, TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
 };
 pub use utility_ir::{UtilityOp, UtilitySpec};
 

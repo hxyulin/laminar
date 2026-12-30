@@ -592,6 +592,17 @@ impl TuneConstraint {
         Self { expr }
     }
 
+    /// Names of the parameters and of the target properties in this constraint.
+    /// Each list keeps the order of first use.
+    #[must_use]
+    pub fn references(&self) -> (Vec<String>, Vec<String>) {
+        let mut names = Vec::new();
+        self.expr.collect_params(&mut names);
+        let mut props = Vec::new();
+        self.expr.collect_target_props(&mut props);
+        (names, props)
+    }
+
     /// Evaluates whether this constraint is satisfied at `point` under optional `target`.
     #[must_use]
     pub fn is_satisfied(
@@ -623,6 +634,33 @@ pub struct TuneSpace {
     /// Legal-schedule boolean predicates referencing tune params, schedule fields, and `target.*`.
     #[serde(default)]
     pub constraints: Vec<TuneConstraint>,
+}
+
+/// First error in the definitions of a [`TuneSpace`]. Numbers are positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuneIssue {
+    /// A parameter has a blank name.
+    EmptyName(usize),
+    /// A parameter repeats an earlier name.
+    DuplicateParam(usize),
+    /// A parameter has no values.
+    NoValues(usize),
+    /// A default is not one of the values.
+    DefaultOutsideValues(usize),
+    /// A constraint uses an unknown name.
+    UnknownIdentifier {
+        /// Position of the constraint.
+        constraint: usize,
+        /// Position in the names of [`TuneConstraint::references`].
+        name: usize,
+    },
+    /// A constraint uses an unknown target property.
+    UnknownTarget {
+        /// Position of the constraint.
+        constraint: usize,
+        /// Position in the properties of [`TuneConstraint::references`].
+        property: usize,
+    },
 }
 
 impl TuneSpace {
@@ -660,54 +698,102 @@ impl TuneSpace {
     /// Validates parameter uniqueness, non-empty domains, defaults, and identifier hygiene
     /// across all `where` constraints.
     pub fn validate_definitions(&self, context_name: &str) -> anyhow::Result<()> {
+        let Err(issue) = self.check_definitions() else {
+            return Ok(());
+        };
+        match self.describe_issue(context_name, issue) {
+            Some(message) => bail!(message),
+            None => bail!("invalid tuning space decision"),
+        }
+    }
+
+    fn check_definitions(&self) -> Result<(), TuneIssue> {
         let mut declared = BTreeSet::new();
-        for param in &self.params {
-            ensure!(
-                !param.name.trim().is_empty(),
-                "kernel `{context_name}`: tune parameter name must not be empty"
-            );
-            ensure!(
-                declared.insert(param.name.clone()),
-                "kernel `{context_name}`: duplicate tune parameter `{}`",
-                param.name
-            );
-            ensure!(
-                !param.values.is_empty(),
-                "kernel `{context_name}`: tune parameter `{}` must declare at least one value",
-                param.name
-            );
-            if let Some(default_val) = &param.default {
-                ensure!(
-                    param.values.contains(default_val),
-                    "kernel `{context_name}`: tune parameter `{}` default `{default_val}` is not in its value list",
-                    param.name
-                );
+        for (index, param) in self.params.iter().enumerate() {
+            if param.name.trim().is_empty() {
+                return Err(TuneIssue::EmptyName(index));
+            }
+            if !declared.insert(param.name.clone()) {
+                return Err(TuneIssue::DuplicateParam(index));
+            }
+            if param.values.is_empty() {
+                return Err(TuneIssue::NoValues(index));
+            }
+            if let Some(default) = &param.default
+                && !param.values.contains(default)
+            {
+                return Err(TuneIssue::DefaultOutsideValues(index));
             }
         }
-
-        let ident_values = self.declared_ident_values();
-        for (idx, constraint) in self.constraints.iter().enumerate() {
-            let mut refs = Vec::new();
-            constraint.expr.collect_params(&mut refs);
-            for ident in refs {
-                ensure!(
-                    declared.contains(&ident)
-                        || KNOWN_SCHEDULE_FIELDS.contains(&ident.as_str())
-                        || ident_values.contains(&ident),
-                    "kernel `{context_name}`: unknown identifier `{ident}` in tune `where` constraint #{idx} (`{constraint}`)"
-                );
+        declared.append(&mut self.declared_ident_values());
+        for (constraint, rule) in self.constraints.iter().enumerate() {
+            let (names, props) = rule.references();
+            let unknown = names.iter().position(|name| {
+                !declared.contains(name) && !KNOWN_SCHEDULE_FIELDS.contains(&name.as_str())
+            });
+            if let Some(name) = unknown {
+                return Err(TuneIssue::UnknownIdentifier { constraint, name });
             }
-            let mut props = Vec::new();
-            constraint.expr.collect_target_props(&mut props);
-            for prop in props {
-                ensure!(
-                    KNOWN_TARGET_PROPS.contains(&prop.as_str()),
-                    "kernel `{context_name}`: unknown target property `target.{prop}` in tune `where` constraint #{idx}; valid properties: {}",
-                    KNOWN_TARGET_PROPS.join(", ")
-                );
+            let unknown = props
+                .iter()
+                .position(|prop| !KNOWN_TARGET_PROPS.contains(&prop.as_str()));
+            if let Some(property) = unknown {
+                return Err(TuneIssue::UnknownTarget {
+                    constraint,
+                    property,
+                });
             }
         }
         Ok(())
+    }
+
+    /// Diagnostic for an issue, or `None` when it names something that does not exist.
+    #[must_use]
+    pub fn describe_issue(&self, context_name: &str, issue: TuneIssue) -> Option<String> {
+        let problem = match issue {
+            TuneIssue::EmptyName(index) => {
+                self.params.get(index)?;
+                "tune parameter name must not be empty".to_owned()
+            }
+            TuneIssue::DuplicateParam(index) => {
+                format!(
+                    "duplicate tune parameter `{}`",
+                    self.params.get(index)?.name
+                )
+            }
+            TuneIssue::NoValues(index) => format!(
+                "tune parameter `{}` must declare at least one value",
+                self.params.get(index)?.name
+            ),
+            TuneIssue::DefaultOutsideValues(index) => {
+                let param = self.params.get(index)?;
+                format!(
+                    "tune parameter `{}` default `{}` is not in its value list",
+                    param.name,
+                    param.default.as_ref()?
+                )
+            }
+            TuneIssue::UnknownIdentifier { constraint, name } => {
+                let rule = self.constraints.get(constraint)?;
+                format!(
+                    "unknown identifier `{}` in tune `where` constraint #{constraint} (`{rule}`)",
+                    rule.references().0.get(name)?
+                )
+            }
+            TuneIssue::UnknownTarget {
+                constraint,
+                property,
+            } => format!(
+                "unknown target property `target.{}` in tune `where` constraint #{constraint}; valid properties: {}",
+                self.constraints
+                    .get(constraint)?
+                    .references()
+                    .1
+                    .get(property)?,
+                KNOWN_TARGET_PROPS.join(", ")
+            ),
+        };
+        Some(format!("kernel `{context_name}`: {problem}"))
     }
 
     /// Checks whether a candidate `point` lies in the parameter domains and satisfies all

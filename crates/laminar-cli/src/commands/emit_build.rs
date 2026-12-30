@@ -15,7 +15,7 @@ use laminar_core::{
     dsl::{KernelProgram, KernelStdlib, TargetArch},
     graph,
     lang::{
-        LamModule, format_lam_module, lower_checked_graph_to_ir, parser::Frontend,
+        Checkers, LamModule, format_lam_module, lower_checked_graph_to_ir, parser::Frontend,
         typecheck_module, typecheck_module_with,
     },
 };
@@ -264,8 +264,11 @@ pub(crate) fn run_check_with_options(
             );
         };
 
-        let checker = frontend.and_then(|frontend| frontend.type_checker);
-        let checked_graphs = typecheck_module_with(&module, checker)?;
+        let checkers = frontend.map_or_else(Checkers::default, |frontend| Checkers {
+            types: frontend.type_checker,
+            rules: frontend.rule_checker,
+        });
+        let checked_graphs = typecheck_module_with(&module, checkers)?;
 
         for func in &module.functions {
             println!(
