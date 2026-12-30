@@ -47,6 +47,7 @@ use check::TypeChecker;
 use check::{attr_dim, attr_encoding};
 use rewrite::RuleChecker;
 use spec::SpecChecker;
+pub use spec::check_intrinsic;
 
 /// Result of statically type-checking a [`GraphDef`].
 #[derive(Clone, Debug)]
@@ -71,7 +72,7 @@ pub struct Checkers<'a> {
     pub types: Option<&'a TypeChecker<'a>>,
     /// Check rewrites and tuning spaces.
     pub rules: Option<&'a RuleChecker<'a>>,
-    /// Check `scan` and `contract` bodies.
+    /// Check the structure of descriptor and intrinsic bodies.
     pub specs: Option<&'a SpecChecker<'a>>,
 }
 

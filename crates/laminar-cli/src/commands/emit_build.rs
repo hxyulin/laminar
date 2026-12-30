@@ -15,8 +15,8 @@ use laminar_core::{
     dsl::{KernelProgram, KernelStdlib, TargetArch},
     graph,
     lang::{
-        Checkers, LamModule, format_lam_module, lower_checked_graph_to_ir, parser::Frontend,
-        typecheck_module, typecheck_module_with,
+        Checkers, LamModule, check_intrinsic, format_lam_module, lower_checked_graph_to_ir,
+        parser::Frontend, typecheck_module, typecheck_module_with,
     },
 };
 
@@ -292,6 +292,7 @@ pub(crate) fn run_check_with_options(
         }
 
         for program in &module.kernels {
+            check_intrinsic(program, checkers)?;
             if let Some(target_arch) = arch {
                 program.validate(target_arch)?;
                 let smem = program.schedule.estimate_smem_bytes(&program.body);

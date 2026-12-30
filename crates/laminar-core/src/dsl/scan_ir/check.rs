@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, error::Error, fmt};
 
 use super::{ScanExecMode as Mode, ScanKind, ScanSpec};
 use crate::dsl::{
-    epilogue_expr::{TileExpr, TileParam},
+    epilogue_expr::{IndexExpr, IndexName, TileExpr, TileParam},
     spec::QuantEncoding,
 };
 
@@ -37,11 +37,15 @@ pub enum ScanField {
     Batch,
     /// `window`
     Window,
+    /// `input_stride`
+    InputStride,
+    /// `save_snapshots`
+    SaveSnapshots,
 }
 
 impl ScanField {
     /// Every field, in the order in which they are checked.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Input,
         Self::Channels,
         Self::Weight,
@@ -55,12 +59,19 @@ impl ScanField {
         Self::Rows,
         Self::Batch,
         Self::Window,
+        Self::InputStride,
+        Self::SaveSnapshots,
     ];
 
     const fn is_scalar(self) -> bool {
         matches!(
             self,
-            Self::Channels | Self::Rows | Self::Batch | Self::Window
+            Self::Channels
+                | Self::Rows
+                | Self::Batch
+                | Self::Window
+                | Self::InputStride
+                | Self::SaveSnapshots
         )
     }
 
@@ -79,6 +90,8 @@ impl ScanField {
             Self::Rows => "rows",
             Self::Batch => "batch",
             Self::Window => "window",
+            Self::InputStride => "input_stride",
+            Self::SaveSnapshots => "save_snapshots",
         }
     }
 
@@ -99,6 +112,8 @@ impl ScanField {
             Self::Rows => spec.rows_param.as_deref(),
             Self::Batch => spec.batch_param.as_deref(),
             Self::Window => spec.window_param.as_deref(),
+            Self::InputStride => spec.input_stride_param.as_deref(),
+            Self::SaveSnapshots => spec.save_snapshots_param.as_deref(),
         }
     }
 }
@@ -134,6 +149,10 @@ pub enum ScanIssue {
     UnknownScalar(String),
     /// The epilogue reads a variable other than `acc`.
     UnknownVariable(String),
+    /// An index in the epilogue reads an undeclared scalar.
+    UnknownIndex(String),
+    /// An index in the epilogue reads a loop variable.
+    LoopVariable(String),
     /// The epilogue contains a reduction.
     Reduction,
 }
@@ -199,6 +218,14 @@ impl fmt::Display for ScanIssue {
             Self::UnknownVariable(name) => {
                 write!(f, "scan epilogue references unknown variable `{name}`")
             }
+            Self::UnknownIndex(name) => write!(
+                f,
+                "scan epilogue index references undeclared scalar `{name}`"
+            ),
+            Self::LoopVariable(name) => write!(
+                f,
+                "scan epilogue index cannot reference loop variable `{name}`"
+            ),
             Self::Reduction => f.write_str("scan epilogue cannot contain CTA-wide reductions"),
         }
     }
@@ -319,16 +346,36 @@ impl ScanSpec {
     }
 }
 
+fn check_buffer(name: &str, names: &Names<'_>) -> Result<(), ScanIssue> {
+    ensure(names.buffers.contains(name), || {
+        ScanIssue::UnknownBuffer(name.to_owned())
+    })
+}
+
+fn check_index(index: &IndexExpr, names: &Names<'_>) -> Result<(), ScanIssue> {
+    index.try_for_each_name(&mut |name| match name {
+        IndexName::Param(name) => ensure(names.scalars.contains(name), || {
+            ScanIssue::UnknownIndex(name.to_owned())
+        }),
+        IndexName::LoopVar(name) => Err(ScanIssue::LoopVariable(name.to_owned())),
+        IndexName::Load(buf) | IndexName::NonNull(buf) => check_buffer(buf, names),
+    })
+}
+
 fn check_epilogue(expr: &TileExpr, names: &Names<'_>) -> Result<(), ScanIssue> {
     match expr {
         TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } => Err(ScanIssue::TileLoad),
-        TileExpr::LoadScalar { buf, .. } => ensure(names.buffers.contains(buf.as_str()), || {
-            ScanIssue::UnknownBuffer(buf.clone())
-        }),
-        TileExpr::LoadScalarOpt { buf, default, .. } => {
-            ensure(names.buffers.contains(buf.as_str()), || {
-                ScanIssue::UnknownBuffer(buf.clone())
-            })?;
+        TileExpr::LoadScalar { buf, index } => {
+            check_buffer(buf, names)?;
+            check_index(index, names)
+        }
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => {
+            check_buffer(buf, names)?;
+            check_index(index, names)?;
             check_epilogue(default, names)
         }
         TileExpr::Select {
@@ -344,7 +391,8 @@ fn check_epilogue(expr: &TileExpr, names: &Names<'_>) -> Result<(), ScanIssue> {
             ScanIssue::UnknownScalar(name.clone())
         }),
         TileExpr::Var(name) => ensure(name == "acc", || ScanIssue::UnknownVariable(name.clone())),
-        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) | TileExpr::IndexAsF32(_) => Ok(()),
+        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => Ok(()),
+        TileExpr::IndexAsF32(index) => check_index(index, names),
         TileExpr::Unary { operand, .. } => check_epilogue(operand, names),
         TileExpr::Binary { lhs, rhs, .. } => {
             check_epilogue(lhs, names)?;

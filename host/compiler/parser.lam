@@ -152,7 +152,9 @@ enum SpecStep { Buffer, Scalar, LoadTile, LoadPointer, LoadScalar, Param, Var, R
 
 enum SpecName { Empty, Acc, OuterScale, Gate, Up, Routed }
 
-enum SpecIssue { None, EmptyName, DuplicateParam, Undeclared, StateEncoding, HouseholderRank, KernelSize, Dilation, KindRequires, ModeRequires, EmptyBlock, WeightEncoding, ActivationEncoding, OutputEncoding, Size, Padding, Tile, Buffer, ScalarParam, Variable, Reduction, MacroArity, MacroReduction, IndexParam, IndexLoop }
+enum SpecIssue { None, EmptyName, DuplicateParam, Undeclared, StateEncoding, HouseholderRank, KernelSize, Dilation, KindRequires, ModeRequires, EmptyBlock, WeightEncoding, ActivationEncoding, OutputEncoding, Size, Padding, Tile, Buffer, ScalarParam, Variable, Reduction, MacroArity, MacroReduction, IndexParam, IndexLoop, GemmSize, GemvInput, GemvWidth, StridedTile, SmallTile, TileSize, Stages, OutputFormat, MissingScales, Formats, EmptyOperator, EmptyGrid, NoTargets, EmptyArg, EmptyScalar }
+
+enum SpecKind { Scalar, Scan, Contract, TiledGemm, Utility, Intrinsic }
 
 enum SpecMacro { RmsNorm, RmsNorm1p, RmsNormCentered, RmsNormWeightless, RmsNormMode, SiluMul, GatedAdd, UnitNorm, Softcap, Relu, RequantU8, UpsampleAdd, SoftmaxNorm }
 
@@ -162,11 +164,17 @@ enum ScanFamily { CausalConv1d, LinearRecurrence, DeltaRule }
 
 enum ScanMode { Sequential, Parallel, UpdateState, VerifyHistory, BatchIndirect, BatchVerifyIndirect, InPlaceSnapshots, VerifyRecord, CommitReplay, CommitReplayBatch, CommitReplayMultiSlot }
 
-enum ScanField { Input, Channels, Weight, Decay, State, Output, Hist, Ptrs, SlotIds, BranchParent, Rows, Batch, Window }
+enum ScanField { Input, Channels, Weight, Decay, State, Output, Hist, Ptrs, SlotIds, BranchParent, Rows, Batch, Window, InputStride, SaveSnapshots }
 
 enum ContractWord { Names, Geometry, Weight, Activation, Output, Sizes }
 
 enum ContractGeometry { DenseGemv, GateUp, DownCombine, AbsVqW1, AbsVqW2, TiledGemm, Conv2d }
+
+enum GemmWord { Names, TileM, TileN, TileK, Stages, Weight, Activation, Output, Interleaved, OuterScale, CompactDims, StridedIo, Extras, Sizes }
+
+enum UtilityOp { EmbedQuant, Argmax, QuantActNvfp4, QuantActFp8E4m3, QuantActInt8, EmbedWideInit, GemvFp8, LinearInt8Dp4a, Mamba2Conv1dSilu, Mamba2SsdScan, MambaRmsnormGated, AttnResMix, MhcMix, Conv1dShort, DeltaRuleStep, MhcSinkhorn, MhcPre, MhcPost, GatedStreamInject, GemmFp8B32Ue8m0, TopkF32I32, QuantPackNvfp4B16, GemvInt8RowwiseF32, QuantNvfp4ToAbsvq4d256, QuantNvfp4ToAbsvq4096, QuantNvfp4ToAbsvq8d256, QuantNvfp4ToAbsvq8d16, LdlqDequantFwht256Nvfp4, LdlqChunkAbsvq4d256, LdlqChunkAbsvq4096, LdlqChunkAbsvq8d256, LdlqChunkAbsvq8d16, LdlqChunkQtipV2K3, LdlqChunkQtipV2K4, LdlqChunkQtipV2K5, LdlqChunkQtipV2K6, LdlqChunkQtipV2K7, LdlqChunkT16K2, LdlqChunkT16K3, LdlqChunkT16K4, LdlqChunkT16K5, LdlqChunkT16K6, LdlqChunkT16K7, LdlqChunkT16K8, LdlqChunkT16S12K2, LdlqChunkT16S12K3, LdlqChunkT16S12K4, LdlqBatchedChol256F32, LdlqT16GainStats, LdlqCrossChunkGemmF32, Fwht256Bf16ToF32, Fwht256Bf16 }
+
+enum IntrinsicWord { Name, Targets, Args, Scalars, Grid }
 
 enum TypeRule { Args, Rank, Hidden, Empty, Attribute, ExpertTypes, Unknown, KernelArgs, KernelDtype }
 
@@ -312,7 +320,7 @@ fn main(src: u8[N]) -> Result<u32[_]> {
         input::decode(&src, &keywords, 2 * (request != 0), &mut tokens, &mut names);
     }
     if request == Request::Items {
-        out.push(34)?;
+        out.push(35)?;
         items::scan(&tokens, &mut out);
     }
     if request == Request::Inline {

@@ -1052,7 +1052,7 @@ The [runtime](../../../crates/laminar-runtime/src/host/parser/typecheck.rs) send
 
 Replies start with `[31, operation]`. An issue has five words: a code, a kind of position or rule, two positions and a detail. Code 0 means success. Later words are the inferred types, each with an encoding, a rank and table positions. A failed graph includes the types up to the statement that failed.
 
-[Rust](../../../crates/laminar-core/src/lang/typecheck/check.rs) resolves the called kernels, checks that the reply fits the definition and writes the diagnostics. It still checks duplicate definitions and kernels without an intrinsic body. Version 32 also [checks rewrites and tuning spaces](#check-rewrites-and-tuning-spaces-in-laminar), version 33 [checks scalar kernel bodies](#check-scalar-kernel-bodies-in-laminar), and version 34 [checks scans and contractions](#check-scans-and-contractions-in-laminar). Earlier snapshots use the Rust checker for everything. `check` is the only command that checks types with a Laminar frontend. The [differential tests](../../../crates/laminar-runtime/tests/host_typecheck.rs) compare 6,000 generated graphs and kernels with Rust and check dimension arithmetic across 64 bits. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/typecheck.rs) cover malformed requests and replies.
+[Rust](../../../crates/laminar-core/src/lang/typecheck/check.rs) resolves the called kernels, checks that the reply fits the definition and writes the diagnostics. It still checks duplicate definitions and kernels without an intrinsic body. Version 32 also [checks rewrites and tuning spaces](#check-rewrites-and-tuning-spaces-in-laminar), version 33 [checks scalar kernel bodies](#check-scalar-kernel-bodies-in-laminar), and version 35 [checks descriptors](#check-descriptors-in-laminar). Earlier snapshots use the Rust checker for everything. `check` is the only command that checks types with a Laminar frontend. The [differential tests](../../../crates/laminar-runtime/tests/host_typecheck.rs) compare 6,000 generated graphs and kernels with Rust and check dimension arithmetic across 64 bits. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/typecheck.rs) cover malformed requests and replies.
 
 ### Check rewrites and tuning spaces in Laminar
 
@@ -1136,11 +1136,11 @@ The [runtime](../../../crates/laminar-runtime/src/host/parser/bodies.rs) sends `
 
 The reply is `[33, 0, issue, step]`. The checker keeps a log of the bindings in each scope and restores the outer ones when the scope ends.
 
-[Rust](../../../crates/laminar-core/src/dsl/scalar_ir/check.rs) keeps its own checker, writes the diagnostics and repeats the check when it lowers the body. A [test](../../../crates/laminar-runtime/tests/host_bodies.rs) compares both checkers on 6,000 generated bodies. Earlier snapshots use only the Rust checker. Version 34 also [checks scans and contractions](#check-scans-and-contractions-in-laminar). Rust still checks the remaining kinds of kernel bodies, the schedule and the lowered block kernel. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/bodies.rs) cover malformed requests and replies.
+[Rust](../../../crates/laminar-core/src/dsl/scalar_ir/check.rs) keeps its own checker, writes the diagnostics and repeats the check when it lowers the body. A [test](../../../crates/laminar-runtime/tests/host_bodies.rs) compares both checkers on 6,000 generated bodies. Earlier snapshots use only the Rust checker. Version 35 also [checks descriptors](#check-descriptors-in-laminar). Rust still checks attention and mixture-of-experts kernels, the schedule and the lowered block kernel. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/bodies.rs) cover malformed requests and replies.
 
-### Check scans and contractions in Laminar
+### Check descriptors in Laminar
 
-Version 34 adds a [descriptor checker](../../../host/compiler/parser/specs.lam) for the bodies `scan` and `contract`. It checks that bindings name declared parameters, that sizes and formats are supported, and that the epilogue reads only available values.
+Version 35 has a [descriptor checker](../../../host/compiler/parser/specs.lam) for the bodies `scan`, `contract`, `tiled_gemm` and `utility_desc`. It checks that bindings name declared parameters, that sizes and formats are supported, and that the epilogue reads only available values. It also checks the structure of `intrinsic` kernels.
 
 ```lam
 kernel project(act bias: f32) {
@@ -1158,14 +1158,19 @@ Save the example as `/tmp/project.lam` and check it with the built-in frontend.
 laminar check /tmp/project.lam --frontend laminar
 ```
 
-The [runtime](../../../crates/laminar-runtime/src/host/parser/specs.rs) sends `[255, 86, 1]` for a scan or `[255, 86, 2]` for a contraction, then words of four bytes. The first word is the number of names. Names 0 to 5 are the empty name, `acc`, `outer_scale`, `gate`, `up` and `routed`.
+The [runtime](../../../crates/laminar-runtime/src/host/parser/specs.rs) sends `[255, 86, operation]`, then words of four bytes.
 
-| Request | Words after the number of names |
-|---|---|
-| Scan | kind, mode, rows per block, kernel size, dilation, state encoding, Householder rank and 13 fields |
-| Contraction | geometry, three encodings and eight sizes |
+| Operation | Request | Words |
+|---|---|---|
+| 1 | Scan | number of names, kind, mode, rows per block, kernel size, dilation, state encoding, Householder rank, 15 fields |
+| 2 | Contraction | number of names, geometry, three encodings, eight sizes |
+| 3 | Tiled matrix product | number of names, three tile sizes, stages, three encodings, four flags, number of extra parameters, three sizes |
+| 4 | Utility | operator, input encoding, output encoding |
+| 5 | Intrinsic kernel | length of the name, numbers of targets, buffers and scalars, three grid sizes, then the length of each buffer name and of each scalar type and name |
 
-Kernel size, dilation and the eight sizes use two words each. A field holds a name plus one, or zero when it is not bound. The number of parameters follows, then the parameters and the epilogue as steps of four words. The parameters of a contraction include those that its geometry adds.
+Kernel size, dilation and the sizes in operations 2 and 3 use two words each. A field holds a name plus one, or zero when it is not bound. Names 0 to 5 are the empty name, `acc`, `outer_scale`, `gate`, `up` and `routed`.
+
+Operations 1 to 3 continue with the number of parameters, then the parameters and the epilogue as steps of four words. The parameters include those that a contraction or a tiled matrix product adds.
 
 | Tag | Step | Words |
 |---|---|---|
@@ -1179,9 +1184,11 @@ Kernel size, dilation and the eight sizes use two words each. A field holds a na
 | 9, 10 | Parameter in an index, loop variable in an index | name |
 | 11 | Load in an index | name |
 
-The reply is `[34, operation, issue, position]`. The position is a parameter, a field or an epilogue step. Laminar owns the supported formats, the required fields of each mode, the size limits and the number of macro arguments.
+The reply is `[35, operation, issue, position]`. The position is a parameter, a field, a size or an epilogue step. Laminar owns the supported formats, the required fields of each mode, the size limits and the number of macro arguments.
 
-Rust keeps its own checkers for [scans](../../../crates/laminar-core/src/dsl/scan_ir/check.rs) and [contractions](../../../crates/laminar-core/src/dsl/contract_ir/check.rs), writes the diagnostics and repeats the check. A [test](../../../crates/laminar-runtime/tests/host_specs.rs) compares both checkers on 12,000 generated descriptors and on every format and macro. `check` is the only command that uses the Laminar checker. Earlier snapshots use only the Rust checkers. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/specs.rs) cover malformed requests and replies.
+Both checkers look up every name in an index of a scan, and the names in a `select_idx` condition of a contraction. They do not check names in the indices of a `tiled_gemm` epilogue.
+
+Rust keeps its own checkers for [scans](../../../crates/laminar-core/src/dsl/scan_ir/check.rs), [contractions](../../../crates/laminar-core/src/dsl/contract_ir/check.rs), [tiled matrix products](../../../crates/laminar-core/src/dsl/tiled_gemm_ir/check.rs), [utilities](../../../crates/laminar-core/src/dsl/utility_ir.rs) and [intrinsic kernels](../../../crates/laminar-core/src/dsl/ext.rs). It writes the diagnostics and repeats the check. A [test](../../../crates/laminar-runtime/tests/host_specs.rs) compares both checkers on 18,000 generated descriptors and on every format and macro. `check` is the only command that uses the Laminar checker. Earlier snapshots use only the Rust checkers, including version 34, which has another layout for scans. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/specs.rs) cover malformed requests and replies.
 
 ### Use the built-in frontend
 

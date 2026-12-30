@@ -175,7 +175,7 @@ pub struct Frontend<'a> {
     pub type_checker: Option<&'a TypeChecker<'a>>,
     /// Check rewrites and tuning spaces after parsing, in the same way.
     pub rule_checker: Option<&'a RuleChecker<'a>>,
-    /// Check `scan` and `contract` bodies after parsing, in the same way.
+    /// Check descriptor and intrinsic bodies after parsing, in the same way.
     pub spec_checker: Option<&'a SpecChecker<'a>>,
 }
 

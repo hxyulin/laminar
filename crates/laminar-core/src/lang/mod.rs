@@ -40,7 +40,7 @@ pub use typecheck::lower_checked_graph_to_ir;
 #[cfg(feature = "reference-eval")]
 pub use typecheck::verify_rewrite_soundness;
 pub use typecheck::{
-    CheckedGraph, Checkers, typecheck_graph, typecheck_kernel, typecheck_module,
+    CheckedGraph, Checkers, check_intrinsic, typecheck_graph, typecheck_kernel, typecheck_module,
     typecheck_module_with, typecheck_rewrite,
 };
 pub use types::{BlockQuantType, DimExpr, DimParam, TensorType, TileType};

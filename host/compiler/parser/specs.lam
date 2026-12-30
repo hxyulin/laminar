@@ -41,7 +41,7 @@ mod specs {
 
     fn bindings(input: &[u32], state: &[u32], out: &mut Vec<u32>) -> u32 {
         let mut field = 0;
-        while field <= ScanField::Window {
+        while field <= ScanField::SaveSnapshots {
             let name = input[ScanWord::Fields + field];
             if name {
                 let scalar = (field == ScanField::Channels) + (field >= ScanField::Rows);
@@ -118,30 +118,59 @@ mod specs {
         return out[2] == 0;
     }
 
-    fn recurrence(input: &[u32], at: u32, state: &[u32]) -> u32 {
+    fn separated(input: &[u32], at: u32, state: &[u32], outer: u32) -> u32 {
         let tag = input[at];
         let name = input[at + 1];
         if tag <= SpecStep::LoadPointer {
             return SpecIssue::Tile;
         }
-        if tag == SpecStep::LoadScalar {
+        if (tag == SpecStep::LoadScalar) + (tag == SpecStep::IndexLoad) {
             return SpecIssue::Buffer * (state[name] % 2 == 0);
         }
         if tag == SpecStep::Param {
             return SpecIssue::ScalarParam * (state[name] < 2);
         }
         if tag == SpecStep::Var {
-            return SpecIssue::Variable * (name != SpecName::Acc);
+            return SpecIssue::Variable * ((name != SpecName::Acc) * (outer * (name == SpecName::OuterScale) == 0));
+        }
+        if tag == SpecStep::IndexParam {
+            return SpecIssue::IndexParam * (state[name] < 2);
+        }
+        if tag == SpecStep::IndexLoop {
+            return SpecIssue::IndexLoop;
         }
         return SpecIssue::Reduction * (tag == SpecStep::Reduce);
+    }
+
+    fn epilogue(input: &[u32], first: u32, state: &[u32], kind: u32, out: &mut Vec<u32>) -> u32 {
+        let mut outer = 0;
+        if kind == SpecKind::TiledGemm {
+            outer = input[GemmWord::Weight] == TypeEncoding::Nvfp4;
+        }
+        let mut at = first;
+        while at < input.len() {
+            ensure((input[at] > SpecStep::Scalar) * (input[at] <= SpecStep::IndexLoad), 419, at)?;
+            let mut issue = 0;
+            if kind == SpecKind::Contract {
+                issue = contraction(&input, at, &state);
+            } else {
+                issue = separated(&input, at, &state, outer);
+            }
+            if issue {
+                return stop(&mut out, issue, (at - first) / 4);
+            }
+            at = at + 4;
+        }
+        ensure(at == input.len(), 419, at)?;
+        return 1;
     }
 
     fn scan(input: &[u32], state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
         ensure(input[ScanWord::Kind] <= ScanFamily::DeltaRule, 419, ScanWord::Kind)?;
         ensure(input[ScanWord::Mode] <= ScanMode::CommitReplayMultiSlot, 419, ScanWord::Mode)?;
         ensure((input[ScanWord::Fields] > 0) * (input[ScanWord::Fields + 1] > 0), 419, ScanWord::Fields)?;
-        let start = ScanWord::Fields + ScanField::Window + 1;
-        let mut at = parameters(&input, start, 1, &mut state, &mut out);
+        let start = ScanWord::Fields + ScanField::SaveSnapshots + 1;
+        let at = parameters(&input, start, 1, &mut state, &mut out);
         if at == 0 {
             return 0;
         }
@@ -162,17 +191,7 @@ mod specs {
         if execution(&input, &mut out) == 0 {
             return 0;
         }
-        let first = at;
-        while at < input.len() {
-            ensure((input[at] > SpecStep::Scalar) * (input[at] <= SpecStep::IndexLoad), 419, at)?;
-            let issue = recurrence(&input, at, &state);
-            if issue {
-                return stop(&mut out, issue, (at - first) / 4);
-            }
-            at = at + 4;
-        }
-        ensure(at == input.len(), 419, at)?;
-        return 1;
+        return epilogue(&input, at, &state, SpecKind::Scan, &mut out);
     }
 
     fn codec(encoding: u32) -> u32 {
@@ -322,39 +341,203 @@ mod specs {
         if sizes(&input, &mut out) == 0 {
             return 0;
         }
-        let mut at = parameters(&input, start, 0, &mut state, &mut out);
+        let at = parameters(&input, start, 0, &mut state, &mut out);
         if at == 0 {
             return 0;
         }
-        let first = at;
-        while at < input.len() {
-            ensure((input[at] > SpecStep::Scalar) * (input[at] <= SpecStep::IndexLoad), 419, at)?;
-            let issue = contraction(&input, at, &state);
-            if issue {
-                return stop(&mut out, issue, (at - first) / 4);
-            }
-            at = at + 4;
+        return epilogue(&input, at, &state, SpecKind::Contract, &mut out);
+    }
+
+    fn whole(input: &[u32], size: u32, out: &mut Vec<u32>) -> u32 {
+        let value = input[GemmWord::TileM + size];
+        if (value == 0) + (value % 16 > 0) {
+            return stop(&mut out, SpecIssue::TileSize, size);
         }
-        ensure(at == input.len(), 419, at)?;
+        return 1;
+    }
+
+    fn tile(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        let rows = input[GemmWord::TileM];
+        let columns = input[GemmWord::TileN];
+        let weight = input[GemmWord::Weight];
+        let output = input[GemmWord::Output];
+        let narrow = (columns > 0) * (columns % 4 == 0);
+        let half = input[GemmWord::Activation] == TypeEncoding::Bf16;
+        let plain = half * ((output == TypeEncoding::Bf16) + (output == TypeEncoding::F32));
+        if input[GemmWord::OuterScale] * (weight == TypeEncoding::Nvfp4) * (rows == 1) {
+            if half == 0 {
+                return stop(&mut out, SpecIssue::GemvInput, 0);
+            }
+            if narrow == 0 {
+                return stop(&mut out, SpecIssue::GemvWidth, 0);
+            }
+            return whole(&input, 2, &mut out);
+        }
+        let strided = (weight == TypeEncoding::Bf16) + (weight == TypeEncoding::Mxfp8) + (weight == TypeEncoding::Int8);
+        if input[GemmWord::StridedIo] * plain * strided * (rows <= 8) {
+            if (rows == 0) + (narrow == 0) {
+                return stop(&mut out, SpecIssue::StridedTile, 0);
+            }
+            return whole(&input, 2, &mut out);
+        }
+        if input[GemmWord::CompactDims] * plain * (weight == TypeEncoding::Bf16) * (rows <= 4) * (columns <= 8) {
+            if (rows == 0) + (columns == 0) {
+                return stop(&mut out, SpecIssue::SmallTile, 0);
+            }
+            return whole(&input, 2, &mut out);
+        }
+        let mut size = 0;
+        while size < 3 {
+            if whole(&input, size, &mut out) == 0 {
+                return 0;
+            }
+            size = size + 1;
+        }
+        return 1;
+    }
+
+    fn gemm(input: &[u32], state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        let start = GemmWord::Sizes + 6;
+        ensure(start < input.len(), 419, start)?;
+        let mut word = GemmWord::Weight;
+        while word <= GemmWord::StridedIo {
+            let mut limit = 1;
+            if word <= GemmWord::Output {
+                limit = TypeEncoding::U64;
+            }
+            ensure(input[word] <= limit, 419, word)?;
+            word = word + 1;
+        }
+        let mut size = 0;
+        while size < 3 {
+            let at = GemmWord::Sizes + 2 * size;
+            if (input[at] == 0) * (input[at + 1] == 0) {
+                return stop(&mut out, SpecIssue::GemmSize, size);
+            }
+            size = size + 1;
+        }
+        if tile(&input, &mut out) == 0 {
+            return 0;
+        }
+        if (input[GemmWord::Stages] < 1) + (input[GemmWord::Stages] > 4) {
+            return stop(&mut out, SpecIssue::Stages, 0);
+        }
+        if codec(input[GemmWord::Weight]) == 0 {
+            return stop(&mut out, SpecIssue::WeightEncoding, 0);
+        }
+        if codec(input[GemmWord::Activation]) == 0 {
+            return stop(&mut out, SpecIssue::ActivationEncoding, 0);
+        }
+        let output = input[GemmWord::Output];
+        if codec(output) == 0 {
+            return stop(&mut out, SpecIssue::OutputEncoding, 0);
+        }
+        if output > TypeEncoding::F16 {
+            return stop(&mut out, SpecIssue::OutputFormat, 0);
+        }
+        if input[GemmWord::Interleaved] * (input[GemmWord::Extras] < 2) {
+            return stop(&mut out, SpecIssue::MissingScales, 0);
+        }
+        let at = parameters(&input, start, 1, &mut state, &mut out);
+        if at == 0 {
+            return 0;
+        }
+        return epilogue(&input, at, &state, SpecKind::TiledGemm, &mut out);
+    }
+
+    fn fixed_input(op: u32) -> u32 {
+        if (op == UtilityOp::Argmax) + (op == UtilityOp::TopkF32I32) + (op == UtilityOp::MhcSinkhorn) {
+            return TypeEncoding::F32;
+        }
+        if (op >= UtilityOp::QuantActNvfp4) * (op <= UtilityOp::EmbedWideInit) + (op >= UtilityOp::Fwht256Bf16ToF32) {
+            return TypeEncoding::Bf16;
+        }
+        if (op >= UtilityOp::Mamba2Conv1dSilu) * (op <= UtilityOp::GemvInt8RowwiseF32) {
+            return TypeEncoding::Bf16;
+        }
+        return TypeEncoding::F64;
+    }
+
+    fn fixed_output(op: u32) -> u32 {
+        if op == UtilityOp::TopkF32I32 {
+            return TypeEncoding::I32;
+        }
+        if (op == UtilityOp::EmbedWideInit) + (op == UtilityOp::GemvInt8RowwiseF32) + (op == UtilityOp::Fwht256Bf16ToF32) + (op == UtilityOp::MhcSinkhorn) {
+            return TypeEncoding::F32;
+        }
+        if (op == UtilityOp::EmbedQuant) + (op == UtilityOp::Fwht256Bf16) + (op >= UtilityOp::Mamba2Conv1dSilu) * (op <= UtilityOp::GemmFp8B32Ue8m0) {
+            return TypeEncoding::Bf16;
+        }
+        return TypeEncoding::F64;
+    }
+
+    fn utility(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        ensure(input.len() == 3, 419, input.len())?;
+        ensure(input[0] <= UtilityOp::Fwht256Bf16, 419, 0)?;
+        ensure((input[1] <= TypeEncoding::U64) * (input[2] <= TypeEncoding::U64), 419, 1)?;
+        let source = fixed_input(input[0]);
+        let result = fixed_output(input[0]);
+        if (source != TypeEncoding::F64) * (source != input[1]) + (result != TypeEncoding::F64) * (result != input[2]) {
+            return stop(&mut out, SpecIssue::Formats, 0);
+        }
+        return 1;
+    }
+
+    fn intrinsic(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        let start = IntrinsicWord::Grid + 3;
+        ensure(start <= input.len(), 419, input.len())?;
+        let args = input[IntrinsicWord::Args];
+        let scalars = input[IntrinsicWord::Scalars];
+        ensure((args <= input.len()) * (scalars <= input.len()), 419, IntrinsicWord::Args)?;
+        ensure(input.len() == start + args + 2 * scalars, 419, input.len())?;
+        if input[IntrinsicWord::Name] == 0 {
+            return stop(&mut out, SpecIssue::EmptyOperator, 0);
+        }
+        let mut at = IntrinsicWord::Grid;
+        while at < start {
+            if input[at] == 0 {
+                return stop(&mut out, SpecIssue::EmptyGrid, 0);
+            }
+            at = at + 1;
+        }
+        if input[IntrinsicWord::Targets] == 0 {
+            return stop(&mut out, SpecIssue::NoTargets, 0);
+        }
+        while at < input.len() {
+            if input[at] == 0 {
+                return stop(&mut out, SpecIssue::EmptyArg + (at >= start + args), 0);
+            }
+            at = at + 1;
+        }
         return 1;
     }
 
     fn check(data: &[u8], input: &mut Vec<u32>, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
-        ensure((data[2] >= 1) * (data[2] <= 2), 419, 2)?;
-        typecheck::words(&data, &mut input);
-        ensure(input[0] > SpecName::Routed, 419, 3)?;
+        let kind = data[2];
+        ensure((kind > SpecKind::Scalar) * (kind <= SpecKind::Intrinsic), 419, 2)?;
+        typecheck::decode(&data, &mut input);
+        out.push(35)?;
+        out.push(kind)?;
+        out.push(0)?;
+        out.push(0)?;
+        if kind == SpecKind::Utility {
+            return utility(&input, &mut out);
+        }
+        if kind == SpecKind::Intrinsic {
+            return intrinsic(&input, &mut out);
+        }
+        ensure((input[0] > SpecName::Routed) * (input[0] < data.len()), 419, 3)?;
         let mut i = 0;
         while i < input[0] {
             state.push(0)?;
             i = i + 1;
         }
-        out.push(34)?;
-        out.push(data[2])?;
-        out.push(0)?;
-        out.push(0)?;
-        if data[2] == 1 {
+        if kind == SpecKind::Scan {
             return scan(&input, &mut state, &mut out);
         }
-        return contract(&input, &mut state, &mut out);
+        if kind == SpecKind::Contract {
+            return contract(&input, &mut state, &mut out);
+        }
+        return gemm(&input, &mut state, &mut out);
     }
 }

@@ -796,7 +796,7 @@ mod typecheck {
         return 1;
     }
 
-    fn words(data: &[u8], input: &mut Vec<u32>) -> u32 {
+    fn decode(data: &[u8], input: &mut Vec<u32>) -> u32 {
         ensure(data.len() >= 7, 416, data.len())?;
         ensure((data.len() - 3) % 4 == 0, 416, data.len())?;
         let mut i = 3;
@@ -804,6 +804,11 @@ mod typecheck {
             input.push(specialize::word(&data, i))?;
             i = i + 4;
         }
+        return input.len();
+    }
+
+    fn words(data: &[u8], input: &mut Vec<u32>) -> u32 {
+        decode(&data, &mut input);
         ensure(input[0] < data.len(), 416, 3)?;
         return input[0];
     }

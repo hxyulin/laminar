@@ -1,14 +1,15 @@
-//! Version 34 checks the descriptor bodies `scan` and `contract`.
+//! Version 35 checks the structure of descriptors and intrinsic kernels.
 use std::collections::BTreeSet;
 
 use laminar_core::{
     dsl::{
         AbsVqVariant, ArgRole, ContractGeometry as Geometry, ContractIssue, ContractSpec,
-        IndexCmpOp, IndexCond, IndexExpr as Index, MemLayout, QuantEncoding as Q,
-        ScanExecMode as Mode, ScanField, ScanKind, ScanSpec, TileBinaryOp, TileExpr as E,
-        TileMacroOp as M, TileParam, TileReduceKind, TileUnaryOp,
+        CustomKernelOp, IndexCmpOp, IndexCond, IndexExpr as Index, IntrinsicIssue, KernelBody,
+        MemLayout, OutputFusion, QuantEncoding as Q, ScanExecMode as Mode, ScanField, ScanKind,
+        ScanSpec, TileBinaryOp, TileExpr as E, TileMacroOp as M, TileParam, TileReduceKind,
+        TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, UtilityOp, UtilitySpec,
     },
-    lang::parser::{SpecIssue, SpecRequest},
+    lang::parser::{SpecIssue, SpecRequest, parse_module_unresolved},
 };
 
 mod parser_support;
@@ -131,16 +132,30 @@ impl Specs {
                 index: Box::new(self.index(depth - 1)),
             },
             13 => Index::Select {
-                // Neither checker reads the condition.
-                cond: Box::new(IndexCond::Cmp {
-                    op: IndexCmpOp::Eq,
-                    lhs: Box::new(Index::LoopVar("missing".to_owned())),
-                    rhs: Box::new(Index::Row),
-                }),
-                then_val: next(),
-                else_val: next(),
+                cond: Box::new(self.cond(depth - 1)),
+                then_val: Box::new(self.index(depth - 1)),
+                else_val: Box::new(self.index(depth - 1)),
             },
             _ => Index::Param(self.name(self.names.scalars)),
+        }
+    }
+
+    fn cond(&mut self, depth: usize) -> IndexCond {
+        match self.random.below(if depth == 0 { 2 } else { 4 }) {
+            0 => IndexCond::NonNull(self.name(self.names.buffers)),
+            2 => IndexCond::And(
+                Box::new(self.cond(depth - 1)),
+                Box::new(self.cond(depth - 1)),
+            ),
+            3 => IndexCond::Or(
+                Box::new(self.cond(depth - 1)),
+                Box::new(self.cond(depth - 1)),
+            ),
+            _ => IndexCond::Cmp {
+                op: IndexCmpOp::Eq,
+                lhs: Box::new(self.index(depth)),
+                rhs: Box::new(self.index(depth)),
+            },
         }
     }
 
@@ -185,7 +200,7 @@ impl Specs {
             0 => E::Param(self.name(self.names.scalars)),
             1 => E::ConstF32(0.5),
             2 => E::ConstI32(2),
-            3 => E::IndexAsF32(Index::Param("missing".to_owned())),
+            3 => E::IndexAsF32(self.index(1)),
             4 => {
                 let buf = self.name(self.names.buffers);
                 let index = self.index(2);
@@ -243,7 +258,7 @@ impl Specs {
             "x", "weight", "decay", "state", "out", "hist", "ptrs", "ids", "parent", "n",
         ];
         // Buffers and scalars have separate names, so both can be called `n`.
-        const SCALARS: [&str; 5] = ["n", "channels", "batch", "window", "s"];
+        const SCALARS: [&str; 7] = ["n", "channels", "batch", "window", "s", "stride", "save"];
         self.names = Names {
             buffers: &BUFFERS,
             scalars: &SCALARS,
@@ -319,6 +334,8 @@ impl Specs {
             rows_param: self.field("n"),
             batch_param: self.field("batch"),
             window_param: self.field("window"),
+            input_stride_param: self.field("stride"),
+            save_snapshots_param: self.field("save"),
             epilogue: self.epilogue(),
             ..ScanSpec::causal_conv1d(8, 4, false, Q::F32)
         }
@@ -421,6 +438,95 @@ impl Specs {
     }
 }
 
+impl Specs {
+    /// A tile size that fits one of the ABI variants, and sometimes no variant.
+    fn tile(&mut self) -> [u32; 3] {
+        let narrow = self.random.one_in(2);
+        let mut tile = if narrow {
+            [
+                self.random.pick(&[1, 1, 1, 2, 4, 5, 8]),
+                self.random.pick(&[1, 2, 4, 8, 12]),
+                16,
+            ]
+        } else {
+            [16, self.random.pick(&[16, 64]), 32]
+        };
+        if self.random.one_in(8) {
+            let at = self.random.below(3);
+            tile[at] = self.random.pick(&[0, 1, 6, 9, 15, 24, 1 << 31]);
+        }
+        tile
+    }
+
+    fn gemm(&mut self) -> TiledGemmSpec {
+        self.names = Names {
+            buffers: &["residual", "bias"],
+            scalars: &["s", "t"],
+            variables: &["acc", "acc", "acc", "outer_scale"],
+        };
+        let mut extra_params = vec![buffer("residual"), scalar("s"), buffer("bias"), scalar("t")];
+        if self.random.one_in(10) {
+            let name = self
+                .random
+                .pick(&["residual", "s", "x", "M", "m", "k", "a"]);
+            let declare = self.random.pick(&[buffer as fn(&str) -> TileParam, scalar]);
+            extra_params.push(declare(name));
+        } else if self.random.one_in(15) {
+            extra_params.truncate(self.random.below(3));
+        }
+        let [bm, bn, bk] = self.tile();
+        let [m, n, k] = [(); 3].map(|()| {
+            if self.random.one_in(80) {
+                self.random.pick(&[0, 1 << 32])
+            } else {
+                256
+            }
+        });
+        let half = [Q::Bf16, Q::Bf16, Q::Bf16, Q::F32];
+        let weights = [Q::Bf16, Q::Bf16, Q::Nvfp4, Q::Nvfp4, Q::Mxfp8, Q::Int8];
+        let mut encoding = |usual: &[Q]| {
+            if self.random.one_in(30) {
+                self.random.pick(&ENCODINGS)
+            } else {
+                self.random.pick(usual)
+            }
+        };
+        let [weight_enc, act_enc, out_enc] = [encoding(&weights), encoding(&half), encoding(&half)];
+        TiledGemmSpec {
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            bk,
+            weight_enc,
+            act_enc,
+            out_enc,
+            stages: if self.random.one_in(30) {
+                self.random.pick(&[0, 5, u32::MAX])
+            } else {
+                self.random.pick(&[1, 4])
+            },
+            swizzle: TiledGemmSwizzle::None,
+            output_fusion: self.random.pick(&[
+                OutputFusion::Single,
+                OutputFusion::DualSwiGlu,
+                OutputFusion::MultiConcat,
+                OutputFusion::LmHead,
+            ]),
+            trans_a: false,
+            trans_b: true,
+            accumulate: false,
+            interleaved_scales: self.random.one_in(4),
+            scalar_outer_scale: self.random.one_in(2),
+            u32_dims: self.random.one_in(2),
+            strided_io: self.random.one_in(2),
+            extra_params,
+            epilogue: self.epilogue(),
+        }
+    }
+}
+
 /// Keep the variant and the first operands of an issue, but no names or numbers.
 fn kind(issue: &SpecIssue) -> String {
     let text = format!("{issue:?}");
@@ -439,22 +545,28 @@ fn seeded_specs_match_rust() -> anyhow::Result<()> {
             variables: &[],
         },
     };
-    let mut seen = [BTreeSet::new(), BTreeSet::new()];
-    let mut valid = [0; 2];
-    for case in 0..12000 {
-        let family = case % 2;
-        let (scan, contract);
+    let mut seen = [(); 3].map(|()| BTreeSet::new());
+    let mut valid = [0; 3];
+    for case in 0..18000 {
+        let family = case % 3;
+        let (scan, contract, gemm);
         let (request, expected) = if family == 0 {
             scan = specs.scan();
             (
                 SpecRequest::Scan(&scan),
                 scan.check().map_err(SpecIssue::Scan),
             )
-        } else {
+        } else if family == 1 {
             contract = specs.contract();
             (
                 SpecRequest::Contract(&contract),
                 contract.check().map_err(SpecIssue::Contract),
+            )
+        } else {
+            gemm = specs.gemm();
+            (
+                SpecRequest::TiledGemm(&gemm),
+                gemm.check().map_err(SpecIssue::TiledGemm),
             )
         };
         let actual = parser.check_spec(request)?;
@@ -470,10 +582,13 @@ fn seeded_specs_match_rust() -> anyhow::Result<()> {
     for (family, issues) in [
         "DuplicateBuffer DuplicateScalar Undeclared StateEncoding HouseholderRank KernelSize \
          Dilation KindRequires ModeRequires EmptyBlock TileLoad UnknownBuffer UnknownScalar \
-         UnknownVariable Reduction",
+         UnknownVariable UnknownIndex LoopVariable Reduction",
         "WeightEncoding ActivationEncoding OutputEncoding Size KernelTooLarge EmptyName \
          DuplicateParam UnknownSymbol UnknownScalar UnknownBuffer UnknownIndex LoopVariable \
          PointerTile Reduction MacroArity ReductionMacro",
+        "EmptySize GemvActivation GemvWidth StridedTile SmallTile TileSize Stages WeightEncoding \
+         ActivationEncoding OutputEncoding OutputFormat MissingScales DuplicateBuffer \
+         DuplicateScalar TileLoad UnknownBuffer UnknownScalar UnknownVariable Reduction",
     ]
     .into_iter()
     .enumerate()
@@ -491,7 +606,7 @@ fn seeded_specs_match_rust() -> anyhow::Result<()> {
         let text = format!("Scan(Undeclared({field:?}, ");
         assert!(seen[0].contains(&text), "{text} {:#?}", seen[0]);
     }
-    assert!(valid.iter().all(|&count| count > 1500), "{valid:?}");
+    assert!(valid.iter().all(|&count| count > 1200), "{valid:?}");
     Ok(())
 }
 
@@ -580,6 +695,140 @@ fn format_symbol_and_macro_tables_match_rust() -> anyhow::Result<()> {
                 })?;
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn utility_formats_match_rust() -> anyhow::Result<()> {
+    let parser = compile(PARSER)?;
+    // The operations are declared without gaps, so their names cover every number.
+    let names = include_str!("../../laminar-core/src/lang/parser/descriptors.rs");
+    let mut ops = BTreeSet::new();
+    for name in names
+        .split('"')
+        .filter(|name| !name.contains(char::is_whitespace))
+    {
+        let source = format!("kernel k {{ utility_desc(op = {name}); }}");
+        let Ok(module) = parse_module_unresolved(&source, None) else {
+            continue;
+        };
+        let KernelBody::UtilityDesc(spec) = &module.kernels[0].body else {
+            continue;
+        };
+        if ops.insert(spec.op as u32) {
+            let mut valid = 0;
+            for in_enc in ENCODINGS {
+                for out_enc in ENCODINGS {
+                    let spec = UtilitySpec {
+                        in_enc,
+                        out_enc,
+                        ..spec.clone()
+                    };
+                    let expected = spec.check().map_err(SpecIssue::Utility);
+                    valid += usize::from(expected.is_ok());
+                    assert_eq!(
+                        parser.check_spec(SpecRequest::Utility(&spec))?,
+                        expected,
+                        "{spec:?}"
+                    );
+                }
+            }
+            // Both encodings are fixed, one of them, or none.
+            assert!([1, 16, 256].contains(&valid), "{name} {valid}");
+        }
+    }
+    let last = UtilityOp::Fwht256Bf16 as u32;
+    assert_eq!(ops, (0..=last).collect());
+    Ok(())
+}
+
+/// A change to a valid intrinsic kernel.
+type Edit = fn(&mut CustomKernelOp);
+
+#[test]
+fn intrinsic_structure_matches_rust() -> anyhow::Result<()> {
+    let parser = compile(PARSER)?;
+    let source = "kernel k(act x: f32, out y: f32, param n: u32, param m: i32) {
+        schedule { threads: 32 }
+        grid (4, 2, 1);
+        intrinsic cpu { body r#\";\"#; }
+        intrinsic metal { body r#\";\"#; }
+    }";
+    let module = parse_module_unresolved(source, None)?;
+    let KernelBody::Custom(good) = &module.kernels[0].body else {
+        anyhow::bail!("expected an intrinsic kernel");
+    };
+    let name = || good.op_name.clone();
+    let edits: [(Edit, Option<IntrinsicIssue>); 14] = [
+        (|_| {}, None),
+        (|k| k.args.clear(), None),
+        (|k| k.scalar_params.clear(), None),
+        (
+            |k| k.op_name = " \u{2003}".into(),
+            Some(IntrinsicIssue::EmptyName),
+        ),
+        (
+            |k| k.grid_expr[0] = 0,
+            Some(IntrinsicIssue::EmptyGrid(name(), [0, 2, 1])),
+        ),
+        (
+            |k| k.grid_expr[2] = 0,
+            Some(IntrinsicIssue::EmptyGrid(name(), [4, 2, 0])),
+        ),
+        (
+            |k| k.targets.clear(),
+            Some(IntrinsicIssue::NoTargets(name())),
+        ),
+        (
+            |k| k.args[0].name.clear(),
+            Some(IntrinsicIssue::EmptyArg(name())),
+        ),
+        (
+            |k| k.args[1].name = "\t".into(),
+            Some(IntrinsicIssue::EmptyArg(name())),
+        ),
+        (
+            |k| k.scalar_params[0].0.clear(),
+            Some(IntrinsicIssue::EmptyScalar(name())),
+        ),
+        (
+            |k| k.scalar_params[1].1 = " ".into(),
+            Some(IntrinsicIssue::EmptyScalar(name())),
+        ),
+        // The first issue wins.
+        (
+            |k| {
+                k.targets.clear();
+                k.args[0].name.clear();
+            },
+            Some(IntrinsicIssue::NoTargets(name())),
+        ),
+        (
+            |k| {
+                k.args[1].name.clear();
+                k.scalar_params[0].1.clear();
+            },
+            Some(IntrinsicIssue::EmptyArg(name())),
+        ),
+        (
+            |k| {
+                k.grid_expr[1] = 0;
+                k.targets.clear();
+            },
+            Some(IntrinsicIssue::EmptyGrid(name(), [4, 0, 1])),
+        ),
+    ];
+    for (edit, issue) in edits {
+        let mut kernel = good.clone();
+        edit(&mut kernel);
+        let expected = issue.map_or(Ok(()), Err);
+        assert_eq!(kernel.check(), expected, "{kernel:?}");
+        assert_eq!(
+            parser.check_spec(SpecRequest::Intrinsic(&kernel))?,
+            expected.map_err(SpecIssue::Intrinsic),
+            "{kernel:?}"
+        );
     }
     Ok(())
 }

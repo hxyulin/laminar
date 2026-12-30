@@ -231,7 +231,81 @@ pub enum IndexExpr {
     },
 }
 
+/// A name in an index expression or in its conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexName<'a> {
+    /// A scalar parameter.
+    Param(&'a str),
+    /// A loop variable.
+    LoopVar(&'a str),
+    /// The buffer of `load_idx`.
+    Load(&'a str),
+    /// The buffer of `non_null`.
+    NonNull(&'a str),
+}
+
+impl IndexCond {
+    fn try_for_each_name<E>(
+        &self,
+        visit: &mut impl FnMut(IndexName<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Cmp { lhs, rhs, .. } => {
+                lhs.try_for_each_name(visit)?;
+                rhs.try_for_each_name(visit)
+            }
+            Self::NonNull(buf) => visit(IndexName::NonNull(buf)),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.try_for_each_name(visit)?;
+                b.try_for_each_name(visit)
+            }
+        }
+    }
+}
+
 impl IndexExpr {
+    /// Visits every name from left to right and stops at the first error.
+    pub(crate) fn try_for_each_name<E>(
+        &self,
+        visit: &mut impl FnMut(IndexName<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Const(_)
+            | Self::Row
+            | Self::Group
+            | Self::Elem
+            | Self::GridRows
+            | Self::GridGroups => Ok(()),
+            Self::Param(name) => visit(IndexName::Param(name)),
+            Self::LoopVar(name) => visit(IndexName::LoopVar(name)),
+            Self::LoadInt { buf, index } => {
+                visit(IndexName::Load(buf))?;
+                index.try_for_each_name(visit)
+            }
+            Self::LoadPtrInt { ptr, index, .. } => {
+                ptr.try_for_each_name(visit)?;
+                index.try_for_each_name(visit)
+            }
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                cond.try_for_each_name(visit)?;
+                then_val.try_for_each_name(visit)?;
+                else_val.try_for_each_name(visit)
+            }
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Mod(a, b) => {
+                a.try_for_each_name(visit)?;
+                b.try_for_each_name(visit)
+            }
+        }
+    }
+
     /// Shorthand for `Add`.
     #[must_use]
     pub fn add_expr(lhs: Self, rhs: Self) -> Self {

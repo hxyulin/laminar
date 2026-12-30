@@ -3,8 +3,9 @@
 use super::{PARSER, compile, stub};
 use laminar_core::{
     dsl::{
-        ContractIssue as C, ContractLoad, ContractSpec, KernelBody, ScanField, ScanIssue as S,
-        ScanKind, ScanSpec, TileMacroOp,
+        ContractIssue as C, ContractLoad, ContractSpec, CustomKernelOp, IntrinsicIssue, KernelBody,
+        QuantEncoding, ScanField, ScanIssue as S, ScanKind, ScanSpec, TileMacroOp,
+        TiledGemmIssue as T, TiledGemmSpec, UtilityIssue, UtilityOp, UtilitySpec,
     },
     lang::parser::{SpecIssue, SpecRequest, parse_module_unresolved},
 };
@@ -18,7 +19,7 @@ const SCAN: &str = "kernel s(act x: f32, act decay: f32, state h: f32, out y: f3
 /// The request for [`SCAN`]. Names 0 to 5 are reserved.
 const SCAN_WORDS: &[u32] = &[
     12, 1, 0, 0, 4, 0, 1, 0, 1, 1, // header
-    7, 8, 0, 9, 10, 11, 0, 0, 0, 0, 12, 0, 0, // fields
+    7, 8, 0, 9, 10, 11, 0, 0, 0, 0, 12, 0, 0, 0, 0, // fields
     6, 0, 6, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0, 10, 0, 0, 1, 11, 0, 0, 1, 7, 0, 0, // parameters
     6, 1, 0, 0, 5, 7, 0, 0, 4, 6, 0, 0, // epilogue
 ];
@@ -36,6 +37,47 @@ const CONTRACT_WORDS: &[u32] = &[
     1, 11, 0, 0, 1, 12, 0, 0, 1, 13, 0, 0, 1, 14, 0, 0, // sizes
     8, 6, 3, 0, 4, 9, 0, 0, 9, 10, 0, 0, 6, 1, 0, 0, // epilogue
 ];
+
+const GEMM: &str = "kernel g(act bias: f32) {
+    tiled_gemm(m = 16, n = 32, k = 48, tile = (16, 32, 48), weight = f32, act = f32, out = f32)
+    { epilogue { acc + load_scalar(bias, elem) } }
+}";
+
+/// The request for [`GEMM`]. Its parameters are a, b, c, bias, M, N, K and `pdl_active`.
+const GEMM_WORDS: &[u32] = &[
+    14, 16, 32, 48, 2, 1, 1, 1, 0, 0, 0, 0, 1, // header
+    16, 0, 32, 0, 48, 0, // sizes
+    8, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, // buffers
+    1, 10, 0, 0, 1, 11, 0, 0, 1, 12, 0, 0, 1, 13, 0, 0, // sizes
+    6, 1, 0, 0, 4, 9, 0, 0, // epilogue
+];
+
+/// A tiled matrix product, a utility and an intrinsic kernel.
+fn kernels() -> anyhow::Result<(TiledGemmSpec, UtilitySpec, CustomKernelOp)> {
+    let utility = body("kernel u { utility_desc(op = argmax, in_enc = f32, out_enc = u32); }")?;
+    let intrinsic = body(
+        "kernel i(act x: f32, param n: u32) {
+            schedule { threads: 32 }
+            grid (4, 1, 1);
+            intrinsic cpu { body r#\";\"#; }
+        }",
+    )?;
+    match (body(GEMM)?, utility, intrinsic) {
+        (
+            KernelBody::TiledGemmDesc(gemm),
+            KernelBody::UtilityDesc(utility),
+            KernelBody::Custom(intrinsic),
+        ) => Ok((gemm, utility, intrinsic)),
+        bodies => anyhow::bail!("unexpected bodies {bodies:?}"),
+    }
+}
+
+/// The kernel body of a source with one kernel.
+fn body(source: &str) -> anyhow::Result<KernelBody> {
+    Ok(parse_module_unresolved(source, None)?.kernels[0]
+        .body
+        .clone())
+}
 
 fn scan() -> anyhow::Result<ScanSpec> {
     let module = parse_module_unresolved(SCAN, None)?;
@@ -69,9 +111,13 @@ fn with(op: u8, words: &[u32], at: usize, word: u32) -> Vec<u8> {
 fn malformed_requests_fail_in_the_parser() -> anyhow::Result<()> {
     let parser = compile(PARSER)?;
     let run = |input: &[u8]| parser.run(input).map_err(anyhow::Error::msg);
-    for (op, words, epilogue) in [(1, SCAN_WORDS, 48), (2, CONTRACT_WORDS, 58)] {
+    for (op, words, epilogue) in [
+        (1, SCAN_WORDS, 50),
+        (2, CONTRACT_WORDS, 58),
+        (3, GEMM_WORDS, 52),
+    ] {
         let good = request(op, words);
-        assert_eq!(run(&good)?, [34, op.into(), 0, 0]);
+        assert_eq!(run(&good)?, [35, op.into(), 0, 0]);
         for len in 0..good.len() {
             // An epilogue may end after any step.
             let start = 3 + 4 * epilogue;
@@ -100,9 +146,9 @@ fn malformed_requests_fail_in_the_parser() -> anyhow::Result<()> {
         (10, 0),
         (11, 0),
         (12, 14),
-        (23, u32::MAX),
-        (23, 8),
-        (24, 2),
+        (25, u32::MAX),
+        (25, 8),
+        (26, 2),
     ] {
         let input = with(1, SCAN_WORDS, at, word);
         assert!(run(&input).is_err(), "{at} {word}");
@@ -120,6 +166,34 @@ fn malformed_requests_fail_in_the_parser() -> anyhow::Result<()> {
     ] {
         let input = with(2, CONTRACT_WORDS, at, word);
         assert!(run(&input).is_err(), "{at} {word}");
+    }
+    // Unknown encodings, flags that are not 0 or 1, and a wrong parameter count.
+    for (at, word) in [(5, 16), (7, 16), (8, 2), (11, 2), (19, u32::MAX), (19, 7)] {
+        let input = with(3, GEMM_WORDS, at, word);
+        assert!(run(&input).is_err(), "{at} {word}");
+    }
+    // `argmax` from F32 to U32, and an intrinsic with one buffer and one scalar.
+    assert_eq!(run(&request(4, &[1, 1, 13]))?, [35, 4, 0, 0]);
+    let intrinsic = [1, 1, 1, 1, 4, 2, 1, 1, 3, 1];
+    assert_eq!(run(&request(5, &intrinsic))?, [35, 5, 0, 0]);
+    // An operation or a name length may exceed the request length.
+    assert_eq!(run(&request(4, &[51, 2, 2]))?[..2], [35, 4]);
+    assert_eq!(run(&with(5, &intrinsic, 0, 1000))?, [35, 5, 0, 0]);
+    for (op, words) in [
+        (4, &[][..]),
+        (4, &[1, 1]),
+        (4, &[1, 1, 13, 0]),
+        (4, &[52, 1, 1]),
+        (4, &[1, 16, 1]),
+        (4, &[1, 1, 16]),
+        (5, &[]),
+        (5, &intrinsic[..6]),
+        (5, &intrinsic[..9]),
+        (5, &[1, 1, u32::MAX, 1, 4, 2, 1, 1, 3, 1]),
+        (5, &[1, 1, 1, u32::MAX, 4, 2, 1, 1, 3, 1]),
+        (6, &[1, 1, 13]),
+    ] {
+        assert!(run(&request(op, words)).is_err(), "{op} {words:?}");
     }
     Ok(())
 }
@@ -149,7 +223,7 @@ fn malformed_replies_are_rejected() -> anyhow::Result<()> {
         (19, 0, S::UnknownVariable("acc".into())),
     ] {
         let issue = Err(SpecIssue::Scan(issue));
-        assert_eq!(check(&[34, 1, code, site], 1)??, issue, "{code} {site}");
+        assert_eq!(check(&[35, 1, code, site], 1)??, issue, "{code} {site}");
     }
     for (code, site, issue) in [
         (1, 3, C::EmptyName),
@@ -168,49 +242,50 @@ fn malformed_replies_are_rejected() -> anyhow::Result<()> {
         ),
     ] {
         let issue = Err(SpecIssue::Contract(issue));
-        assert_eq!(check(&[34, 2, code, site], 2)??, issue, "{code} {site}");
+        assert_eq!(check(&[35, 2, code, site], 2)??, issue, "{code} {site}");
     }
-    assert_eq!(check(&[34, 1, 0, 0], 1)??, Ok(()));
-    assert_eq!(check(&[34, 2, 0, 0], 2)??, Ok(()));
+    assert_eq!(check(&[35, 1, 0, 0], 1)??, Ok(()));
+    assert_eq!(check(&[35, 2, 0, 0], 2)??, Ok(()));
     for (op, replies) in [
         (
             1,
             &[
-                &[34, 1, 0][..],
-                &[34, 1, 0, 0, 0],
+                &[35, 1, 0][..],
+                &[35, 1, 0, 0, 0],
                 &[33, 1, 0, 0],
-                &[34, 2, 0, 0],
+                &[35, 2, 0, 0],
                 // Success with a position, and issues that cannot occur at a site.
-                &[34, 1, 0, 1],
-                &[34, 1, 1, 0],
-                &[34, 1, 2, 6],
-                &[34, 1, 3, 2],
-                &[34, 1, 3, 13],
-                &[34, 1, 4, 1],
-                &[34, 1, 8, 3],
-                &[34, 1, 9, 13],
-                &[34, 1, 11, 0],
-                &[34, 1, 16, 0],
-                &[34, 1, 17, 0],
-                &[34, 1, 20, 1],
-                &[34, 1, 25, 0],
-                &[34, 1, 19, 3],
+                &[35, 1, 0, 1],
+                &[35, 1, 1, 0],
+                &[35, 1, 2, 6],
+                &[35, 1, 3, 2],
+                &[35, 1, 3, 15],
+                &[35, 1, 4, 1],
+                &[35, 1, 8, 3],
+                &[35, 1, 9, 15],
+                &[35, 1, 11, 0],
+                &[35, 1, 16, 0],
+                &[35, 1, 17, 0],
+                &[35, 1, 20, 1],
+                &[35, 1, 25, 0],
+                &[35, 1, 23, 1],
+                &[35, 1, 19, 3],
             ][..],
         ),
         (
             2,
             &[
-                &[34, 1, 0, 0],
-                &[34, 2, 1, 9],
-                &[34, 2, 3, 0],
-                &[34, 2, 14, 1],
+                &[35, 1, 0, 0],
+                &[35, 2, 1, 9],
+                &[35, 2, 3, 0],
+                &[35, 2, 14, 1],
                 // The geometry has no padding.
-                &[34, 2, 15, 0],
-                &[34, 2, 16, 1],
-                &[34, 2, 18, 3],
-                &[34, 2, 22, 1],
-                &[34, 2, 24, 2],
-                &[34, 2, 25, 0],
+                &[35, 2, 15, 0],
+                &[35, 2, 16, 1],
+                &[35, 2, 18, 3],
+                &[35, 2, 22, 1],
+                &[35, 2, 24, 2],
+                &[35, 2, 25, 0],
             ],
         ),
     ] {
@@ -218,6 +293,102 @@ fn malformed_replies_are_rejected() -> anyhow::Result<()> {
             let decision = check(reply, op)?;
             assert!(decision.is_err(), "{reply:?} {decision:?}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn replies_must_fit_gemm_utility_and_intrinsic_kernels() -> anyhow::Result<()> {
+    let (gemm, utility, intrinsic) = kernels()?;
+    let check = |reply: &[u32]| {
+        let request = match reply[1] {
+            3 => SpecRequest::TiledGemm(&gemm),
+            4 => SpecRequest::Utility(&utility),
+            _ => SpecRequest::Intrinsic(&intrinsic),
+        };
+        anyhow::Ok(stub(reply)?.check_spec(request))
+    };
+    for op in 3..=5 {
+        assert_eq!(check(&[35, op, 0, 0])??, Ok(()));
+        for reply in [
+            [34, op, 0, 0],
+            [35, op, 0, 1],
+            [35, op, 1, 0],
+            [35, op, 40, 0],
+        ] {
+            assert!(check(&reply)?.is_err(), "{reply:?}");
+        }
+    }
+    let name = || intrinsic.op_name.clone();
+    for (op, code, site, issue) in [
+        (
+            3,
+            2,
+            3,
+            SpecIssue::TiledGemm(T::DuplicateBuffer("bias".into())),
+        ),
+        (
+            3,
+            2,
+            4,
+            SpecIssue::TiledGemm(T::DuplicateScalar("M".into())),
+        ),
+        (
+            3,
+            13,
+            0,
+            SpecIssue::TiledGemm(T::OutputEncoding(QuantEncoding::F32)),
+        ),
+        (
+            3,
+            19,
+            0,
+            SpecIssue::TiledGemm(T::UnknownVariable("acc".into())),
+        ),
+        (
+            3,
+            17,
+            1,
+            SpecIssue::TiledGemm(T::UnknownBuffer("bias".into())),
+        ),
+        (3, 25, 2, SpecIssue::TiledGemm(T::EmptySize("k"))),
+        (3, 30, 1, SpecIssue::TiledGemm(T::TileSize("bn", 32))),
+        (
+            4,
+            34,
+            0,
+            SpecIssue::Utility(UtilityIssue(UtilityOp::Argmax)),
+        ),
+        (
+            5,
+            36,
+            0,
+            SpecIssue::Intrinsic(IntrinsicIssue::EmptyGrid(name(), [4, 1, 1])),
+        ),
+        (
+            5,
+            39,
+            0,
+            SpecIssue::Intrinsic(IntrinsicIssue::EmptyScalar(name())),
+        ),
+    ] {
+        assert_eq!(check(&[35, op, code, site])??, Err(issue), "{op} {code}");
+    }
+    for reply in [
+        [35, 3, 2, 8],
+        [35, 3, 17, 0],
+        [35, 3, 18, 0],
+        [35, 3, 19, 2],
+        [35, 3, 25, 3],
+        [35, 3, 26, 1],
+        [35, 3, 30, 3],
+        [35, 3, 34, 0],
+        [35, 4, 34, 1],
+        [35, 4, 11, 0],
+        [35, 5, 34, 0],
+        [35, 5, 36, 1],
+    ] {
+        assert!(check(&reply)?.is_err(), "{reply:?}");
     }
     Ok(())
 }

@@ -12,7 +12,7 @@
 //! - Optional inline `// @EPILOGUE` expansion hooks
 //! - Clean, lossless `.lam` authoring and formatting via [`crate::lang`].
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, error::Error, fmt};
 
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,47 @@ impl InlineTarget {
     }
 }
 
+/// The reason an intrinsic kernel is invalid on every target. Most variants
+/// hold the name of the operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntrinsicIssue {
+    /// The operator has no name.
+    EmptyName,
+    /// A grid dimension is zero.
+    EmptyGrid(String, [u32; 3]),
+    /// The operator has no implementation.
+    NoTargets(String),
+    /// A buffer has no name.
+    EmptyArg(String),
+    /// A scalar has no type or no name.
+    EmptyScalar(String),
+}
+
+impl fmt::Display for IntrinsicIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => f.write_str("CustomKernelOp op_name must not be empty"),
+            Self::EmptyGrid(op, grid) => write!(
+                f,
+                "CustomKernelOp {op} grid_expr {grid:?} dimensions must all be > 0"
+            ),
+            Self::NoTargets(op) => write!(
+                f,
+                "CustomKernelOp {op} must define at least one InlineTarget"
+            ),
+            Self::EmptyArg(op) => {
+                write!(f, "CustomKernelOp {op} has an argument with an empty name")
+            }
+            Self::EmptyScalar(op) => write!(
+                f,
+                "CustomKernelOp {op} has an empty scalar parameter type or name"
+            ),
+        }
+    }
+}
+
+impl Error for IntrinsicIssue {}
+
 /// Open extension operator embedding typed per-backend inline intrinsics inside a [`crate::dsl::KernelProgram`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CustomKernelOp {
@@ -251,35 +292,35 @@ impl CustomKernelOp {
     }
 
     /// Validates structural invariants independent of target architecture.
+    ///
+    /// # Errors
+    /// Returns the first issue found by [`Self::check`].
     pub fn validate_structural(&self) -> anyhow::Result<()> {
-        ensure!(
-            !self.op_name.trim().is_empty(),
-            "CustomKernelOp op_name must not be empty"
-        );
-        ensure!(
-            self.grid_expr.iter().all(|&g| g > 0),
-            "CustomKernelOp {} grid_expr {:?} dimensions must all be > 0",
-            self.op_name,
-            self.grid_expr
-        );
-        ensure!(
-            !self.targets.is_empty(),
-            "CustomKernelOp {} must define at least one InlineTarget",
-            self.op_name
-        );
-        for arg in &self.args {
-            ensure!(
-                !arg.name.trim().is_empty(),
-                "CustomKernelOp {} has an argument with an empty name",
-                self.op_name
-            );
+        Ok(self.check()?)
+    }
+
+    /// Checks the names, launch grid and targets.
+    ///
+    /// # Errors
+    /// Returns the first issue.
+    pub fn check(&self) -> Result<(), IntrinsicIssue> {
+        let blank = |text: &str| text.trim().is_empty();
+        let op = || self.op_name.clone();
+        if blank(&self.op_name) {
+            return Err(IntrinsicIssue::EmptyName);
         }
-        for (ty, name) in &self.scalar_params {
-            ensure!(
-                !ty.trim().is_empty() && !name.trim().is_empty(),
-                "CustomKernelOp {} has an empty scalar parameter type or name",
-                self.op_name
-            );
+        if self.grid_expr.contains(&0) {
+            return Err(IntrinsicIssue::EmptyGrid(op(), self.grid_expr));
+        }
+        if self.targets.is_empty() {
+            return Err(IntrinsicIssue::NoTargets(op()));
+        }
+        if self.args.iter().any(|arg| blank(&arg.name)) {
+            return Err(IntrinsicIssue::EmptyArg(op()));
+        }
+        let mut scalars = self.scalar_params.iter();
+        if scalars.any(|(ty, name)| blank(ty) || blank(name)) {
+            return Err(IntrinsicIssue::EmptyScalar(op()));
         }
         Ok(())
     }

@@ -7,9 +7,12 @@
 //! (`simdgroup_matrix` 8x8 tiles with threadgroup staging), plus portable Vulkan GLSL and C++20
 //! CPU fallbacks.
 
+mod check;
+
+pub use check::TiledGemmIssue;
+
 use std::collections::BTreeSet;
 
-use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
@@ -806,190 +809,12 @@ impl TiledGemmSpec {
         }
     }
 
-    /// Validates structural invariants of this tiled GEMM descriptor.
+    /// Validates the descriptor before lowering.
     ///
     /// # Errors
-    /// Returns an error if dimensions, tile geometry, codecs, or epilogue references are invalid.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Validates orthogonal tile geometry, codec, scale, and epilogue invariants across standard, ModelOpt, u32_dims, and strided_io modes."
-    )]
+    /// Returns the first issue found by [`Self::check`].
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(self.m > 0, "tiled_gemm `m` must be > 0");
-        ensure!(self.n > 0, "tiled_gemm `n` must be > 0");
-        ensure!(self.k > 0, "tiled_gemm `k` must be > 0");
-        if self.is_modelopt_nvfp4() && self.bm == 1 {
-            ensure!(
-                self.act_enc == QuantEncoding::Bf16,
-                "tiled_gemm GEMV (`bm = 1`) requires `act = bf16`"
-            );
-            ensure!(
-                self.bn >= 4 && self.bn.is_multiple_of(4),
-                "tiled_gemm GEMV `bn` ({}) must be a multiple of 4",
-                self.bn
-            );
-        } else if self.is_strided_io() && self.bm <= 8 {
-            ensure!(
-                (1..=8).contains(&self.bm) && self.bn >= 4 && self.bn.is_multiple_of(4),
-                "tiled_gemm strided_io GEMV requires bm in 1..=8 and bn multiple of 4"
-            );
-        } else if self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8 {
-            ensure!(
-                self.bm >= 1 && self.bn >= 1,
-                "tiled_gemm small-N `bm`/`bn` must be >= 1"
-            );
-        } else {
-            ensure!(
-                self.bm >= 16 && self.bm.is_multiple_of(16),
-                "tiled_gemm `bm` ({}) must be a multiple of 16",
-                self.bm
-            );
-            ensure!(
-                self.bn >= 16 && self.bn.is_multiple_of(16),
-                "tiled_gemm `bn` ({}) must be a multiple of 16",
-                self.bn
-            );
-        }
-        ensure!(
-            self.bk >= 16 && self.bk.is_multiple_of(16),
-            "tiled_gemm `bk` ({}) must be a multiple of 16",
-            self.bk
-        );
-        ensure!(
-            (1..=4).contains(&self.stages),
-            "tiled_gemm `stages` ({}) must be in 1..=4",
-            self.stages
-        );
-        ensure!(
-            self.weight_codec().is_some(),
-            "tiled_gemm unsupported weight encoding `{}`",
-            self.weight_enc
-        );
-        ensure!(
-            self.act_codec().is_some(),
-            "tiled_gemm unsupported activation encoding `{}`",
-            self.act_enc
-        );
-        ensure!(
-            self.out_codec().is_some(),
-            "tiled_gemm unsupported output encoding `{}`",
-            self.out_enc
-        );
-        ensure!(
-            matches!(
-                self.out_enc,
-                QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::F32
-            ),
-            "tiled_gemm output encoding must be bf16, f16, or f32 (got `{}`)",
-            self.out_enc
-        );
-        if self.interleaved_scales {
-            ensure!(
-                self.extra_params.len() >= 2,
-                "tiled_gemm with `interleaved_scales = true` requires at least 2 extra_params (x_scale, w_scale)"
-            );
-        }
-
-        // Validate epilogue references against declared params + accumulator symbols.
-        let full = self.full_cuda_params();
-        let mut buf_names = BTreeSet::new();
-        let mut scalar_names = BTreeSet::new();
-        for p in &full {
-            match p {
-                TileParam::Buffer { name, .. } => {
-                    if !buf_names.insert(name.as_str()) {
-                        bail!("duplicate tiled_gemm buffer parameter `{name}`");
-                    }
-                }
-                TileParam::Scalar { name, .. } => {
-                    if !scalar_names.insert(name.as_str()) {
-                        bail!("duplicate tiled_gemm scalar parameter `{name}`");
-                    }
-                }
-            }
-        }
-        if let Some(ref ep) = self.epilogue {
-            let mut vars = BTreeSet::new();
-            vars.insert("acc");
-            if self
-                .weight_codec()
-                .is_some_and(FormatCodec::has_outer_scale)
-            {
-                vars.insert("outer_scale");
-            }
-            validate_epilogue_expr(ep, &buf_names, &scalar_names, &vars)?;
-        }
-        Ok(())
-    }
-}
-
-fn validate_epilogue_expr(
-    expr: &TileExpr,
-    bufs: &BTreeSet<&str>,
-    scalars: &BTreeSet<&str>,
-    vars: &BTreeSet<&str>,
-) -> anyhow::Result<()> {
-    match expr {
-        TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } => {
-            bail!("tiled_gemm epilogue uses scalar `load_scalar(buf, idx)`, not `load_tile`")
-        }
-        TileExpr::LoadScalar { buf, .. } => {
-            ensure!(
-                bufs.contains(buf.as_str()),
-                "tiled_gemm epilogue references undeclared buffer `{buf}`"
-            );
-            Ok(())
-        }
-        TileExpr::LoadScalarOpt { buf, default, .. } => {
-            ensure!(
-                bufs.contains(buf.as_str()),
-                "tiled_gemm epilogue references undeclared buffer `{buf}`"
-            );
-            validate_epilogue_expr(default, bufs, scalars, vars)
-        }
-        TileExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            validate_epilogue_expr(cond, bufs, scalars, vars)?;
-            validate_epilogue_expr(then_val, bufs, scalars, vars)?;
-            validate_epilogue_expr(else_val, bufs, scalars, vars)
-        }
-        TileExpr::Param(p) => {
-            ensure!(
-                scalars.contains(p.as_str()),
-                "tiled_gemm epilogue references undeclared scalar param `{p}`"
-            );
-            Ok(())
-        }
-        TileExpr::Var(v) => {
-            ensure!(
-                vars.contains(v.as_str()),
-                "tiled_gemm epilogue references unknown variable `{v}`"
-            );
-            Ok(())
-        }
-        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) | TileExpr::IndexAsF32(_) => Ok(()),
-        TileExpr::Unary { operand, .. } => validate_epilogue_expr(operand, bufs, scalars, vars),
-        TileExpr::Binary { lhs, rhs, .. } => {
-            validate_epilogue_expr(lhs, bufs, scalars, vars)?;
-            validate_epilogue_expr(rhs, bufs, scalars, vars)
-        }
-        TileExpr::Fma { a, b, c } => {
-            validate_epilogue_expr(a, bufs, scalars, vars)?;
-            validate_epilogue_expr(b, bufs, scalars, vars)?;
-            validate_epilogue_expr(c, bufs, scalars, vars)
-        }
-        TileExpr::Macro { args, .. } => {
-            for a in args {
-                validate_epilogue_expr(a, bufs, scalars, vars)?;
-            }
-            Ok(())
-        }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Fwht256(_) => {
-            bail!("tiled_gemm epilogue cannot contain CTA-wide reductions")
-        }
+        Ok(self.check()?)
     }
 }
 

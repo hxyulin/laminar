@@ -8,9 +8,8 @@
 //!   `cvt.rn.satfinite.e2m1x2.f32` + Ada software fallback)
 //! - `QuantActFp8E4m3`: per-row dynamic FP8 E4M3 activation quantizer (`scale = max(|x|)/240.0`)
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, error::Error, fmt};
 
-use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
@@ -134,6 +133,65 @@ pub enum UtilityOp {
 }
 
 impl UtilityOp {
+    /// Encodings that the operation needs for its input and output, if they are fixed.
+    #[must_use]
+    pub const fn required_encodings(self) -> (Option<QuantEncoding>, Option<QuantEncoding>) {
+        const BF16: Option<QuantEncoding> = Some(QuantEncoding::Bf16);
+        const F32: Option<QuantEncoding> = Some(QuantEncoding::F32);
+        match self {
+            Self::EmbedQuant => (None, BF16),
+            Self::Argmax => (F32, None),
+            Self::TopkF32I32 => (F32, Some(QuantEncoding::I32)),
+            Self::QuantActNvfp4
+            | Self::QuantActFp8E4m3
+            | Self::QuantActInt8
+            | Self::QuantPackNvfp4B16 => (BF16, None),
+            Self::EmbedWideInit | Self::GemvInt8RowwiseF32 | Self::Fwht256Bf16ToF32 => (BF16, F32),
+            Self::MhcSinkhorn => (F32, F32),
+            Self::Mamba2Conv1dSilu
+            | Self::Mamba2SsdScan
+            | Self::MambaRmsnormGated
+            | Self::AttnResMix
+            | Self::MhcMix
+            | Self::Conv1dShort
+            | Self::DeltaRuleStep
+            | Self::MhcPre
+            | Self::MhcPost
+            | Self::GatedStreamInject
+            | Self::GemmFp8B32Ue8m0
+            | Self::Fwht256Bf16 => (BF16, BF16),
+            Self::GemvFp8
+            | Self::LinearInt8Dp4a
+            | Self::QuantNvfp4ToAbsvq4d256
+            | Self::QuantNvfp4ToAbsvq4096
+            | Self::QuantNvfp4ToAbsvq8d256
+            | Self::QuantNvfp4ToAbsvq8d16
+            | Self::LdlqDequantFwht256Nvfp4
+            | Self::LdlqChunkAbsvq4d256
+            | Self::LdlqChunkAbsvq4096
+            | Self::LdlqChunkAbsvq8d256
+            | Self::LdlqChunkAbsvq8d16
+            | Self::LdlqChunkQtipV2K3
+            | Self::LdlqChunkQtipV2K4
+            | Self::LdlqChunkQtipV2K5
+            | Self::LdlqChunkQtipV2K6
+            | Self::LdlqChunkQtipV2K7
+            | Self::LdlqChunkT16K2
+            | Self::LdlqChunkT16K3
+            | Self::LdlqChunkT16K4
+            | Self::LdlqChunkT16K5
+            | Self::LdlqChunkT16K6
+            | Self::LdlqChunkT16K7
+            | Self::LdlqChunkT16K8
+            | Self::LdlqChunkT16S12K2
+            | Self::LdlqChunkT16S12K3
+            | Self::LdlqChunkT16S12K4
+            | Self::LdlqBatchedChol256F32
+            | Self::LdlqT16GainStats
+            | Self::LdlqCrossChunkGemmF32 => (None, None),
+        }
+    }
+
     /// Canonical lowercase `.lam` keyword.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
@@ -1071,102 +1129,60 @@ impl UtilitySpec {
         }
     }
 
-    /// Validates structural invariants of this utility descriptor.
+    /// Validates the descriptor before lowering.
     ///
     /// # Errors
-    /// Returns an error if encodings are incompatible with `self.op`.
+    /// Returns the issue found by [`Self::check`].
     pub fn validate(&self) -> anyhow::Result<()> {
-        match self.op {
-            UtilityOp::EmbedQuant => {
-                ensure!(
-                    self.out_enc == QuantEncoding::Bf16,
-                    "utility_desc `embed_quant` requires `out_enc = bf16`"
-                );
-            }
-            UtilityOp::Argmax => {
-                ensure!(
-                    self.in_enc == QuantEncoding::F32,
-                    "utility_desc `argmax` requires `in_enc = f32`"
-                );
-            }
-            UtilityOp::TopkF32I32 => {
-                ensure!(
-                    self.in_enc == QuantEncoding::F32 && self.out_enc == QuantEncoding::I32,
-                    "utility_desc `topk_f32_i32` requires `in_enc = f32` and `out_enc = i32`"
-                );
-            }
+        Ok(self.check()?)
+    }
+
+    /// Checks that the operation supports the input and output encodings.
+    ///
+    /// # Errors
+    /// Returns the operation when it does not support them.
+    pub fn check(&self) -> Result<(), UtilityIssue> {
+        let (input, output) = self.op.required_encodings();
+        let fits = |required: Option<QuantEncoding>, actual| {
+            required.is_none_or(|encoding| encoding == actual)
+        };
+        if fits(input, self.in_enc) && fits(output, self.out_enc) {
+            Ok(())
+        } else {
+            Err(UtilityIssue(self.op))
+        }
+    }
+}
+
+/// A utility operation does not support its input or output encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtilityIssue(pub UtilityOp);
+
+impl fmt::Display for UtilityIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (input, output) = self.0.required_encodings();
+        if matches!(
+            self.0,
             UtilityOp::QuantActNvfp4
-            | UtilityOp::QuantActFp8E4m3
-            | UtilityOp::QuantActInt8
-            | UtilityOp::QuantPackNvfp4B16 => {
-                ensure!(
-                    self.in_enc == QuantEncoding::Bf16,
-                    "utility_desc activation quantizer requires `in_enc = bf16`"
-                );
-            }
-            UtilityOp::EmbedWideInit
-            | UtilityOp::GemvInt8RowwiseF32
-            | UtilityOp::Fwht256Bf16ToF32 => {
-                ensure!(
-                    self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::F32,
-                    "utility_desc `{}` requires `in_enc = bf16` and `out_enc = f32`",
-                    self.op.keyword()
-                );
-            }
-            UtilityOp::MhcSinkhorn => {
-                ensure!(
-                    self.in_enc == QuantEncoding::F32 && self.out_enc == QuantEncoding::F32,
-                    "utility_desc `mhc_sinkhorn` requires `in_enc = f32` and `out_enc = f32`"
-                );
-            }
-            UtilityOp::Mamba2Conv1dSilu
-            | UtilityOp::Mamba2SsdScan
-            | UtilityOp::MambaRmsnormGated
-            | UtilityOp::AttnResMix
-            | UtilityOp::MhcMix
-            | UtilityOp::Conv1dShort
-            | UtilityOp::DeltaRuleStep
-            | UtilityOp::MhcPre
-            | UtilityOp::MhcPost
-            | UtilityOp::GatedStreamInject
-            | UtilityOp::GemmFp8B32Ue8m0
-            | UtilityOp::Fwht256Bf16 => {
-                ensure!(
-                    self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::Bf16,
-                    "utility_desc `{}` requires `in_enc = bf16` and `out_enc = bf16`",
-                    self.op.keyword()
-                );
-            }
-            UtilityOp::GemvFp8
-            | UtilityOp::LinearInt8Dp4a
-            | UtilityOp::QuantNvfp4ToAbsvq4d256
-            | UtilityOp::QuantNvfp4ToAbsvq4096
-            | UtilityOp::QuantNvfp4ToAbsvq8d256
-            | UtilityOp::QuantNvfp4ToAbsvq8d16
-            | UtilityOp::LdlqDequantFwht256Nvfp4
-            | UtilityOp::LdlqChunkAbsvq4d256
-            | UtilityOp::LdlqChunkAbsvq4096
-            | UtilityOp::LdlqChunkAbsvq8d256
-            | UtilityOp::LdlqChunkAbsvq8d16
-            | UtilityOp::LdlqChunkQtipV2K3
-            | UtilityOp::LdlqChunkQtipV2K4
-            | UtilityOp::LdlqChunkQtipV2K5
-            | UtilityOp::LdlqChunkQtipV2K6
-            | UtilityOp::LdlqChunkQtipV2K7
-            | UtilityOp::LdlqChunkT16K2
-            | UtilityOp::LdlqChunkT16K3
-            | UtilityOp::LdlqChunkT16K4
-            | UtilityOp::LdlqChunkT16K5
-            | UtilityOp::LdlqChunkT16K6
-            | UtilityOp::LdlqChunkT16K7
-            | UtilityOp::LdlqChunkT16K8
-            | UtilityOp::LdlqChunkT16S12K2
-            | UtilityOp::LdlqChunkT16S12K3
-            | UtilityOp::LdlqChunkT16S12K4
-            | UtilityOp::LdlqBatchedChol256F32
-            | UtilityOp::LdlqT16GainStats
-            | UtilityOp::LdlqCrossChunkGemmF32 => {}
+                | UtilityOp::QuantActFp8E4m3
+                | UtilityOp::QuantActInt8
+                | UtilityOp::QuantPackNvfp4B16
+        ) {
+            f.write_str("utility_desc activation quantizer requires ")?;
+        } else {
+            write!(f, "utility_desc `{}` requires ", self.0.keyword())?;
+        }
+        if let Some(input) = input {
+            write!(f, "`in_enc = {input}`")?;
+        }
+        if input.is_some() && output.is_some() {
+            f.write_str(" and ")?;
+        }
+        if let Some(output) = output {
+            write!(f, "`out_enc = {output}`")?;
         }
         Ok(())
     }
 }
+
+impl Error for UtilityIssue {}

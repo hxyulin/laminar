@@ -221,7 +221,7 @@ pub(crate) fn with_frontend<T>(
         type_checker: (version >= 31).then_some(type_checker),
         rule_checker: (version >= 32).then_some(rule_checker),
         scalar_checker: (version >= 33).then_some(scalar_checker),
-        spec_checker: (version >= 34).then_some(spec_checker),
+        spec_checker: (version >= 35).then_some(spec_checker),
         block_bindings: (version >= 16).then_some(block_bindings),
     })
 }

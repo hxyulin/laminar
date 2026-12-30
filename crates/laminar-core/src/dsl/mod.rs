@@ -214,7 +214,7 @@ pub use eval_block_ir::{
     canonical_compiled_block_kernel, eval_block_ir, eval_canonical_block_ir,
     eval_compiled_block_ir,
 };
-pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
+pub use ext::{CustomKernelOp, InlineTarget, IntrinsicIssue, PdlMode, SourceLoc};
 #[cfg(feature = "backend-level-zero")]
 pub use lower_level_zero::{
     emit_level_zero_conv2d_fsv16, level_zero_contract_conv2d_dispatch,
@@ -335,12 +335,12 @@ pub use stdlib::{
     mistral5_suite_programs, stdlib_flash_decode_splitkv, stdlib_q4_g64_affine_gemv,
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
-pub use tiled_gemm_ir::{OutputFusion, TiledGemmSpec, TiledGemmSwizzle};
+pub use tiled_gemm_ir::{OutputFusion, TiledGemmIssue, TiledGemmSpec, TiledGemmSwizzle};
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneIssue,
     TuneParam, TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
 };
-pub use utility_ir::{UtilityOp, UtilitySpec};
+pub use utility_ir::{UtilityIssue, UtilityOp, UtilitySpec};
 
 /// Canonical symbol names emitted by [`emit_dosa_indexer_cuda_source`] and
 /// [`emit_dosa_indexer_metal_source`].

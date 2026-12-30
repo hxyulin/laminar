@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, error::Error, fmt};
 use super::{ContractGeometry as Geometry, ContractSpec};
 use crate::dsl::{
     codec::FormatCodec,
-    epilogue_expr::{IndexExpr, TileExpr, TileMacroOp, TileParam},
+    epilogue_expr::{IndexExpr, IndexName, TileExpr, TileMacroOp, TileParam},
     spec::QuantEncoding,
 };
 
@@ -20,6 +20,8 @@ pub enum ContractLoad {
     Tile,
     /// `load_idx(buf, index)`
     Index,
+    /// `non_null(buf)`
+    NonNull,
 }
 
 /// The reason a contraction is invalid.
@@ -125,6 +127,7 @@ impl fmt::Display for ContractIssue {
                     ContractLoad::ScalarOr => "load_scalar_or",
                     ContractLoad::Tile => "load_tile",
                     ContractLoad::Index => "load_idx",
+                    ContractLoad::NonNull => "non_null",
                 };
                 write!(
                     f,
@@ -369,38 +372,12 @@ fn check_epilogue(expr: &TileExpr, names: &Names<'_>) -> Result<(), ContractIssu
 }
 
 fn check_index(index: &IndexExpr, names: &Names<'_>) -> Result<(), ContractIssue> {
-    match index {
-        IndexExpr::Const(_)
-        | IndexExpr::Row
-        | IndexExpr::Group
-        | IndexExpr::Elem
-        | IndexExpr::GridRows
-        | IndexExpr::GridGroups => Ok(()),
-        IndexExpr::Param(name) => ensure(names.scalars.contains(name), || {
-            ContractIssue::UnknownIndex(name.clone())
+    index.try_for_each_name(&mut |name| match name {
+        IndexName::Param(name) => ensure(names.scalars.contains(name), || {
+            ContractIssue::UnknownIndex(name.to_owned())
         }),
-        IndexExpr::LoopVar(name) => Err(ContractIssue::LoopVariable(name.clone())),
-        IndexExpr::LoadInt { buf, index } => {
-            check_buffer(ContractLoad::Index, buf, names)?;
-            check_index(index, names)
-        }
-        IndexExpr::LoadPtrInt { ptr, index, .. } => {
-            check_index(ptr, names)?;
-            check_index(index, names)
-        }
-        IndexExpr::Select {
-            then_val, else_val, ..
-        } => {
-            check_index(then_val, names)?;
-            check_index(else_val, names)
-        }
-        IndexExpr::Add(a, b)
-        | IndexExpr::Sub(a, b)
-        | IndexExpr::Mul(a, b)
-        | IndexExpr::Div(a, b)
-        | IndexExpr::Mod(a, b) => {
-            check_index(a, names)?;
-            check_index(b, names)
-        }
-    }
+        IndexName::LoopVar(name) => Err(ContractIssue::LoopVariable(name.to_owned())),
+        IndexName::Load(buf) => check_buffer(ContractLoad::Index, buf, names),
+        IndexName::NonNull(buf) => check_buffer(ContractLoad::NonNull, buf, names),
+    })
 }
