@@ -1,5 +1,6 @@
 //! Execute host stages on their explicitly selected devices.
 
+mod builtin;
 mod flow;
 mod integer;
 mod lexer;
@@ -10,6 +11,7 @@ mod plan_cache;
 mod scan;
 mod verification;
 
+pub use builtin::{LEXER_SOURCE, PARSER_SOURCE};
 pub use placement::{IntegerCosts, IntegerPlacement, PlacementChoice};
 pub use plan_cache::IntegerPlanCache;
 
@@ -21,6 +23,8 @@ use laminar_core::lang::host::{
     Stage, WordLimits, WordMap, WordProgram,
 };
 
+use crate::KernelCache;
+
 // Keel's in-process loader implements these two native ABIs. Select the
 // backend at build time so a failed JIT never retries through the interpreter.
 cfg_if::cfg_if! {
@@ -28,6 +32,7 @@ cfg_if::cfg_if! {
         all(target_arch = "aarch64", target_os = "macos"),
         all(target_arch = "x86_64", target_os = "linux"),
     )))] {
+        mod image_cache;
         use laminar_keel::{KeelMap as CpuMap, KeelIntegerMap as IntegerCpu, KeelWordProgram as WordBackend};
         impl WordExecutable {
             /// Emit deterministic Keel IR without loading a native image.
@@ -51,6 +56,27 @@ cfg_if::cfg_if! {
             /// Lower verified bytecode to a reusable native image.
             pub fn compile(program: &WordProgram) -> anyhow::Result<Self> {
                 WordBackend::compile(program).map(Self)
+            }
+
+            /// Reuse the native image that this executable saved earlier, or
+            /// compile one and save it. An unusable cache costs only time.
+            pub fn compile_cached(program: &WordProgram, cache: &KernelCache) -> anyhow::Result<Self> {
+                let Some(entry) = image_cache::Entry::new(program, cache) else {
+                    return Self::compile(program);
+                };
+                if let Some(object) = entry.read() {
+                    // SAFETY: the entry's digest covers this program, the
+                    // object and the identity of the running executable, so
+                    // these bytes came from compile_object in this build.
+                    if let Ok(image) = unsafe { WordBackend::from_object(program, &object) } {
+                        return Ok(Self(image));
+                    }
+                }
+                let object = WordBackend::compile_object(program)?;
+                // A read-only cache must not stop the compiler.
+                let _ = entry.write(&object);
+                // SAFETY: compile_object produced these bytes for this program.
+                unsafe { WordBackend::from_object(program, &object) }.map(Self)
             }
         }
         /// The default CPU backend compiles verified kernels with Keel.
@@ -77,6 +103,11 @@ cfg_if::cfg_if! {
             /// Retain verified bytecode for execution in the portable VM.
             pub fn compile(program: &WordProgram) -> anyhow::Result<Self> {
                 Ok(Self(program.clone()))
+            }
+
+            /// The portable VM has no native image to save.
+            pub fn compile_cached(program: &WordProgram, _: &KernelCache) -> anyhow::Result<Self> {
+                Self::compile(program)
             }
         }
         /// The interpreter stages tensors through byte buffers.

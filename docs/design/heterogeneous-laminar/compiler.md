@@ -979,6 +979,21 @@ The [expansion driver](../../../crates/laminar-core/src/lang/generics/expand.rs)
 
 Rust still assembles the template header, resolves codecs, supplies scopes and attaches source spans. Earlier snapshots use the Rust expansion planner. The [differential tests](../../../crates/laminar-runtime/tests/host_expansion.rs) compare tokens, target branches, diagnostics and native results. The [protocol tests](../../../crates/laminar-runtime/tests/host_parser/expand.rs) cover binding collisions, malformed replies and all conditional states.
 
+### Use the built-in frontend
+
+Pass `--frontend laminar` to `check`, `fmt`, `emit`, `expand` or `symbols` to run the [lexer](#tokenize-kernel-source-in-laminar) and [parser](#parse-module-declarations-in-laminar) without building snapshots. The default is `--frontend rust`.
+
+```sh
+laminar check --frontend laminar stdlib/*.lam stdlib/core/*.lam
+laminar emit /tmp/affine.lam --arch metal --frontend laminar
+```
+
+The binary contains the [source of both passes](../../../crates/laminar-runtime/src/host/builtin.rs). The Rust seed compiles them on each run in a few milliseconds. The [bootstrap script](#rebuild-from-a-saved-compiler) checks that the Laminar compiler produces the same bytecode. An error in the Laminar frontend stops the command. It never retries with Rust.
+
+Keel then compiles the bytecode to native code. That dominates the first run. Later runs load a [saved image](../../../crates/laminar-runtime/src/host/image_cache.rs) from `$LAMINAR_CACHE_DIR/kernels`, or `~/.cache/laminar/kernels` by default. A digest ties each image to the program and to the path, size and modification time of the executable that wrote it. A rebuilt or moved compiler replaces the image. Protect this directory like any other directory of executables. A command still works if it cannot write there. A build without Keel runs the passes in the VM and saves nothing.
+
+Use file paths. Names of standard library kernels, `--stdlib` and `--host-entry` still require the Rust frontend. The [CLI tests](../../../crates/laminar-cli/tests/builtin_frontend.rs) compare output and diagnostics with Rust.
+
 ### Emit kernels with a saved frontend
 
 `laminar emit` accepts the same lexer and parser snapshots as `check`. It passes the parsed kernel directly to the backend. Use a file path and select a kernel with `--kernel` when the file contains several definitions. The saved frontend also handles imported files, sibling preludes and template expansions.

@@ -14,6 +14,7 @@ use laminar_core::lang::{
         SignatureChecker, TextPlanner, TileParser, TypeParser, ValueEvaluator,
     },
 };
+use laminar_runtime::KernelCache;
 use std::path::Path;
 
 pub(super) fn options(cmd: Command) -> Command {
@@ -46,6 +47,15 @@ fn pass_options(cmd: Command, snapshot: &'static str) -> Command {
         .help("Use a saved Laminar Keel lowerer for saved programs and compiler output. Check its IR against Rust before native execution"))
 }
 
+/// Frontend that turns kernel source into parsed modules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum FrontendKind {
+    /// The Rust lexer and parser
+    Rust,
+    /// The lexer and parser written in Laminar
+    Laminar,
+}
+
 pub(crate) fn frontend_options(cmd: Command) -> Command {
     let snapshot = |name: &'static str| {
         Arg::new(name)
@@ -55,6 +65,13 @@ pub(crate) fn frontend_options(cmd: Command) -> Command {
             .value_parser(value_parser!(PathBuf))
     };
     pass_options(cmd, "lexer-bytecode")
+        .arg(
+            Arg::new("frontend")
+                .long("frontend")
+                .value_parser(value_parser!(FrontendKind))
+                .conflicts_with("lexer-bytecode")
+                .help("Select the built-in frontend for .lam files. Defaults to rust"),
+        )
         .arg(
             snapshot("lexer-bytecode")
                 .help("Tokenize kernel source files with a saved Laminar lexer"),
@@ -66,9 +83,32 @@ pub(crate) fn frontend_options(cmd: Command) -> Command {
         )
 }
 
+/// Whether kernel source goes through a Laminar frontend, built in or saved.
+pub(crate) fn uses_laminar_frontend(args: &ArgMatches) -> bool {
+    args.contains_id("lexer-bytecode")
+        || args.get_one::<FrontendKind>("frontend") == Some(&FrontendKind::Laminar)
+}
+
+/// Load the saved lexer and optional parser, or build the pair in the binary.
+fn frontend_passes(args: &ArgMatches) -> anyhow::Result<(WordExecutable, Option<WordExecutable>)> {
+    let Some(path) = args.get_one::<PathBuf>("lexer-bytecode") else {
+        // Without a home directory or write access, compile on every run.
+        let cache = KernelCache::default_dir().ok();
+        let lexer = WordExecutable::builtin_lexer(cache.as_ref())?;
+        let parser = WordExecutable::builtin_parser(cache.as_ref())?;
+        return Ok((lexer, Some(parser)));
+    };
+    let passes = Passes::load(args)?;
+    let lexer = passes.executable(path, "lexer")?;
+    let parser = args
+        .get_one::<PathBuf>("parser-bytecode")
+        .map(|path| passes.executable(path, "parser"))
+        .transpose()?;
+    Ok((lexer, parser))
+}
+
 pub(crate) fn with_frontend<T>(
     args: &ArgMatches,
-    path: &Path,
     files: &[impl AsRef<Path>],
     run: impl FnOnce(&Frontend<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -76,15 +116,13 @@ pub(crate) fn with_frontend<T>(
         let file = file.as_ref();
         ensure!(
             file.is_file(),
-            "--lexer-bytecode requires existing files, got {}",
+            "the Laminar frontend requires existing files, got {}",
             file.display()
         );
     }
-    let passes = Passes::load(args)?;
-    let lexer = passes.executable(path, "lexer")?;
+    let (lexer, parser) = frontend_passes(args)?;
     let lex = &|src: &str| lexer.tokenize(src);
-    if let Some(path) = args.get_one::<PathBuf>("parser-bytecode") {
-        let parser = passes.executable(path, "parser")?;
+    if let Some(parser) = &parser {
         let version = parser.parser_version()?;
         let route: &ItemRouter<'_> = &|tokens| parser.route_item(tokens);
         let types: &TypeParser<'_> = &|tokens, request| parser.parse_type(tokens, request);

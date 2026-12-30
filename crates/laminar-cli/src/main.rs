@@ -106,9 +106,9 @@ fn command() -> Command {
                         .action(ArgAction::SetTrue)
                         .help("Emit full EmittedKernelSource metadata + source as JSON"),
                 )
-                .arg(stdlib_arg().conflicts_with("lexer-bytecode")),
+                .arg(stdlib_arg().conflicts_with_all(["frontend", "lexer-bytecode"])),
             commands::host::frontend_options(Command::new("check"))
-                .arg(host_tools::entry_arg().conflicts_with_all(["arch", "verify_lowered", "stdlib", "lexer-bytecode"]))
+                .arg(host_tools::entry_arg().conflicts_with_all(["arch", "verify_lowered", "stdlib", "frontend", "lexer-bytecode"]))
                 .alias("validate")
                 .about("Parse and validate .lam file(s) or stdlib kernels with line:col diagnostics")
                 .arg(
@@ -131,9 +131,9 @@ fn command() -> Command {
                         .action(ArgAction::SetTrue)
                         .help("Additionally lower each kernel and run the post-lowering static source verifier across supported backends"),
                 )
-                .arg(stdlib_arg().conflicts_with("lexer-bytecode")),
+                .arg(stdlib_arg().conflicts_with_all(["frontend", "lexer-bytecode"])),
             commands::host::frontend_options(Command::new("fmt"))
-                .arg(host_tools::entry_arg().conflicts_with("lexer-bytecode"))
+                .arg(host_tools::entry_arg().conflicts_with_all(["frontend", "lexer-bytecode"]))
                 .about("Format .lam kernel source file(s) canonically")
                 .arg(
                     Arg::new("files")
@@ -326,8 +326,8 @@ fn command() -> Command {
             verify_command(),
             prove_command(),
             bench_metal_command(),
-            commands::host::frontend_options(symbols_command()).arg(host_tools::entry_arg().requires("paths").conflicts_with_all(["templates", "lexer-bytecode"])),
-            commands::host::frontend_options(expand_command()).arg(host_tools::entry_arg().conflicts_with("lexer-bytecode")),
+            commands::host::frontend_options(symbols_command()).arg(host_tools::entry_arg().requires("paths").conflicts_with_all(["templates", "frontend", "lexer-bytecode"])),
+            commands::host::frontend_options(expand_command()).arg(host_tools::entry_arg().conflicts_with_all(["frontend", "lexer-bytecode"])),
             lsp_command(),
         ])
 }
@@ -367,19 +367,14 @@ fn main() -> ExitCode {
             let out_path = sub_m.remove_one::<PathBuf>("out");
             let adapt = sub_m.get_flag("adapt");
             let json = sub_m.get_flag("json");
-            let program = if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
-                commands::host::with_frontend(
-                    &sub_m,
-                    path,
-                    std::slice::from_ref(&spec),
-                    |frontend| {
-                        commands::load_file_program(
-                            std::path::Path::new(&spec),
-                            kernel_name.as_deref(),
-                            Some(frontend),
-                        )
-                    },
-                )
+            let program = if commands::host::uses_laminar_frontend(&sub_m) {
+                commands::host::with_frontend(&sub_m, std::slice::from_ref(&spec), |frontend| {
+                    commands::load_file_program(
+                        std::path::Path::new(&spec),
+                        kernel_name.as_deref(),
+                        Some(frontend),
+                    )
+                })
             } else {
                 load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
                     commands::load_program(&stdlib, &spec, kernel_name.as_deref())
@@ -425,8 +420,8 @@ fn main() -> ExitCode {
             let verify_lowered = sub_m.get_flag("verify_lowered");
             if let Some(entry) = sub_m.get_one::<String>("host-entry") {
                 host_tools::check(&specs, entry)
-            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
-                commands::host::with_frontend(&sub_m, path, &specs, |frontend| {
+            } else if commands::host::uses_laminar_frontend(&sub_m) {
+                commands::host::with_frontend(&sub_m, &specs, |frontend| {
                     run_check_with_options(None, &specs, arch, verify_lowered, Some(frontend))
                 })
             } else if stdlib_dir.is_none()
@@ -450,9 +445,9 @@ fn main() -> ExitCode {
             let check = sub_m.get_flag("check");
             if let Some(entry) = sub_m.get_one::<String>("host-entry") {
                 commands::emit_build::format_files(&files, write, check, Some(entry), None)
-            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
-                commands::host::with_frontend(&sub_m, path, &files, |frontend| {
-                    commands::emit_build::format_files(&files, false, check, None, Some(frontend))
+            } else if commands::host::uses_laminar_frontend(&sub_m) {
+                commands::host::with_frontend(&sub_m, &files, |frontend| {
+                    commands::emit_build::format_files(&files, write, check, None, Some(frontend))
                 })
             } else {
                 run_fmt(&files, write, check)
@@ -1137,9 +1132,9 @@ fn main() -> ExitCode {
             let json = sub_m.get_flag("json");
             if let Some(entry) = sub_m.get_one::<String>("host-entry") {
                 host_tools::symbols(pattern.as_deref(), &paths, entry, json)
-            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
+            } else if commands::host::uses_laminar_frontend(&sub_m) {
                 // The indexer accepts directories and an embedded stdlib as well as files.
-                commands::host::with_frontend(&sub_m, path, &[] as &[PathBuf], |frontend| {
+                commands::host::with_frontend(&sub_m, &[] as &[PathBuf], |frontend| {
                     run_symbols(pattern.as_deref(), &paths, templates, json, Some(frontend))
                 })
             } else {
@@ -1154,8 +1149,8 @@ fn main() -> ExitCode {
             let out = sub_m.remove_one::<PathBuf>("out");
             if let Some(entry) = sub_m.get_one::<String>("host-entry") {
                 host_tools::expand(&file, kernel.as_deref(), out.as_deref(), entry)
-            } else if let Some(path) = sub_m.get_one::<PathBuf>("lexer-bytecode") {
-                commands::host::with_frontend(&sub_m, path, &[&file], |frontend| {
+            } else if commands::host::uses_laminar_frontend(&sub_m) {
+                commands::host::with_frontend(&sub_m, &[&file], |frontend| {
                     run_expand(&file, kernel.as_deref(), out.as_deref(), Some(frontend))
                 })
             } else {

@@ -1,7 +1,7 @@
 //! Exercise saved frontend passes through the file-based kernel commands.
 use std::{fs, path::Path, process::Command};
 
-use laminar_runtime::host::CPU_USES_KEEL;
+use laminar_runtime::host::{CPU_USES_KEEL, LEXER_SOURCE as SOURCE, PARSER_SOURCE};
 
 const LEXER: [&str; 2] = ["--lexer-bytecode", "lexer.json"];
 const PARSER: [&str; 2] = ["--parser-bytecode", "parser.json"];
@@ -105,63 +105,6 @@ fn save_parser(path: &Path, source: &str, version: u32) -> anyhow::Result<()> {
     let parser = source.replace("VERSION", &version.to_string());
     save(path, "parser.json", &parser, &[])
 }
-
-const SOURCE: &str = include_str!("../../../host/compiler/lexer.lam");
-const PARSER_SOURCE: &str = concat!(
-    include_str!("../../../host/compiler/parser.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/definitions.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/generics.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/graphs.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/kernels.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/scalars.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/clauses.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/schedules.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/descriptors.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/tiles.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/blocks.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/bindings.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/block_calls.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/block_exprs.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/block_flow.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/block_memory.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/block_tiles.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/block_views.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/block_helpers.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/inline.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/inline_plan.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/signatures.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/constant.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/values.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/specialize.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/text.lam"),
-    "\n",
-    include_str!("../../../host/compiler/parser/expand.lam"),
-);
 
 #[test]
 fn saved_lexer_matches_kernel_commands() -> anyhow::Result<()> {

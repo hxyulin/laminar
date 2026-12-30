@@ -55,6 +55,44 @@ unsafe extern "C" fn service(
     FAILURE
 }
 
+fn assemble(text: &str) -> anyhow::Result<keel_jit::compile::Object> {
+    let module = keel_ir::parse(text).map_err(|e| anyhow!("parsing sequential Keel IR: {e}"))?;
+    keel_ir::verify_module(&module).map_err(|e| anyhow!("verifying sequential Keel IR: {e:?}"))?;
+    keel_jit::compile::module(&module, &keel_jit::compile::CompileOptions::default())
+        .map_err(|e| anyhow!("compiling sequential Keel IR: {e}"))
+}
+
+// Keel returns a semantic link unit on macOS and ELF bytes on Linux.
+#[cfg(target_os = "macos")]
+fn encode_object(object: keel_jit::compile::Object) -> anyhow::Result<Vec<u8>> {
+    object
+        .encode()
+        .map_err(|e| anyhow!("encoding sequential object: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn decode_object(bytes: &[u8]) -> anyhow::Result<keel_jit::compile::Object> {
+    keel_jit::compile::Object::decode(bytes).map_err(|e| anyhow!("decoding sequential object: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the macOS encoder can reject an object"
+)]
+fn encode_object(object: keel_jit::compile::Object) -> anyhow::Result<Vec<u8>> {
+    Ok(object)
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the macOS decoder can reject an object"
+)]
+fn decode_object(bytes: &[u8]) -> anyhow::Result<keel_jit::compile::Object> {
+    Ok(bytes.to_vec())
+}
+
 /// A native image owns its code and can be invoked repeatedly with fresh data.
 pub struct KeelWordProgram {
     program: WordProgram,
@@ -130,21 +168,44 @@ impl KeelWordProgram {
 
     /// Compile the checked output of a native Laminar lowerer.
     pub fn compile_with(program: &WordProgram, lowerer: &Self) -> anyhow::Result<Self> {
-        Self::load(program, lowerer.checked_lowering(program)?)
+        let (text, frame_words) = lowerer.checked_lowering(program)?;
+        Self::load(program, assemble(&text)?, frame_words)
     }
 
     pub fn compile(program: &WordProgram) -> anyhow::Result<Self> {
-        Self::load(program, lower::emit(program)?)
+        let (text, frame_words) = lower::emit(program)?;
+        Self::load(program, assemble(&text)?, frame_words)
     }
 
-    fn load(program: &WordProgram, (text, frame_words): (String, usize)) -> anyhow::Result<Self> {
-        let module =
-            keel_ir::parse(&text).map_err(|e| anyhow!("parsing sequential Keel IR: {e}"))?;
-        keel_ir::verify_module(&module)
-            .map_err(|e| anyhow!("verifying sequential Keel IR: {e:?}"))?;
-        let object =
-            keel_jit::compile::module(&module, &keel_jit::compile::CompileOptions::default())
-                .map_err(|e| anyhow!("compiling sequential Keel IR: {e}"))?;
+    /// Compile without loading. The bytes hold the frame size and a native
+    /// object that [`Self::from_object`] can load in another process.
+    pub fn compile_object(program: &WordProgram) -> anyhow::Result<Vec<u8>> {
+        let (text, frame_words) = lower::emit(program)?;
+        let object = encode_object(assemble(&text)?)?;
+        let mut bytes = (frame_words as u64).to_le_bytes().to_vec();
+        bytes.extend(object);
+        Ok(bytes)
+    }
+
+    /// Load the output of [`Self::compile_object`].
+    ///
+    /// # Safety
+    /// `bytes` must be the unmodified result of `compile_object` for this
+    /// `program`, produced by the same build of this crate on this target.
+    /// The object runs as native code and relies on that build's private ABI.
+    pub unsafe fn from_object(program: &WordProgram, bytes: &[u8]) -> anyhow::Result<Self> {
+        let (frame, object) = bytes
+            .split_first_chunk()
+            .context("native word object omits the frame size")?;
+        let frame_words = usize::try_from(u64::from_le_bytes(*frame))?;
+        Self::load(program, decode_object(object)?, frame_words)
+    }
+
+    fn load(
+        program: &WordProgram,
+        object: keel_jit::compile::Object,
+        frame_words: usize,
+    ) -> anyhow::Result<Self> {
         let image = keel_jit::Jit::new(keel_jit::Options {
             arena_size: 32 << 20,
             ..Default::default()
@@ -160,8 +221,9 @@ impl KeelWordProgram {
             .lookup(&super::native_symbol_name("lam_word_0"))
             .context("missing native word entry")?;
         ensure!(address != 0, "null native word entry");
-        // SAFETY: Both paths provide the exact private emitter output for
+        // SAFETY: Every path provides the exact private emitter output for
         // this program, including lam_word_0 with the C signature above.
+        // The caller of from_object vouches for objects from another process.
         // The JIT stays alive for every call through entry.
         let entry = unsafe { std::mem::transmute::<usize, Entry>(address as usize) };
         Ok(Self {

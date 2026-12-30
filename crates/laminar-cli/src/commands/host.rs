@@ -16,7 +16,7 @@ use serde_json::Value;
 mod sequential;
 mod source;
 
-pub(crate) use sequential::{frontend_options, with_frontend};
+pub(crate) use sequential::{frontend_options, uses_laminar_frontend, with_frontend};
 
 pub(crate) fn command() -> Command {
     sequential::options(Command::new("host")
