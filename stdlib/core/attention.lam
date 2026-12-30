@@ -419,3 +419,126 @@ kernel laminar_ssmax_q_scale_bf16(
     }
 }
 
+#[doc("Canonical batched multi-stream causal / sliding-window BF16 GQA attention indexed by per-slot token base offsets, with 4-warp online softmax and optional sigmoid output gate.")]
+kernel laminar_gqa_attn_bf16_batched_indexed(
+    act q: bf16,
+    state(const) kv_k: bf16,
+    state(const) kv_v: bf16,
+    act gate: bf16,
+    out out_y: bf16,
+    meta pos_ids: u32,
+    meta slot_offsets: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param scale: f32,
+    param window: u32,
+    param kv_cap: u32,
+    param is_ring: u32,
+    param use_gate: u32,
+) {
+    block {
+        shared s_q: [f32; 256];
+        shared s_o: [f32; 1024];
+        shared s_m: [f32; 4];
+        shared s_l: [f32; 4];
+
+        let qh: u32 = bid_x();
+        let tok: u32 = bid_y();
+        if_uniform (qh >= n_q || tok >= batch) { return; }
+        let kvh: u32 = (qh * n_kv) / n_q;
+        let q_pos: u32 = pos_ids[u64(tok)];
+        let end_t: u32 = q_pos + 1u;
+        let start_t: u32 = select(window > 0u && end_t > window, end_t - window, 0u);
+        let slot_base_tok: u64 = u64(slot_offsets[u64(tok)]);
+        let q_base: u64 = (u64(tok) * u64(n_q) + u64(qh)) * u64(head_dim);
+        let warp_id: u32 = tid_x() >> 5u;
+        let lane_id: u32 = tid_x() & 31u;
+        let w_off: u32 = warp_id * 256u;
+
+        lane_for dq in tid_x()..head_dim step 128u {
+            store<f32>(shared, s_q, dq, bf16_to_f32(q[q_base + u64(dq)]), scope = disjoint);
+        }
+        lane_for dz in lane_id..head_dim step 32u {
+            store<f32>(shared, s_o, w_off + dz, 0.0, scope = disjoint);
+        }
+        sync(cta, shared);
+
+        let m_run: f32 = -1.0000000150474662e30;
+        let l_run: f32 = 0.0;
+        for_uniform base_t in start_t..end_t step 4u {
+            let t_idx: u32 = base_t + warp_id;
+            let t_ok: bool = t_idx < end_t;
+            let kv_pos: u32 = select(is_ring != 0u && kv_cap > 0u, t_idx % kv_cap, t_idx);
+            let kv_base: u64 = ((slot_base_tok + u64(kv_pos)) * u64(n_kv) + u64(kvh)) * u64(head_dim);
+            let pdot: f32 = 0.0;
+            lane_if (t_ok) {
+                lane_for d in lane_id..head_dim step 32u {
+                    pdot = fma(load<f32>(shared, s_q, d, scope = cross_warp), bf16_to_f32(kv_k[kv_base + u64(d)]), pdot);
+                }
+            }
+            let dot: f32 = warp_reduce_sum(pdot);
+            lane_if (t_ok) {
+                let logit: f32 = dot * scale;
+                let m_new: f32 = max(m_run, logit);
+                let alpha: f32 = select(l_run > 0.0, fast_exp2((m_run - m_new) * 1.4426950216293335), 0.0);
+                let pw: f32 = fast_exp2((logit - m_new) * 1.4426950216293335);
+                l_run = fma(l_run, alpha, pw);
+                m_run = m_new;
+                lane_for dv in lane_id..head_dim step 32u {
+                    let oi: u32 = w_off + dv;
+                    let prev_o: f32 = load<f32>(shared, s_o, oi, scope = disjoint);
+                    let vv: f32 = bf16_to_f32(kv_v[kv_base + u64(dv)]);
+                    store<f32>(shared, s_o, oi, fma(pw, vv, prev_o * alpha), scope = disjoint);
+                }
+            }
+        }
+
+        lane_if (lane_id == 0u) {
+            store<f32>(shared, s_m, warp_id, m_run, scope = cross_warp);
+            store<f32>(shared, s_l, warp_id, l_run, scope = cross_warp);
+        }
+        sync(cta, shared);
+
+        let m0: f32 = load<f32>(shared, s_m, 0u, scope = cross_warp);
+        let l0: f32 = load<f32>(shared, s_l, 0u, scope = cross_warp);
+        let m1: f32 = load<f32>(shared, s_m, 1u, scope = cross_warp);
+        let l1: f32 = load<f32>(shared, s_l, 1u, scope = cross_warp);
+        let m2: f32 = load<f32>(shared, s_m, 2u, scope = cross_warp);
+        let l2: f32 = load<f32>(shared, s_l, 2u, scope = cross_warp);
+        let m3: f32 = load<f32>(shared, s_m, 3u, scope = cross_warp);
+        let l3: f32 = load<f32>(shared, s_l, 3u, scope = cross_warp);
+
+        let m_max: f32 = -1.0000000150474662e30;
+        m_max = select(l0 > 0.0, max(m_max, m0), m_max);
+        m_max = select(l1 > 0.0, max(m_max, m1), m_max);
+        m_max = select(l2 > 0.0, max(m_max, m2), m_max);
+        m_max = select(l3 > 0.0, max(m_max, m3), m_max);
+
+        let w0: f32 = select(l0 > 0.0, fast_exp2((m0 - m_max) * 1.4426950216293335), 0.0);
+        let w1: f32 = select(l1 > 0.0, fast_exp2((m1 - m_max) * 1.4426950216293335), 0.0);
+        let w2: f32 = select(l2 > 0.0, fast_exp2((m2 - m_max) * 1.4426950216293335), 0.0);
+        let w3: f32 = select(l3 > 0.0, fast_exp2((m3 - m_max) * 1.4426950216293335), 0.0);
+        let l_tot: f32 = fma(l3, w3, fma(l2, w2, fma(l1, w1, l0 * w0)));
+        let inv_l: f32 = select(l_tot > 0.0, 1.0 / l_tot, 0.0);
+
+        lane_for dout in tid_x()..head_dim step 128u {
+            let o0: f32 = load<f32>(shared, s_o, dout, scope = cross_warp);
+            let o1: f32 = load<f32>(shared, s_o, 256u + dout, scope = cross_warp);
+            let o2: f32 = load<f32>(shared, s_o, 512u + dout, scope = cross_warp);
+            let o3: f32 = load<f32>(shared, s_o, 768u + dout, scope = cross_warp);
+            let res: f32 = fma(o3, w3, fma(o2, w2, fma(o1, w1, o0 * w0))) * inv_l;
+            lane_if (use_gate != 0u) {
+                res = res * sigmoid(bf16_to_f32(gate[q_base + u64(dout)]));
+            }
+            out_y[q_base + u64(dout)] = f32_to_bf16(res);
+        }
+    }
+    schedule {
+        threads: 128,
+        grid: [32, 1, 1],
+        min_blocks: 2,
+    }
+}
+

@@ -1140,6 +1140,65 @@ kernel laminar_moe_int4_g128_down_csr_bf16(
 }
 
 
+#[doc("Canonical MoE row gather for CSR-grouped GEMM: out[s, d] = x[gather_tok_idx[s], d].")]
+kernel laminar_moe_gather_bf16(
+    act x: bf16,
+    meta gather_tok_idx: u32,
+    out out_y: bf16,
+    param total_slots: u32,
+    param dim: u32,
+) {
+    block {
+        let s: u32 = bid_x();
+        if_uniform (s >= total_slots) { return; }
+        let tok: u32 = gather_tok_idx[u64(s)];
+        let src_base: u64 = u64(tok) * u64(dim);
+        let dst_base: u64 = u64(s) * u64(dim);
+        lane_for d in tid_x()..dim step 256u {
+            out_y[dst_base + u64(d)] = x[src_base + u64(d)];
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical MoE zero-atomic CSR-indexed weighted combine: out[t, d] = sum_{k < topk} topk_weights[t*topk + k] * expert_down[slot_to_sorted[t*topk + k], d].")]
+kernel laminar_moe_scatter_combine_bf16(
+    act expert_down: bf16,
+    meta slot_to_sorted: u32,
+    meta topk_weights: f32,
+    out out_y: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param dim: u32,
+) {
+    block {
+        let tok: u32 = bid_y();
+        if_uniform (tok >= num_tokens) { return; }
+        let d: u32 = bid_x() * 256u + tid_x();
+        lane_if (d < dim) {
+            let acc: f32 = 0.0;
+            let slot_base: u64 = u64(tok) * u64(topk);
+            lane_for k in 0u..topk {
+                let sidx: u64 = slot_base + u64(k);
+                let sorted_idx: u32 = slot_to_sorted[sidx];
+                let w: f32 = topk_weights[sidx];
+                let v: f32 = bf16_to_f32(expert_down[u64(sorted_idx) * u64(dim) + u64(d)]);
+                acc = fma(w, v, acc);
+            }
+            out_y[u64(tok) * u64(dim) + u64(d)] = f32_to_bf16(acc);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical MoE top-K weighted combine over disjoint per-slot BF16 expert outputs: y[tok, d] = sum_{s < topk, eid < num_experts} topk_weights[tok, s] * down_out[tok*topk + s, d].")]
 kernel laminar_moe_weighted_combine_bf16(
     act down_out: bf16,

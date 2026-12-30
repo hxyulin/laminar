@@ -1,3 +1,66 @@
+#[doc("Canonical batched single-step causal depthwise Conv1D + SiLU with per-slot F32 conv_state indexed by slot_ids.")]
+kernel laminar_conv1d_silu_batched_bf16(
+    act x_in: bf16,
+    weight conv_w: f32,
+    weight conv_b: f32,
+    state conv_state: f32,
+    meta slot_ids: u32,
+    out out_y: bf16,
+    param batch: u32,
+    param channels: u32,
+    param kernel_size: u32,
+    param has_bias: u32,
+) {
+    block {
+        let row: u32 = bid_y();
+        if_uniform (row >= batch || kernel_size == 0u) { return; }
+        let c: u32 = bid_x() * 256u + tid_x();
+        lane_if (c < channels) {
+            let slot: u32 = slot_ids[u64(row)];
+            let state_len: u32 = kernel_size - 1u;
+            let st_base: u64 = (u64(slot) * u64(channels) + u64(c)) * u64(state_len);
+            let w_base: u64 = u64(c) * u64(kernel_size);
+            let bias: f32 = 0.0;
+            lane_if (has_bias != 0u) {
+                bias = conv_b[u64(c)];
+            }
+            let x_t: f32 = bf16_to_f32(x_in[u64(row) * u64(channels) + u64(c)]);
+            lane_if (kernel_size == 4u) {
+                let s0: f32 = conv_state[st_base];
+                let s1: f32 = conv_state[st_base + 1u64];
+                let s2: f32 = conv_state[st_base + 2u64];
+                let acc: f32 = fma(x_t, conv_w[w_base + 3u64], bias);
+                acc = fma(s2, conv_w[w_base + 2u64], acc);
+                acc = fma(s1, conv_w[w_base + 1u64], acc);
+                acc = fma(s0, conv_w[w_base], acc);
+                conv_state[st_base] = s1;
+                conv_state[st_base + 1u64] = s2;
+                conv_state[st_base + 2u64] = x_t;
+                out_y[u64(row) * u64(channels) + u64(c)] = f32_to_bf16(silu(acc));
+            } else {
+                let acc: f32 = bias;
+                lane_for k in 0u..state_len {
+                    acc = fma(conv_state[st_base + u64(k)], conv_w[w_base + u64(k)], acc);
+                }
+                acc = fma(x_t, conv_w[w_base + u64(state_len)], acc);
+                lane_if (state_len > 0u) {
+                    let shift_end: u32 = state_len - 1u;
+                    lane_for k in 0u..shift_end {
+                        conv_state[st_base + u64(k)] = conv_state[st_base + u64(k) + 1u64];
+                    }
+                    conv_state[st_base + u64(shift_end)] = x_t;
+                }
+                out_y[u64(row) * u64(channels) + u64(c)] = f32_to_bf16(silu(acc));
+            }
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical multi-token Mamba-2 strided causal depthwise Conv1D + SiLU with in-place F32 conv_state.")]
 kernel laminar_mamba2_conv1d_silu(
     act x_in: bf16,

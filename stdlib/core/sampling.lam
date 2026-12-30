@@ -1,3 +1,77 @@
+#[doc("Canonical elementwise BF16 logits to FP32 with optional output multiplier and logit softcap.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_bf16_logits_scale_f32(
+    act logits_bf16: bf16,
+    out logits_f32: f32,
+    param n_elems: u32,
+    param out_mul: f32,
+    param softcap: f32,
+) {
+    block {
+        let idx: u32 = bid_x() * 256u + tid_x();
+        lane_if (idx < n_elems) {
+            let v: f32 = bf16_to_f32(logits_bf16[u64(idx)]) * out_mul;
+            let capped: f32 = select(softcap > 0.0, softcap * tanh(v / softcap), v);
+            logits_f32[u64(idx)] = capped;
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
+#[doc("Canonical GPU greedy argmax over [n_rows, vocab] BF16 logits (lowest index breaks ties).")]
+kernel laminar_argmax_bf16(
+    act logits: bf16,
+    out out_ids: u32,
+    param n_rows: u32,
+    param vocab: u32,
+) {
+    block {
+        shared s_v: [f32; 256];
+        shared s_i: [u32; 256];
+
+        let row: u32 = bid_x();
+        if_uniform (row >= n_rows) { return; }
+        let base: u64 = u64(row) * u64(vocab);
+        let best_v: f32 = -3.4028234663852886e38;
+        let best_i: u32 = 4294967295u;
+        lane_for i in tid_x()..vocab step 256u {
+            let v: f32 = bf16_to_f32(logits[base + u64(i)]);
+            lane_if (best_i == 4294967295u || (v > best_v || v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        s_v[tid_x()] = best_v;
+        s_i[tid_x()] = best_i;
+        sync(cta, shared);
+        for_uniform stride in 128u..0u shr 1 {
+            lane_if (tid_x() < stride) {
+                let oi: u32 = s_i[tid_x() + stride];
+                let ov: f32 = s_v[tid_x() + stride];
+                let ci: u32 = s_i[tid_x()];
+                let cv: f32 = s_v[tid_x()];
+                lane_if (oi != 4294967295u && (ci == 4294967295u || (ov > cv || ov == cv && oi < ci))) {
+                    s_v[tid_x()] = ov;
+                    s_i[tid_x()] = oi;
+                }
+            }
+            sync(cta, shared);
+        }
+        lane_if (tid_x() == 0u) {
+            out_ids[u64(row)] = select(s_i[0u] == 4294967295u, 0u, s_i[0u]);
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
+
 #[doc("Canonical vectorized GPU greedy argmax over [n_rows, vocab] FP32 logits.")]
 kernel laminar_argmax_f32(
     act logits: f32,

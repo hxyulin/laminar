@@ -59,6 +59,7 @@ pub fn canonical_block_launch(
         | "laminar_geglu_bf16"
         | "laminar_add_inplace_bf16"
         | "laminar_scale_add_bf16"
+        | "laminar_bf16_logits_scale_f32"
         | "laminar_attn_sigmoid_gate_bf16"
         | "laminar_conv2d_nchw_f32"
         | "laminar_dwconv2d_nchw_f32"
@@ -75,6 +76,8 @@ pub fn canonical_block_launch(
         | "laminar_v_residual_lerp_bf16"
         | "laminar_gated_ple_mix_bf16"
         | "laminar_ssmax_q_scale_bf16"
+        | "laminar_moe_gather_bf16"
+        | "laminar_argmax_bf16"
         | "laminar_argmax_f32"
         | "laminar_topk_f32_i32"
         | "laminar_sample_topkp_dflash_f32"
@@ -143,10 +146,12 @@ pub fn canonical_block_launch(
         | "laminar_compressed_indexer_expand_groups_i32"
         | "laminar_dfly_build_draft_idx_i32" => Some(([u(0)?, 1, 1], [128, 1, 1])),
         // mHC & stream ops: [n_tokens, num_streams, dim, ...]
-        "laminar_mhc_mix_bf16" | "laminar_gated_stream_inject_bf16" => {
-            Some(([u(0)?, u(1)?, 1], [256, 1, 1]))
-        }
-        "laminar_mhc_pre_bf16" | "laminar_moe_weighted_combine_bf16" => {
+        "laminar_mhc_mix_bf16"
+        | "laminar_gated_stream_inject_bf16"
+        | "laminar_attn_res_pack_bf16" => Some(([u(0)?, u(1)?, 1], [256, 1, 1])),
+        "laminar_mhc_pre_bf16"
+        | "laminar_moe_weighted_combine_bf16"
+        | "laminar_moe_scatter_combine_bf16" => {
             Some(([u(2)?.div_ceil(256), u(0)?, 1], [256, 1, 1]))
         }
         "laminar_mhc_post_bf16" => Some(([u(2)?.div_ceil(256), u(1)?, u(0)?], [256, 1, 1])),
@@ -154,6 +159,7 @@ pub fn canonical_block_launch(
         "laminar_conv1d_short_bf16" | "laminar_mamba2_conv1d_silu" => {
             Some(([u(1)?.div_ceil(256), 1, 1], [256, 1, 1]))
         }
+        "laminar_conv1d_silu_batched_bf16" => Some(([u(1)?.div_ceil(256), u(0)?, 1], [256, 1, 1])),
         "laminar_mamba2_ssd_scan" => Some(([u(2)?.div_ceil(4), u(1)?, 1], [128, 1, 1])),
         "laminar_mamba_rmsnorm_gated_bf16" | "laminar_ihc_post_inject_bf16" => {
             Some(([u(1)?, u(0)?, 1], [256, 1, 1]))
@@ -206,6 +212,7 @@ pub fn canonical_block_launch(
             Some(([u(2)?, u(1)?, 1], [128, 1, 1]))
         }
         "laminar_gqa_attn_bf16_batched"
+        | "laminar_gqa_attn_bf16_batched_indexed"
         | "laminar_sparse_kv_attn_sink_bf16"
         | "laminar_sparse_kv_attn_sink_nvfp4"
         | "laminar_compressed_indexer_group_score_f32"
@@ -224,7 +231,8 @@ pub fn canonical_block_launch(
         "laminar_rope_kv_append_bf16_batched"
         | "laminar_rope_partial_kv_append_bf16_batched"
         | "laminar_weighted_qk_norm_rope_kv_append_bf16_batched"
-        | "laminar_qk_norm_rope_kv_append_bf16_batched" => {
+        | "laminar_qk_norm_rope_kv_append_bf16_batched"
+        | "laminar_qk_norm_rope_kv_append_bf16_batched_indexed" => {
             Some(([u(1)? + u(2)?, u(0)?, 1], [64, 1, 1]))
         }
         "laminar_qk_norm_kv_append_nvfp4" => {

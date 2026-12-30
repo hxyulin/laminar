@@ -114,6 +114,31 @@ kernel laminar_add_bias_bf16(
     }
 }
 
+#[doc("Canonical AttnRes slab transpose pack: packed[(tok * num_states + k) * dim + d] = slabs[(k * slab_stride_rows + tok) * dim + d].")]
+kernel laminar_attn_res_pack_bf16(
+    act slabs: bf16,
+    out packed: bf16,
+    param n_tokens: u32,
+    param num_states: u32,
+    param slab_stride_rows: u32,
+    param dim: u32,
+) {
+    block {
+        let tok: u32 = bid_x();
+        let k: u32 = bid_y();
+        if_uniform (tok >= n_tokens || k >= num_states) { return; }
+        let src_base: u64 = (u64(k) * u64(slab_stride_rows) + u64(tok)) * u64(dim);
+        let dst_base: u64 = (u64(tok) * u64(num_states) + u64(k)) * u64(dim);
+        lane_for d in tid_x()..dim step 256u {
+            packed[dst_base + u64(d)] = slabs[src_base + u64(d)];
+        }
+    }
+    schedule {
+        threads: 256,
+        min_blocks: 2,
+    }
+}
+
 #[doc("Canonical Attention-over-Residuals (AttnRes): RMSNorm(states) dot q -> softmax -> weighted sum over K stacked block states.")]
 kernel laminar_attn_res_mix_bf16(
     act states: bf16,
