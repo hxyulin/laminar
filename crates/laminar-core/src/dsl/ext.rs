@@ -14,7 +14,6 @@
 
 use std::{collections::BTreeMap, error::Error, fmt};
 
-use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -204,6 +203,70 @@ impl fmt::Display for IntrinsicIssue {
 
 impl Error for IntrinsicIssue {}
 
+/// The reason an intrinsic kernel cannot run on a target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineTargetIssue {
+    /// The operator has no implementation for the target.
+    Missing {
+        /// The operator.
+        op: String,
+        /// The target.
+        arch: TargetArch,
+        /// The targets that have an implementation.
+        available: Vec<String>,
+    },
+    /// The implementation is written for another backend.
+    Family {
+        /// The operator.
+        op: String,
+        /// The target.
+        arch: TargetArch,
+        /// The backend of the implementation.
+        family: &'static str,
+    },
+    /// The implementation needs a newer CUDA target.
+    MinSm {
+        /// The operator.
+        op: String,
+        /// The lowest supported version.
+        min_sm: u32,
+        /// The target.
+        arch: TargetArch,
+        /// The version of the target.
+        sm: u32,
+    },
+}
+
+impl fmt::Display for InlineTargetIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing {
+                op,
+                arch,
+                available,
+            } => write!(
+                f,
+                "CustomKernelOp {op} has no InlineTarget for {arch} (available keys: {available:?})"
+            ),
+            Self::Family { op, arch, family } => write!(
+                f,
+                "CustomKernelOp {op} target for {arch} has mismatched InlineTarget backend {family:?}"
+            ),
+            Self::MinSm {
+                op,
+                min_sm,
+                arch,
+                sm,
+            } => write!(
+                f,
+                "CustomKernelOp {op} requires CUDA SM >= {min_sm}, which exceeds target {arch} (sm_{sm})"
+            ),
+        }
+    }
+}
+
+impl Error for InlineTargetIssue {}
+
 /// Open extension operator embedding typed per-backend inline intrinsics inside a [`crate::dsl::KernelProgram`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CustomKernelOp {
@@ -329,33 +392,42 @@ impl CustomKernelOp {
     /// (including CUDA `min_sm` checks), or a declarative `fallback_op`.
     pub fn validate_for_arch(&self, arch: TargetArch) -> anyhow::Result<()> {
         self.validate_structural()?;
+        Ok(self.check_target(arch)?)
+    }
+
+    /// Checks that `arch` has an implementation or a declarative fallback.
+    ///
+    /// # Errors
+    /// Returns the first issue.
+    pub fn check_target(&self, arch: TargetArch) -> Result<(), InlineTargetIssue> {
+        let op = || self.op_name.clone();
         let Some(target) = self.resolve_target(arch) else {
             if self.fallback_op.is_some() {
                 return Ok(());
             }
-            let available: Vec<&str> = self.targets.keys().map(String::as_str).collect();
-            bail!(
-                "CustomKernelOp {} has no InlineTarget for {arch} (available keys: {:?})",
-                self.op_name,
-                available
-            );
+            return Err(InlineTargetIssue::Missing {
+                op: op(),
+                arch,
+                available: self.targets.keys().cloned().collect(),
+            });
         };
-        ensure!(
-            target.matches_arch_family(arch),
-            "CustomKernelOp {} target for {arch} has mismatched InlineTarget backend {:?}",
-            self.op_name,
-            target.family_name()
-        );
-        if let InlineTarget::CudaPtx { min_sm, .. } = target {
-            let arch_sm = arch
-                .cuda_sm_num()
-                .expect("matches_arch_family already checked CUDA");
-            ensure!(
-                *min_sm <= arch_sm,
-                "CustomKernelOp {} requires CUDA SM >= {min_sm}, which exceeds target {arch} (sm_{arch_sm})",
-                self.op_name
-            );
+        if !target.matches_arch_family(arch) {
+            return Err(InlineTargetIssue::Family {
+                op: op(),
+                arch,
+                family: target.family_name(),
+            });
         }
-        Ok(())
+        match (target, arch.cuda_sm_num()) {
+            (InlineTarget::CudaPtx { min_sm, .. }, Some(sm)) if *min_sm > sm => {
+                Err(InlineTargetIssue::MinSm {
+                    op: op(),
+                    min_sm: *min_sm,
+                    arch,
+                    sm,
+                })
+            }
+            _ => Ok(()),
+        }
     }
 }

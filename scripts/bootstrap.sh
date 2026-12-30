@@ -64,6 +64,7 @@ cp "$root/host/compiler/parser/typecheck.lam" "$work/typecheck.lam"
 cp "$root/host/compiler/parser/rules.lam" "$work/rules.lam"
 cp "$root/host/compiler/parser/bodies.lam" "$work/bodies.lam"
 cp "$root/host/compiler/parser/specs.lam" "$work/specs.lam"
+cp "$root/host/compiler/parser/limits.lam" "$work/limits.lam"
 "$cli" host "$work/verify.lam" --compiler-bytecode "$work/first.json" --emit-bytecode > "$work/first-verifier.json"
 if (( native )); then
     cp "$root/host/compiler/keel.lam" "$work/keel.lam"
@@ -89,7 +90,7 @@ run_stage() {
             --module "$work/specialize.lam" --module "$work/text.lam" --module "$work/expand.lam" \
             --module "$work/assemble.lam" --module "$work/typecheck.lam" \
             --module "$work/rules.lam" --module "$work/bodies.lam" \
-            --module "$work/specs.lam" "$@"
+            --module "$work/specs.lam" --module "$work/limits.lam" "$@"
     fi
     if (( native )); then
         set -- --lowerer-bytecode "$work/$stage-lowerer.json" "$@"
@@ -555,6 +556,42 @@ fi
 result=$(run_stage third "$work/parser.lam" --input '[255,86,5,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,4,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,3,0,0,0,1,0,0,0]')
 if [[ $result != '[35,5,36,0]' ]]; then
     echo "Unexpected intrinsic issue $result" >&2
+    exit 1
+fi
+# Check attention with 32 query heads and 4 cache heads.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,6,2,0,0,0,3,0,0,0,128,0,0,0,0,0,0,0,32,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0]')
+if [[ $result != '[36,6,0,0]' ]]; then
+    echo "Unexpected attention check $result" >&2
+    exit 1
+fi
+# The same attention with 5 cache heads.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,6,2,0,0,0,3,0,0,0,128,0,0,0,0,0,0,0,32,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0]')
+if [[ $result != '[36,6,43,0]' ]]; then
+    echo "Unexpected attention issue $result" >&2
+    exit 1
+fi
+# Check a router that selects 8 of 256 experts.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,7,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,2,0,0,0,0,0,0]')
+if [[ $result != '[36,7,0,0]' ]]; then
+    echo "Unexpected expert check $result" >&2
+    exit 1
+fi
+# The same router with 513 experts.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,7,0,0,0,0,0,0,0,0,1,2,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,2,0,0,0,0,0,0]')
+if [[ $result != '[36,7,48,0]' ]]; then
+    echo "Unexpected expert issue $result" >&2
+    exit 1
+fi
+# Check a schedule for Metal.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,8,10,0,0,0,0,1,0,0,1,0,0,0,1,0,0,0,1,0,0,0,64,0,0,0,1,0,0,0,1,0,0,0,16,0,0,0,1,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0]')
+if [[ $result != '[36,8,0,0]' ]]; then
+    echo "Unexpected schedule check $result" >&2
+    exit 1
+fi
+# The same schedule with a CUDA matrix instruction.
+result=$(run_stage third "$work/parser.lam" --input '[255,86,8,10,0,0,0,0,1,0,0,1,0,0,0,1,0,0,0,1,0,0,0,64,0,0,0,1,0,0,0,1,0,0,0,16,0,0,0,1,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,9,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0]')
+if [[ $result != '[36,8,70,0]' ]]; then
+    echo "Unexpected schedule issue $result" >&2
     exit 1
 fi
 

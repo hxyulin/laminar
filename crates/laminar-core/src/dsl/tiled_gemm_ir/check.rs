@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, error::Error, fmt};
 use super::TiledGemmSpec;
 use crate::dsl::{
     codec::FormatCodec,
-    epilogue_expr::{TileExpr, TileParam},
+    epilogue_expr::{IndexExpr, IndexName, TileExpr, TileParam},
     spec::QuantEncoding,
 };
 
@@ -50,6 +50,10 @@ pub enum TiledGemmIssue {
     UnknownVariable(String),
     /// The epilogue contains a reduction.
     Reduction,
+    /// An index uses an undeclared scalar.
+    UnknownIndex(String),
+    /// An index uses a loop variable.
+    LoopVariable(String),
 }
 
 impl fmt::Display for TiledGemmIssue {
@@ -99,6 +103,12 @@ impl fmt::Display for TiledGemmIssue {
                 write!(f, "tiled_gemm epilogue references unknown variable `{name}`")
             }
             Self::Reduction => f.write_str("tiled_gemm epilogue cannot contain CTA-wide reductions"),
+            Self::UnknownIndex(name) => {
+                write!(f, "tiled_gemm epilogue index references undeclared scalar `{name}`")
+            }
+            Self::LoopVariable(name) => {
+                write!(f, "tiled_gemm epilogue index cannot reference loop variable `{name}`")
+            }
         }
     }
 }
@@ -207,9 +217,17 @@ fn check_buffer(name: &str, names: &Names<'_>) -> Result<(), TiledGemmIssue> {
 fn check_epilogue(expr: &TileExpr, names: &Names<'_>) -> Result<(), TiledGemmIssue> {
     match expr {
         TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } => Err(TiledGemmIssue::TileLoad),
-        TileExpr::LoadScalar { buf, .. } => check_buffer(buf, names),
-        TileExpr::LoadScalarOpt { buf, default, .. } => {
+        TileExpr::LoadScalar { buf, index } => {
             check_buffer(buf, names)?;
+            check_index(index, names)
+        }
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => {
+            check_buffer(buf, names)?;
+            check_index(index, names)?;
             check_epilogue(default, names)
         }
         TileExpr::Select {
@@ -227,7 +245,8 @@ fn check_epilogue(expr: &TileExpr, names: &Names<'_>) -> Result<(), TiledGemmIss
         TileExpr::Var(name) => ensure(names.variables.contains(name.as_str()), || {
             TiledGemmIssue::UnknownVariable(name.clone())
         }),
-        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) | TileExpr::IndexAsF32(_) => Ok(()),
+        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => Ok(()),
+        TileExpr::IndexAsF32(index) => check_index(index, names),
         TileExpr::Unary { operand, .. } => check_epilogue(operand, names),
         TileExpr::Binary { lhs, rhs, .. } => {
             check_epilogue(lhs, names)?;
@@ -243,4 +262,14 @@ fn check_epilogue(expr: &TileExpr, names: &Names<'_>) -> Result<(), TiledGemmIss
             Err(TiledGemmIssue::Reduction)
         }
     }
+}
+
+fn check_index(index: &IndexExpr, names: &Names<'_>) -> Result<(), TiledGemmIssue> {
+    index.try_for_each_name(&mut |name| match name {
+        IndexName::Param(name) => ensure(names.scalars.contains(name), || {
+            TiledGemmIssue::UnknownIndex(name.to_owned())
+        }),
+        IndexName::LoopVar(name) => Err(TiledGemmIssue::LoopVariable(name.to_owned())),
+        IndexName::Load(buf) | IndexName::NonNull(buf) => check_buffer(buf, names),
+    })
 }

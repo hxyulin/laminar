@@ -345,7 +345,7 @@ fn concrete_and_expanded_kernels_use_version_eleven() -> anyhow::Result<()> {
     let custom = format!("{PRELUDE}{KERNEL}");
     // Keep the version 10 router active while rejecting both new requests.
     let legacy = PARSER_SOURCE
-        .replacen("out.push(35)?;", "out.push(10)?;", 1)
+        .replacen("out.push(36)?;", "out.push(10)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 22, 945)?;",
@@ -410,7 +410,7 @@ kernel centered(act x: f32, out y: f32, param rows: u32, param cols: u32) {
     let check = ["check", "root.lam"];
     let saved = [check, LEXER, PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(35)?;", "out.push(11)?;", 1)
+        .replacen("out.push(36)?;", "out.push(11)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 24, 947)?;",
@@ -453,7 +453,7 @@ fn expanded_clauses_require_version_thirteen() -> anyhow::Result<()> {
     let expected = cli(path, &check, true);
     assert!(expected.contains("ok: kernel copy_f32"));
     let legacy = PARSER_SOURCE
-        .replacen("out.push(35)?;", "out.push(12)?;", 1)
+        .replacen("out.push(36)?;", "out.push(12)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 28, 949)?;",
@@ -508,7 +508,7 @@ fn expanded_schedules_require_version_fourteen() -> anyhow::Result<()> {
     let expected = cli(path, &args, true);
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let legacy = PARSER_SOURCE
-        .replacen("out.push(35)?;", "out.push(13)?;", 1)
+        .replacen("out.push(36)?;", "out.push(13)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 30, 951)?;",
@@ -565,7 +565,7 @@ fn imported_descriptors_and_tile_expressions_require_version_fifteen() -> anyhow
     let saved = [&args[..], &LEXER, &PARSER].concat();
     let expected = cli(path, &args, true);
     let legacy = PARSER_SOURCE
-        .replacen("out.push(35)?;", "out.push(14)?;", 1)
+        .replacen("out.push(36)?;", "out.push(14)?;", 1)
         .replacen(
             "request = src[1];",
             "request = src[1]; ensure(request < 32, 953)?;",
@@ -661,11 +661,11 @@ fn imported_blocks_gate_saved_grammars_by_version() -> anyhow::Result<()> {
     ]
     .into_iter()
     .chain((25..=33).map(|version| (version, version + 54)))
-    // Versions 34 and 35 add operations to the last request.
-    .chain([(34, 87), (35, 87)])
+    // Versions 34 to 36 add operations to the last request.
+    .chain([(34, 87), (35, 87), (36, 87)])
     {
         let source = PARSER_SOURCE
-            .replacen("out.push(35)?;", &format!("out.push({version})?;"), 1)
+            .replacen("out.push(36)?;", &format!("out.push({version})?;"), 1)
             .replacen(
                 "request = src[1];",
                 &format!("request = src[1]; ensure(request < {limit}, 955)?;"),
@@ -730,7 +730,7 @@ fn saved_type_checker_applies_from_version_31() -> anyhow::Result<()> {
     save(path, "parser.json", &blocked, &[])?;
     let error = cli(path, &saved(&good), false);
     assert!(error.contains("check 957 failed"), "{error}");
-    let older = blocked.replacen("out.push(35)?;", "out.push(30)?;", 1);
+    let older = blocked.replacen("out.push(36)?;", "out.push(30)?;", 1);
     save(path, "parser.json", &older, &[])?;
     assert_eq!(cli(path, &saved(&good), true), checked);
     Ok(())
@@ -779,7 +779,7 @@ fn saved_rule_checker_applies_from_version_32() -> anyhow::Result<()> {
         save(path, "parser.json", &blocked, &[])?;
         let stopped = cli(path, &saved("good.lam"), false);
         assert!(stopped.contains("check 958 failed"), "{name} {stopped}");
-        let older = blocked.replacen("out.push(35)?;", "out.push(31)?;", 1);
+        let older = blocked.replacen("out.push(36)?;", "out.push(31)?;", 1);
         save(path, "parser.json", &older, &[])?;
         assert_eq!(cli(path, &saved("good.lam"), true), checked, "{name}");
     }
@@ -829,7 +829,7 @@ fn saved_scalar_checker_applies_from_version_33() -> anyhow::Result<()> {
         let stopped = cli(path, &saved(command, "good.lam"), false);
         assert!(stopped.contains("check 959 failed"), "{stopped}");
     }
-    let older = blocked.replacen("out.push(35)?;", "out.push(32)?;", 1);
+    let older = blocked.replacen("out.push(36)?;", "out.push(32)?;", 1);
     save(path, "parser.json", &older, &[])?;
     assert_eq!(
         commands.map(|command| cli(path, &saved(command, "good.lam"), true)),
@@ -911,9 +911,86 @@ fn saved_spec_checker_applies_from_version_35() -> anyhow::Result<()> {
         let stopped = run(file, &saved, false);
         assert!(stopped.contains("check 960 failed"), "{op} {stopped}");
         // Version 34 has another layout for scans, so Rust checks its descriptors.
-        let older = blocked.replacen("out.push(35)?;", "out.push(34)?;", 1);
+        let older = blocked.replacen("out.push(36)?;", "out.push(34)?;", 1);
         save(path, "parser.json", &older, &[])?;
         assert_eq!(passing.map(|file| run(file, &saved, true)), checked);
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_schedule_checker_applies_from_version_36() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let good = "kernel a { attention_desc(op = gqa_splitk, kv_enc = f16, num_kv_heads = 4); }
+    kernel m { moe_desc(op = router_topk, top_k = 8, num_experts = 256); }
+    kernel p(act x: f32, out y: f32, param n: u32) {
+        schedule { threads: 64, tile: (1, 1, 1) }
+        map i in 0..n { y[i] = x[i]; }
+    }
+    kernel u { utility_desc(op = argmax, in_enc = f32, out_enc = u32); }";
+    fs::write(path.join("good.lam"), good)?;
+    let files = ["heads.lam", "experts.lam", "threads.lam", "matrix.lam"];
+    for (file, (from, to)) in files.into_iter().zip([
+        ("num_kv_heads = 4", "num_kv_heads = 5"),
+        ("top_k = 8", "top_k = 17"),
+        ("threads: 64", "threads: 65"),
+        ("threads: 64", "threads: 64, mma: cuda_wgmma_sm90"),
+    ]) {
+        assert!(good.contains(from), "{from}");
+        fs::write(path.join(file), good.replace(from, to))?;
+    }
+    let run = |file, arch, options: &[&'static str], success| {
+        let args: &[&str] = &["check", file, "--arch", arch];
+        cli(path, &[args, options].concat(), success)
+    };
+    let saved = [LEXER, PARSER].concat();
+    let checked = run("good.lam", "metal", &[], true);
+    // The matrix instruction is valid on one target only. Its error comes after
+    // the output for other kernels, so it needs the first kernel to be `p`.
+    let matrix = fs::read_to_string(path.join("matrix.lam"))?;
+    let start = matrix.find("kernel p").unwrap();
+    let end = matrix.find("kernel u").unwrap();
+    fs::write(path.join("matrix.lam"), &matrix[start..end])?;
+    let hopper = run("matrix.lam", "cuda-sm90a", &[], true);
+    let errors = files.map(|file| run(file, "metal", &[], false));
+    for (error, message) in errors.iter().zip([
+        "must be divisible by `num_kv_heads` (5)",
+        "supports `top_k <= 16` (got 17)",
+        "block_threads (65) must be a multiple of 32",
+        "MmaInst::CudaWgmmaSm90 is unsupported on Metal",
+    ]) {
+        assert!(error.contains(message), "{error}");
+    }
+    save(
+        path,
+        "lexer.json",
+        include_str!("../../../host/compiler/lexer.lam"),
+        &[],
+    )?;
+    save(path, "parser.json", PARSER_SOURCE, &[])?;
+    assert_eq!(run("good.lam", "metal", &saved, true), checked);
+    assert_eq!(run("matrix.lam", "cuda-sm90a", &saved, true), hopper);
+    assert_eq!(files.map(|file| run(file, "metal", &saved, false)), errors);
+
+    for op in [4, 6, 7, 8] {
+        let blocked = PARSER_SOURCE.replacen(
+            "request = src[1];",
+            &format!("request = src[1]; if request == 86 {{ ensure(src[2] != {op}, 960)?; }}"),
+            1,
+        );
+        save(path, "parser.json", &blocked, &[])?;
+        let stopped = run("good.lam", "metal", &saved, false);
+        assert!(stopped.contains("check 960 failed"), "{op} {stopped}");
+        // Version 35 already checks utilities. Rust checks the rest.
+        let older = blocked.replacen("out.push(36)?;", "out.push(35)?;", 1);
+        save(path, "parser.json", &older, &[])?;
+        let result = run("good.lam", "metal", &saved, op != 4);
+        if op == 4 {
+            assert!(result.contains("check 960 failed"), "{result}");
+        } else {
+            assert_eq!(result, checked);
+        }
     }
     Ok(())
 }

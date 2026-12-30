@@ -9,9 +9,10 @@
 //! Lowers to zero-spill CUDA (`sm_120a` / `sm_89`) and Apple Silicon Metal (MSL 3.1/4.0) while
 //! preserving exact C/CUDA/Metal symbol names and parameter ABIs.
 
+mod check;
+
 use std::collections::BTreeSet;
 
-use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
@@ -22,6 +23,8 @@ use crate::dsl::{
     },
     spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
 };
+
+pub use check::MoeIssue;
 
 /// Core MoE operation family described by [`MoeSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1376,30 +1379,6 @@ impl MoeSpec {
     /// # Errors
     /// Returns an error if dimensions or encoding combinations are invalid.
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(self.num_experts > 0, "moe_desc `num_experts` must be > 0");
-        ensure!(self.top_k > 0, "moe_desc `top_k` must be > 0");
-        ensure!(self.hidden_dim > 0, "moe_desc `hidden_dim` must be > 0");
-        ensure!(
-            self.intermediate_dim > 0,
-            "moe_desc `intermediate_dim` must be > 0"
-        );
-        if self.op == MoeOp::RouterTopK {
-            ensure!(
-                self.top_k <= 16,
-                "moe_desc `router_topk` supports `top_k <= 16` (got {})",
-                self.top_k
-            );
-            if matches!(
-                self.router_mode,
-                MoeRouterMode::SigmoidBias | MoeRouterMode::GroupTopk
-            ) {
-                ensure!(
-                    self.num_experts <= 512,
-                    "moe_desc `sigmoid_bias` router supports `num_experts <= 512` (got {})",
-                    self.num_experts
-                );
-            }
-        }
-        Ok(())
+        Ok(self.check()?)
     }
 }

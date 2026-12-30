@@ -1,15 +1,18 @@
-//! Version 35 checks the structure of descriptors and intrinsic kernels. A
-//! request holds the fields of the body. Descriptors with an epilogue also send
-//! their parameters and the steps of the epilogue.
+//! Version 35 checks the structure of descriptors and intrinsic kernels.
+//! Version 36 adds attention, mixtures of experts and schedules. A request holds
+//! the fields of the body. Descriptors with an epilogue also send their
+//! parameters and the steps of the epilogue.
 
 use std::collections::BTreeMap;
 
 use laminar_core::{
     dsl::{
-        ContractGeometry, ContractIssue, ContractLoad as Load, ContractSpec, CustomKernelOp,
-        IndexCond, IndexExpr, IntrinsicIssue, ScanExecMode, ScanField, ScanIssue, ScanKind,
-        ScanSpec, TileExpr, TileMacroOp, TileParam, TiledGemmIssue, TiledGemmSpec, UtilityIssue,
-        UtilitySpec,
+        AttentionIssue, AttentionOp, AttentionSpec, ContractGeometry, ContractIssue,
+        ContractLoad as Load, ContractSpec, CustomKernelOp, IndexCond, IndexExpr, IntrinsicIssue,
+        MoeIssue, MoeSpec,
+        QuantEncoding::{Int4G32, Nvfp4},
+        ScanExecMode, ScanField, ScanIssue, ScanKind, ScanSpec, TileExpr, TileMacroOp, TileParam,
+        TiledGemmIssue, TiledGemmSpec, UtilityIssue, UtilitySpec,
     },
     lang::{
         ParseError,
@@ -18,7 +21,7 @@ use laminar_core::{
 };
 
 use super::{
-    WordExecutable, invalid,
+    WordExecutable, invalid, limits,
     typecheck::{halves, size},
 };
 
@@ -38,25 +41,15 @@ enum Step<'a> {
     IndexLoop(&'a str),
 }
 
-/// The names in index expressions that a descriptor checks.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IndexScope {
-    /// Every index.
-    All,
-    /// The indices of loads, but not of `f32(index)`.
-    Loads,
-    None,
-}
-
 impl WordExecutable {
-    /// Check the structure of a descriptor or an intrinsic kernel.
+    /// Check a descriptor, the structure of an intrinsic kernel or a schedule.
     pub fn check_spec(
         &self,
         request: SpecRequest<'_>,
     ) -> Result<Result<(), SpecIssue>, ParseError> {
         match request {
             SpecRequest::Scan(spec) => {
-                let steps = Steps::new(spec.epilogue.as_ref(), IndexScope::All);
+                let steps = Steps::new(spec.epilogue.as_ref());
                 let reply = self.run_parser(&encode_scan(spec, &steps)?)?;
                 reply_issue(&reply, 1, |code, site| {
                     scan_issue(code, site, spec, &steps).map(SpecIssue::Scan)
@@ -64,7 +57,7 @@ impl WordExecutable {
             }
             SpecRequest::Contract(spec) => {
                 let params = spec.full_cuda_params();
-                let steps = Steps::new(spec.epilogue.as_ref(), IndexScope::Loads);
+                let steps = Steps::new(spec.epilogue.as_ref());
                 let reply = self.run_parser(&encode_contract(spec, &params, &steps)?)?;
                 reply_issue(&reply, 2, |code, site| {
                     contract_issue(code, site, spec, &params, &steps).map(SpecIssue::Contract)
@@ -72,7 +65,7 @@ impl WordExecutable {
             }
             SpecRequest::TiledGemm(spec) => {
                 let params = spec.full_cuda_params();
-                let steps = Steps::new(spec.epilogue.as_ref(), IndexScope::None);
+                let steps = Steps::new(spec.epilogue.as_ref());
                 let reply = self.run_parser(&encode_gemm(spec, &params, &steps)?)?;
                 reply_issue(&reply, 3, |code, site| {
                     gemm_issue(code, site, spec, &params, &steps).map(SpecIssue::TiledGemm)
@@ -91,6 +84,29 @@ impl WordExecutable {
                     intrinsic_issue(code, site, kernel).map(SpecIssue::Intrinsic)
                 })
             }
+            SpecRequest::Attention(spec) => {
+                let reply = self.run_parser(&encode_attention(spec))?;
+                reply_issue(&reply, 6, |code, site| {
+                    attention_issue(code, site, spec).map(SpecIssue::Attention)
+                })
+            }
+            SpecRequest::Moe(spec) => {
+                let reply = self.run_parser(&encode_moe(spec))?;
+                reply_issue(&reply, 7, |code, site| {
+                    moe_issue(code, site, spec).map(SpecIssue::Moe)
+                })
+            }
+            SpecRequest::Schedule {
+                schedule,
+                body,
+                arch,
+            } => {
+                let reply = self.run_parser(&limits::encode(schedule, body, arch))?;
+                reply_issue(&reply, 8, |code, site| {
+                    let issue = limits::issue(code, schedule, body, arch);
+                    issue.filter(|_| site == 0).map(SpecIssue::Schedule)
+                })
+            }
         }
     }
 }
@@ -100,9 +116,10 @@ fn reply_issue(
     op: u32,
     issue: impl FnOnce(u32, usize) -> Option<SpecIssue>,
 ) -> Result<Result<(), SpecIssue>, ParseError> {
+    let version = if op > 5 { 36 } else { 35 };
     match *reply {
-        [35, tag, 0, 0] if tag == op => Ok(Ok(())),
-        [35, tag, code, site] if tag == op => issue(code, site as usize)
+        [first, tag, 0, 0] if (first, tag) == (version, op) => Ok(Ok(())),
+        [first, tag, code, site] if (first, tag) == (version, op) => issue(code, site as usize)
             .map(Err)
             .ok_or_else(|| invalid("descriptor check does not fit the kernel")),
         _ => Err(invalid("invalid descriptor check")),
@@ -219,9 +236,11 @@ fn gemm_issue(
         (33, 0) => TiledGemmIssue::MissingScales,
         _ => match (code, *steps.list.get(site)?) {
             (16, Step::Load(Load::Tile, _) | Step::LoadPointer) => TiledGemmIssue::TileLoad,
-            (17, Step::Load(Load::Scalar | Load::ScalarOr, name)) => {
+            (17, Step::Load(load, name)) if load != Load::Tile => {
                 TiledGemmIssue::UnknownBuffer(name.to_owned())
             }
+            (23, Step::IndexParam(name)) => TiledGemmIssue::UnknownIndex(name.to_owned()),
+            (24, Step::IndexLoop(name)) => TiledGemmIssue::LoopVariable(name.to_owned()),
             (18, Step::Param(name)) => TiledGemmIssue::UnknownScalar(name.to_owned()),
             (19, Step::Var(name)) => TiledGemmIssue::UnknownVariable(name.to_owned()),
             (20, Step::Reduce) => TiledGemmIssue::Reduction,
@@ -240,6 +259,37 @@ fn intrinsic_issue(code: u32, site: usize, kernel: &CustomKernelOp) -> Option<In
         (37, 0) => Some(IntrinsicIssue::NoTargets(op)),
         (38, 0) => Some(IntrinsicIssue::EmptyArg(op)),
         (39, 0) => Some(IntrinsicIssue::EmptyScalar(op)),
+        _ => None,
+    }
+}
+
+/// Describe an issue in an attention descriptor. None of them has a position.
+fn attention_issue(code: u32, site: usize, spec: &AttentionSpec) -> Option<AttentionIssue> {
+    let (queries, caches) = (spec.num_q_heads, spec.num_kv_heads);
+    let issue = match (code, site) {
+        (40, 0) => AttentionIssue::CacheEncoding(spec.kv_enc),
+        (41, 0)
+            if spec.op != AttentionOp::SplitkReduce && matches!(spec.kv_enc, Nvfp4 | Int4G32) =>
+        {
+            AttentionIssue::HeadSize(spec.head_dim, spec.kv_enc)
+        }
+        (41, 0) if spec.head_dim == 0 => AttentionIssue::EmptyHead,
+        (42, 0) => AttentionIssue::Heads { queries, caches },
+        (43, 0) => AttentionIssue::HeadRatio { queries, caches },
+        (44, 0) => AttentionIssue::Splits(spec.num_splits),
+        (45, 0) => AttentionIssue::UnsplitCache,
+        _ => return None,
+    };
+    Some(issue)
+}
+
+/// Describe an issue in a mixture-of-experts descriptor, or return `None` when it
+/// cannot occur there.
+fn moe_issue(code: u32, site: usize, spec: &MoeSpec) -> Option<MoeIssue> {
+    match (code, site) {
+        (46, _) => Some(MoeIssue::EmptySize(spec.sizes().get(site)?.0)),
+        (47, 0) => Some(MoeIssue::TopK(spec.top_k)),
+        (48, 0) => Some(MoeIssue::Experts(spec.num_experts)),
         _ => None,
     }
 }
@@ -416,7 +466,26 @@ fn encode_intrinsic(kernel: &CustomKernelOp) -> Result<Vec<u8>, ParseError> {
     Ok(bytes(5, words))
 }
 
-fn bytes(op: u8, words: impl IntoIterator<Item = u32>) -> Vec<u8> {
+fn encode_attention(spec: &AttentionSpec) -> Vec<u8> {
+    let sizes = [
+        spec.head_dim,
+        spec.num_q_heads,
+        spec.num_kv_heads,
+        spec.num_splits,
+    ];
+    let header = [spec.op as u32, spec.kv_enc as u32];
+    let sizes = sizes.into_iter().flat_map(|size| halves(size as u64));
+    bytes(6, header.into_iter().chain(sizes))
+}
+
+fn encode_moe(spec: &MoeSpec) -> Vec<u8> {
+    let header = [spec.op as u32, spec.router_mode as u32];
+    let sizes = spec.sizes().into_iter();
+    let sizes = sizes.flat_map(|(_, size)| halves(size as u64));
+    bytes(7, header.into_iter().chain(sizes))
+}
+
+pub(super) fn bytes(op: u8, words: impl IntoIterator<Item = u32>) -> Vec<u8> {
     let words = words.into_iter().flat_map(u32::to_le_bytes);
     [255, 86, op].into_iter().chain(words).collect()
 }
@@ -424,15 +493,11 @@ fn bytes(op: u8, words: impl IntoIterator<Item = u32>) -> Vec<u8> {
 /// The checks of an epilogue in order.
 struct Steps<'a> {
     list: Vec<Step<'a>>,
-    scope: IndexScope,
 }
 
 impl<'a> Steps<'a> {
-    fn new(epilogue: Option<&'a TileExpr>, scope: IndexScope) -> Self {
-        let mut steps = Self {
-            list: Vec::new(),
-            scope,
-        };
+    fn new(epilogue: Option<&'a TileExpr>) -> Self {
+        let mut steps = Self { list: Vec::new() };
         if let Some(expr) = epilogue {
             steps.expr(expr);
         }
@@ -471,11 +536,7 @@ impl<'a> Steps<'a> {
             TileExpr::Param(name) => self.list.push(Step::Param(name)),
             TileExpr::Var(name) => self.list.push(Step::Var(name)),
             TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => {}
-            TileExpr::IndexAsF32(index) => {
-                if self.scope == IndexScope::All {
-                    self.index(index);
-                }
-            }
+            TileExpr::IndexAsF32(index) => self.index(index),
             TileExpr::Unary { operand, .. } => self.expr(operand),
             TileExpr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
@@ -499,9 +560,6 @@ impl<'a> Steps<'a> {
     }
 
     fn index(&mut self, index: &'a IndexExpr) {
-        if self.scope == IndexScope::None {
-            return;
-        }
         match index {
             IndexExpr::Const(_)
             | IndexExpr::Row

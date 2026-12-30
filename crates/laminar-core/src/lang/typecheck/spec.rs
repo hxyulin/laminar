@@ -1,14 +1,16 @@
-//! Checks the structure of kernel bodies through an injectable checker.
+//! Checks the structure of kernel bodies and schedules through an injectable checker.
 
 use std::fmt;
 
 use super::{super::ParseError, Checkers};
 use crate::dsl::{
-    ContractIssue, ContractSpec, CustomKernelOp, IntrinsicIssue, KernelBody, KernelProgram,
-    ScanIssue, ScanSpec, TiledGemmIssue, TiledGemmSpec, UtilityIssue, UtilitySpec,
+    AttentionIssue, AttentionSpec, ContractIssue, ContractSpec, CustomKernelOp, IntrinsicIssue,
+    KernelBody, KernelProgram, MoeIssue, MoeSpec, ScanIssue, ScanSpec, ScheduleIssue, TargetArch,
+    TileSchedule, TiledGemmIssue, TiledGemmSpec, UtilityIssue, UtilitySpec,
+    schedule::validate_body_structural,
 };
 
-/// A kernel body to check.
+/// A kernel body or schedule to check.
 #[derive(Clone, Copy, Debug)]
 pub enum SpecRequest<'a> {
     /// `scan <kind>(...)`
@@ -21,9 +23,22 @@ pub enum SpecRequest<'a> {
     Utility(&'a UtilitySpec),
     /// `intrinsic <target> { ... }`
     Intrinsic(&'a CustomKernelOp),
+    /// `attention_desc(...)`
+    Attention(&'a AttentionSpec),
+    /// `moe_desc(...)`
+    Moe(&'a MoeSpec),
+    /// `schedule { ... }`
+    Schedule {
+        /// The schedule to check.
+        schedule: &'a TileSchedule,
+        /// The body that it runs.
+        body: &'a KernelBody,
+        /// The target whose limits apply, if any.
+        arch: Option<TargetArch>,
+    },
 }
 
-/// The reason a kernel body is invalid.
+/// The reason a kernel body or schedule is invalid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpecIssue {
     /// A scan is invalid.
@@ -36,6 +51,12 @@ pub enum SpecIssue {
     Utility(UtilityIssue),
     /// An intrinsic kernel is invalid.
     Intrinsic(IntrinsicIssue),
+    /// An attention descriptor is invalid.
+    Attention(AttentionIssue),
+    /// A mixture-of-experts descriptor is invalid.
+    Moe(MoeIssue),
+    /// A schedule is invalid.
+    Schedule(ScheduleIssue),
 }
 
 impl fmt::Display for SpecIssue {
@@ -46,46 +67,79 @@ impl fmt::Display for SpecIssue {
             Self::TiledGemm(issue) => issue.fmt(f),
             Self::Utility(issue) => issue.fmt(f),
             Self::Intrinsic(issue) => issue.fmt(f),
+            Self::Attention(issue) => issue.fmt(f),
+            Self::Moe(issue) => issue.fmt(f),
+            Self::Schedule(issue) => issue.fmt(f),
         }
     }
 }
 
-/// Injectable checker for the structure of kernel bodies.
+/// Injectable checker for the structure of kernel bodies and schedules.
 ///
 /// The outer error reports a failure of the checker itself.
 pub type SpecChecker<'a> =
     dyn Fn(SpecRequest<'_>) -> Result<Result<(), SpecIssue>, ParseError> + 'a;
 
-/// Run the checker before the Rust rules. Rust still validates an accepted body.
-/// Intrinsic kernels are checked by [`check_intrinsic`] instead.
+/// Run the checker before the Rust rules. Rust still validates an accepted
+/// body and its schedule. Intrinsic kernels are checked by [`check_program`]
+/// instead.
 pub(super) fn check_spec(
     program: &KernelProgram,
     checker: Option<&SpecChecker<'_>>,
 ) -> anyhow::Result<()> {
     let request = match &program.body {
-        KernelBody::Scan(spec) => SpecRequest::Scan(spec),
-        KernelBody::Contract(spec) => SpecRequest::Contract(spec),
-        KernelBody::TiledGemmDesc(spec) => SpecRequest::TiledGemm(spec),
-        KernelBody::UtilityDesc(spec) => SpecRequest::Utility(spec),
-        _ => return Ok(()),
+        KernelBody::Scan(spec) => Some(SpecRequest::Scan(spec)),
+        KernelBody::Contract(spec) => Some(SpecRequest::Contract(spec)),
+        KernelBody::TiledGemmDesc(spec) => Some(SpecRequest::TiledGemm(spec)),
+        KernelBody::UtilityDesc(spec) => Some(SpecRequest::Utility(spec)),
+        KernelBody::AttentionDesc(spec) => Some(SpecRequest::Attention(spec)),
+        KernelBody::MoeDesc(spec) => Some(SpecRequest::Moe(spec)),
+        KernelBody::BlockKernel(_) | KernelBody::Custom(_) => None,
     };
-    run(request, checker)
+    if let Some(request) = request {
+        run(request, checker)?;
+    }
+    check_schedule(program, None, checker)
 }
 
-/// Check the structure of an intrinsic kernel with the supplied checker. Other
-/// bodies are part of type checking.
+/// Check what type checking leaves out: the structure and schedule of an
+/// intrinsic kernel, and the limits of `arch` for every kernel.
 ///
 /// Call this before [`KernelProgram::validate_structural`] or
-/// [`KernelProgram::validate`], which repeat the check in Rust.
+/// [`KernelProgram::validate`], which repeat the checks in Rust.
 ///
 /// # Errors
 ///
 /// Returns the first issue, or a failure of the checker itself.
-pub fn check_intrinsic(program: &KernelProgram, checkers: Checkers<'_>) -> anyhow::Result<()> {
-    match &program.body {
-        KernelBody::Custom(kernel) => run(SpecRequest::Intrinsic(kernel), checkers.specs),
-        _ => Ok(()),
+pub fn check_program(
+    program: &KernelProgram,
+    arch: Option<TargetArch>,
+    checkers: Checkers<'_>,
+) -> anyhow::Result<()> {
+    if let KernelBody::Custom(kernel) = &program.body {
+        run(SpecRequest::Intrinsic(kernel), checkers.specs)?;
+    } else if arch.is_none() {
+        return Ok(());
     }
+    check_schedule(program, arch, checkers.specs)
+}
+
+fn check_schedule(
+    program: &KernelProgram,
+    arch: Option<TargetArch>,
+    checker: Option<&SpecChecker<'_>>,
+) -> anyhow::Result<()> {
+    if checker.is_none() {
+        return Ok(());
+    }
+    // An issue in the body comes before an issue in the schedule.
+    validate_body_structural(&program.body)?;
+    let request = SpecRequest::Schedule {
+        schedule: &program.schedule,
+        body: &program.body,
+        arch,
+    };
+    run(request, checker)
 }
 
 fn run(request: SpecRequest<'_>, checker: Option<&SpecChecker<'_>>) -> anyhow::Result<()> {

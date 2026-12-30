@@ -31,6 +31,8 @@ mod inline;
 mod inline_plan;
 #[path = "host_parser/kernels.rs"]
 mod kernels;
+#[path = "host_parser/limits.rs"]
+mod limits;
 #[path = "host_parser/rules.rs"]
 mod rules;
 #[path = "host_parser/scalars.rs"]
@@ -376,14 +378,14 @@ fn malformed_inputs_and_execution_failures_are_terminal() -> anyhow::Result<()> 
 
 #[test]
 fn parser_version_probe_and_legacy_modules() -> anyhow::Result<()> {
-    for version in 1..=35 {
+    for version in 1..=36 {
         let parser = stub(&[version])?;
         assert_eq!(parser.parser_version()?, version);
         assert_eq!(parser.supports_type_parsing()?, version >= 2);
         assert!(parser.parse_module_items(&tokenize("")?)?.is_empty());
     }
-    assert_eq!(compile(PARSER)?.parser_version()?, 35);
-    for invalid in [&[0][..], &[36], &[2, 0], &[]] {
+    assert_eq!(compile(PARSER)?.parser_version()?, 36);
+    for invalid in [&[0][..], &[37], &[2, 0], &[]] {
         assert!(stub(invalid)?.supports_type_parsing().is_err());
     }
     Ok(())

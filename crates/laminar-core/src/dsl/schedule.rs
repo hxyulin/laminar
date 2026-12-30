@@ -4,6 +4,8 @@
 //! Apple Silicon Metal, Vulkan cooperative-matrix GPUs, and CPU SIMD targets (AVX-512, AVX2,
 //! ARM NEON).
 
+mod check;
+
 use std::{fmt, str::FromStr};
 
 use anyhow::{bail, ensure};
@@ -14,6 +16,8 @@ use crate::dsl::{
     spec::{KernelBody, QuantEncoding},
     tiled_gemm_ir::TiledGemmSwizzle,
 };
+
+pub use check::ScheduleIssue;
 
 /// Maximum dynamic shared memory per CTA on NVIDIA Turing (`sm_75`, 64 KiB).
 pub const CUDA_SM75_MAX_SMEM_BYTES: usize = 64 * 1024;
@@ -806,80 +810,7 @@ impl TileSchedule {
     /// Validates architecture-independent structural schedule and body invariants.
     pub fn validate_structural(&self, body: &KernelBody) -> anyhow::Result<()> {
         validate_body_structural(body)?;
-
-        ensure!(
-            self.block_threads > 0 && self.block_threads <= 1024,
-            "block_threads ({}) must be in 1..=1024",
-            self.block_threads
-        );
-        ensure!(
-            self.block_threads.is_multiple_of(32),
-            "block_threads ({}) must be a multiple of 32",
-            self.block_threads
-        );
-        ensure!(self.rows_per_warp > 0, "rows_per_warp must be >= 1");
-        ensure!(
-            self.tile_m > 0 && self.tile_n > 0 && self.tile_k > 0,
-            "tile dimensions ({}, {}, {}) must all be >= 1",
-            self.tile_m,
-            self.tile_n,
-            self.tile_k
-        );
-        ensure!(self.split_k > 0, "split_k must be >= 1");
-        ensure!(self.unroll > 0, "unroll must be >= 1");
-        ensure!(
-            self.vec_bytes > 0 && self.vec_bytes.is_power_of_two() && self.vec_bytes <= 64,
-            "vec_bytes ({}) must be a power of two in 1..=64",
-            self.vec_bytes
-        );
-        ensure!(self.stages >= 1, "stages must be >= 1");
-        ensure!(
-            self.preload_stages <= self.stages,
-            "preload_stages ({}) cannot exceed stages ({})",
-            self.preload_stages,
-            self.stages
-        );
-        ensure!(
-            self.occupancy.min_blocks_per_sm <= 32,
-            "occupancy.min_blocks_per_sm ({}) must be <= 32 (0 = auto/omit __launch_bounds__)",
-            self.occupancy.min_blocks_per_sm
-        );
-        ensure!(
-            self.occupancy.max_spills == 0,
-            "occupancy.max_spills ({}) must be 0 (register spills are forbidden on Siphon hot kernels)",
-            self.occupancy.max_spills
-        );
-        if let Some(pct) = self.occupancy.smem_carveout {
-            ensure!(
-                pct <= 100,
-                "occupancy.smem_carveout ({pct}) must be in 0..=100"
-            );
-        }
-        match self.l2_swizzle {
-            L2Swizzle::None => {}
-            L2Swizzle::RowGroup { group_m } => {
-                ensure!(group_m >= 1, "l2_swizzle row_group({group_m}) must be >= 1");
-            }
-            L2Swizzle::ColGroup { group_n } => {
-                ensure!(group_n >= 1, "l2_swizzle col_group({group_n}) must be >= 1");
-            }
-        }
-        if let WarpSpecialize::ProducerConsumer {
-            producer_warps,
-            consumer_warps,
-        } = self.warp_spec
-        {
-            ensure!(
-                producer_warps >= 1 && consumer_warps >= 1,
-                "warp_spec producer_consumer({producer_warps}, {consumer_warps}) requires >= 1 producer and >= 1 consumer warp"
-            );
-            let total_warps = self.block_threads / 32;
-            ensure!(
-                producer_warps + consumer_warps <= total_warps,
-                "warp_spec producer_consumer({producer_warps}, {consumer_warps}) exceeds block warps ({total_warps})"
-            );
-        }
-        Ok(())
+        Ok(self.check(body, None)?)
     }
 
     /// Returns the preferred CUDA shared-memory carveout (`0..=100`) to configure via
@@ -907,294 +838,9 @@ impl TileSchedule {
     }
 
     /// Validates all schedule and kernel invariants against real hardware laws for `arch`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Checks all per-architecture hardware invariants in one cohesive match."
-    )]
     pub fn validate(&self, body: &KernelBody, arch: TargetArch) -> anyhow::Result<()> {
-        self.validate_structural(body)?;
-        if let KernelBody::Custom(custom) = body {
-            custom.validate_for_arch(arch)?;
-        }
-
-        if !arch.is_cpu() {
-            ensure!(
-                self.vec_bytes <= 16,
-                "vec_bytes ({}) exceeds 16-byte vector load width on {arch}",
-                self.vec_bytes
-            );
-        }
-
-        match arch {
-            TargetArch::CudaSm75 => {
-                ensure!(
-                    !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
-                    "LoadPolicy::{:?} is unsupported on Turing (cuda-sm75); use CachedCa/StreamingCs or adapt_for_arch()",
-                    self.load_policy
-                );
-                ensure!(
-                    matches!(
-                        self.mma,
-                        MmaInst::None
-                            | MmaInst::CudaM16n8k8F16
-                            | MmaInst::CudaM16n8k8F16Accum
-                            | MmaInst::CudaM8n8k16Int8
-                    ),
-                    "MmaInst::{:?} is unsupported on Turing (cuda-sm75); use CudaM16n8k8F16/F16Accum, CudaM8n8k16Int8, or None",
-                    self.mma
-                );
-                ensure!(
-                    !self.pdl.enabled,
-                    "PDL is unsupported on Turing (cuda-sm75); disable pdl or call adapt_for_arch()"
-                );
-                ensure!(
-                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters ({:?}) are unsupported on Turing (cuda-sm75)",
-                    self.reduce_scope
-                );
-            }
-            TargetArch::CudaSm80 | TargetArch::CudaSm86 => {
-                ensure!(
-                    self.load_policy != LoadPolicy::TmaBulk,
-                    "LoadPolicy::TmaBulk is unsupported on Ampere ({arch}); use CpAsync or adapt_for_arch()"
-                );
-                ensure!(
-                    !matches!(
-                        self.mma,
-                        MmaInst::CudaM16n8k32Fp8F16Accum
-                            | MmaInst::CudaWgmmaSm90
-                            | MmaInst::CudaMxf4Nvf4Sm120
-                            | MmaInst::CudaMxf8Sm120
-                            | MmaInst::MetalSimdgroup8x8
-                            | MmaInst::VulkanCoopMat16x16
-                            | MmaInst::CpuAvx2Fma16x4
-                            | MmaInst::CpuAvx2Vnni16x6
-                            | MmaInst::CpuAvx2Vnni8x12
-                            | MmaInst::CpuAvx512Fma32x6
-                            | MmaInst::CpuNeonFma8x4
-                    ),
-                    "MmaInst::{:?} is unsupported on Ampere ({arch}); use CudaM16n8k16Bf16/F16/F16Accum, CudaM16n8k32Int8, or None",
-                    self.mma
-                );
-                ensure!(
-                    !self.pdl.enabled,
-                    "PDL is unsupported on Ampere ({arch}); disable pdl or call adapt_for_arch()"
-                );
-                ensure!(
-                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters ({:?}) are unsupported on Ampere ({arch})",
-                    self.reduce_scope
-                );
-            }
-            TargetArch::CudaSm89 => {
-                ensure!(
-                    self.load_policy != LoadPolicy::TmaBulk,
-                    "LoadPolicy::TmaBulk is unsupported on Ada (cuda-sm89); use CpAsync or adapt_for_arch()"
-                );
-                ensure!(
-                    !matches!(
-                        self.mma,
-                        MmaInst::CudaWgmmaSm90
-                            | MmaInst::CudaMxf4Nvf4Sm120
-                            | MmaInst::CudaMxf8Sm120
-                            | MmaInst::MetalSimdgroup8x8
-                            | MmaInst::VulkanCoopMat16x16
-                            | MmaInst::CpuAvx2Fma16x4
-                            | MmaInst::CpuAvx2Vnni16x6
-                            | MmaInst::CpuAvx2Vnni8x12
-                            | MmaInst::CpuAvx512Fma32x6
-                            | MmaInst::CpuNeonFma8x4
-                    ),
-                    "MmaInst::{:?} is unsupported on Ada (cuda-sm89); use CudaM16n8k16Bf16/F16/F16Accum, CudaM16n8k32Int8/Fp8F16Accum, or None",
-                    self.mma
-                );
-                ensure!(
-                    !self.pdl.enabled,
-                    "PDL (Programmatic Dependent Launch) is unsupported on Ada (cuda-sm89); disable pdl or call adapt_for_arch()"
-                );
-                ensure!(
-                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters ({:?}) are unsupported on Ada (cuda-sm89)",
-                    self.reduce_scope
-                );
-            }
-            TargetArch::CudaSm90a => {
-                ensure!(
-                    !matches!(
-                        self.mma,
-                        MmaInst::CudaMxf4Nvf4Sm120
-                            | MmaInst::CudaMxf8Sm120
-                            | MmaInst::MetalSimdgroup8x8
-                            | MmaInst::VulkanCoopMat16x16
-                            | MmaInst::CpuAvx2Fma16x4
-                            | MmaInst::CpuAvx2Vnni16x6
-                            | MmaInst::CpuAvx2Vnni8x12
-                            | MmaInst::CpuAvx512Fma32x6
-                            | MmaInst::CpuNeonFma8x4
-                    ),
-                    "MmaInst::{:?} is unsupported on Hopper (cuda-sm90a)",
-                    self.mma
-                );
-                if let ReduceScope::Cluster { size } = self.reduce_scope {
-                    ensure!(
-                        (2..=16).contains(&size) && size.is_power_of_two(),
-                        "cluster size ({size}) on cuda-sm90a must be a power of two in 2..=16"
-                    );
-                }
-            }
-            TargetArch::CudaSm100a => {
-                // Datacenter Blackwell sm_100a uses tcgen05/TMEM (not Hopper wgmma and not sm_120a block-scaled mma.sync).
-                ensure!(
-                    !matches!(
-                        self.mma,
-                        MmaInst::CudaWgmmaSm90
-                            | MmaInst::CudaMxf4Nvf4Sm120
-                            | MmaInst::CudaMxf8Sm120
-                            | MmaInst::MetalSimdgroup8x8
-                            | MmaInst::VulkanCoopMat16x16
-                            | MmaInst::CpuAvx2Fma16x4
-                            | MmaInst::CpuAvx2Vnni16x6
-                            | MmaInst::CpuAvx2Vnni8x12
-                            | MmaInst::CpuAvx512Fma32x6
-                            | MmaInst::CpuNeonFma8x4
-                    ),
-                    "MmaInst::{:?} is unsupported on Datacenter Blackwell (cuda-sm100a); wgmma is sm_90a-only and block-scaled mma.sync is sm_120a/sm_121a-only",
-                    self.mma
-                );
-                if let ReduceScope::Cluster { size } = self.reduce_scope {
-                    ensure!(
-                        (2..=16).contains(&size) && size.is_power_of_two(),
-                        "cluster size ({size}) on cuda-sm100a must be a power of two in 2..=16"
-                    );
-                }
-            }
-            TargetArch::CudaSm120a | TargetArch::CudaSm121a => {
-                ensure!(
-                    !matches!(
-                        self.mma,
-                        MmaInst::CudaWgmmaSm90
-                            | MmaInst::MetalSimdgroup8x8
-                            | MmaInst::VulkanCoopMat16x16
-                            | MmaInst::CpuAvx2Fma16x4
-                            | MmaInst::CpuAvx2Vnni16x6
-                            | MmaInst::CpuAvx2Vnni8x12
-                            | MmaInst::CpuAvx512Fma32x6
-                            | MmaInst::CpuNeonFma8x4
-                    ),
-                    "MmaInst::{:?} is not a CUDA MMA instruction for {arch}",
-                    self.mma
-                );
-                if let ReduceScope::Cluster { size } = self.reduce_scope {
-                    let max_cluster = if arch.supports_cluster16() { 16 } else { 8 };
-                    ensure!(
-                        (2..=max_cluster).contains(&size) && size.is_power_of_two(),
-                        "cluster size ({size}) on {arch} must be a power of two in 2..={max_cluster}"
-                    );
-                }
-            }
-            TargetArch::Metal => {
-                ensure!(
-                    !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
-                    "LoadPolicy::{:?} is a CUDA-only async copy mechanism and is unsupported on Metal",
-                    self.load_policy
-                );
-                ensure!(
-                    !self.pdl.enabled,
-                    "PDL is CUDA Blackwell-only and unsupported on Metal"
-                );
-                ensure!(
-                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters are unsupported on Metal"
-                );
-                ensure!(
-                    matches!(self.mma, MmaInst::None | MmaInst::MetalSimdgroup8x8),
-                    "MmaInst::{:?} is unsupported on Metal (expected None or MetalSimdgroup8x8)",
-                    self.mma
-                );
-            }
-            TargetArch::RocmGfx1201 => {
-                ensure!(
-                    !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
-                    "LoadPolicy::{:?} is unsupported on {arch}",
-                    self.load_policy
-                );
-                ensure!(!self.pdl.enabled, "PDL is unsupported on {arch}");
-                ensure!(
-                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters are unsupported on {arch}"
-                );
-            }
-            TargetArch::VulkanCoopMat => {
-                ensure!(
-                    !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
-                    "LoadPolicy::{:?} is unsupported on {arch}",
-                    self.load_policy
-                );
-                ensure!(!self.pdl.enabled, "PDL is unsupported on {arch}");
-                ensure!(
-                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters are unsupported on {arch}"
-                );
-                ensure!(
-                    matches!(self.mma, MmaInst::None | MmaInst::VulkanCoopMat16x16),
-                    "MmaInst::{:?} is unsupported on {arch} (expected None or VulkanCoopMat16x16)",
-                    self.mma
-                );
-            }
-            TargetArch::LevelZero | TargetArch::WebGpu | TargetArch::WebGl2 => {
-                // Level Zero / WebGPU / WebGL2 lower portable `.lam` schedules cleanly
-                // (ignoring CUDA-specific async copy / PDL / MMA hints).
-            }
-            TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
-                ensure!(
-                    !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
-                    "LoadPolicy::{:?} is unsupported on CPU target {arch}",
-                    self.load_policy
-                );
-                ensure!(!self.pdl.enabled, "PDL is unsupported on CPU target {arch}");
-                ensure!(
-                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters are unsupported on CPU target {arch}"
-                );
-                let mma_ok = match arch {
-                    TargetArch::CpuAvx512 => matches!(
-                        self.mma,
-                        MmaInst::None
-                            | MmaInst::CpuAvx512Fma32x6
-                            | MmaInst::CpuAvx2Fma16x4
-                            | MmaInst::CpuAvx2Vnni16x6
-                            | MmaInst::CpuAvx2Vnni8x12
-                    ),
-                    TargetArch::CpuAvx2 => matches!(
-                        self.mma,
-                        MmaInst::None
-                            | MmaInst::CpuAvx2Fma16x4
-                            | MmaInst::CpuAvx2Vnni16x6
-                            | MmaInst::CpuAvx2Vnni8x12
-                    ),
-                    TargetArch::CpuNeon => {
-                        matches!(self.mma, MmaInst::None | MmaInst::CpuNeonFma8x4)
-                    }
-                    _ => unreachable!(),
-                };
-                ensure!(
-                    mma_ok,
-                    "MmaInst::{:?} is unsupported on CPU target {arch}",
-                    self.mma
-                );
-            }
-        }
-
-        if let Some(limit) = arch.max_smem_bytes() {
-            let needed = self.estimate_smem_bytes_for_arch(body, arch);
-            ensure!(
-                needed <= limit,
-                "shared memory budget overflow on {arch}: schedule requires {needed} bytes (declared dynamic {}), exceeding limit of {limit} bytes",
-                self.occupancy.max_dynamic_smem
-            );
-        }
-
-        Ok(())
+        validate_body_structural(body)?;
+        Ok(self.check(body, Some(arch))?)
     }
 
     /// Cleanly lowers Blackwell-only or foreign-architecture schedule knobs to the closest legal
@@ -1746,7 +1392,8 @@ impl TileSchedule {
     }
 }
 
-fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
+/// Validates a kernel body without its schedule.
+pub(crate) fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
     match body {
         KernelBody::BlockKernel(bk) => {
             if let Some(s) = bk.scalar_source() {

@@ -435,7 +435,12 @@ impl Parser<'_> {
                 let all_const = exprs.iter().all(|e| matches!(e, DimExpr::Const(_)));
                 let mut concrete = [1u32; 3];
                 for (i, expr) in exprs.iter().enumerate() {
-                    let val = expr.eval(&dim_env).unwrap_or(1).max(1);
+                    // A dimension without a default counts as 1, which can make an
+                    // expression zero. A constant is exact.
+                    let val = match expr {
+                        DimExpr::Const(size) => *size,
+                        _ => expr.eval(&dim_env).unwrap_or(1).max(1),
+                    };
                     concrete[i] = u32::try_from(val).map_err(|_| {
                         ParseError::new(
                             kernel_span,

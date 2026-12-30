@@ -152,8 +152,8 @@ pub use abi::{
     KernelAbi, KernelAbiParam, KernelLaunchMeta, ScalarParam, emit_canonical_rust_param_structs,
 };
 pub use attention_ir::{
-    AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, OutputGateKind, PosEncKind,
-    QkNormKind,
+    AttentionBatchMode, AttentionIssue, AttentionMaskKind, AttentionOp, AttentionSpec,
+    OutputGateKind, PosEncKind, QkNormKind,
 };
 pub use block_comptime::{BlockComptimeValue, has_unspecialized_comptime, specialize_block_kernel};
 pub use block_ir::{
@@ -214,7 +214,9 @@ pub use eval_block_ir::{
     canonical_compiled_block_kernel, eval_block_ir, eval_canonical_block_ir,
     eval_compiled_block_ir,
 };
-pub use ext::{CustomKernelOp, InlineTarget, IntrinsicIssue, PdlMode, SourceLoc};
+pub use ext::{
+    CustomKernelOp, InlineTarget, InlineTargetIssue, IntrinsicIssue, PdlMode, SourceLoc,
+};
 #[cfg(feature = "backend-level-zero")]
 pub use lower_level_zero::{
     emit_level_zero_conv2d_fsv16, level_zero_contract_conv2d_dispatch,
@@ -268,7 +270,9 @@ pub use metal4_abi::{
     LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
     LaminarWkvNormRopeSwaNvfp4Params, Metal4FastPathFlags,
 };
-pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
+pub use moe_ir::{
+    MoeActivation, MoeBatchMode, MoeIssue, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc,
+};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
 #[cfg(feature = "reference-eval")]
@@ -323,8 +327,8 @@ pub use scalar_ir::{
 pub use scan_ir::{ScanExecMode, ScanField, ScanIssue, ScanKind, ScanSpec};
 pub use schedule::{
     BindAxis, CUDA_MAX_SMEM_BYTES, KReductionOrder, L2Swizzle, LoadPolicy, METAL_MAX_SMEM_BYTES,
-    MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, ScheduleTransform,
-    StageCopyKind, StagingMode, TargetArch, TileSchedule, VULKAN_MAX_SMEM_BYTES,
+    MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, ScheduleIssue,
+    ScheduleTransform, StageCopyKind, StagingMode, TargetArch, TileSchedule, VULKAN_MAX_SMEM_BYTES,
     VectorizeProofHint, WarpSpecialize,
 };
 pub use spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding};

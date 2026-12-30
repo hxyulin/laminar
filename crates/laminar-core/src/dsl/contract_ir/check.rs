@@ -344,7 +344,8 @@ fn check_epilogue(expr: &TileExpr, names: &Names<'_>) -> Result<(), ContractIssu
             check_buffer(ContractLoad::Tile, buf, names)?;
             check_index(base, names)
         }
-        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) | TileExpr::IndexAsF32(_) => Ok(()),
+        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => Ok(()),
+        TileExpr::IndexAsF32(index) => check_index(index, names),
         TileExpr::Unary { operand, .. } => check_epilogue(operand, names),
         TileExpr::Binary { lhs, rhs, .. } => {
             check_epilogue(lhs, names)?;

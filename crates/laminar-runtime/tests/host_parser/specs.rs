@@ -191,7 +191,7 @@ fn malformed_requests_fail_in_the_parser() -> anyhow::Result<()> {
         (5, &intrinsic[..9]),
         (5, &[1, 1, u32::MAX, 1, 4, 2, 1, 1, 3, 1]),
         (5, &[1, 1, 1, u32::MAX, 4, 2, 1, 1, 3, 1]),
-        (6, &[1, 1, 13]),
+        (9, &[1, 1, 13]),
     ] {
         assert!(run(&request(op, words)).is_err(), "{op} {words:?}");
     }

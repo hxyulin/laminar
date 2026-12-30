@@ -588,7 +588,8 @@ fn seeded_specs_match_rust() -> anyhow::Result<()> {
          PointerTile Reduction MacroArity ReductionMacro",
         "EmptySize GemvActivation GemvWidth StridedTile SmallTile TileSize Stages WeightEncoding \
          ActivationEncoding OutputEncoding OutputFormat MissingScales DuplicateBuffer \
-         DuplicateScalar TileLoad UnknownBuffer UnknownScalar UnknownVariable Reduction",
+         DuplicateScalar TileLoad UnknownBuffer UnknownScalar UnknownVariable Reduction \
+         UnknownIndex LoopVariable",
     ]
     .into_iter()
     .enumerate()

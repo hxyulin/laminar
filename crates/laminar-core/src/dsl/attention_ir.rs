@@ -17,9 +17,10 @@
 //! tiles, fast-math-safe ALU E2M1 dequant) + MSL 3.1 fallback, while preserving exact C/CUDA/Metal
 //! symbol names and parameter ABIs.
 
+mod check;
+
 use std::collections::BTreeSet;
 
-use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
@@ -30,6 +31,8 @@ use crate::dsl::{
     },
     spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
 };
+
+pub use check::AttentionIssue;
 
 /// Core attention operation family described by [`AttentionSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -955,59 +958,7 @@ impl AttentionSpec {
 
     /// Validates all orthogonal axes and dimension invariants of this [`AttentionSpec`].
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
-            matches!(
-                self.kv_enc,
-                QuantEncoding::Bf16
-                    | QuantEncoding::F16
-                    | QuantEncoding::Fp8E4m3
-                    | QuantEncoding::Int8
-                    | QuantEncoding::Nvfp4
-                    | QuantEncoding::Int4G32
-            ),
-            "attention_desc `kv_enc` ({}) must be one of bf16, f16, fp8_e4m3, int8, nvfp4, int4_g32",
-            self.kv_enc
-        );
-        let requires_block16 = !matches!(self.op, AttentionOp::SplitkReduce)
-            && matches!(self.kv_enc, QuantEncoding::Nvfp4 | QuantEncoding::Int4G32);
-        if requires_block16 {
-            ensure!(
-                self.head_dim > 0 && self.head_dim.is_multiple_of(16),
-                "attention_desc `head_dim` ({}) must be a positive multiple of 16 for {} KV cache",
-                self.head_dim,
-                self.kv_enc
-            );
-        } else {
-            ensure!(
-                self.head_dim > 0,
-                "attention_desc `head_dim` ({}) must be positive",
-                self.head_dim
-            );
-        }
-        ensure!(
-            self.num_q_heads > 0 && self.num_kv_heads > 0,
-            "attention_desc `num_q_heads` ({}) and `num_kv_heads` ({}) must be positive",
-            self.num_q_heads,
-            self.num_kv_heads
-        );
-        ensure!(
-            self.num_q_heads.is_multiple_of(self.num_kv_heads),
-            "attention_desc `num_q_heads` ({}) must be divisible by `num_kv_heads` ({})",
-            self.num_q_heads,
-            self.num_kv_heads
-        );
-        ensure!(
-            self.num_splits >= 1,
-            "attention_desc `num_splits` ({}) must be >= 1",
-            self.num_splits
-        );
-        if matches!(self.op, AttentionOp::GqaAttn) {
-            ensure!(
-                self.kv_enc != QuantEncoding::Nvfp4,
-                "attention_desc `gqa_attn` with `kv_enc = nvfp4` should use `gqa_splitk` + `splitk_reduce`"
-            );
-        }
-        Ok(())
+        Ok(self.check()?)
     }
 }
 

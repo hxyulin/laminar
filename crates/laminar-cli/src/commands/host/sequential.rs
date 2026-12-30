@@ -4,6 +4,7 @@ use super::{
 };
 use anyhow::Context as _;
 use laminar_core::lang::{
+    ParseError,
     host::{Cpu, WordProgram},
     parser::{
         AssemblyPlanner, BlockBindingParser, BlockExprParser, BlockFlowParser, BlockHelperParser,
@@ -12,7 +13,7 @@ use laminar_core::lang::{
         ExpressionParser, Frontend, GenericParser, GenericPlanner, GraphDefinitionParser,
         GraphParser, InlinePlanner, InlineRenamer, ItemRouter, KernelParser, RewriteParser,
         RuleChecker, ScalarChecker, ScalarGrammar, ScheduleParser, SignatureChecker, SpecChecker,
-        TextPlanner, TileParser, TypeChecker, TypeParser, ValueEvaluator,
+        SpecIssue, SpecRequest, TextPlanner, TileParser, TypeChecker, TypeParser, ValueEvaluator,
     },
 };
 use laminar_runtime::KernelCache;
@@ -120,6 +121,23 @@ fn require_files(files: &[impl AsRef<Path>]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Check a body or schedule, or accept one that the parser is too old to check.
+/// Rust repeats every check.
+fn check_spec(
+    parser: &WordExecutable,
+    version: u32,
+    request: SpecRequest<'_>,
+) -> Result<Result<(), SpecIssue>, ParseError> {
+    match request {
+        SpecRequest::Attention(_) | SpecRequest::Moe(_) | SpecRequest::Schedule { .. }
+            if version < 36 =>
+        {
+            Ok(Ok(()))
+        }
+        _ => parser.check_spec(request),
+    }
+}
+
 pub(crate) fn with_frontend<T>(
     args: &ArgMatches,
     files: &[impl AsRef<Path>],
@@ -168,7 +186,7 @@ pub(crate) fn with_frontend<T>(
     let type_checker: &TypeChecker<'_> = &|request| parser.check_types(request);
     let rule_checker: &RuleChecker<'_> = &|request| parser.check_rules(request);
     let scalar_checker: &ScalarChecker<'_> = &|spec| parser.check_scalar(spec);
-    let spec_checker: &SpecChecker<'_> = &|request| parser.check_spec(request);
+    let spec_checker: &SpecChecker<'_> = &|request| check_spec(parser, version, request);
     let text_planner: &TextPlanner<'_> = &|request| parser.plan_text(request);
     let generic_planner: &GenericPlanner<'_> = &|request| parser.plan_generic(request);
     let block_flow: &BlockFlowParser<'_> =

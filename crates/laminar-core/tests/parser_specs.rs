@@ -1,10 +1,11 @@
-//! The descriptor checker runs before the Rust rules and cannot accept an invalid body.
+//! The checker of bodies and schedules runs before the Rust rules and cannot accept an
+//! invalid kernel.
 use std::cell::{Cell, RefCell};
 
 use laminar_core::{
-    dsl::{ContractIssue, IntrinsicIssue, ScanIssue},
+    dsl::{ContractIssue, IntrinsicIssue, ScanIssue, TargetArch},
     lang::{
-        Checkers, LamModule, ParseError, Span, check_intrinsic,
+        Checkers, LamModule, ParseError, Span, check_program,
         parser::{SpecChecker, SpecIssue, SpecRequest, parse_module_unresolved},
         typecheck_module_with,
     },
@@ -21,6 +22,8 @@ kernel c(act bias: f32) {
 }
 kernel g { tiled_gemm(m = 16, n = 16, k = 16, tile = (16, 16, 16), weight = f32, act = f32, out = f32); }
 kernel u { utility_desc(op = argmax, in_enc = f32, out_enc = u32); }
+kernel a { attention_desc(op = gqa_splitk, kv_enc = f16, num_q_heads = 16, num_kv_heads = 4); }
+kernel m { moe_desc(op = expert_w1_act, weight = nvfp4); }
 kernel i(act x: f32, param n: u32) {
     schedule { threads: 32 }
     grid (4, 1, 1);
@@ -42,7 +45,7 @@ fn check(module: &LamModule, specs: Option<&SpecChecker<'_>>) -> Option<String> 
 }
 
 #[test]
-fn checker_receives_every_descriptor() {
+fn checker_receives_every_descriptor_and_schedule() {
     let requests = RefCell::new(Vec::new());
     let result = check(
         &module(SOURCE),
@@ -53,12 +56,20 @@ fn checker_receives_every_descriptor() {
                 SpecRequest::TiledGemm(spec) => spec.m.to_string(),
                 SpecRequest::Utility(spec) => spec.op.keyword().to_owned(),
                 SpecRequest::Intrinsic(kernel) => kernel.op_name.clone(),
+                SpecRequest::Attention(spec) => spec.num_q_heads.to_string(),
+                SpecRequest::Moe(spec) => format!("{:?}", spec.op),
+                SpecRequest::Schedule { body, arch, .. } => {
+                    assert_eq!(arch, None);
+                    body.kind_name().to_owned()
+                }
             });
             Ok(Ok(()))
         }),
     );
     assert_eq!(result, None);
-    assert_eq!(*requests.borrow(), ["x", "dense_gemv", "16", "argmax"]);
+    let expected = "x scan block_kernel dense_gemv contract 16 tiled_gemm_desc argmax utility_desc \
+         16 attention_desc ExpertW1Act moe_desc";
+    assert_eq!(requests.borrow().join(" "), expected);
 }
 
 #[test]
@@ -81,15 +92,89 @@ fn intrinsic_kernels_are_checked_on_request() {
     };
     let (intrinsic, others) = module.kernels.split_last().expect("the module has kernels");
     for kernel in others {
-        check_intrinsic(kernel, checkers).expect("only intrinsic kernels are checked");
+        check_program(kernel, None, checkers).expect("type checking covers this kernel");
     }
-    let error = check_intrinsic(intrinsic, checkers).unwrap_err();
+    let error = check_program(intrinsic, None, checkers).unwrap_err();
     assert_eq!(
         error.to_string(),
         "CustomKernelOp i must define at least one InlineTarget"
     );
     assert_eq!(calls.get(), 1);
-    check_intrinsic(intrinsic, Checkers::default()).expect("Rust checks it later");
+    check_program(intrinsic, None, Checkers::default()).expect("Rust checks it later");
+}
+
+#[test]
+fn schedules_are_checked_for_the_requested_target() {
+    let module = module(SOURCE);
+    let arch = TargetArch::CpuNeon;
+    let requests = RefCell::new(Vec::new());
+    let checker: &SpecChecker<'_> = &|request| {
+        requests.borrow_mut().push(match request {
+            SpecRequest::Schedule { arch, .. } => arch,
+            _ => None,
+        });
+        Ok(Ok(()))
+    };
+    let checkers = Checkers {
+        specs: Some(checker),
+        ..Checkers::default()
+    };
+    for kernel in &module.kernels {
+        check_program(kernel, Some(arch), checkers).expect("the checker accepts every kernel");
+    }
+    // The intrinsic kernel also has its structure checked.
+    let mut expected = vec![Some(arch); module.kernels.len() - 1];
+    expected.extend([None, Some(arch)]);
+    assert_eq!(*requests.borrow(), expected);
+}
+
+#[test]
+fn issues_in_a_body_come_before_the_schedule() {
+    let source = SOURCE
+        .replace("input = x", "input = z")
+        .replace("{ threads: 32 }", "{ threads: 33 }");
+    let mut kernels = module(&source).kernels;
+    kernels[0].schedule.block_threads = 33;
+    let accept: &SpecChecker<'_> = &|request| match request {
+        SpecRequest::Schedule { .. } => panic!("the body is invalid"),
+        _ => Ok(Ok(())),
+    };
+    let checkers = Checkers {
+        specs: Some(accept),
+        ..Checkers::default()
+    };
+    let error = check_program(&kernels[0], Some(TargetArch::Metal), checkers).unwrap_err();
+    assert!(
+        error.to_string().contains("undeclared buffer `z`"),
+        "{error}"
+    );
+    let error = kernels[0].validate_structural().unwrap_err();
+    assert!(
+        error.to_string().contains("undeclared buffer `z`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn constant_empty_grids_are_rejected() {
+    for (grid, message) in [
+        ("0, 4, 1", "grid_expr [0, 4, 1] dimensions must all be > 0"),
+        ("4, 1, 0", "grid_expr [4, 1, 0] dimensions must all be > 0"),
+    ] {
+        let module = module(&SOURCE.replace("grid (4, 1, 1)", &format!("grid ({grid})")));
+        let kernel = module.kernels.last().expect("the module has kernels");
+        let error = kernel.validate_structural().unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(kernel.to_lam().contains(&format!("grid ({grid})")));
+    }
+    // Without a value for `N`, the first dimension is unknown and counts as 1.
+    let source = SOURCE
+        .replace("kernel i(", "kernel i<N: dim>(")
+        .replace("grid (4, 1, 1)", "grid (N / 4, 1, 1)");
+    let module = module(&source);
+    assert_eq!(check(&module, None), None);
+    let kernel = module.kernels.last().expect("the module has kernels");
+    kernel.validate_structural().expect("the grid is symbolic");
 }
 
 #[test]
@@ -99,6 +184,14 @@ fn undeclared_names_in_scans_and_indices_are_rejected() {
         SOURCE.replace("state = h, output = y);\n}", &tail)
     };
     let contract = |index: &str| SOURCE.replace("(bias, row)", &format!("(bias, {index})"));
+    let gemm = |value: &str| {
+        let from = "kernel g { tiled_gemm(m = 16, n = 16, k = 16, tile = (16, 16, 16), weight = f32, act = f32, out = f32); }";
+        assert!(SOURCE.contains(from));
+        let to = from
+            .replace("kernel g", "kernel g(act bias: f32, param s: i32)")
+            .replace("); }", &format!(") {{ epilogue {{ acc + {value} }} }} }}"));
+        SOURCE.replace(from, &to)
+    };
     for (source, message) in [
         (
             scan(", input_stride = z", "acc"),
@@ -128,6 +221,22 @@ fn undeclared_names_in_scans_and_indices_are_rejected() {
             contract("select_idx(non_null(z), row, 0)"),
             "`non_null` references unknown buffer `z`",
         ),
+        (
+            contract("row) + float_idx(z"),
+            "index references unknown scalar `z`",
+        ),
+        (
+            gemm("load_scalar(bias, z)"),
+            "index references undeclared scalar `z`",
+        ),
+        (
+            gemm("float_idx(row * z)"),
+            "index references undeclared scalar `z`",
+        ),
+        (
+            gemm("load_scalar(bias, load_idx(z, row))"),
+            "references undeclared buffer `z`",
+        ),
     ] {
         let error = check(&module(&source), None).expect("the name is not declared");
         assert!(error.contains(message), "{error}");
@@ -138,6 +247,8 @@ fn undeclared_names_in_scans_and_indices_are_rejected() {
             "load_scalar(x, row * c + elem)",
         ),
         contract("select_idx(non_null(bias) && M < 3, row, 0)"),
+        contract("row) + float_idx(M"),
+        gemm("load_scalar(bias, row * s + elem) + float_idx(M)"),
     ] {
         assert_eq!(check(&module(&source), None), None);
     }

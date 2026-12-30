@@ -1,0 +1,243 @@
+mod limits {
+    fn power(value: u32, limit: u32) -> u32 {
+        let mut bit = 1;
+        while bit <= limit {
+            if bit == value {
+                return 1;
+            }
+            bit = bit * 2;
+        }
+        return 0;
+    }
+
+    fn pipeline(input: &[u32]) -> u32 {
+        let threads = input[ScheduleWord::Threads];
+        if (threads == 0) + (threads > 1024) {
+            return SpecIssue::BlockSize;
+        }
+        if threads % 32 {
+            return SpecIssue::BlockMultiple;
+        }
+        if input[ScheduleWord::Rows] == 0 {
+            return SpecIssue::RowsPerWarp;
+        }
+        if (input[ScheduleWord::TileM] == 0) + (input[ScheduleWord::TileN] == 0) + (input[ScheduleWord::TileK] == 0) {
+            return SpecIssue::EmptyTile;
+        }
+        if input[ScheduleWord::SplitK] == 0 {
+            return SpecIssue::SplitK;
+        }
+        if input[ScheduleWord::Unroll] == 0 {
+            return SpecIssue::Unroll;
+        }
+        if power(input[ScheduleWord::VectorBytes], 64) == 0 {
+            return SpecIssue::VectorWidth;
+        }
+        if input[ScheduleWord::Stages] == 0 {
+            return SpecIssue::NoStages;
+        }
+        return SpecIssue::PreloadStages * (input[ScheduleWord::Preload] > input[ScheduleWord::Stages]);
+    }
+
+    fn occupancy(input: &[u32]) -> u32 {
+        if input[ScheduleWord::MinBlocks] > 32 {
+            return SpecIssue::MinBlocks;
+        }
+        if input[ScheduleWord::Spills] {
+            return SpecIssue::Spills;
+        }
+        if input[ScheduleWord::Carveout] > 100 {
+            return SpecIssue::Carveout;
+        }
+        let swizzle = input[ScheduleWord::Swizzle];
+        ensure((swizzle <= 2) * (input[ScheduleWord::Roles] <= 1), 419, ScheduleWord::Swizzle)?;
+        if (swizzle > 0) * (input[ScheduleWord::Group] == 0) {
+            return SpecIssue::RowGroup + swizzle - 1;
+        }
+        if input[ScheduleWord::Roles] == 0 {
+            return 0;
+        }
+        let producers = input[ScheduleWord::Producers];
+        let consumers = input[ScheduleWord::Consumers];
+        if (producers == 0) + (consumers == 0) {
+            return SpecIssue::WarpRoles;
+        }
+        let warps = input[ScheduleWord::Threads] / 32;
+        if producers > warps {
+            return SpecIssue::WarpCount;
+        }
+        return SpecIssue::WarpCount * (consumers > warps - producers);
+    }
+
+    fn version(target: u32) -> u32 {
+        if target == TargetKind::Sm75 {
+            return 75;
+        }
+        if target == TargetKind::Sm80 {
+            return 80;
+        }
+        if target == TargetKind::Sm86 {
+            return 86;
+        }
+        if target == TargetKind::Sm89 {
+            return 89;
+        }
+        if target == TargetKind::Sm90 {
+            return 90;
+        }
+        if target == TargetKind::Sm100 {
+            return 100;
+        }
+        return 120 + (target == TargetKind::Sm121);
+    }
+
+    fn family(target: u32) -> u32 {
+        if target <= TargetKind::Sm121 {
+            return BackendKind::Cuda;
+        }
+        if target == TargetKind::Metal {
+            return BackendKind::Metal;
+        }
+        if target == TargetKind::Vulkan {
+            return BackendKind::Vulkan;
+        }
+        return BackendKind::Cpu * (target >= TargetKind::Avx512);
+    }
+
+    fn inline(input: &[u32], target: u32) -> u32 {
+        let kind = input[ScheduleWord::Inline];
+        ensure(kind <= BackendKind::Cpu, 419, ScheduleWord::Inline)?;
+        if kind == BackendKind::None {
+            return 0;
+        }
+        if kind == BackendKind::Missing {
+            return SpecIssue::InlineMissing;
+        }
+        if kind != family(target) {
+            return SpecIssue::InlineFamily;
+        }
+        if kind == BackendKind::Cuda {
+            return SpecIssue::InlineVersion * (input[ScheduleWord::MinSm] > version(target));
+        }
+        return 0;
+    }
+
+    fn matrix(target: u32, mma: u32) -> u32 {
+        if (mma == MmaKind::None) + (target == TargetKind::Rocm) {
+            return 1;
+        }
+        if target == TargetKind::Sm75 {
+            return mma <= MmaKind::M8n8k16Int8;
+        }
+        if target <= TargetKind::Sm86 {
+            return mma <= MmaKind::M16n8k32Int8;
+        }
+        if target <= TargetKind::Sm121 {
+            let hopper = (target == TargetKind::Sm90) * (mma == MmaKind::Wgmma);
+            let blackwell = (target >= TargetKind::Sm120) * ((mma == MmaKind::Mxf4) + (mma == MmaKind::Mxf8));
+            return (mma <= MmaKind::M16n8k32Fp8) + hopper + blackwell;
+        }
+        if target == TargetKind::Metal {
+            return mma == MmaKind::Metal;
+        }
+        if target == TargetKind::Vulkan {
+            return mma == MmaKind::Vulkan;
+        }
+        if target == TargetKind::Neon {
+            return mma == MmaKind::Neon;
+        }
+        let wide = (target == TargetKind::Avx512) * (mma == MmaKind::Avx512Fma);
+        return (mma >= MmaKind::Avx2Fma) * (mma <= MmaKind::Avx2Vnni8x12) + wide;
+    }
+
+    fn features(input: &[u32], target: u32) -> u32 {
+        let load = input[ScheduleWord::Load];
+        let mma = input[ScheduleWord::Mma];
+        let reduce = input[ScheduleWord::Reduce];
+        let pdl = input[ScheduleWord::Pdl];
+        ensure((load <= LoadKind::TmaBulk) * (mma <= MmaKind::Neon), 419, ScheduleWord::Load)?;
+        ensure((reduce <= 2) * (pdl <= 1), 419, ScheduleWord::Reduce)?;
+        if (target >= TargetKind::LevelZero) * (target <= TargetKind::WebGl2) {
+            return 0;
+        }
+        let cuda = target <= TargetKind::Sm121;
+        let hopper = cuda * (target >= TargetKind::Sm90);
+        let ampere = cuda * (target >= TargetKind::Sm80);
+        if (hopper == 0) * ((load == LoadKind::TmaBulk) + (load == LoadKind::CpAsync) * (ampere == 0)) {
+            return SpecIssue::Load;
+        }
+        let supported = matrix(target, mma);
+        if cuda * (supported == 0) {
+            return SpecIssue::Mma;
+        }
+        if hopper {
+            let size = input[ScheduleWord::Cluster];
+            let largest = 16 - 8 * (target == TargetKind::Sm121);
+            return SpecIssue::ClusterSize * (reduce == 2) * ((size < 2) + (power(size, largest) == 0) > 0);
+        }
+        if pdl {
+            return SpecIssue::Pdl;
+        }
+        if reduce == 2 {
+            return SpecIssue::Cluster;
+        }
+        return SpecIssue::Mma * (supported == 0);
+    }
+
+    fn memory(target: u32) -> u32 {
+        if target == TargetKind::Sm75 {
+            return 64;
+        }
+        if target == TargetKind::Sm80 {
+            return 163;
+        }
+        if target == TargetKind::Sm90 {
+            return 227;
+        }
+        if target == TargetKind::Sm100 {
+            return 228;
+        }
+        if target <= TargetKind::Sm121 {
+            return 99;
+        }
+        if target == TargetKind::Metal {
+            return 32;
+        }
+        if target <= TargetKind::LevelZero {
+            return 48;
+        }
+        return 16 * (target == TargetKind::WebGpu);
+    }
+
+    fn issue(input: &[u32]) -> u32 {
+        let mut found = pipeline(&input);
+        if found == 0 {
+            found = occupancy(&input);
+        }
+        let target = input[ScheduleWord::Target];
+        if (found > 0) + (target == TargetKind::None) {
+            return found;
+        }
+        found = inline(&input, target);
+        if found {
+            return found;
+        }
+        if (target < TargetKind::Avx512) * (input[ScheduleWord::VectorBytes] > 16) {
+            return SpecIssue::VectorLoad;
+        }
+        found = features(&input, target);
+        if found {
+            return found;
+        }
+        let limit = memory(target);
+        let over = (input[ScheduleWord::MemoryHigh] > 0) + (input[ScheduleWord::Memory] > limit * 1024);
+        return SpecIssue::SharedMemory * (limit > 0) * (over > 0);
+    }
+
+    fn check(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        ensure(input.len() == ScheduleWord::End, 419, input.len())?;
+        ensure(input[ScheduleWord::Target] <= TargetKind::Neon, 419, ScheduleWord::Target)?;
+        out[2] = issue(&input);
+        return 1;
+    }
+}

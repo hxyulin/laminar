@@ -512,11 +512,90 @@ mod specs {
         return 1;
     }
 
+    fn attention(input: &[u32], state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
+        ensure(input.len() == AttentionWord::End, 419, input.len())?;
+        let op = input[AttentionWord::Op];
+        let encoding = input[AttentionWord::Encoding];
+        ensure((op <= AttentionOp::IndexerScore) * (encoding <= TypeEncoding::U64), 419, 0)?;
+        let blocks = (encoding == TypeEncoding::Nvfp4) + (encoding == TypeEncoding::Int4G32);
+        if blocks + (encoding >= TypeEncoding::Bf16) * (encoding <= TypeEncoding::Int8) == 0 {
+            return stop(&mut out, SpecIssue::CacheEncoding, 0);
+        }
+        let mut at = AttentionWord::Head;
+        while at < AttentionWord::End {
+            state.push((input[at] > 0) + (input[at + 1] > 0))?;
+            at = at + 2;
+        }
+        let uneven = blocks * (op != AttentionOp::SplitkReduce) * (input[AttentionWord::Head] % 16 > 0);
+        if uneven + (state[0] == 0) {
+            return stop(&mut out, SpecIssue::HeadSize, 0);
+        }
+        if (state[1] == 0) + (state[2] == 0) {
+            return stop(&mut out, SpecIssue::Heads, 0);
+        }
+        if divides(&input, AttentionWord::Caches, AttentionWord::Queries, &mut state) == 0 {
+            return stop(&mut out, SpecIssue::HeadRatio, 0);
+        }
+        if state[3] == 0 {
+            return stop(&mut out, SpecIssue::Splits, 0);
+        }
+        if (op == AttentionOp::GqaAttn) * (encoding == TypeEncoding::Nvfp4) {
+            return stop(&mut out, SpecIssue::UnsplitCache, 0);
+        }
+        return 1;
+    }
+
+    fn divides(input: &[u32], divisor: u32, value: u32, state: &mut Vec<u32>) -> u32 {
+        let start = state.len();
+        let mut i = 0;
+        while i < 12 {
+            let mut half = 0;
+            if i < 8 {
+                let mut at = value;
+                if i >= 4 {
+                    at = divisor;
+                }
+                half = input[at + i % 4 / 2];
+                if i % 2 {
+                    half = half / 65536;
+                }
+            }
+            state.push(half % 65536)?;
+            i = i + 1;
+        }
+        return typecheck::divide(&mut state, start, start + 4, start + 8);
+    }
+
+    fn moe(input: &[u32], out: &mut Vec<u32>) -> u32 {
+        ensure(input.len() == MoeWord::Sizes + 4, 419, input.len())?;
+        let router = input[MoeWord::Router];
+        ensure((input[MoeWord::Op] <= MoeOp::ExpertCsrGroup) * (router <= MoeRouter::GroupTopk), 419, 0)?;
+        let mut size = 0;
+        while size < 4 {
+            let at = MoeWord::Experts + 2 * size;
+            if (input[at] == 0) * (input[at + 1] == 0) {
+                return stop(&mut out, SpecIssue::MoeSize, size);
+            }
+            size = size + 1;
+        }
+        if input[MoeWord::Op] != MoeOp::RouterTopK {
+            return 1;
+        }
+        if (input[MoeWord::TopK] > 16) + (input[MoeWord::TopKHigh] > 0) {
+            return stop(&mut out, SpecIssue::TopK, 0);
+        }
+        let limited = (router == MoeRouter::SigmoidBias) + (router == MoeRouter::GroupTopk);
+        if limited * ((input[MoeWord::Experts] > 512) + (input[MoeWord::ExpertsHigh] > 0)) {
+            return stop(&mut out, SpecIssue::Experts, 0);
+        }
+        return 1;
+    }
+
     fn check(data: &[u8], input: &mut Vec<u32>, state: &mut Vec<u32>, out: &mut Vec<u32>) -> u32 {
         let kind = data[2];
-        ensure((kind > SpecKind::Scalar) * (kind <= SpecKind::Intrinsic), 419, 2)?;
+        ensure((kind > SpecKind::Scalar) * (kind <= SpecKind::Schedule), 419, 2)?;
         typecheck::decode(&data, &mut input);
-        out.push(35)?;
+        out.push(35 + (kind > SpecKind::Intrinsic))?;
         out.push(kind)?;
         out.push(0)?;
         out.push(0)?;
@@ -525,6 +604,15 @@ mod specs {
         }
         if kind == SpecKind::Intrinsic {
             return intrinsic(&input, &mut out);
+        }
+        if kind == SpecKind::Attention {
+            return attention(&input, &mut state, &mut out);
+        }
+        if kind == SpecKind::Moe {
+            return moe(&input, &mut out);
+        }
+        if kind == SpecKind::Schedule {
+            return limits::check(&input, &mut out);
         }
         ensure((input[0] > SpecName::Routed) * (input[0] < data.len()), 419, 3)?;
         let mut i = 0;
