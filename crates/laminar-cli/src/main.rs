@@ -7,6 +7,8 @@ use std::{path::PathBuf, process::ExitCode};
 use clap::{Arg, ArgAction, Command, ValueHint, parser::ValueSource, value_parser};
 use laminar_core::{TargetSpec, codegen_rust::HostCodegenTarget, dsl::TargetArch, graph};
 
+#[cfg(feature = "keel")]
+mod cc;
 mod commands;
 use commands::host_tools;
 
@@ -35,6 +37,8 @@ fn command() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands(vec![
+            #[cfg(feature = "keel")]
+            cc::command(),
             commands::host::command(),
             Command::new("list")
                 .about("List registered KernelStdlib programs and supported target architectures")
@@ -340,6 +344,8 @@ fn main() -> ExitCode {
         .expect("a subcommand is required");
 
     let result = match sub.as_str() {
+        #[cfg(feature = "keel")]
+        "cc" => cc::run(&sub_m),
         "host" => commands::host::run(&sub_m),
         "list" => {
             let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");

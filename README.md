@@ -165,6 +165,18 @@ cargo build --release
 ./target/release/laminar audit stdlib/core/norm.lam --target rtx5090
 ```
 
+### C programs
+
+The default CLI includes [a C frontend powered by Keel](docs/C_FRONTEND.md).
+Use `laminar cc --emit-ir` to inspect Keel IR or `laminar cc -c` to write an object.
+The [Linux integration test](scripts/linux-cc.py) builds the C portions of a minimal
+x86-64 Linux 6.12 kernel and boots it under QEMU.
+
+```sh
+./target/release/laminar cc examples/c/sum.c -o /tmp/laminar-sum
+/tmp/laminar-sum
+```
+
 ### Rust (Embed Only the Backends You Need)
 
 `laminar-core` uses an additive Cargo feature matrix (`backend-cuda`, `backend-metal`, `backend-vulkan`, `backend-level-zero`, `backend-cpu-cpp`, `backend-keel`, `graph`, `vision`):

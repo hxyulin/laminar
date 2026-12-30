@@ -325,6 +325,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -619,6 +625,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "keel-c"
+version = "0.1.0"
+source = "git+https://github.com/hxyulin/keel.git?rev=5a94b8faa#5a94b8faa3b5a9145eef73fd57677135e67de3f1"
+dependencies = [
+ "bumpalo",
+ "keel-asm-ir",
+ "keel-frontend",
+ "keel-ir",
+ "keel-opt",
+ "keel-util",
+ "memchr",
+ "memmap2",
+ "rayon",
+ "simdutf8",
+ "smallvec",
+ "typed-arena",
+]
+
+[[package]]
 name = "keel-codegen"
 version = "0.1.0"
 source = "git+https://github.com/hxyulin/keel.git?rev=5a94b8faa#5a94b8faa3b5a9145eef73fd57677135e67de3f1"
@@ -628,6 +653,15 @@ dependencies = [
  "keel-ir",
  "keel-util",
  "profiling",
+]
+
+[[package]]
+name = "keel-frontend"
+version = "0.1.0"
+source = "git+https://github.com/hxyulin/keel.git?rev=5a94b8faa#5a94b8faa3b5a9145eef73fd57677135e67de3f1"
+dependencies = [
+ "keel-ir",
+ "smallvec",
 ]
 
 [[package]]
@@ -712,6 +746,11 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
+ "keel-asm",
+ "keel-c",
+ "keel-codegen",
+ "keel-ir",
+ "keel-opt",
  "laminar-core",
  "laminar-runtime",
  "serde",
@@ -815,6 +854,15 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "metal"
@@ -1006,6 +1054,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
 name = "rayon-core"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1125,6 +1183,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "slab"
@@ -1292,6 +1356,12 @@ checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "pin-project-lite",
 ]
+
+[[package]]
+name = "typed-arena"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
 
 [[package]]
 name = "typenum"

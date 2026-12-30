@@ -13,11 +13,25 @@ path = "src/main.rs"
 
 [features]
 default = ["keel"]
-keel = ["laminar-runtime/keel"]
+keel = [
+    "laminar-runtime/keel",
+    "dep:keel-asm",
+    "dep:keel-c",
+    "dep:keel-codegen",
+    "dep:keel-ir",
+    "dep:keel-opt",
+    "dep:tempfile",
+]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+keel-asm = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+keel-c = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+keel-codegen = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+keel-ir = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+keel-opt = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+tempfile = { workspace = true, optional = true }
 laminar-core.workspace = true
 laminar-runtime = { workspace = true, features = ["standard"] }
 serde.workspace = true
