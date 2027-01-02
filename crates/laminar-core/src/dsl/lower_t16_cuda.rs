@@ -1266,9 +1266,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
              }}\n\
          }}\n\
          \n\
-         // T16 (K={k_bits}, {ch_bytes}B/256w) INT8 Tensor Core MMA (m16n8k32) Prefill Gate+Up+SwiGLU\n\
-         // Grid: ((inter_dim + 31)/32, max_unique, 1). Block: 128 (4 warps x 8 rows x 16 tokens).\n\
-         extern \"C\" __global__ __launch_bounds__(128, 4) void {sym}_mma(\n    {sig}\n) {{\n\
+         // T16 (K={k_bits}, {ch_bytes}B/256w) INT8 Tensor Core MMA (m16n8k32, M_TILE=32) Prefill Gate+Up+SwiGLU\n\
+         // Grid: ((inter_dim + 31)/32, max_unique, 1). Block: 128 (4 warps x 8 rows x up to 32 tokens).\n\
+         extern \"C\" __global__ __launch_bounds__(128, 3) void {sym}_mma(\n    {sig}\n) {{\n\
              (void)cb_u8;\n\
              #if __CUDA_ARCH__ >= 800\n\
              const uint32_t u = blockIdx.y;\n\
@@ -1287,12 +1287,12 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
              const uint32_t gshift = group_shift & 0x1fffffffu;\n\
              constexpr uint32_t kWords = 4u * {k_bits}u;\n\
              __shared__ uint8_t s_glut[256];\n\
-             __shared__ uint2 s_xi8[16][32];\n\
-             __shared__ float s_xsc[16][4];\n\
+             __shared__ uint2 s_xi8[32][32];\n\
+             __shared__ float s_xsc[32][4];\n\
              __shared__ uint32_t s_wq[4][8][kWords];\n\
              __shared__ float s_wsc[4][8][4];\n\
-             __shared__ uint32_t s_ts[16];\n\
-             __shared__ uint64_t s_xoff[16];\n\
+             __shared__ uint32_t s_ts[32];\n\
+             __shared__ uint64_t s_xoff[32];\n\
              if (is_gauss) {{\n\
                  s_glut[tid] = static_cast<uint8_t>(siphon_t16_cuda::kT16GaussLutI8[tid]);\n\
                  s_glut[tid + 128u] = static_cast<uint8_t>(siphon_t16_cuda::kT16GaussLutI8[tid + 128u]);\n\
@@ -1308,7 +1308,9 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                      ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(win, st_mask, s_glut)\n\
                      : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(win);\n\
              }};\n\
-             auto run_mat = [&](const uint8_t* wq_base, const uint8_t* ws_base, uint32_t ch, float& c0, float& c1, float& c2, float& c3) {{\n\
+             auto run_mat = [&](const uint8_t* wq_base, const uint8_t* ws_base, uint32_t ch, bool has_m1,\n\
+                                float& c0, float& c1, float& c2, float& c3,\n\
+                                float& c4, float& c5, float& c6, float& c7) {{\n\
                  constexpr uint32_t kTotalU4 = 8u * {k_bits}u;\n\
                  for (uint32_t idx = lane; idx < kTotalU4; idx += 32u) {{\n\
                      const uint32_t rr = idx / {k_bits}u, cc = idx % {k_bits}u;\n\
@@ -1327,46 +1329,69 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                  #pragma unroll\n\
                  for (uint32_t sg = 0u; sg < 4u; ++sg) {{\n\
                      int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;\n\
+                     int32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;\n\
                      #pragma unroll\n\
                      for (uint32_t ks = 0u; ks < 2u; ++ks) {{\n\
                          const uint32_t step = sg * 2u + ks;\n\
                          const uint32_t k0 = step * 32u;\n\
-                         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + tig * 4u);\n\
-                         const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + tig * 4u);\n\
-                         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + 16u + tig * 4u);\n\
-                         const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + 16u + tig * 4u);\n\
                          const uint32_t bo0 = (step * 8u + tig) * (2u * {k_bits}u);\n\
                          const uint32_t w0i = bo0 >> 5u, w0n = (w0i + 1u == kWords) ? 0u : (w0i + 1u);\n\
                          const uint32_t b0 = decode4(__funnelshift_r(w32[w0i], w32[w0n], bo0 & 31u));\n\
                          const uint32_t bo1 = (step * 8u + 4u + tig) * (2u * {k_bits}u);\n\
                          const uint32_t w1i = bo1 >> 5u, w1n = (w1i + 1u == kWords) ? 0u : (w1i + 1u);\n\
                          const uint32_t b1 = decode4(__funnelshift_r(w32[w1i], w32[w1n], bo1 & 31u));\n\
-                         asm volatile(\n\
-                             \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
-                             \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
-                             : \"+r\"(d0), \"+r\"(d1), \"+r\"(d2), \"+r\"(d3)\n\
-                             : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1)\n\
-                         );\n\
+                         {{\n\
+                             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + tig * 4u);\n\
+                             const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + tig * 4u);\n\
+                             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + 16u + tig * 4u);\n\
+                             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + 16u + tig * 4u);\n\
+                             asm volatile(\n\
+                                 \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
+                                 \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
+                                 : \"+r\"(d0), \"+r\"(d1), \"+r\"(d2), \"+r\"(d3)\n\
+                                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1)\n\
+                             );\n\
+                         }}\n\
+                         if (has_m1) {{\n\
+                             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sx_bytes + (16u + gid) * 256u + k0 + tig * 4u);\n\
+                             const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sx_bytes + (24u + gid) * 256u + k0 + tig * 4u);\n\
+                             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sx_bytes + (16u + gid) * 256u + k0 + 16u + tig * 4u);\n\
+                             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sx_bytes + (24u + gid) * 256u + k0 + 16u + tig * 4u);\n\
+                             asm volatile(\n\
+                                 \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
+                                 \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
+                                 : \"+r\"(e0), \"+r\"(e1), \"+r\"(e2), \"+r\"(e3)\n\
+                                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1)\n\
+                             );\n\
+                         }}\n\
                      }}\n\
-                     const float xs0 = s_xsc[gid][sg], xs1 = s_xsc[gid + 8u][sg];\n\
                      const float ws0 = s_wsc[wid][tig * 2u][sg], ws1 = s_wsc[wid][tig * 2u + 1u][sg];\n\
+                     const float xs0 = s_xsc[gid][sg], xs1 = s_xsc[gid + 8u][sg];\n\
                      c0 = fmaf(static_cast<float>(d0), xs0 * ws0, c0);\n\
                      c1 = fmaf(static_cast<float>(d1), xs0 * ws1, c1);\n\
                      c2 = fmaf(static_cast<float>(d2), xs1 * ws0, c2);\n\
                      c3 = fmaf(static_cast<float>(d3), xs1 * ws1, c3);\n\
+                     if (has_m1) {{\n\
+                         const float xs2 = s_xsc[16u + gid][sg], xs3 = s_xsc[24u + gid][sg];\n\
+                         c4 = fmaf(static_cast<float>(e0), xs2 * ws0, c4);\n\
+                         c5 = fmaf(static_cast<float>(e1), xs2 * ws1, c5);\n\
+                         c6 = fmaf(static_cast<float>(e2), xs3 * ws0, c6);\n\
+                         c7 = fmaf(static_cast<float>(e3), xs3 * ws1, c7);\n\
+                     }}\n\
                  }}\n\
                  __syncwarp();\n\
              }};\n\
-             for (uint32_t p = p_start + blockIdx.z * 16u; p < p_end; p += gridDim.z * 16u) {{\n\
-                 const uint32_t bc = (p_end - p < 16u) ? (p_end - p) : 16u;\n\
-                 if (tid < 16u) {{\n\
+             for (uint32_t p = p_start + blockIdx.z * 32u; p < p_end; p += gridDim.z * 32u) {{\n\
+                 const uint32_t bc = (p_end - p < 32u) ? (p_end - p) : 32u;\n\
+                 const bool has_m1 = bc > 16u;\n\
+                 if (tid < 32u) {{\n\
                      const uint32_t ts = sorted_tok_slot[p + (tid < bc ? tid : 0u)];\n\
                      s_ts[tid] = ts;\n\
                      s_xoff[tid] = static_cast<uint64_t>(ts / topk) * static_cast<uint64_t>(hidden_dim);\n\
                  }}\n\
                  __syncthreads();\n\
-                 float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;\n\
-                 float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;\n\
+                 float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;\n\
+                 float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;\n\
                  for (uint32_t ch = 0u; ch < n_chunks; ++ch) {{\n\
                      const uint32_t c0 = ch << 8u;\n\
                      for (uint32_t sl = wid; sl < bc; sl += 4u) {{\n\
@@ -1384,8 +1409,8 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                      }}\n\
                      __syncthreads();\n\
                      if (n_base < inter_dim) {{\n\
-                         run_mat(w_gate_q, reinterpret_cast<const uint8_t*>(w_gate_s), ch, g0, g1, g2, g3);\n\
-                         run_mat(w_up_q, reinterpret_cast<const uint8_t*>(w_up_s), ch, u0, u1, u2, u3);\n\
+                         run_mat(w_gate_q, reinterpret_cast<const uint8_t*>(w_gate_s), ch, has_m1, g0, g1, g2, g3, g4, g5, g6, g7);\n\
+                         run_mat(w_up_q, reinterpret_cast<const uint8_t*>(w_up_s), ch, has_m1, u0, u1, u2, u3, u4, u5, u6, u7);\n\
                      }}\n\
                      __syncthreads();\n\
                  }}\n\
@@ -1399,6 +1424,12 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                  store_act(gid, n_base + tig * 2u + 1u, g1, u1);\n\
                  store_act(gid + 8u, n_base + tig * 2u, g2, u2);\n\
                  store_act(gid + 8u, n_base + tig * 2u + 1u, g3, u3);\n\
+                 if (has_m1) {{\n\
+                     store_act(16u + gid, n_base + tig * 2u, g4, u4);\n\
+                     store_act(16u + gid, n_base + tig * 2u + 1u, g5, u5);\n\
+                     store_act(24u + gid, n_base + tig * 2u, g6, u6);\n\
+                     store_act(24u + gid, n_base + tig * 2u + 1u, g7, u7);\n\
+                 }}\n\
                  __syncthreads();\n\
              }}\n\
              #endif\n\
@@ -1819,7 +1850,7 @@ pub(crate) fn emit_t16_moe_down_combine_csr_cuda(
              if (d_ok && lane == 0u) latent_out[out_d] = __float2bfloat16_rn(tot);\n\
          }}\n\
          \n\
-         // T16 (K={k_bits}, {ch_bytes}B/256w) INT8 Tensor Core MMA (m16n8k32) Expert-Parallel Prefill W2+Combine\n\
+         // T16 (K={k_bits}, {ch_bytes}B/256w) INT8 Tensor Core MMA (m16n8k32, M_TILE=32) Expert-Parallel Prefill W2+Combine\n\
          // Grid: ((latent_dim + 31)/32, max_unique, 1). Expects zeroed float* in `latent_out`.\n\
          extern \"C\" __global__ __launch_bounds__(128, 4) void {sym}_mma(\n    {sig}\n) {{\n\
              (void)cb_u8; (void)num_tokens;\n\
@@ -1840,13 +1871,13 @@ pub(crate) fn emit_t16_moe_down_combine_csr_cuda(
              const uint32_t gshift = group_shift & 0x1fffffffu;\n\
              constexpr uint32_t kWords = 4u * {k_bits}u;\n\
              __shared__ uint8_t s_glut[256];\n\
-             __shared__ uint2 s_xi8[16][32];\n\
-             __shared__ float s_xsc[16][4];\n\
+             __shared__ uint2 s_xi8[32][32];\n\
+             __shared__ float s_xsc[32][4];\n\
              __shared__ uint32_t s_wq[4][8][kWords];\n\
              __shared__ float s_wsc[4][8][4];\n\
-             __shared__ uint32_t s_tok[16];\n\
-             __shared__ float s_tw[16];\n\
-             __shared__ uint64_t s_hoff[16];\n\
+             __shared__ uint32_t s_tok[32];\n\
+             __shared__ float s_tw[32];\n\
+             __shared__ uint64_t s_hoff[32];\n\
              if (is_gauss) {{\n\
                  s_glut[tid] = static_cast<uint8_t>(siphon_t16_cuda::kT16GaussLutI8[tid]);\n\
                  s_glut[tid + 128u] = static_cast<uint8_t>(siphon_t16_cuda::kT16GaussLutI8[tid + 128u]);\n\
@@ -1864,9 +1895,10 @@ pub(crate) fn emit_t16_moe_down_combine_csr_cuda(
                      ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(win, st_mask, s_glut)\n\
                      : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(win);\n\
              }};\n\
-             for (uint32_t p = p_start + blockIdx.z * 16u; p < p_end; p += gridDim.z * 16u) {{\n\
-                 const uint32_t bc = (p_end - p < 16u) ? (p_end - p) : 16u;\n\
-                 if (tid < 16u) {{\n\
+             for (uint32_t p = p_start + blockIdx.z * 32u; p < p_end; p += gridDim.z * 32u) {{\n\
+                 const uint32_t bc = (p_end - p < 32u) ? (p_end - p) : 32u;\n\
+                 const bool has_m1 = bc > 16u;\n\
+                 if (tid < 32u) {{\n\
                      const uint32_t ts = sorted_tok_slot[p + (tid < bc ? tid : 0u)];\n\
                      s_tok[tid] = ts / topk;\n\
                      s_tw[tid] = topk_weights[ts];\n\
@@ -1874,6 +1906,7 @@ pub(crate) fn emit_t16_moe_down_combine_csr_cuda(
                  }}\n\
                  __syncthreads();\n\
                  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;\n\
+                 float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;\n\
                  for (uint32_t ch = 0u; ch < n_chunks; ++ch) {{\n\
                      const uint32_t ch0 = ch << 8u;\n\
                      for (uint32_t sl = wid; sl < bc; sl += 4u) {{\n\
@@ -1910,33 +1943,55 @@ pub(crate) fn emit_t16_moe_down_combine_csr_cuda(
                          #pragma unroll\n\
                          for (uint32_t sg = 0u; sg < 4u; ++sg) {{\n\
                              int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;\n\
+                             int32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;\n\
                              #pragma unroll\n\
                              for (uint32_t ks = 0u; ks < 2u; ++ks) {{\n\
                                  const uint32_t step = sg * 2u + ks;\n\
                                  const uint32_t k0 = step * 32u;\n\
-                                 const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + tig * 4u);\n\
-                                 const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + tig * 4u);\n\
-                                 const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + 16u + tig * 4u);\n\
-                                 const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + 16u + tig * 4u);\n\
                                  const uint32_t bo0 = (step * 8u + tig) * (2u * {k_bits}u);\n\
                                  const uint32_t w0i = bo0 >> 5u, w0n = (w0i + 1u == kWords) ? 0u : (w0i + 1u);\n\
                                  const uint32_t b0 = decode4(__funnelshift_r(w32[w0i], w32[w0n], bo0 & 31u));\n\
                                  const uint32_t bo1 = (step * 8u + 4u + tig) * (2u * {k_bits}u);\n\
                                  const uint32_t w1i = bo1 >> 5u, w1n = (w1i + 1u == kWords) ? 0u : (w1i + 1u);\n\
                                  const uint32_t b1 = decode4(__funnelshift_r(w32[w1i], w32[w1n], bo1 & 31u));\n\
-                                 asm volatile(\n\
-                                     \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
-                                     \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
-                                     : \"+r\"(d0), \"+r\"(d1), \"+r\"(d2), \"+r\"(d3)\n\
-                                     : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1)\n\
-                                 );\n\
+                                 {{\n\
+                                     const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + tig * 4u);\n\
+                                     const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + tig * 4u);\n\
+                                     const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sx_bytes + gid * 256u + k0 + 16u + tig * 4u);\n\
+                                     const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sx_bytes + (gid + 8u) * 256u + k0 + 16u + tig * 4u);\n\
+                                     asm volatile(\n\
+                                         \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
+                                         \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
+                                         : \"+r\"(d0), \"+r\"(d1), \"+r\"(d2), \"+r\"(d3)\n\
+                                         : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1)\n\
+                                     );\n\
+                                 }}\n\
+                                 if (has_m1) {{\n\
+                                     const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sx_bytes + (16u + gid) * 256u + k0 + tig * 4u);\n\
+                                     const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sx_bytes + (24u + gid) * 256u + k0 + tig * 4u);\n\
+                                     const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sx_bytes + (16u + gid) * 256u + k0 + 16u + tig * 4u);\n\
+                                     const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sx_bytes + (24u + gid) * 256u + k0 + 16u + tig * 4u);\n\
+                                     asm volatile(\n\
+                                         \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
+                                         \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
+                                         : \"+r\"(e0), \"+r\"(e1), \"+r\"(e2), \"+r\"(e3)\n\
+                                         : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1)\n\
+                                     );\n\
+                                 }}\n\
                              }}\n\
-                             const float xs0 = s_xsc[gid][sg], xs1 = s_xsc[gid + 8u][sg];\n\
                              const float ws0 = s_wsc[wid][tig * 2u][sg], ws1 = s_wsc[wid][tig * 2u + 1u][sg];\n\
+                             const float xs0 = s_xsc[gid][sg], xs1 = s_xsc[gid + 8u][sg];\n\
                              c0 = fmaf(static_cast<float>(d0), xs0 * ws0, c0);\n\
                              c1 = fmaf(static_cast<float>(d1), xs0 * ws1, c1);\n\
                              c2 = fmaf(static_cast<float>(d2), xs1 * ws0, c2);\n\
                              c3 = fmaf(static_cast<float>(d3), xs1 * ws1, c3);\n\
+                             if (has_m1) {{\n\
+                                 const float xs2 = s_xsc[16u + gid][sg], xs3 = s_xsc[24u + gid][sg];\n\
+                                 c4 = fmaf(static_cast<float>(e0), xs2 * ws0, c4);\n\
+                                 c5 = fmaf(static_cast<float>(e1), xs2 * ws1, c5);\n\
+                                 c6 = fmaf(static_cast<float>(e2), xs3 * ws0, c6);\n\
+                                 c7 = fmaf(static_cast<float>(e3), xs3 * ws1, c7);\n\
+                             }}\n\
                          }}\n\
                      }}\n\
                      __syncthreads();\n\
@@ -1950,6 +2005,12 @@ pub(crate) fn emit_t16_moe_down_combine_csr_cuda(
                  add_out(gid, d_base + tig * 2u + 1u, c1);\n\
                  add_out(gid + 8u, d_base + tig * 2u, c2);\n\
                  add_out(gid + 8u, d_base + tig * 2u + 1u, c3);\n\
+                 if (has_m1) {{\n\
+                     add_out(16u + gid, d_base + tig * 2u, c4);\n\
+                     add_out(16u + gid, d_base + tig * 2u + 1u, c5);\n\
+                     add_out(24u + gid, d_base + tig * 2u, c6);\n\
+                     add_out(24u + gid, d_base + tig * 2u + 1u, c7);\n\
+                 }}\n\
                  __syncthreads();\n\
              }}\n\
              #endif\n\

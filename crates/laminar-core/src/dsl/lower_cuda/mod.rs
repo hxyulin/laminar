@@ -290,7 +290,7 @@ fn emit_cuda_body(
             || (a.op == crate::dsl::attention_ir::AttentionOp::DflashBlockAttn
                 && a.kv_enc == QuantEncoding::Bf16))
     {
-        return Ok(super::lower_attention_cuda::emit_attention_desc_cuda(
+        let grid = super::lower_attention_cuda::emit_attention_desc_cuda(
             src,
             entry_symbol,
             a,
@@ -298,7 +298,11 @@ fn emit_cuda_body(
             arch,
             is_sm89,
             pdl_enabled,
-        ));
+        );
+        if entry_symbol == "laminar_sparse_kv_attn_sink_bf16" {
+            hy41_fast::emit_sparse_kv_attn_sink_bf16_mma_cuda(src);
+        }
+        return Ok(grid);
     }
     if let KernelBody::TiledGemmDesc(g) = &program.body
         && g.extra_params.is_empty()

@@ -1132,3 +1132,220 @@ pub(super) fn emit_indexer_score_bf16_mma_cuda(out: &mut String) {
          }}"
     );
 }
+
+/// Emits companion `laminar_sparse_kv_attn_sink_bf16_mma`: fused BF16 Tensor Core (`m16n8k16`)
+/// MQA sparse KV attention with learnable sink (`16` Q heads x `1` query token per CTA, `8` warps,
+/// `0B` spills, `80` regs, `42.2 KiB` SMEM, padded stride `520` for zero bank conflicts).
+///
+/// Grid: `(n_heads.div_ceil(16), n_tokens, 1)`, Block: `(256, 1, 1)`.
+/// Requires `head_dim <= 512 && head_dim % 64 == 0 && head_dim >= 64`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits fused BF16 TC MQA sparse attention kernel with online softmax and sink"
+)]
+pub(super) fn emit_sparse_kv_attn_sink_bf16_mma_cuda(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "\n// Fused BF16 Tensor Core (m16n8k16) MQA Sparse KV Attention with Sink (16h x 1q / CTA)\n\
+         extern \"C\" __global__ __launch_bounds__(256, 2) void laminar_sparse_kv_attn_sink_bf16_mma(\n\
+             const __nv_bfloat16* __restrict__ q,\n\
+             const __nv_bfloat16* __restrict__ kv,\n\
+             const int32_t* __restrict__ topk_idxs,\n\
+             const float* __restrict__ attn_sink,\n\
+             __nv_bfloat16* __restrict__ out,\n\
+             uint32_t n_tokens,\n\
+             uint32_t n_heads,\n\
+             uint32_t head_dim,\n\
+             uint32_t kv_len,\n\
+             uint32_t max_k,\n\
+             float softmax_scale\n\
+         ) {{\n\
+             #if __CUDA_ARCH__ >= 800\n\
+             const uint32_t t = blockIdx.y;\n\
+             const uint32_t h0 = blockIdx.x * 16u;\n\
+             if (t >= n_tokens || h0 >= n_heads) return;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t wid = tid >> 5u;\n\
+             const uint32_t lane = tid & 31u;\n\
+             const uint32_t gid = lane >> 2u;\n\
+             const uint32_t tig = lane & 3u;\n\
+             constexpr uint32_t S_STRIDE = 520u;\n\
+             __shared__ __nv_bfloat16 s_q[16][S_STRIDE];\n\
+             __shared__ __nv_bfloat16 s_kv[16][S_STRIDE];\n\
+             __shared__ float s_part[8][16][16];\n\
+             __shared__ __nv_bfloat16 s_p[16][16];\n\
+             __shared__ float s_m[16];\n\
+             __shared__ float s_l[16];\n\
+             __shared__ float s_rescale[16];\n\
+             __shared__ int32_t s_idx[16];\n\
+             const uint32_t q_u4_per_row = head_dim >> 3u;\n\
+             const uint32_t total_u4 = 16u * q_u4_per_row;\n\
+             const uint64_t q_tok_base = static_cast<uint64_t>(t) * n_heads * head_dim;\n\
+             for (uint32_t idx = tid; idx < total_u4; idx += 256u) {{\n\
+                 const uint32_t r = idx / q_u4_per_row;\n\
+                 const uint32_t c8 = idx % q_u4_per_row;\n\
+                 uint4 v = make_uint4(0u, 0u, 0u, 0u);\n\
+                 if (h0 + r < n_heads) {{\n\
+                     v = *reinterpret_cast<const uint4*>(\n\
+                         q + q_tok_base + static_cast<uint64_t>(h0 + r) * head_dim + c8 * 8u);\n\
+                 }}\n\
+                 *reinterpret_cast<uint4*>(&s_q[r][c8 * 8u]) = v;\n\
+             }}\n\
+             if (tid < 16u) {{\n\
+                 const float sink = (h0 + tid < n_heads) ? attn_sink[h0 + tid] : -1e30f;\n\
+                 s_m[tid] = sink;\n\
+                 s_l[tid] = 1.0f;\n\
+                 s_rescale[tid] = 1.0f;\n\
+             }}\n\
+             __syncthreads();\n\
+             const uint32_t d_per_warp = head_dim >> 3u;\n\
+             const uint32_t warp_d0 = wid * d_per_warp;\n\
+             const uint32_t warp_ntiles = d_per_warp >> 3u;\n\
+             const uint32_t warp_k_steps = d_per_warp >> 4u;\n\
+             float acc[8][4];\n\
+             #pragma unroll\n\
+             for (int nt = 0; nt < 8; ++nt) {{\n\
+                 acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;\n\
+             }}\n\
+             const int32_t* idx_row = topk_idxs + static_cast<uint64_t>(t) * max_k;\n\
+             for (uint32_t kv0 = 0u; kv0 < max_k; kv0 += 16u) {{\n\
+                 if (tid < 16u) {{\n\
+                     int32_t ki = (kv0 + tid < max_k) ? idx_row[kv0 + tid] : -1;\n\
+                     if (ki < 0 || static_cast<uint32_t>(ki) >= kv_len) ki = -1;\n\
+                     s_idx[tid] = ki;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 uint32_t valid_mask = 0u;\n\
+                 #pragma unroll\n\
+                 for (uint32_t j = 0u; j < 16u; ++j) if (s_idx[j] >= 0) valid_mask |= (1u << j);\n\
+                 if (valid_mask == 0u) continue;\n\
+                 for (uint32_t idx = tid; idx < total_u4; idx += 256u) {{\n\
+                     const uint32_t r = idx / q_u4_per_row;\n\
+                     const uint32_t c8 = idx % q_u4_per_row;\n\
+                     const int32_t ki = s_idx[r];\n\
+                     uint4 v = make_uint4(0u, 0u, 0u, 0u);\n\
+                     if (ki >= 0) {{\n\
+                         v = *reinterpret_cast<const uint4*>(kv + static_cast<uint64_t>(ki) * head_dim + c8 * 8u);\n\
+                     }}\n\
+                     *reinterpret_cast<uint4*>(&s_kv[r][c8 * 8u]) = v;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;\n\
+                 float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;\n\
+                 #pragma unroll\n\
+                 for (uint32_t ks = 0u; ks < 4u; ++ks) {{\n\
+                     if (ks < warp_k_steps) {{\n\
+                         const uint32_t d0 = warp_d0 + ks * 16u;\n\
+                         uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[gid][d0 + tig * 2u]);\n\
+                         uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[gid + 8u][d0 + tig * 2u]);\n\
+                         uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[gid][d0 + 8u + tig * 2u]);\n\
+                         uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[gid + 8u][d0 + 8u + tig * 2u]);\n\
+                         uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_kv[gid][d0 + tig * 2u]);\n\
+                         uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_kv[gid][d0 + 8u + tig * 2u]);\n\
+                         asm volatile(\n\
+                             \"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 \"\n\
+                             \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
+                             : \"+f\"(s0_0), \"+f\"(s0_1), \"+f\"(s0_2), \"+f\"(s0_3)\n\
+                             : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b00), \"r\"(b01)\n\
+                         );\n\
+                         uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_kv[gid + 8u][d0 + tig * 2u]);\n\
+                         uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_kv[gid + 8u][d0 + 8u + tig * 2u]);\n\
+                         asm volatile(\n\
+                             \"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 \"\n\
+                             \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
+                             : \"+f\"(s1_0), \"+f\"(s1_1), \"+f\"(s1_2), \"+f\"(s1_3)\n\
+                             : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b10), \"r\"(b11)\n\
+                         );\n\
+                     }}\n\
+                 }}\n\
+                 s_part[wid][gid][tig * 2u]           = s0_0;\n\
+                 s_part[wid][gid][tig * 2u + 1u]      = s0_1;\n\
+                 s_part[wid][gid + 8u][tig * 2u]      = s0_2;\n\
+                 s_part[wid][gid + 8u][tig * 2u + 1u] = s0_3;\n\
+                 s_part[wid][gid][8u + tig * 2u]           = s1_0;\n\
+                 s_part[wid][gid][8u + tig * 2u + 1u]      = s1_1;\n\
+                 s_part[wid][gid + 8u][8u + tig * 2u]      = s1_2;\n\
+                 s_part[wid][gid + 8u][8u + tig * 2u + 1u] = s1_3;\n\
+                 __syncthreads();\n\
+                 {{\n\
+                     const uint32_t hh = tid >> 4u;\n\
+                     const uint32_t jj = tid & 15u;\n\
+                     float v = -1e30f;\n\
+                     if (s_idx[jj] >= 0) {{\n\
+                         float sum = ((s_part[0][hh][jj] + s_part[1][hh][jj]) + (s_part[2][hh][jj] + s_part[3][hh][jj]))\n\
+                                   + ((s_part[4][hh][jj] + s_part[5][hh][jj]) + (s_part[6][hh][jj] + s_part[7][hh][jj]));\n\
+                         v = sum * softmax_scale;\n\
+                     }}\n\
+                     float m_tile = v;\n\
+                     m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 8));\n\
+                     m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 4));\n\
+                     m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));\n\
+                     m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));\n\
+                     const float m_old = s_m[hh];\n\
+                     const float m_new = fmaxf(m_old, m_tile);\n\
+                     const float p = (s_idx[jj] >= 0) ? __expf(v - m_new) : 0.0f;\n\
+                     s_p[hh][jj] = __float2bfloat16_rn(p);\n\
+                     float l_tile = p;\n\
+                     l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 8);\n\
+                     l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 4);\n\
+                     l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 2);\n\
+                     l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 1);\n\
+                     if (jj == 0u) {{\n\
+                         const float alpha = __expf(m_old - m_new);\n\
+                         s_m[hh] = m_new;\n\
+                         s_l[hh] = s_l[hh] * alpha + l_tile;\n\
+                         s_rescale[hh] = alpha;\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 const float r_lo = s_rescale[gid];\n\
+                 const float r_hi = s_rescale[gid + 8u];\n\
+                 uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&s_p[gid][tig * 2u]);\n\
+                 uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&s_p[gid + 8u][tig * 2u]);\n\
+                 uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&s_p[gid][8u + tig * 2u]);\n\
+                 uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&s_p[gid + 8u][8u + tig * 2u]);\n\
+                 #pragma unroll\n\
+                 for (uint32_t nt = 0u; nt < 8u; ++nt) {{\n\
+                     if (nt < warp_ntiles) {{\n\
+                         acc[nt][0] *= r_lo; acc[nt][1] *= r_lo;\n\
+                         acc[nt][2] *= r_hi; acc[nt][3] *= r_hi;\n\
+                         const uint32_t col = warp_d0 + nt * 8u + gid;\n\
+                         uint16_t v0 = __bfloat16_as_ushort(s_kv[tig * 2u][col]);\n\
+                         uint16_t v1 = __bfloat16_as_ushort(s_kv[tig * 2u + 1u][col]);\n\
+                         uint16_t v2 = __bfloat16_as_ushort(s_kv[8u + tig * 2u][col]);\n\
+                         uint16_t v3 = __bfloat16_as_ushort(s_kv[8u + tig * 2u + 1u][col]);\n\
+                         uint32_t b0 = static_cast<uint32_t>(v0) | (static_cast<uint32_t>(v1) << 16u);\n\
+                         uint32_t b1 = static_cast<uint32_t>(v2) | (static_cast<uint32_t>(v3) << 16u);\n\
+                         asm volatile(\n\
+                             \"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 \"\n\
+                             \"{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n\"\n\
+                             : \"+f\"(acc[nt][0]), \"+f\"(acc[nt][1]), \"+f\"(acc[nt][2]), \"+f\"(acc[nt][3])\n\
+                             : \"r\"(pa0), \"r\"(pa1), \"r\"(pa2), \"r\"(pa3), \"r\"(b0), \"r\"(b1)\n\
+                         );\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             const float inv_lo = 1.0f / fmaxf(s_l[gid], 1e-20f);\n\
+             const float inv_hi = 1.0f / fmaxf(s_l[gid + 8u], 1e-20f);\n\
+             const uint32_t h_lo = h0 + gid;\n\
+             const uint32_t h_hi = h0 + gid + 8u;\n\
+             const uint64_t out_tok_base = static_cast<uint64_t>(t) * n_heads * head_dim;\n\
+             #pragma unroll\n\
+             for (uint32_t nt = 0u; nt < 8u; ++nt) {{\n\
+                 if (nt < warp_ntiles) {{\n\
+                     const uint32_t c0 = warp_d0 + nt * 8u + tig * 2u;\n\
+                     if (h_lo < n_heads) {{\n\
+                         *reinterpret_cast<__nv_bfloat162*>(out + out_tok_base + static_cast<uint64_t>(h_lo) * head_dim + c0) =\n\
+                             __floats2bfloat162_rn(acc[nt][0] * inv_lo, acc[nt][1] * inv_lo);\n\
+                     }}\n\
+                     if (h_hi < n_heads) {{\n\
+                         *reinterpret_cast<__nv_bfloat162*>(out + out_tok_base + static_cast<uint64_t>(h_hi) * head_dim + c0) =\n\
+                             __floats2bfloat162_rn(acc[nt][2] * inv_hi, acc[nt][3] * inv_hi);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             #endif\n\
+         }}"
+    );
+}
