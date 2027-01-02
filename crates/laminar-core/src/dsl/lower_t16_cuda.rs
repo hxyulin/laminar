@@ -1188,13 +1188,11 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
              }}\n\
          }}\n\
          \n\
-         // T16 (K={k_bits}, {ch_bytes}B/256w) Full-MLP B=1 Decode Gate+Up+SwiGLU (hoisted x0 quant, 30-32 lane uint4 MLP, decoupled warps)\n\
+         // T16 (K={k_bits}, {ch_bytes}B/256w) Full-MLP B=1 Decode Gate+Up+SwiGLU (hoisted x0 quant across multi-expert loop, 30-32 lane uint4 MLP, decoupled warps)\n\
          extern \"C\" __global__ __launch_bounds__(128, 6) void {sym}_b1(\n    {sig}\n) {{\n\
              (void)cb_u8;\n\
-             const uint32_t u = blockIdx.y;\n\
-             if (u >= num_unique_out[0] || num_tokens == 0u || topk == 0u) return;\n\
-             const uint32_t start = csr_offsets[u];\n\
-             if (start >= csr_offsets[u + 1u]) return;\n\
+             const uint32_t n_uniq = num_unique_out[0];\n\
+             if (n_uniq == 0u || blockIdx.y >= n_uniq || num_tokens == 0u || topk == 0u) return;\n\
              constexpr uint32_t kB1MaxCnt = (32u / {u4_pc}u);\n\
              constexpr uint32_t kB1SqCols = kB1MaxCnt * {u4_pc}u;\n\
              constexpr uint32_t kB1MaxSc = (kB1MaxCnt << 2u);\n\
@@ -1204,7 +1202,7 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
              __shared__ uint16_t s_gs[4][kB1MaxSc], s_us[4][kB1MaxSc];\n\
              __shared__ uint8_t s_glut[256];\n\
              const uint32_t tid = threadIdx.x, warp_id = tid >> 5u, lane = tid & 31u;\n\
-             const uint32_t out_n = blockIdx.x * 4u + warp_id, expert_id = unique_expert_ids[u], n_chunks = hidden_dim >> 8u;\n\
+             const uint32_t out_n = blockIdx.x * 4u + warp_id, n_chunks = hidden_dim >> 8u;\n\
              const bool is_ue4m4 = (group_shift & 0x80000000u) != 0u;\n\
              const bool is_gauss_s10 = (group_shift & 0x40000000u) != 0u;\n\
              const bool is_gauss_s12 = (group_shift & 0x20000000u) != 0u;\n\
@@ -1216,20 +1214,15 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                  s_glut[tid] = static_cast<uint8_t>(siphon_t16_cuda::kT16GaussLutI8[tid]);\n\
                  s_glut[tid + 128u] = static_cast<uint8_t>(siphon_t16_cuda::kT16GaussLutI8[tid + 128u]);\n\
              }}\n\
-             const uint32_t ts0 = sorted_tok_slot[start];\n\
-             const __nv_bfloat16* x0 = x + static_cast<uint64_t>(ts0 / topk) * static_cast<uint64_t>(hidden_dim);\n\
              const bool n_ok = (out_n < inter_dim), fast_sc = (gshift >= 6u && gshift <= 8u), hoist_x = (n_chunks <= kHoistMax);\n\
              const uint64_t row_bytes = static_cast<uint64_t>(n_chunks) * {ch_bytes}ull, row_scales = static_cast<uint64_t>(hidden_dim >> gshift);\n\
              const uint64_t row_scale_bytes = is_ue4m4 ? row_scales : (row_scales << 1ull);\n\
-             const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + (n_ok ? static_cast<uint64_t>(out_n) : 0ull);\n\
-             const uint8_t *gq_ptr = w_gate_q + expert_row * row_bytes, *uq_ptr = w_up_q + expert_row * row_bytes;\n\
-             const uint8_t *gs_ptr = reinterpret_cast<const uint8_t*>(w_gate_s) + expert_row * row_scale_bytes, *us_ptr = reinterpret_cast<const uint8_t*>(w_up_s) + expert_row * row_scale_bytes;\n\
-             auto quant_x = [&](uint32_t c0, uint32_t slot) {{\n\
+             auto quant_x_ptr = [&](const __nv_bfloat16* x_src, uint32_t c0, uint32_t slot) {{\n\
                  float xsc = 0.0f; uint2 qv;\n\
                  if (pre_rotated != 0u) {{\n\
-                     qv = siphon_t16_cuda::t16_quant_bf16u4_to_i8x8_warp(__ldg(reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u)), inv_rms, xsc);\n\
+                     qv = siphon_t16_cuda::t16_quant_bf16u4_to_i8x8_warp(*reinterpret_cast<const uint4*>(x_src + c0 + lane * 8u), inv_rms, xsc);\n\
                  }} else {{\n\
-                     float rx[8]; siphon_moe_cuda::load_bf16x8(x0 + c0 + lane * 8u, rx);\n\
+                     float rx[8]; siphon_moe_cuda::load_bf16x8(x_src + c0 + lane * 8u, rx);\n\
                      siphon_moe_cuda::fwht256_warp(rx, lane);\n\
                      qv = siphon_t16_cuda::t16_quant_f32x8_to_i8x8_warp(rx, inv_rms, xsc);\n\
                  }}\n\
@@ -1237,32 +1230,38 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                  if ((lane & 7u) == 0u) s_xsc[slot][lane >> 3u] = xsc;\n\
              }};\n\
              const uint32_t first_cnt = (n_chunks >= kB1MaxCnt) ? kB1MaxCnt : n_chunks;\n\
-             uint4 g_cur = make_uint4(0u, 0u, 0u, 0u), u_cur = make_uint4(0u, 0u, 0u, 0u);\n\
-             if (n_ok && lane < first_cnt * {u4_pc}u) {{\n\
-                 g_cur = siphon_t16_cuda::t16_load_weight_u4_stream(gq_ptr + static_cast<uint64_t>(lane) * 16ull);\n\
-                 u_cur = siphon_t16_cuda::t16_load_weight_u4_stream(uq_ptr + static_cast<uint64_t>(lane) * 16ull);\n\
-             }}\n\
-             if (hoist_x && gshift == 8u && is_gauss && !is_ue4m4 && n_chunks <= kB1MaxSc) {{\n\
-                 if (n_ok && lane < n_chunks) {{\n\
-                     s_gs[warp_id][lane] = __ldg(reinterpret_cast<const uint16_t*>(gs_ptr) + lane);\n\
-                     s_us[warp_id][lane] = __ldg(reinterpret_cast<const uint16_t*>(us_ptr) + lane);\n\
-                 }}\n\
-                 for (uint32_t ck = warp_id; ck < n_chunks; ck += 4u) quant_x(ck << 8u, ck);\n\
+             if (num_tokens == 1u && hoist_x && gshift == 8u && is_gauss && !is_ue4m4 && n_chunks <= kB1MaxSc) {{\n\
+                 for (uint32_t ck = warp_id; ck < n_chunks; ck += 4u) quant_x_ptr(x, ck << 8u, ck);\n\
                  __syncthreads();\n\
-                 float ag0 = 0.0f, au0 = 0.0f;\n\
-                 for (uint32_t ch = 0u; ch < n_chunks; ch += kB1MaxCnt) {{\n\
-                     const uint32_t cnt = (n_chunks - ch >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - ch);\n\
-                     if (n_ok && lane < cnt * {u4_pc}u) {{ s_qg[warp_id][lane] = g_cur; s_qu[warp_id][lane] = u_cur; }}\n\
-                     __syncwarp();\n\
-                     if (n_ok && ch + kB1MaxCnt < n_chunks) {{\n\
-                         const uint32_t next_cnt = (n_chunks - (ch + kB1MaxCnt) >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - (ch + kB1MaxCnt));\n\
-                         if (lane < next_cnt * {u4_pc}u) {{\n\
-                             const uint64_t q_off = static_cast<uint64_t>(ch + kB1MaxCnt) * {ch_bytes}ull + static_cast<uint64_t>(lane) * 16ull;\n\
-                             g_cur = siphon_t16_cuda::t16_load_weight_u4_stream(gq_ptr + q_off);\n\
-                             u_cur = siphon_t16_cuda::t16_load_weight_u4_stream(uq_ptr + q_off);\n\
-                         }}\n\
+                 if (!n_ok) return;\n\
+                 for (uint32_t u = blockIdx.y; u < n_uniq; u += gridDim.y) {{\n\
+                     const uint32_t start = csr_offsets[u];\n\
+                     if (start >= csr_offsets[u + 1u]) continue;\n\
+                     const uint32_t ts0 = sorted_tok_slot[start];\n\
+                     const uint32_t expert_id = unique_expert_ids[u];\n\
+                     const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + static_cast<uint64_t>(out_n);\n\
+                     const uint8_t *gq_ptr = w_gate_q + expert_row * row_bytes, *uq_ptr = w_up_q + expert_row * row_bytes;\n\
+                     const uint16_t *gs_ptr = reinterpret_cast<const uint16_t*>(w_gate_s) + expert_row * row_scales;\n\
+                     const uint16_t *us_ptr = reinterpret_cast<const uint16_t*>(w_up_s) + expert_row * row_scales;\n\
+                     uint4 g_cur = make_uint4(0u, 0u, 0u, 0u), u_cur = make_uint4(0u, 0u, 0u, 0u);\n\
+                     if (lane < first_cnt * {u4_pc}u) {{\n\
+                         g_cur = siphon_t16_cuda::t16_load_weight_u4_stream(gq_ptr + static_cast<uint64_t>(lane) * 16ull);\n\
+                         u_cur = siphon_t16_cuda::t16_load_weight_u4_stream(uq_ptr + static_cast<uint64_t>(lane) * 16ull);\n\
                      }}\n\
-                     if (n_ok) {{\n\
+                     if (lane < n_chunks) {{ s_gs[warp_id][lane] = __ldg(gs_ptr + lane); s_us[warp_id][lane] = __ldg(us_ptr + lane); }}\n\
+                     float ag0 = 0.0f, au0 = 0.0f;\n\
+                     for (uint32_t ch = 0u; ch < n_chunks; ch += kB1MaxCnt) {{\n\
+                         const uint32_t cnt = (n_chunks - ch >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - ch);\n\
+                         if (lane < cnt * {u4_pc}u) {{ s_qg[warp_id][lane] = g_cur; s_qu[warp_id][lane] = u_cur; }}\n\
+                         __syncwarp();\n\
+                         if (ch + kB1MaxCnt < n_chunks) {{\n\
+                             const uint32_t next_cnt = (n_chunks - (ch + kB1MaxCnt) >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - (ch + kB1MaxCnt));\n\
+                             if (lane < next_cnt * {u4_pc}u) {{\n\
+                                 const uint64_t q_off = static_cast<uint64_t>(ch + kB1MaxCnt) * {ch_bytes}ull + static_cast<uint64_t>(lane) * 16ull;\n\
+                                 g_cur = siphon_t16_cuda::t16_load_weight_u4_stream(gq_ptr + q_off);\n\
+                                 u_cur = siphon_t16_cuda::t16_load_weight_u4_stream(uq_ptr + q_off);\n\
+                             }}\n\
+                         }}\n\
                          #pragma unroll 1\n\
                          for (uint32_t k = 0u; k < cnt; ++k) {{\n\
                              const uint2 xv = s_xi8[ch + k][lane]; const float xsc = s_xsc[ch + k][lane >> 3u];\n\
@@ -1278,10 +1277,8 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                              du = __dp4a(static_cast<int32_t>(siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(u1, st_mask, s_glut)), static_cast<int32_t>(xv.y), du);\n\
                              au0 = fmaf(static_cast<float>(du), usc * xsc, au0);\n\
                          }}\n\
+                         __syncwarp();\n\
                      }}\n\
-                     __syncwarp();\n\
-                 }}\n\
-                 if (n_ok) {{\n\
                      ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);\n\
                      if (lane == 0u) {{\n\
                          if (swiglu_limit > 0.0f) {{ ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }}\n\
@@ -1290,61 +1287,76 @@ pub(crate) fn emit_t16_moe_gate_up_swiglu_csr_cuda(
                  }}\n\
                  return;\n\
              }}\n\
-             if (hoist_x) {{\n\
-                 for (uint32_t ck = warp_id; ck < n_chunks; ck += 4u) quant_x(ck << 8u, ck);\n\
-                 __syncthreads();\n\
-             }} else if (is_gauss) {{\n\
-                 __syncthreads();\n\
-             }}\n\
-             float ag0 = 0.0f, au0 = 0.0f;\n\
-             for (uint32_t ch = 0u; ch < n_chunks; ch += kB1MaxCnt) {{\n\
-                 const uint32_t cnt = (n_chunks - ch >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - ch);\n\
-                 if (!hoist_x) {{\n\
-                     for (uint32_t ck = warp_id; ck < cnt; ck += 4u) quant_x((ch + ck) << 8u, ck);\n\
+             if (is_gauss) __syncthreads();\n\
+             for (uint32_t u = blockIdx.y; u < n_uniq; u += gridDim.y) {{\n\
+                 const uint32_t start = csr_offsets[u];\n\
+                 if (start >= csr_offsets[u + 1u]) continue;\n\
+                 const uint32_t ts0 = sorted_tok_slot[start];\n\
+                 const uint32_t expert_id = unique_expert_ids[u];\n\
+                 const __nv_bfloat16* x0 = x + static_cast<uint64_t>(ts0 / topk) * static_cast<uint64_t>(hidden_dim);\n\
+                 const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + (n_ok ? static_cast<uint64_t>(out_n) : 0ull);\n\
+                 const uint8_t *gq_ptr = w_gate_q + expert_row * row_bytes, *uq_ptr = w_up_q + expert_row * row_bytes;\n\
+                 const uint8_t *gs_ptr = reinterpret_cast<const uint8_t*>(w_gate_s) + expert_row * row_scale_bytes, *us_ptr = reinterpret_cast<const uint8_t*>(w_up_s) + expert_row * row_scale_bytes;\n\
+                 uint4 g_cur = make_uint4(0u, 0u, 0u, 0u), u_cur = make_uint4(0u, 0u, 0u, 0u);\n\
+                 if (n_ok && lane < first_cnt * {u4_pc}u) {{\n\
+                     g_cur = siphon_t16_cuda::t16_load_weight_u4_stream(gq_ptr + static_cast<uint64_t>(lane) * 16ull);\n\
+                     u_cur = siphon_t16_cuda::t16_load_weight_u4_stream(uq_ptr + static_cast<uint64_t>(lane) * 16ull);\n\
                  }}\n\
-                 if (n_ok) {{\n\
-                     if (lane < cnt * {u4_pc}u) {{ s_qg[warp_id][lane] = g_cur; s_qu[warp_id][lane] = u_cur; }}\n\
-                     if (fast_sc) {{\n\
-                         const uint32_t n_sc = (cnt << 8u) >> gshift, s_base = (ch << 8u) >> gshift;\n\
-                         for (uint32_t si = lane; si < n_sc; si += 32u) {{\n\
-                             s_gs[warp_id][si] = siphon_t16_cuda::t16_load_scale_u16(gs_ptr, s_base + si, is_ue4m4);\n\
-                             s_us[warp_id][si] = siphon_t16_cuda::t16_load_scale_u16(us_ptr, s_base + si, is_ue4m4);\n\
+                 if (hoist_x) {{\n\
+                     for (uint32_t ck = warp_id; ck < n_chunks; ck += 4u) quant_x_ptr(x0, ck << 8u, ck);\n\
+                     __syncthreads();\n\
+                 }}\n\
+                 float ag0 = 0.0f, au0 = 0.0f;\n\
+                 for (uint32_t ch = 0u; ch < n_chunks; ch += kB1MaxCnt) {{\n\
+                     const uint32_t cnt = (n_chunks - ch >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - ch);\n\
+                     if (!hoist_x) {{\n\
+                         for (uint32_t ck = warp_id; ck < cnt; ck += 4u) quant_x_ptr(x0, (ch + ck) << 8u, ck);\n\
+                     }}\n\
+                     if (n_ok) {{\n\
+                         if (lane < cnt * {u4_pc}u) {{ s_qg[warp_id][lane] = g_cur; s_qu[warp_id][lane] = u_cur; }}\n\
+                         if (fast_sc) {{\n\
+                             const uint32_t n_sc = (cnt << 8u) >> gshift, s_base = (ch << 8u) >> gshift;\n\
+                             for (uint32_t si = lane; si < n_sc; si += 32u) {{\n\
+                                 s_gs[warp_id][si] = siphon_t16_cuda::t16_load_scale_u16(gs_ptr, s_base + si, is_ue4m4);\n\
+                                 s_us[warp_id][si] = siphon_t16_cuda::t16_load_scale_u16(us_ptr, s_base + si, is_ue4m4);\n\
+                             }}\n\
                          }}\n\
                      }}\n\
-                 }}\n\
-                 if (hoist_x) __syncwarp(); else __syncthreads();\n\
-                 if (n_ok && ch + kB1MaxCnt < n_chunks) {{\n\
-                     const uint32_t next_cnt = (n_chunks - (ch + kB1MaxCnt) >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - (ch + kB1MaxCnt));\n\
-                     if (lane < next_cnt * {u4_pc}u) {{\n\
-                         const uint64_t q_off = static_cast<uint64_t>(ch + kB1MaxCnt) * {ch_bytes}ull + static_cast<uint64_t>(lane) * 16ull;\n\
-                         g_cur = siphon_t16_cuda::t16_load_weight_u4_stream(gq_ptr + q_off); u_cur = siphon_t16_cuda::t16_load_weight_u4_stream(uq_ptr + q_off);\n\
+                     if (hoist_x) __syncwarp(); else __syncthreads();\n\
+                     if (n_ok && ch + kB1MaxCnt < n_chunks) {{\n\
+                         const uint32_t next_cnt = (n_chunks - (ch + kB1MaxCnt) >= kB1MaxCnt) ? kB1MaxCnt : (n_chunks - (ch + kB1MaxCnt));\n\
+                         if (lane < next_cnt * {u4_pc}u) {{\n\
+                             const uint64_t q_off = static_cast<uint64_t>(ch + kB1MaxCnt) * {ch_bytes}ull + static_cast<uint64_t>(lane) * 16ull;\n\
+                             g_cur = siphon_t16_cuda::t16_load_weight_u4_stream(gq_ptr + q_off); u_cur = siphon_t16_cuda::t16_load_weight_u4_stream(uq_ptr + q_off);\n\
+                         }}\n\
                      }}\n\
+                     if (n_ok) {{\n\
+                         #pragma unroll 1\n\
+                         for (uint32_t k = 0u; k < cnt; ++k) {{\n\
+                             const uint32_t c0 = (ch + k) << 8u, ls = ((k << 8u) + lane * 8u) >> gshift, xs = hoist_x ? (ch + k) : k;\n\
+                             const uint2 xv = s_xi8[xs][lane]; const float xsc = s_xsc[xs][lane >> 3u];\n\
+                             const float gsc = fast_sc ? __half2float(__ushort_as_half(s_gs[warp_id][ls])) : siphon_t16_cuda::t16_load_scale_f32(gs_ptr, (c0 + lane * 8u) >> gshift, is_ue4m4);\n\
+                             const float usc = fast_sc ? __half2float(__ushort_as_half(s_us[warp_id][ls])) : siphon_t16_cuda::t16_load_scale_f32(us_ptr, (c0 + lane * 8u) >> gshift, is_ue4m4);\n\
+                             uint32_t g0, g1, u0, u1;\n\
+                             siphon_t16_cuda::t16_s10_extract_pair<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qg[warp_id][k * {u4_pc}u]), lane, g0, g1);\n\
+                             int32_t dg = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(g0, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(g0)), static_cast<int32_t>(xv.x), 0);\n\
+                             dg = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(g1, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(g1)), static_cast<int32_t>(xv.y), dg);\n\
+                             ag0 = fmaf(static_cast<float>(dg), gsc * xsc, ag0);\n\
+                             siphon_t16_cuda::t16_s10_extract_pair<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qu[warp_id][k * {u4_pc}u]), lane, u0, u1);\n\
+                             int32_t du = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(u0, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(u0)), static_cast<int32_t>(xv.x), 0);\n\
+                             du = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(u1, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(u1)), static_cast<int32_t>(xv.y), du);\n\
+                             au0 = fmaf(static_cast<float>(du), usc * xsc, au0);\n\
+                         }}\n\
+                     }}\n\
+                     if (hoist_x) __syncwarp(); else __syncthreads();\n\
                  }}\n\
+                 if (hoist_x) __syncthreads();\n\
                  if (n_ok) {{\n\
-                     #pragma unroll 1\n\
-                     for (uint32_t k = 0u; k < cnt; ++k) {{\n\
-                         const uint32_t c0 = (ch + k) << 8u, ls = ((k << 8u) + lane * 8u) >> gshift, xs = hoist_x ? (ch + k) : k;\n\
-                         const uint2 xv = s_xi8[xs][lane]; const float xsc = s_xsc[xs][lane >> 3u];\n\
-                         const float gsc = fast_sc ? __half2float(__ushort_as_half(s_gs[warp_id][ls])) : siphon_t16_cuda::t16_load_scale_f32(gs_ptr, (c0 + lane * 8u) >> gshift, is_ue4m4);\n\
-                         const float usc = fast_sc ? __half2float(__ushort_as_half(s_us[warp_id][ls])) : siphon_t16_cuda::t16_load_scale_f32(us_ptr, (c0 + lane * 8u) >> gshift, is_ue4m4);\n\
-                         uint32_t g0, g1, u0, u1;\n\
-                         siphon_t16_cuda::t16_s10_extract_pair<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qg[warp_id][k * {u4_pc}u]), lane, g0, g1);\n\
-                         int32_t dg = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(g0, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(g0)), static_cast<int32_t>(xv.x), 0);\n\
-                         dg = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(g1, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(g1)), static_cast<int32_t>(xv.y), dg);\n\
-                         ag0 = fmaf(static_cast<float>(dg), gsc * xsc, ag0);\n\
-                         siphon_t16_cuda::t16_s10_extract_pair<{k_bits}u>(reinterpret_cast<const uint32_t*>(&s_qu[warp_id][k * {u4_pc}u]), lane, u0, u1);\n\
-                         int32_t du = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(u0, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(u0)), static_cast<int32_t>(xv.x), 0);\n\
-                         du = __dp4a(static_cast<int32_t>(is_gauss ? siphon_t16_cuda::t16_gauss_decode4_i8<{k_bits}u>(u1, st_mask, s_glut) : siphon_t16_cuda::t16_s10_decode4_i8<{k_bits}u>(u1)), static_cast<int32_t>(xv.y), du);\n\
-                         au0 = fmaf(static_cast<float>(du), usc * xsc, au0);\n\
+                     ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);\n\
+                     if (lane == 0u) {{\n\
+                         if (swiglu_limit > 0.0f) {{ ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }}\n\
+                         expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);\n\
                      }}\n\
-                 }}\n\
-                 if (hoist_x) __syncwarp(); else __syncthreads();\n\
-             }}\n\
-             if (n_ok) {{\n\
-                 ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);\n\
-                 if (lane == 0u) {{\n\
-                     if (swiglu_limit > 0.0f) {{ ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }}\n\
-                     expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);\n\
                  }}\n\
              }}\n\
          }}\n\

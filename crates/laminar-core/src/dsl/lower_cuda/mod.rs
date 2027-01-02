@@ -23,6 +23,7 @@ use crate::dsl::{
 /// once per translation unit when any kernel references `siphon_hint4::`.
 const HINT4_CUDA_PRELUDE: &str = include_str!("../hint4_cuda_prelude.cuh");
 
+mod fp8_b32_fast;
 mod hy41_fast;
 mod mhc_fast;
 mod norm_elem;
@@ -272,14 +273,18 @@ fn emit_cuda_body(
         && u.op == crate::dsl::utility_ir::UtilityOp::GemmFp8B32Ue8m0
         && u.in_enc == QuantEncoding::Bf16
     {
-        return Ok(super::lower_utility_cuda::emit_utility_desc_cuda(
+        let grid = super::lower_utility_cuda::emit_utility_desc_cuda(
             src,
             entry_symbol,
             u,
             program,
             is_sm89,
             pdl_enabled,
-        ));
+        );
+        if entry_symbol == "laminar_gemm_fp8_b32_ue8m0_bf16" {
+            fp8_b32_fast::emit_gemm_fp8_b32_ue8m0_companions_cuda(src);
+        }
+        return Ok(grid);
     }
     if let KernelBody::AttentionDesc(a) = &program.body
         && ((a.op == crate::dsl::attention_ir::AttentionOp::SparseKvAttnSink
