@@ -23,6 +23,7 @@ use crate::dsl::{
 /// once per translation unit when any kernel references `siphon_hint4::`.
 const HINT4_CUDA_PRELUDE: &str = include_str!("../hint4_cuda_prelude.cuh");
 
+mod hy41_fast;
 mod norm_elem;
 
 use norm_elem::emit_custom_cuda;
@@ -352,15 +353,39 @@ fn emit_cuda_body(
             pdl_enabled,
         ));
     }
+    if entry_symbol == "laminar_bmm_strided_bf16" {
+        return Ok(hy41_fast::emit_bmm_strided_bf16_cuda(src, entry_symbol));
+    }
+    if entry_symbol == "laminar_moe_csr_group_u32" {
+        return Ok(hy41_fast::emit_moe_csr_group_u32_cuda(src, entry_symbol));
+    }
+    if entry_symbol == "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16" {
+        return Ok(hy41_fast::emit_moe_int4_g128_gate_up_swiglu_csr_cuda(
+            src,
+            entry_symbol,
+        ));
+    }
+    if entry_symbol == "laminar_moe_int4_g128_down_csr_bf16" {
+        return Ok(hy41_fast::emit_moe_int4_g128_down_csr_cuda(
+            src,
+            entry_symbol,
+        ));
+    }
     if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
         let (mut kernel, _report) = res?;
         entry_symbol.clone_into(&mut kernel.name);
-        return Ok(super::emit_block_cuda::emit_block_kernel_cuda(
-            src,
-            &kernel,
-            is_sm89,
-            pdl_enabled,
-        ));
+        let grid =
+            super::emit_block_cuda::emit_block_kernel_cuda(src, &kernel, is_sm89, pdl_enabled);
+        if entry_symbol == "laminar_gemm_fp8_b128_bf16" {
+            hy41_fast::emit_dequant_fp8_b128_to_bf16_cuda(src);
+        }
+        if entry_symbol == "laminar_mla_sparse_kv_share_attn_sink_bf16" {
+            hy41_fast::emit_hy41_devpos_companions_cuda(src);
+        }
+        if entry_symbol == "laminar_indexer_score_bf16" {
+            hy41_fast::emit_indexer_score_bf16_mma_cuda(src);
+        }
+        return Ok(grid);
     }
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {

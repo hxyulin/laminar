@@ -741,25 +741,26 @@ pub fn emit_utility_desc_cuda(
         }
         UtilityOp::GemvInt8RowwiseF32 => {
             let opt_attrs = {
-                let min_b = program.schedule.occupancy.min_blocks_per_sm.max(10);
+                let min_b = program.schedule.occupancy.min_blocks_per_sm.clamp(4, 6);
                 format!("__launch_bounds__(128, {min_b})")
             };
             let _ = writeln!(
                 out,
-                "\n// Composable Utility IR (row-wise symmetric INT8 weight x BF16 activations -> FP32 logits, zero-I2F PRMT+HADD2 + uint4 streaming)\n\
+                "\n// Composable Utility IR (row-wise symmetric INT8 weight x BF16 activations -> FP32 logits, T_TILE=8, zero-I2F PRMT+HADD2 + uint4 streaming)\n\
                  extern \"C\" __global__ {opt_attrs} void {sym}(\n\
                      {sig}\n\
                  ) {{\n\
                      const uint32_t warp_id = threadIdx.x >> 5u;\n\
                      const uint32_t lane = threadIdx.x & 31u;\n\
                      const uint32_t out_n = blockIdx.x * 4u + warp_id;\n\
-                     const uint32_t t_base = blockIdx.y * 4u;\n\
+                     const uint32_t t_base = blockIdx.y * 8u;\n\
                      if (out_n >= n || t_base >= m) return;\n\
-                     const uint32_t tc = (m - t_base < 4u) ? (m - t_base) : 4u;\n\
+                     const uint32_t tc = (m - t_base < 8u) ? (m - t_base) : 8u;\n\
                      const uint64_t k_u64 = static_cast<uint64_t>(k);\n\
                      const int8_t* w_row = w_q + static_cast<uint64_t>(out_n) * k_u64;\n\
                      const __nv_bfloat16* x0 = x + static_cast<uint64_t>(t_base) * k_u64;\n\
                      float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n\
+                     float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;\n\
                      if ((k & 15u) == 0u) {{\n\
                          const uint32_t n_vec = k >> 4u;\n\
                          const __half2 h_bias = __float2half2_rn(-1152.0f);\n\
@@ -839,6 +840,10 @@ pub fn emit_utility_desc_cuda(
                                  acc1 = dot8_u4(f0, f1, f2, f3, xp + k_u64, acc1);\n\
                                  if (tc >= 3u) acc2 = dot8_u4(f0, f1, f2, f3, xp + 2ull * k_u64, acc2);\n\
                                  if (tc >= 4u) acc3 = dot8_u4(f0, f1, f2, f3, xp + 3ull * k_u64, acc3);\n\
+                                 if (tc >= 5u) acc4 = dot8_u4(f0, f1, f2, f3, xp + 4ull * k_u64, acc4);\n\
+                                 if (tc >= 6u) acc5 = dot8_u4(f0, f1, f2, f3, xp + 5ull * k_u64, acc5);\n\
+                                 if (tc >= 7u) acc6 = dot8_u4(f0, f1, f2, f3, xp + 6ull * k_u64, acc6);\n\
+                                 if (tc >= 8u) acc7 = dot8_u4(f0, f1, f2, f3, xp + 7ull * k_u64, acc7);\n\
                              }};\n\
                              for (uint32_t v = lane; v < n_vec; v += 32u) {{\n\
                                  const uint64_t off = static_cast<uint64_t>(v) << 4u;\n\
@@ -855,6 +860,10 @@ pub fn emit_utility_desc_cuda(
                              if (tc >= 2u) acc1 = fmaf(wf, __bfloat162float(xp[k_u64]), acc1);\n\
                              if (tc >= 3u) acc2 = fmaf(wf, __bfloat162float(xp[2ull * k_u64]), acc2);\n\
                              if (tc >= 4u) acc3 = fmaf(wf, __bfloat162float(xp[3ull * k_u64]), acc3);\n\
+                             if (tc >= 5u) acc4 = fmaf(wf, __bfloat162float(xp[4ull * k_u64]), acc4);\n\
+                             if (tc >= 6u) acc5 = fmaf(wf, __bfloat162float(xp[5ull * k_u64]), acc5);\n\
+                             if (tc >= 7u) acc6 = fmaf(wf, __bfloat162float(xp[6ull * k_u64]), acc6);\n\
+                             if (tc >= 8u) acc7 = fmaf(wf, __bfloat162float(xp[7ull * k_u64]), acc7);\n\
                          }}\n\
                      }}\n\
                      const float sc = w_scale[out_n] * out_mul;\n\
@@ -862,6 +871,10 @@ pub fn emit_utility_desc_cuda(
                      if (tc >= 2u) acc1 = siphon_dsl::warp_sum_f32(acc1) * sc;\n\
                      if (tc >= 3u) acc2 = siphon_dsl::warp_sum_f32(acc2) * sc;\n\
                      if (tc >= 4u) acc3 = siphon_dsl::warp_sum_f32(acc3) * sc;\n\
+                     if (tc >= 5u) acc4 = siphon_dsl::warp_sum_f32(acc4) * sc;\n\
+                     if (tc >= 6u) acc5 = siphon_dsl::warp_sum_f32(acc5) * sc;\n\
+                     if (tc >= 7u) acc6 = siphon_dsl::warp_sum_f32(acc6) * sc;\n\
+                     if (tc >= 8u) acc7 = siphon_dsl::warp_sum_f32(acc7) * sc;\n\
                      if (lane == 0u) {{\n\
                          if (softcap > 0.0f) {{\n\
                              const float inv_sc = 1.0f / softcap;\n\
@@ -869,11 +882,19 @@ pub fn emit_utility_desc_cuda(
                              if (tc >= 2u) acc1 = softcap * siphon_dsl::fast_tanh_f32(acc1 * inv_sc);\n\
                              if (tc >= 3u) acc2 = softcap * siphon_dsl::fast_tanh_f32(acc2 * inv_sc);\n\
                              if (tc >= 4u) acc3 = softcap * siphon_dsl::fast_tanh_f32(acc3 * inv_sc);\n\
+                             if (tc >= 5u) acc4 = softcap * siphon_dsl::fast_tanh_f32(acc4 * inv_sc);\n\
+                             if (tc >= 6u) acc5 = softcap * siphon_dsl::fast_tanh_f32(acc5 * inv_sc);\n\
+                             if (tc >= 7u) acc6 = softcap * siphon_dsl::fast_tanh_f32(acc6 * inv_sc);\n\
+                             if (tc >= 8u) acc7 = softcap * siphon_dsl::fast_tanh_f32(acc7 * inv_sc);\n\
                          }}\n\
                          y[static_cast<uint64_t>(t_base) * static_cast<uint64_t>(n) + out_n] = acc0;\n\
                          if (tc >= 2u) y[static_cast<uint64_t>(t_base + 1u) * static_cast<uint64_t>(n) + out_n] = acc1;\n\
                          if (tc >= 3u) y[static_cast<uint64_t>(t_base + 2u) * static_cast<uint64_t>(n) + out_n] = acc2;\n\
                          if (tc >= 4u) y[static_cast<uint64_t>(t_base + 3u) * static_cast<uint64_t>(n) + out_n] = acc3;\n\
+                         if (tc >= 5u) y[static_cast<uint64_t>(t_base + 4u) * static_cast<uint64_t>(n) + out_n] = acc4;\n\
+                         if (tc >= 6u) y[static_cast<uint64_t>(t_base + 5u) * static_cast<uint64_t>(n) + out_n] = acc5;\n\
+                         if (tc >= 7u) y[static_cast<uint64_t>(t_base + 6u) * static_cast<uint64_t>(n) + out_n] = acc6;\n\
+                         if (tc >= 8u) y[static_cast<uint64_t>(t_base + 7u) * static_cast<uint64_t>(n) + out_n] = acc7;\n\
                      }}\n\
                  }}"
             );
