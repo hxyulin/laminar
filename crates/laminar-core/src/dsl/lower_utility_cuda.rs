@@ -96,13 +96,13 @@ pub fn emit_utility_desc_cuda(
         | UtilityOp::Fwht256Bf16 => unreachable!("lowered by BlockIr"),
         UtilityOp::GemmFp8B32Ue8m0 => {
             let opt_attrs = {
-                // sm_89 emulates FP8 E4M3->F32 decode in ALU (extra temps under T_MAX=8);
-                // 4 blocks/SM (128-reg budget) guarantees 0B stack/spills on sm_89 while
-                // sm_120a fits cleanly in 64 regs (8 blocks/SM) with 0B spills.
+                // 4 blocks/SM (128-reg budget) guarantees 0B stack/spills on both sm_89 and
+                // sm_120a/sm_121a while keeping 16 warps/SM resident across the vectorized
+                // 512/256/128/32-col T_TILE=8 streaming loops.
                 let min_b = if is_sm89 {
                     4
                 } else {
-                    program.schedule.occupancy.min_blocks_per_sm.max(8)
+                    program.schedule.occupancy.min_blocks_per_sm.clamp(2, 4)
                 };
                 format!("__launch_bounds__(128, {min_b})")
             };
@@ -128,10 +128,31 @@ pub fn emit_utility_desc_cuda(
                                       : \"l\"(p));\n\
                          return v;\n\
                      }};\n\
+                     auto ld_w_u2 = [](const uint8_t* p) -> uint2 {{\n\
+                         uint2 v;\n\
+                         asm volatile(\"ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {{%0, %1}}, [%2];\"\n\
+                                      : \"=r\"(v.x), \"=r\"(v.y)\n\
+                                      : \"l\"(p));\n\
+                         return v;\n\
+                     }};\n\
+                     auto ld_w_u1 = [](const uint8_t* p) -> uint32_t {{\n\
+                         uint32_t v;\n\
+                         asm volatile(\"ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];\"\n\
+                                      : \"=r\"(v)\n\
+                                      : \"l\"(p));\n\
+                         return v;\n\
+                     }};\n\
                      auto ld_x_u4 = [](const __nv_bfloat16* p) -> uint4 {{\n\
                          uint4 v;\n\
                          asm volatile(\"ld.global.nc.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
                                       : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                                      : \"l\"(p));\n\
+                         return v;\n\
+                     }};\n\
+                     auto ld_x_u2 = [](const __nv_bfloat16* p) -> uint2 {{\n\
+                         uint2 v;\n\
+                         asm volatile(\"ld.global.nc.v2.u32 {{%0, %1}}, [%2];\"\n\
+                                      : \"=r\"(v.x), \"=r\"(v.y)\n\
                                       : \"l\"(p));\n\
                          return v;\n\
                      }};\n\
@@ -145,7 +166,8 @@ pub fn emit_utility_desc_cuda(
                      for (int t = 0; t < T_MAX; ++t) acc[t] = 0.0f;\n\
                      const uint32_t lane_blk = lane >> 1u;\n\
                      const uint32_t lane_col = lane << 4u;\n\
-                     for (uint32_t bk = 0u; bk < n_blk_k; bk += 16u) {{\n\
+                     uint32_t bk = 0u;\n\
+                     for (; bk + 16u <= n_blk_k; bk += 16u) {{\n\
                          const uint32_t col = (bk << 5u) + lane_col;\n\
                          const uint4 wv = ld_w_u4(w_row + col);\n\
                          const float sc = siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk + lane_blk));\n\
@@ -190,6 +212,62 @@ pub fn emit_utility_desc_cuda(
                              p0 = fmaf(siphon_dsl::bf16_lo(xv.w), w14, p0);\n\
                              p1 = fmaf(siphon_dsl::bf16_hi(xv.w), w15, p1);\n\
                              acc[t] += (p0 + p1);\n\
+                         }}\n\
+                     }}\n\
+                     if (bk + 8u <= n_blk_k) {{\n\
+                         const uint32_t col = (bk << 5u) + (lane << 3u);\n\
+                         const uint2 wv = ld_w_u2(w_row + col);\n\
+                         const float sc = siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk + (lane >> 2u)));\n\
+                         const float2 f0 = siphon_dsl::e4m3x2_to_float2(wv.x & 0xffffu);\n\
+                         const float2 f1 = siphon_dsl::e4m3x2_to_float2(wv.x >> 16u);\n\
+                         const float2 f2 = siphon_dsl::e4m3x2_to_float2(wv.y & 0xffffu);\n\
+                         const float2 f3 = siphon_dsl::e4m3x2_to_float2(wv.y >> 16u);\n\
+                         const float w0 = f0.x * sc, w1 = f0.y * sc, w2 = f1.x * sc, w3 = f1.y * sc;\n\
+                         const float w4 = f2.x * sc, w5 = f2.y * sc, w6 = f3.x * sc, w7 = f3.y * sc;\n\
+                         const __nv_bfloat16* x_col0 = x_base + col;\n\
+                         #pragma unroll\n\
+                         for (int t = 0; t < T_MAX; ++t) {{\n\
+                             const uint64_t off = (t < static_cast<int>(n_tok)) ? (static_cast<uint64_t>(t) * k_u64) : 0ull;\n\
+                             const uint4 xv = ld_x_u4(x_col0 + off);\n\
+                             float p0 = siphon_dsl::bf16_lo(xv.x) * w0;\n\
+                             float p1 = siphon_dsl::bf16_hi(xv.x) * w1;\n\
+                             p0 = fmaf(siphon_dsl::bf16_lo(xv.y), w2, p0);\n\
+                             p1 = fmaf(siphon_dsl::bf16_hi(xv.y), w3, p1);\n\
+                             p0 = fmaf(siphon_dsl::bf16_lo(xv.z), w4, p0);\n\
+                             p1 = fmaf(siphon_dsl::bf16_hi(xv.z), w5, p1);\n\
+                             p0 = fmaf(siphon_dsl::bf16_lo(xv.w), w6, p0);\n\
+                             p1 = fmaf(siphon_dsl::bf16_hi(xv.w), w7, p1);\n\
+                             acc[t] += (p0 + p1);\n\
+                         }}\n\
+                         bk += 8u;\n\
+                     }}\n\
+                     if (bk + 4u <= n_blk_k) {{\n\
+                         const uint32_t col = (bk << 5u) + (lane << 2u);\n\
+                         const uint32_t wv = ld_w_u1(w_row + col);\n\
+                         const float sc = siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk + (lane >> 3u)));\n\
+                         const float2 f0 = siphon_dsl::e4m3x2_to_float2(wv & 0xffffu);\n\
+                         const float2 f1 = siphon_dsl::e4m3x2_to_float2(wv >> 16u);\n\
+                         const float w0 = f0.x * sc, w1 = f0.y * sc, w2 = f1.x * sc, w3 = f1.y * sc;\n\
+                         const __nv_bfloat16* x_col0 = x_base + col;\n\
+                         #pragma unroll\n\
+                         for (int t = 0; t < T_MAX; ++t) {{\n\
+                             const uint64_t off = (t < static_cast<int>(n_tok)) ? (static_cast<uint64_t>(t) * k_u64) : 0ull;\n\
+                             const uint2 xv = ld_x_u2(x_col0 + off);\n\
+                             float p0 = siphon_dsl::bf16_lo(xv.x) * w0;\n\
+                             float p1 = siphon_dsl::bf16_hi(xv.x) * w1;\n\
+                             p0 = fmaf(siphon_dsl::bf16_lo(xv.y), w2, p0);\n\
+                             p1 = fmaf(siphon_dsl::bf16_hi(xv.y), w3, p1);\n\
+                             acc[t] += (p0 + p1);\n\
+                         }}\n\
+                         bk += 4u;\n\
+                     }}\n\
+                     for (; bk < n_blk_k; ++bk) {{\n\
+                         const uint32_t col = (bk << 5u) + lane;\n\
+                         const float wv = siphon_dsl::e4m3_to_f32(w_row[col]) * siphon_dsl::ue8m0_to_f32(ld_s_u8(s_row + bk));\n\
+                         #pragma unroll\n\
+                         for (int t = 0; t < T_MAX; ++t) {{\n\
+                             const uint64_t off = (t < static_cast<int>(n_tok)) ? (static_cast<uint64_t>(t) * k_u64) : 0ull;\n\
+                             acc[t] = fmaf(__bfloat162float(x_base[off + col]), wv, acc[t]);\n\
                          }}\n\
                      }}\n\
                      #pragma unroll\n\
@@ -299,7 +377,7 @@ pub fn emit_utility_desc_cuda(
                          if (lane == 0u) y_base[0] = __float2bfloat16_rn(acc0);\n\
                          return;\n\
                      }}\n\
-                     if ((k & 511u) != 0u) {{\n\
+                     if ((k & 31u) != 0u) {{\n\
                          for (uint32_t ti = 0u; ti < n_tok; ++ti) {{\n\
                              const __nv_bfloat16* x_ti = x_base + static_cast<uint64_t>(ti) * k_u64;\n\
                              float acc = 0.0f;\n\

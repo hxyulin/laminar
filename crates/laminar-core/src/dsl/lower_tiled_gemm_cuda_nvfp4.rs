@@ -1095,6 +1095,13 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                              if ((n_blk & 15u) == 0u) {{\n\
                                  siphon_dsl::cp_async16_cg_ptr_zfill(slot_g + kValVecs + lane, sc_gate + srow_off, sbytes);\n\
                                  siphon_dsl::cp_async16_cg_ptr_zfill(slot_u + kValVecs + lane, sc_up + srow_off, sbytes);\n\
+                             }} else if ((n_blk & 7u) == 0u) {{\n\
+                                 uint2* dg2 = reinterpret_cast<uint2*>(slot_g + kValVecs + lane);\n\
+                                 uint2* du2 = reinterpret_cast<uint2*>(slot_u + kValVecs + lane);\n\
+                                 dg2[0] = (sbytes >= 8) ? __ldg(reinterpret_cast<const uint2*>(sc_gate + srow_off)) : make_uint2(0u, 0u);\n\
+                                 dg2[1] = (sbytes >= 16) ? __ldg(reinterpret_cast<const uint2*>(sc_gate + srow_off + 8u)) : make_uint2(0u, 0u);\n\
+                                 du2[0] = (sbytes >= 8) ? __ldg(reinterpret_cast<const uint2*>(sc_up + srow_off)) : make_uint2(0u, 0u);\n\
+                                 du2[1] = (sbytes >= 16) ? __ldg(reinterpret_cast<const uint2*>(sc_up + srow_off + 8u)) : make_uint2(0u, 0u);\n\
                              }} else {{\n\
                                  uint8_t* dg = reinterpret_cast<uint8_t*>(slot_g + kValVecs + lane);\n\
                                  uint8_t* du = reinterpret_cast<uint8_t*>(slot_u + kValVecs + lane);\n\
@@ -1390,6 +1397,10 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                          const uint8_t* sc_src = sc_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk) + soff;\n\
                          if ((n_blk & 15u) == 0u) {{\n\
                              siphon_dsl::cp_async16_cg_ptr_zfill(slot + kValVecs + lane, sc_src, sbytes);\n\
+                         }} else if ((n_blk & 7u) == 0u) {{\n\
+                             uint2* dst2 = reinterpret_cast<uint2*>(slot + kValVecs + lane);\n\
+                             dst2[0] = (sbytes >= 8) ? __ldg(reinterpret_cast<const uint2*>(sc_src)) : make_uint2(0u, 0u);\n\
+                             dst2[1] = (sbytes >= 16) ? __ldg(reinterpret_cast<const uint2*>(sc_src + 8u)) : make_uint2(0u, 0u);\n\
                          }} else {{\n\
                              uint8_t* dst_sc = reinterpret_cast<uint8_t*>(slot + kValVecs + lane);\n\
                              #pragma unroll\n\
