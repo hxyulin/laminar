@@ -2091,6 +2091,214 @@ fn emit_nvfp4_gemv_companions_cuda(out: &mut String) {
                  y[row0] = __float2bfloat16_rn(acc0);\n\
                  if (has1) y[row1] = __float2bfloat16_rn(acc1);\n\
              }}\n\
+         }}\n\
+         \n\
+         // Fused M=2..=16 NVFP4 W4A16 GEMM + BF16 residual add (reads weights once across up to 16 tokens)\n\
+         // Grid: (ceil(n/4), ceil(m/16), 1), Block: (128, 1, 1).\n\
+         extern \"C\" __global__ __launch_bounds__(128, 4)\n\
+         void laminar_gemm_nvfp4_add_t16_bf16(\n\
+             const __nv_bfloat16* __restrict__ x,\n\
+             const uint8_t* __restrict__ w_u8,\n\
+             const uint8_t* __restrict__ sc_u8,\n\
+             __nv_bfloat16* __restrict__ y,\n\
+             float gs2,\n\
+             uint32_t m,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
+             const uint32_t row = blockIdx.x * 4u + warp;\n\
+             const uint32_t m0 = blockIdx.y * 16u;\n\
+             if (row >= n || m0 >= m) return;\n\
+             const uint32_t n_tok = (m - m0 < 16u) ? (m - m0) : 16u;\n\
+             const uint32_t half_k = k >> 1u, n_blk = k >> 4u, k8 = k >> 3u;\n\
+             const uint8_t* wr = w_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* sr = sc_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
+             const uint4* xb = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(m0) * static_cast<uint64_t>(k));\n\
+             float acc[16];\n\
+             #pragma unroll\n\
+             for (int t = 0; t < 16; ++t) acc[t] = 0.0f;\n\
+             if ((n_blk & 1u) == 0u) {{\n\
+                 const uint32_t n_pairs = n_blk >> 1u;\n\
+                 const uint4* w_u4 = reinterpret_cast<const uint4*>(wr);\n\
+                 const uint16_t* s_u16 = reinterpret_cast<const uint16_t*>(sr);\n\
+                 for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
+                     const uint4 wv = siphon_dsl::load_u4_stream(w_u4 + p);\n\
+                     const uint32_t sv = siphon_dsl::load_u16_stream(s_u16 + p);\n\
+                     #pragma unroll\n\
+                     for (uint32_t t = 0u; t < 16u; ++t) {{\n\
+                         if (t < n_tok) {{\n\
+                             const uint4* xt = xb + static_cast<uint64_t>(t) * k8 + p * 4u;\n\
+                             acc[t] += siphon_dsl::dot32_nvfp4_reg(xt[0], xt[1], xt[2], xt[3], wv, sv);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t b = lane; b < n_blk; b += 32u) {{\n\
+                     const uint8_t sc = sr[b];\n\
+                     const uint8_t* wb = wr + b * 8u;\n\
+                     for (uint32_t t = 0u; t < n_tok; ++t) {{\n\
+                         acc[t] += siphon_dsl::dot16_nvfp4_bf16(x + static_cast<uint64_t>(m0 + t) * k + b * 16u, wb, sc);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             #pragma unroll\n\
+             for (uint32_t t = 0u; t < 16u; ++t) {{\n\
+                 if (t < n_tok) {{\n\
+                     const float v = siphon_dsl::warp_sum_f32(acc[t]) * gs2;\n\
+                     if (lane == 0u) {{\n\
+                         const uint64_t yi = static_cast<uint64_t>(m0 + t) * static_cast<uint64_t>(n) + row;\n\
+                         const float d = __bfloat162float(__float2bfloat16_rn(v));\n\
+                         y[yi] = __float2bfloat16_rn(__bfloat162float(y[yi]) + d);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         \n\
+         // Fused M=2..=16 NVFP4 W4A16 Gate+Up+Clipped-SwiGLU (T_TILE=8: reads gate+up+x once per 8 tokens)\n\
+         // Grid: (ceil(n/4), ceil(m/8), 1), Block: (128, 1, 1).\n\
+         extern \"C\" __global__ __launch_bounds__(128, 4)\n\
+         void laminar_gemm_nvfp4_gate_up_clipped_swiglu_t8_bf16(\n\
+             const __nv_bfloat16* __restrict__ x,\n\
+             const uint8_t* __restrict__ w_gate,\n\
+             const uint8_t* __restrict__ sc_gate,\n\
+             const uint8_t* __restrict__ w_up,\n\
+             const uint8_t* __restrict__ sc_up,\n\
+             __nv_bfloat16* __restrict__ y,\n\
+             float gs2_gate,\n\
+             float gs2_up,\n\
+             float swiglu_limit,\n\
+             uint32_t m,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
+             const uint32_t row = blockIdx.x * 4u + warp;\n\
+             const uint32_t m0 = blockIdx.y * 8u;\n\
+             if (row >= n || m0 >= m) return;\n\
+             const uint32_t n_tok = (m - m0 < 8u) ? (m - m0) : 8u;\n\
+             const uint32_t half_k = k >> 1u, n_blk = k >> 4u, k8 = k >> 3u;\n\
+             const uint8_t* wg = w_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* wu = w_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* sg = sc_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
+             const uint8_t* su = sc_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
+             const uint4* xb = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(m0) * static_cast<uint64_t>(k));\n\
+             float acc_g[8], acc_u[8];\n\
+             #pragma unroll\n\
+             for (int t = 0; t < 8; ++t) {{ acc_g[t] = 0.0f; acc_u[t] = 0.0f; }}\n\
+             if ((n_blk & 1u) == 0u) {{\n\
+                 const uint32_t n_pairs = n_blk >> 1u;\n\
+                 const uint4* wg_u4 = reinterpret_cast<const uint4*>(wg);\n\
+                 const uint4* wu_u4 = reinterpret_cast<const uint4*>(wu);\n\
+                 const uint16_t* sg_u16 = reinterpret_cast<const uint16_t*>(sg);\n\
+                 const uint16_t* su_u16 = reinterpret_cast<const uint16_t*>(su);\n\
+                 for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
+                     const uint4 wvg = siphon_dsl::load_u4_stream(wg_u4 + p);\n\
+                     const uint32_t svg = siphon_dsl::load_u16_stream(sg_u16 + p);\n\
+                     const uint4 wvu = siphon_dsl::load_u4_stream(wu_u4 + p);\n\
+                     const uint32_t svu = siphon_dsl::load_u16_stream(su_u16 + p);\n\
+                     #pragma unroll\n\
+                     for (uint32_t t = 0u; t < 8u; ++t) {{\n\
+                         if (t < n_tok) {{\n\
+                             const uint4* xt = xb + static_cast<uint64_t>(t) * k8 + p * 4u;\n\
+                             const uint4 x0 = xt[0], x1 = xt[1], x2 = xt[2], x3 = xt[3];\n\
+                             acc_g[t] += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvg, svg);\n\
+                             acc_u[t] += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvu, svu);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t b = lane; b < n_blk; b += 32u) {{\n\
+                     for (uint32_t t = 0u; t < n_tok; ++t) {{\n\
+                         const __nv_bfloat16* xt = x + static_cast<uint64_t>(m0 + t) * k + b * 16u;\n\
+                         acc_g[t] += siphon_dsl::dot16_nvfp4_bf16(xt, wg + b * 8u, sg[b]);\n\
+                         acc_u[t] += siphon_dsl::dot16_nvfp4_bf16(xt, wu + b * 8u, su[b]);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             const float lim = (swiglu_limit > 0.0f) ? swiglu_limit : 1.0e30f;\n\
+             #pragma unroll\n\
+             for (uint32_t t = 0u; t < 8u; ++t) {{\n\
+                 if (t < n_tok) {{\n\
+                     float g = __bfloat162float(__float2bfloat16_rn(siphon_dsl::warp_sum_f32(acc_g[t]) * gs2_gate));\n\
+                     float u = __bfloat162float(__float2bfloat16_rn(siphon_dsl::warp_sum_f32(acc_u[t]) * gs2_up));\n\
+                     if (lane == 0u) {{\n\
+                         g = fminf(fmaxf(g, -lim), lim);\n\
+                         u = fminf(fmaxf(u, -lim), lim);\n\
+                         y[static_cast<uint64_t>(m0 + t) * static_cast<uint64_t>(n) + row] = __float2bfloat16_rn((g / (1.0f + expf(-g))) * u);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         \n\
+         // Grouped M=2..=16 NVFP4 W4A16 GEMM (up to 4 independent wo_a groups in 1 launch, T_TILE=16!)\n\
+         // Input x_base layout: [m, n_groups * k] (row-major tokens x all groups); output y_base: [m, n_groups * n].\n\
+         // Grid: (ceil(n/4), n_groups, ceil(m/16)), Block: (128, 1, 1).\n\
+         extern \"C\" __global__ __launch_bounds__(128, 4)\n\
+         void laminar_gemm_nvfp4_grouped4_t16_bf16(\n\
+             const __nv_bfloat16* __restrict__ x_base,\n\
+             __nv_bfloat16* __restrict__ y_base,\n\
+             const uint8_t* __restrict__ w0_in, const uint8_t* __restrict__ s0_in, float gs2_0,\n\
+             const uint8_t* __restrict__ w1_in, const uint8_t* __restrict__ s1_in, float gs2_1,\n\
+             const uint8_t* __restrict__ w2_in, const uint8_t* __restrict__ s2_in, float gs2_2,\n\
+             const uint8_t* __restrict__ w3_in, const uint8_t* __restrict__ s3_in, float gs2_3,\n\
+             uint32_t m,\n\
+             uint32_t n_groups,\n\
+             uint32_t total_groups,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t g = blockIdx.y;\n\
+             const uint32_t m0 = blockIdx.z * 16u;\n\
+             if (g >= n_groups || m0 >= m) return;\n\
+             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
+             const uint32_t row = blockIdx.x * 4u + warp;\n\
+             if (row >= n) return;\n\
+             const uint32_t n_tok = (m - m0 < 16u) ? (m - m0) : 16u;\n\
+             const uint8_t* w_u8 = (g == 0u) ? w0_in : (g == 1u) ? w1_in : (g == 2u) ? w2_in : w3_in;\n\
+             const uint8_t* sc_u8 = (g == 0u) ? s0_in : (g == 1u) ? s1_in : (g == 2u) ? s2_in : s3_in;\n\
+             const float gs2 = (g == 0u) ? gs2_0 : (g == 1u) ? gs2_1 : (g == 2u) ? gs2_2 : gs2_3;\n\
+             const uint32_t half_k = k >> 1u, n_blk = k >> 4u;\n\
+             const uint64_t x_row_stride = static_cast<uint64_t>(total_groups) * static_cast<uint64_t>(k);\n\
+             const uint64_t y_row_stride = static_cast<uint64_t>(total_groups) * static_cast<uint64_t>(n);\n\
+             const uint64_t x_g_off = static_cast<uint64_t>(g) * static_cast<uint64_t>(k);\n\
+             const uint64_t y_g_off = static_cast<uint64_t>(g) * static_cast<uint64_t>(n) + row;\n\
+             const uint8_t* wr = w_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* sr = sc_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
+             float acc[16];\n\
+             #pragma unroll\n\
+             for (int t = 0; t < 16; ++t) acc[t] = 0.0f;\n\
+             if ((n_blk & 1u) == 0u) {{\n\
+                 const uint32_t n_pairs = n_blk >> 1u;\n\
+                 const uint4* w_u4 = reinterpret_cast<const uint4*>(wr);\n\
+                 const uint16_t* s_u16 = reinterpret_cast<const uint16_t*>(sr);\n\
+                 for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
+                     const uint4 wv = siphon_dsl::load_u4_stream(w_u4 + p);\n\
+                     const uint32_t sv = siphon_dsl::load_u16_stream(s_u16 + p);\n\
+                     #pragma unroll\n\
+                     for (uint32_t t = 0u; t < 16u; ++t) {{\n\
+                         if (t < n_tok) {{\n\
+                             const uint4* xt = reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(m0 + t) * x_row_stride + x_g_off) + p * 4u;\n\
+                             acc[t] += siphon_dsl::dot32_nvfp4_reg(xt[0], xt[1], xt[2], xt[3], wv, sv);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t b = lane; b < n_blk; b += 32u) {{\n\
+                     const uint8_t sc = sr[b];\n\
+                     const uint8_t* wb = wr + b * 8u;\n\
+                     for (uint32_t t = 0u; t < n_tok; ++t) {{\n\
+                         acc[t] += siphon_dsl::dot16_nvfp4_bf16(x_base + static_cast<uint64_t>(m0 + t) * x_row_stride + x_g_off + b * 16u, wb, sc);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             #pragma unroll\n\
+             for (uint32_t t = 0u; t < 16u; ++t) {{\n\
+                 if (t < n_tok) {{\n\
+                     const float v = siphon_dsl::warp_sum_f32(acc[t]) * gs2;\n\
+                     if (lane == 0u) y_base[static_cast<uint64_t>(m0 + t) * y_row_stride + y_g_off] = __float2bfloat16_rn(v);\n\
+                 }}\n\
+             }}\n\
          }}"
     );
 }

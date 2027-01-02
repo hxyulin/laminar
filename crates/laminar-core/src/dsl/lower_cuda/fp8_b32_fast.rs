@@ -167,6 +167,58 @@ pub(super) fn emit_gemm_fp8_b32_ue8m0_companions_cuda(out: &mut String) {
                      if (lane == 0u) y[static_cast<uint64_t>(m0 + t) * static_cast<uint64_t>(n) + row] = __float2bfloat16_rn(v);\n\
                  }}\n\
              }}\n\
+         }}\n\
+         \n\
+         // Fused Dual T_TILE=16 FP8-B32-UE8M0 GEMM (fuses wq_a + wkv for M = 2..=31 verify/batch)\n\
+         // Grid: (ceil(na/4) + ceil(nb/4), ceil(m/16), 1), Block: (128, 1, 1). Requires k % 32 == 0.\n\
+         extern \"C\" __global__ __launch_bounds__(128, 4) void laminar_gemm_fp8_b32_ue8m0_dual_t16_bf16(\n\
+             const __nv_bfloat16* x,\n\
+             const uint8_t* __restrict__ wa, const uint8_t* __restrict__ sa, __nv_bfloat16* ya, uint32_t na,\n\
+             const uint8_t* __restrict__ wb, const uint8_t* __restrict__ sb, __nv_bfloat16* yb, uint32_t nb,\n\
+             uint32_t m,\n\
+             uint32_t k,\n\
+             uint32_t s_stride\n\
+         ) {{\n\
+             const uint32_t blk_a = (na + 3u) >> 2u;\n\
+             const bool is_b = (blockIdx.x >= blk_a);\n\
+             const uint32_t lbx = is_b ? (blockIdx.x - blk_a) : blockIdx.x;\n\
+             const uint8_t* w = is_b ? wb : wa;\n\
+             const uint8_t* scale = is_b ? sb : sa;\n\
+             __nv_bfloat16* y = is_b ? yb : ya;\n\
+             const uint32_t n = is_b ? nb : na;\n\
+             const uint32_t wid = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
+             const uint32_t row = lbx * 4u + wid;\n\
+             const uint32_t m0 = blockIdx.y * 16u;\n\
+             if (row >= n || m0 >= m) return;\n\
+             const uint32_t n_tok = (m - m0 < 16u) ? (m - m0) : 16u;\n\
+             const uint4* wr = reinterpret_cast<const uint4*>(w + static_cast<uint64_t>(row) * static_cast<uint64_t>(k));\n\
+             const uint8_t* sr = scale + static_cast<uint64_t>(row >> 5u) * static_cast<uint64_t>(s_stride);\n\
+             const uint32_t k16 = k >> 4u, k8 = k >> 3u;\n\
+             const uint4* xb = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(m0) * static_cast<uint64_t>(k));\n\
+             float acc[16];\n\
+             #pragma unroll\n\
+             for (int t = 0; t < 16; ++t) acc[t] = 0.0f;\n\
+             for (uint32_t c = lane; c < k16; c += 32u) {{\n\
+                 const uint4 wv = siphon_dsl::load_u4_stream(wr + c);\n\
+                 const float sc = siphon_dsl::ue8m0_to_f32(__ldg(sr + (c >> 1u)));\n\
+                 float wf[16];\n\
+                 fp8_b32_unpack16_scaled(wv, sc, wf);\n\
+                 #pragma unroll\n\
+                 for (uint32_t t = 0u; t < 16u; ++t) {{\n\
+                     if (t < n_tok) {{\n\
+                         const uint4 x0 = xb[static_cast<uint64_t>(t) * k8 + c * 2u];\n\
+                         const uint4 x1 = xb[static_cast<uint64_t>(t) * k8 + c * 2u + 1u];\n\
+                         acc[t] += fp8_b32_dot16_wf(x0, x1, wf);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             #pragma unroll\n\
+             for (uint32_t t = 0u; t < 16u; ++t) {{\n\
+                 if (t < n_tok) {{\n\
+                     const float v = siphon_dsl::warp_sum_f32(acc[t]);\n\
+                     if (lane == 0u) y[static_cast<uint64_t>(m0 + t) * static_cast<uint64_t>(n) + row] = __float2bfloat16_rn(v);\n\
+                 }}\n\
+             }}\n\
          }}"
     );
 }
