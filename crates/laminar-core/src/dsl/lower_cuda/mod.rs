@@ -360,6 +360,9 @@ fn emit_cuda_body(
     if entry_symbol == "laminar_bmm_strided_bf16" {
         return Ok(hy41_fast::emit_bmm_strided_bf16_cuda(src, entry_symbol));
     }
+    if entry_symbol == "laminar_gemm_bf16_small_n" {
+        return Ok(hy41_fast::emit_gemm_bf16_small_n_cuda(src, entry_symbol));
+    }
     if entry_symbol == "laminar_moe_csr_group_u32" {
         return Ok(hy41_fast::emit_moe_csr_group_u32_cuda(src, entry_symbol));
     }

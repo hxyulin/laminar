@@ -1349,3 +1349,152 @@ pub(super) fn emit_sparse_kv_attn_sink_bf16_mma_cuda(out: &mut String) {
          }}"
     );
 }
+
+/// Emits `uint4`-vectorized `laminar_gemm_bf16_small_n` (exact 2x4 grid ABI) AND companion
+/// `laminar_gemm_bf16_small_n_t8` (8 warps/CTA, 1 output row/CTA, `T_TILE=8`, streaming `W` ONCE
+/// in 16-byte `uint4` loads across all `M <= 8` tokens for high SM utilization on mHC / router GEMMs).
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits vectorized small-N BF16 GEMM plus 8-token companion kernel"
+)]
+pub(super) fn emit_gemm_bf16_small_n_cuda(out: &mut String, sym: &str) -> [u32; 3] {
+    let _ = writeln!(
+        out,
+        "\n// Vectorized uint4 BF16 Small-N GEMM (exact 4-col x 2-row CTA ABI) + T_TILE=8 companion\n\
+         static __device__ __forceinline__ float small_n_dot8_u4(uint4 xv, uint4 wv) {{\n\
+             float s0 = siphon_dsl::bf16_lo(xv.x) * siphon_dsl::bf16_lo(wv.x);\n\
+             float s1 = siphon_dsl::bf16_hi(xv.x) * siphon_dsl::bf16_hi(wv.x);\n\
+             s0 = fmaf(siphon_dsl::bf16_lo(xv.y), siphon_dsl::bf16_lo(wv.y), s0);\n\
+             s1 = fmaf(siphon_dsl::bf16_hi(xv.y), siphon_dsl::bf16_hi(wv.y), s1);\n\
+             s0 = fmaf(siphon_dsl::bf16_lo(xv.z), siphon_dsl::bf16_lo(wv.z), s0);\n\
+             s1 = fmaf(siphon_dsl::bf16_hi(xv.z), siphon_dsl::bf16_hi(wv.z), s1);\n\
+             s0 = fmaf(siphon_dsl::bf16_lo(xv.w), siphon_dsl::bf16_lo(wv.w), s0);\n\
+             s1 = fmaf(siphon_dsl::bf16_hi(xv.w), siphon_dsl::bf16_hi(wv.w), s1);\n\
+             return s0 + s1;\n\
+         }}\n\
+         extern \"C\" __global__ __launch_bounds__(256, 4) void {sym}(\n\
+             const __nv_bfloat16* __restrict__ x,\n\
+             const __nv_bfloat16* __restrict__ w,\n\
+             __nv_bfloat16* __restrict__ y,\n\
+             uint32_t m,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t n0 = blockIdx.x * 4u;\n\
+             const uint32_t m0 = blockIdx.y * 2u;\n\
+             if (n0 >= n || m0 >= m) return;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t wid = tid >> 5u;\n\
+             const uint32_t lane = tid & 31u;\n\
+             const uint64_t k_u64 = static_cast<uint64_t>(k);\n\
+             const uint64_t x0_base = static_cast<uint64_t>(m0) * k_u64;\n\
+             const uint64_t x1_base = static_cast<uint64_t>((m0 + 1u < m) ? (m0 + 1u) : (m - 1u)) * k_u64;\n\
+             const uint64_t w0_base = static_cast<uint64_t>(n0) * k_u64;\n\
+             const uint64_t w1_base = static_cast<uint64_t>((n0 + 1u < n) ? (n0 + 1u) : (n - 1u)) * k_u64;\n\
+             const uint64_t w2_base = static_cast<uint64_t>((n0 + 2u < n) ? (n0 + 2u) : (n - 1u)) * k_u64;\n\
+             const uint64_t w3_base = static_cast<uint64_t>((n0 + 3u < n) ? (n0 + 3u) : (n - 1u)) * k_u64;\n\
+             float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;\n\
+             float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;\n\
+             if ((k & 7u) == 0u) {{\n\
+                 const uint32_t k8 = k >> 3u;\n\
+                 const uint4* x0_4 = reinterpret_cast<const uint4*>(x + x0_base);\n\
+                 const uint4* x1_4 = reinterpret_cast<const uint4*>(x + x1_base);\n\
+                 const uint4* w0_4 = reinterpret_cast<const uint4*>(w + w0_base);\n\
+                 const uint4* w1_4 = reinterpret_cast<const uint4*>(w + w1_base);\n\
+                 const uint4* w2_4 = reinterpret_cast<const uint4*>(w + w2_base);\n\
+                 const uint4* w3_4 = reinterpret_cast<const uint4*>(w + w3_base);\n\
+                 for (uint32_t c = tid; c < k8; c += 256u) {{\n\
+                     const uint4 xv0 = __ldg(x0_4 + c);\n\
+                     const uint4 xv1 = __ldg(x1_4 + c);\n\
+                     const uint4 wv0 = __ldg(w0_4 + c);\n\
+                     a00 += small_n_dot8_u4(xv0, wv0); a10 += small_n_dot8_u4(xv1, wv0);\n\
+                     const uint4 wv1 = __ldg(w1_4 + c);\n\
+                     a01 += small_n_dot8_u4(xv0, wv1); a11 += small_n_dot8_u4(xv1, wv1);\n\
+                     const uint4 wv2 = __ldg(w2_4 + c);\n\
+                     a02 += small_n_dot8_u4(xv0, wv2); a12 += small_n_dot8_u4(xv1, wv2);\n\
+                     const uint4 wv3 = __ldg(w3_4 + c);\n\
+                     a03 += small_n_dot8_u4(xv0, wv3); a13 += small_n_dot8_u4(xv1, wv3);\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t c = tid; c < k; c += 256u) {{\n\
+                     const float xv0 = __bfloat162float(x[x0_base + c]);\n\
+                     const float xv1 = __bfloat162float(x[x1_base + c]);\n\
+                     const float wv0 = __bfloat162float(w[w0_base + c]);\n\
+                     a00 = fmaf(xv0, wv0, a00); a10 = fmaf(xv1, wv0, a10);\n\
+                     const float wv1 = __bfloat162float(w[w1_base + c]);\n\
+                     a01 = fmaf(xv0, wv1, a01); a11 = fmaf(xv1, wv1, a11);\n\
+                     const float wv2 = __bfloat162float(w[w2_base + c]);\n\
+                     a02 = fmaf(xv0, wv2, a02); a12 = fmaf(xv1, wv2, a12);\n\
+                     const float wv3 = __bfloat162float(w[w3_base + c]);\n\
+                     a03 = fmaf(xv0, wv3, a03); a13 = fmaf(xv1, wv3, a13);\n\
+                 }}\n\
+             }}\n\
+             __shared__ float s_w[8][8];\n\
+             float v[8] = {{a00, a01, a02, a03, a10, a11, a12, a13}};\n\
+             #pragma unroll\n\
+             for (int i = 0; i < 8; ++i) {{\n\
+                 v[i] = siphon_dsl::warp_sum_f32(v[i]);\n\
+                 if (lane == 0u) s_w[wid][i] = v[i];\n\
+             }}\n\
+             __syncthreads();\n\
+             if (tid < 8u) {{\n\
+                 float sum = s_w[0][tid] + s_w[1][tid] + s_w[2][tid] + s_w[3][tid]\n\
+                           + s_w[4][tid] + s_w[5][tid] + s_w[6][tid] + s_w[7][tid];\n\
+                 const uint32_t rm = m0 + (tid >> 2u);\n\
+                 const uint32_t rn = n0 + (tid & 3u);\n\
+                 if (rm < m && rn < n) y[static_cast<uint64_t>(rm) * n + rn] = __float2bfloat16_rn(sum);\n\
+             }}\n\
+         }}\n\
+         \n\
+         // High-SM-occupancy T_TILE=8 BF16 Small-N GEMM: Grid (n, (m+7)/8, 1), Block (256, 1, 1).\n\
+         // Reads W[out_n, :] ONCE in coalesced uint4 loads across up to 8 tokens.\n\
+         extern \"C\" __global__ __launch_bounds__(256, 4) void {sym}_t8(\n\
+             const __nv_bfloat16* __restrict__ x,\n\
+             const __nv_bfloat16* __restrict__ w,\n\
+             __nv_bfloat16* __restrict__ y,\n\
+             uint32_t m,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t out_n = blockIdx.x;\n\
+             const uint32_t t_base = blockIdx.y * 8u;\n\
+             if (out_n >= n || t_base >= m) return;\n\
+             const uint32_t n_tok = (m - t_base < 8u) ? (m - t_base) : 8u;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t wid = tid >> 5u;\n\
+             const uint32_t lane = tid & 31u;\n\
+             const uint32_t k8 = k >> 3u;\n\
+             const uint4* w_row = reinterpret_cast<const uint4*>(w + static_cast<uint64_t>(out_n) * k);\n\
+             const uint4* x_base = reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(t_base) * k);\n\
+             float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
+             for (uint32_t c = tid; c < k8; c += 256u) {{\n\
+                 uint4 wv;\n\
+                 asm volatile(\"ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                              : \"=r\"(wv.x), \"=r\"(wv.y), \"=r\"(wv.z), \"=r\"(wv.w)\n\
+                              : \"l\"(w_row + c));\n\
+                 #pragma unroll\n\
+                 for (uint32_t t = 0u; t < 8u; ++t) {{\n\
+                     if (t < n_tok) {{\n\
+                         const uint4 xv = __ldg(x_base + static_cast<uint64_t>(t) * k8 + c);\n\
+                         acc[t] += small_n_dot8_u4(xv, wv);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             __shared__ float s_w[8][8];\n\
+             #pragma unroll\n\
+             for (uint32_t t = 0u; t < 8u; ++t) {{\n\
+                 if (t < n_tok) {{\n\
+                     const float ws = siphon_dsl::warp_sum_f32(acc[t]);\n\
+                     if (lane == 0u) s_w[wid][t] = ws;\n\
+                 }}\n\
+             }}\n\
+             __syncthreads();\n\
+             if (tid < n_tok) {{\n\
+                 const float tot = s_w[0][tid] + s_w[1][tid] + s_w[2][tid] + s_w[3][tid]\n\
+                                 + s_w[4][tid] + s_w[5][tid] + s_w[6][tid] + s_w[7][tid];\n\
+                 y[static_cast<uint64_t>(t_base + tid) * n + out_n] = __float2bfloat16_rn(tot);\n\
+             }}\n\
+         }}"
+    );
+    [256, 1, 1]
+}
