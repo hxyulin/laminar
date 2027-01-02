@@ -24,6 +24,7 @@ use crate::dsl::{
 const HINT4_CUDA_PRELUDE: &str = include_str!("../hint4_cuda_prelude.cuh");
 
 mod hy41_fast;
+mod mhc_fast;
 mod norm_elem;
 
 use norm_elem::emit_custom_cuda;
@@ -362,6 +363,15 @@ fn emit_cuda_body(
     }
     if entry_symbol == "laminar_gemm_bf16_small_n" {
         return Ok(hy41_fast::emit_gemm_bf16_small_n_cuda(src, entry_symbol));
+    }
+    if entry_symbol == "laminar_mhc_pre_rmsnorm_bf16" {
+        return Ok(mhc_fast::emit_mhc_pre_rmsnorm_bf16_cuda(src, entry_symbol));
+    }
+    if entry_symbol == "laminar_mhc_sinkhorn_f32" {
+        return Ok(mhc_fast::emit_mhc_sinkhorn_and_fused_cuda(
+            src,
+            entry_symbol,
+        ));
     }
     if entry_symbol == "laminar_moe_csr_group_u32" {
         return Ok(hy41_fast::emit_moe_csr_group_u32_cuda(src, entry_symbol));

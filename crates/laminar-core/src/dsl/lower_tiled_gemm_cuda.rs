@@ -1149,18 +1149,26 @@ fn emit_u32_bf16_gemm_cuda(
                      const uint32_t n_vec = k >> 3u;\n\
                      const uint4* wv = reinterpret_cast<const uint4*>(wr);\n\
                      const uint4* xv = reinterpret_cast<const uint4*>(x);\n\
+                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n\
                      for (uint32_t i = lane; i < n_vec; i += 32u) {{\n\
-                         const uint4 a = wv[i];\n\
+                         uint4 a;\n\
+#if __CUDA_ARCH__ >= 800\n\
+                         asm volatile(\"ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {{%0,%1,%2,%3}}, [%4];\"\n\
+                             : \"=r\"(a.x), \"=r\"(a.y), \"=r\"(a.z), \"=r\"(a.w) : \"l\"(wv + i));\n\
+#else\n\
+                         a = __ldg(wv + i);\n\
+#endif\n\
                          const uint4 b = xv[i];\n\
-                         acc = fmaf(siphon_dsl::bf16_lo(a.x), siphon_dsl::bf16_lo(b.x), acc);\n\
-                         acc = fmaf(siphon_dsl::bf16_hi(a.x), siphon_dsl::bf16_hi(b.x), acc);\n\
-                         acc = fmaf(siphon_dsl::bf16_lo(a.y), siphon_dsl::bf16_lo(b.y), acc);\n\
-                         acc = fmaf(siphon_dsl::bf16_hi(a.y), siphon_dsl::bf16_hi(b.y), acc);\n\
-                         acc = fmaf(siphon_dsl::bf16_lo(a.z), siphon_dsl::bf16_lo(b.z), acc);\n\
-                         acc = fmaf(siphon_dsl::bf16_hi(a.z), siphon_dsl::bf16_hi(b.z), acc);\n\
-                         acc = fmaf(siphon_dsl::bf16_lo(a.w), siphon_dsl::bf16_lo(b.w), acc);\n\
-                         acc = fmaf(siphon_dsl::bf16_hi(a.w), siphon_dsl::bf16_hi(b.w), acc);\n\
+                         a0 = fmaf(siphon_dsl::bf16_lo(a.x), siphon_dsl::bf16_lo(b.x), a0);\n\
+                         a1 = fmaf(siphon_dsl::bf16_hi(a.x), siphon_dsl::bf16_hi(b.x), a1);\n\
+                         a2 = fmaf(siphon_dsl::bf16_lo(a.y), siphon_dsl::bf16_lo(b.y), a2);\n\
+                         a3 = fmaf(siphon_dsl::bf16_hi(a.y), siphon_dsl::bf16_hi(b.y), a3);\n\
+                         a0 = fmaf(siphon_dsl::bf16_lo(a.z), siphon_dsl::bf16_lo(b.z), a0);\n\
+                         a1 = fmaf(siphon_dsl::bf16_hi(a.z), siphon_dsl::bf16_hi(b.z), a1);\n\
+                         a2 = fmaf(siphon_dsl::bf16_lo(a.w), siphon_dsl::bf16_lo(b.w), a2);\n\
+                         a3 = fmaf(siphon_dsl::bf16_hi(a.w), siphon_dsl::bf16_hi(b.w), a3);\n\
                      }}\n\
+                     acc = (a0 + a1) + (a2 + a3);\n\
                  }} else {{\n\
                      for (uint32_t c = lane; c < k; c += 32u) {{\n\
                          acc = fmaf(__bfloat162float(wr[c]), __bfloat162float(x[c]), acc);\n\
