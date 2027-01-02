@@ -949,13 +949,17 @@ pub(super) fn emit_hy41_devpos_companions_cuda(out: &mut String) {
 
 /// Emits a zero-spill parallel CUDA fast path for `laminar_moe_csr_group_u32` (<=512 experts).
 ///
-/// Replaces the BlockIR `O(k^2)` global-memory insertion sort (44.5 ms at 2.6K prefill) with
-/// 256-thread shared-memory histogram + parallel atomic scatter + `O(k log k)` gap-halving Shell
-/// sort per expert (~0.03 ms, 100% deterministic ascending token-slot order).
+/// Uses a barrier-free 1-warp bitonic sort for `total_slots <= 32` (`B=1` decode & small verify,
+/// `0 B` SMEM, `< 1.0 us`) and falls back to 256-thread shared-memory histogram + parallel atomic
+/// scatter + `O(k log k)` gap-halving Shell sort for larger prefill batches.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Self-contained zero-spill CUDA kernel emitter for 1-warp bitonic + 256-thread MoE CSR grouping."
+)]
 pub(super) fn emit_moe_csr_group_u32_cuda(out: &mut String, sym: &str) -> [u32; 3] {
     let _ = writeln!(
         out,
-        "\n// Parallel 256-thread Deterministic MoE CSR Grouping (<=512 experts, O(k log k) Shell sort)\n\
+        "\n// Parallel Deterministic MoE CSR Grouping (1-warp bitonic for <=32 slots, 256t Shell sort otherwise)\n\
          extern \"C\" __global__ __launch_bounds__(256, 2) void {sym}(\n\
              const uint32_t* __restrict__ topk_ids,\n\
              uint32_t* __restrict__ unique_expert_ids,\n\
@@ -965,11 +969,49 @@ pub(super) fn emit_moe_csr_group_u32_cuda(out: &mut String, sym: &str) -> [u32; 
              uint32_t total_slots,\n\
              uint32_t num_experts\n\
          ) {{\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t n_exp = (num_experts <= 512u) ? num_experts : 512u;\n\
+             if (total_slots <= 32u) {{\n\
+                 if (tid < 32u) {{\n\
+                     uint32_t e = (tid < total_slots) ? topk_ids[tid] : 0xffffffffu;\n\
+                     if (e >= n_exp) e = 0xffffffffu;\n\
+                     uint64_t key = (static_cast<uint64_t>(e) << 32u) | static_cast<uint64_t>(tid);\n\
+                     auto bstep = [&](uint32_t j, uint32_t k) {{\n\
+                         const uint64_t other = __shfl_xor_sync(0xffffffffu, key, j);\n\
+                         const bool asc = ((tid & k) == 0u);\n\
+                         const bool swap = ((tid & j) == 0u) ? (asc ? (key > other) : (key < other))\n\
+                                                             : (asc ? (key < other) : (key > other));\n\
+                         if (swap) key = other;\n\
+                     }};\n\
+                     bstep(1u, 2u);\n\
+                     bstep(2u, 4u); bstep(1u, 4u);\n\
+                     bstep(4u, 8u); bstep(2u, 8u); bstep(1u, 8u);\n\
+                     bstep(8u, 16u); bstep(4u, 16u); bstep(2u, 16u); bstep(1u, 16u);\n\
+                     bstep(16u, 32u); bstep(8u, 32u); bstep(4u, 32u); bstep(2u, 32u); bstep(1u, 32u);\n\
+                     const uint32_t se = static_cast<uint32_t>(key >> 32u);\n\
+                     const uint32_t sl = static_cast<uint32_t>(key & 0xffffffffu);\n\
+                     const bool valid = (se < n_exp);\n\
+                     const uint32_t prev_e = __shfl_up_sync(0xffffffffu, se, 1u);\n\
+                     const bool is_new = valid && (tid == 0u || se != prev_e);\n\
+                     const uint32_t valid_mask = __ballot_sync(0xffffffffu, valid);\n\
+                     const uint32_t new_mask = __ballot_sync(0xffffffffu, is_new);\n\
+                     if (valid) sorted_tok_slot[tid] = sl;\n\
+                     if (is_new) {{\n\
+                         const uint32_t u = __popc(new_mask & ((1u << tid) - 1u));\n\
+                         unique_expert_ids[u] = se;\n\
+                         csr_offsets[u] = tid;\n\
+                     }}\n\
+                     if (tid == 0u) {{\n\
+                         const uint32_t nu = __popc(new_mask);\n\
+                         csr_offsets[nu] = __popc(valid_mask);\n\
+                         num_unique_out[0] = nu;\n\
+                     }}\n\
+                 }}\n\
+                 return;\n\
+             }}\n\
              __shared__ uint32_t s_counts[512];\n\
              __shared__ uint32_t s_offsets[512];\n\
              __shared__ uint32_t s_num_unique;\n\
-             const uint32_t tid = threadIdx.x;\n\
-             const uint32_t n_exp = (num_experts <= 512u) ? num_experts : 512u;\n\
              s_counts[tid] = 0u;\n\
              s_counts[tid + 256u] = 0u;\n\
              __syncthreads();\n\
@@ -1035,6 +1077,304 @@ pub(super) fn emit_moe_csr_group_u32_cuda(out: &mut String, sym: &str) -> [u32; 
                          }}\n\
                      }}\n\
                  }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+/// Emits a zero-spill CUDA fast path for `laminar_moe_router_group_topk`.
+///
+/// Uses a barrier-free 1-warp register-resident fast path for `num_experts <= 256 && top_k <= 16 && n_group <= 32`
+/// (`0` `__syncthreads()`, `~1.6 us` vs `6.8 us` BlockIR), with an exact 256-thread fallback for larger shapes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Self-contained zero-spill CUDA kernel emitter for 1-warp + 256-thread grouped MoE router."
+)]
+pub(super) fn emit_moe_router_group_topk_cuda(out: &mut String, sym: &str) -> [u32; 3] {
+    let _ = writeln!(
+        out,
+        "\n// Fast Unified Grouped Top-K MoE Router (1-warp zero-barrier fast path for <=256 experts)\n\
+         extern \"C\" __global__ __launch_bounds__(256, 2) void {sym}(\n\
+             const float* __restrict__ logits,\n\
+             const float* __restrict__ bias,\n\
+             uint32_t* __restrict__ topk_ids,\n\
+             float* __restrict__ topk_weights,\n\
+             uint32_t n_tokens,\n\
+             uint32_t num_experts,\n\
+             uint32_t top_k,\n\
+             uint32_t n_group,\n\
+             uint32_t topk_group,\n\
+             uint32_t scoring_mode,\n\
+             uint32_t has_bias,\n\
+             uint32_t renorm,\n\
+             float routed_scaling_factor\n\
+         ) {{\n\
+             const uint32_t tok = blockIdx.x;\n\
+             if (tok >= n_tokens) return;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint64_t row_base = static_cast<uint64_t>(tok) * static_cast<uint64_t>(num_experts);\n\
+             const uint64_t out_base = static_cast<uint64_t>(tok) * static_cast<uint64_t>(top_k);\n\
+             __shared__ float s_scores[512];\n\
+             __shared__ float s_sel[512];\n\
+             if (num_experts <= 256u && top_k <= 16u && (n_group <= 1u || topk_group >= n_group || (n_group <= 8u && num_experts == n_group * 32u))) {{\n\
+                 if (tid < 32u) {{\n\
+                     const uint32_t lane = tid;\n\
+                     float sc[8];\n\
+                     float sel[8];\n\
+                     if (scoring_mode == 0u) {{\n\
+                         float lmax = -3.4028234663852886e38f;\n\
+                         #pragma unroll\n\
+                         for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+                             const uint32_t e = i * 32u + lane;\n\
+                             if (e < num_experts) {{\n\
+                                 const float lv = logits[row_base + e];\n\
+                                 sc[i] = lv;\n\
+                                 lmax = fmaxf(lmax, lv);\n\
+                             }} else {{\n\
+                                 sc[i] = 0.0f;\n\
+                             }}\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int off = 16; off >= 1; off >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));\n\
+                         float lsum = 0.0f;\n\
+                         #pragma unroll\n\
+                         for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+                             const uint32_t e = i * 32u + lane;\n\
+                             if (e < num_experts) {{\n\
+                                 const float ex = expf(sc[i] - lmax);\n\
+                                 sc[i] = ex;\n\
+                                 lsum += ex;\n\
+                             }}\n\
+                         }}\n\
+                         lsum = siphon_dsl::warp_sum_f32(lsum);\n\
+                         const float inv_sum = 1.0f / (lsum + 9.999999682655225e-21f);\n\
+                         #pragma unroll\n\
+                         for (uint32_t i = 0u; i < 8u; ++i) sc[i] *= inv_sum;\n\
+                     }} else {{\n\
+                         #pragma unroll\n\
+                         for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+                             const uint32_t e = i * 32u + lane;\n\
+                             if (e < num_experts) {{\n\
+                                 const float lv = logits[row_base + e];\n\
+                                 if (scoring_mode == 1u) {{\n\
+                                     sc[i] = 1.0f / (1.0f + expf(-lv));\n\
+                                 }} else {{\n\
+                                     const float sp = (lv > 20.0f) ? lv : logf(1.0f + expf(lv));\n\
+                                     sc[i] = sqrtf(fmaxf(sp, 0.0f));\n\
+                                 }}\n\
+                             }} else {{\n\
+                                 sc[i] = 0.0f;\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     #pragma unroll\n\
+                     for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+                         const uint32_t e = i * 32u + lane;\n\
+                         if (e < num_experts) {{\n\
+                             sel[i] = (has_bias != 0u) ? (sc[i] + __ldg(bias + e)) : sc[i];\n\
+                         }} else {{\n\
+                             sel[i] = -3.4028234663852886e38f;\n\
+                         }}\n\
+                     }}\n\
+                     if (n_group > 1u && topk_group < n_group) {{\n\
+                         float gsc = -3.4028234663852886e38f;\n\
+                         #pragma unroll\n\
+                         for (uint32_t g = 0u; g < 8u; ++g) {{\n\
+                             if (g < n_group) {{\n\
+                                 float b1 = sel[g]; uint32_t l1 = lane;\n\
+                                 #pragma unroll\n\
+                                 for (int off = 16; off >= 1; off >>= 1) {{\n\
+                                     const float ov = __shfl_xor_sync(0xffffffffu, b1, off);\n\
+                                     const uint32_t ol = __shfl_xor_sync(0xffffffffu, l1, off);\n\
+                                     if (ov > b1 || (ov == b1 && ol < l1)) {{ b1 = ov; l1 = ol; }}\n\
+                                 }}\n\
+                                 float b2 = (lane == l1) ? -1.0000000150474662e30f : sel[g];\n\
+                                 #pragma unroll\n\
+                                 for (int off = 16; off >= 1; off >>= 1) b2 = fmaxf(b2, __shfl_xor_sync(0xffffffffu, b2, off));\n\
+                                 if (lane == g) gsc = b1 + b2;\n\
+                             }}\n\
+                         }}\n\
+                         uint32_t grp_ok_mask = 0u;\n\
+                         for (uint32_t gk = 0u; gk < topk_group; ++gk) {{\n\
+                             float gv = ((grp_ok_mask & (1u << lane)) == 0u && lane < n_group) ? gsc : -3.4028234663852886e38f;\n\
+                             uint32_t gi = lane;\n\
+                             #pragma unroll\n\
+                             for (int off = 16; off >= 1; off >>= 1) {{\n\
+                                 const float ov = __shfl_xor_sync(0xffffffffu, gv, off);\n\
+                                 const uint32_t oi = __shfl_xor_sync(0xffffffffu, gi, off);\n\
+                                 if (ov > gv || (ov == gv && oi < gi)) {{ gv = ov; gi = oi; }}\n\
+                             }}\n\
+                             grp_ok_mask |= (1u << gi);\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (uint32_t g = 0u; g < 8u; ++g) {{\n\
+                             if (g < n_group && ((grp_ok_mask & (1u << g)) == 0u)) {{\n\
+                                 sel[g] = -1.0000000150474662e30f;\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     float w_sum = 0.0f;\n\
+                     #pragma unroll 1\n\
+                     for (uint32_t k = 0u; k < top_k; ++k) {{\n\
+                         float lv = -3.4028234663852886e38f;\n\
+                         uint32_t le = 0xffffffffu;\n\
+                         #pragma unroll\n\
+                         for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+                             const uint32_t e = i * 32u + lane;\n\
+                             if (e < num_experts && sel[i] > lv) {{\n\
+                                 lv = sel[i];\n\
+                                 le = e;\n\
+                             }}\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int off = 16; off >= 1; off >>= 1) {{\n\
+                             const float ov = __shfl_xor_sync(0xffffffffu, lv, off);\n\
+                             const uint32_t oe = __shfl_xor_sync(0xffffffffu, le, off);\n\
+                             if (ov > lv || (ov == lv && oe < le)) {{ lv = ov; le = oe; }}\n\
+                         }}\n\
+                         const uint32_t best_e = __shfl_sync(0xffffffffu, le, 0);\n\
+                         const uint32_t owner_lane = best_e & 31u;\n\
+                         const uint32_t owner_slot = best_e >> 5u;\n\
+                         float my_w = 0.0f;\n\
+                         if (lane == owner_lane) {{\n\
+                             #pragma unroll\n\
+                             for (uint32_t i = 0u; i < 8u; ++i) {{\n\
+                                 if (i == owner_slot) {{\n\
+                                     my_w = sc[i];\n\
+                                     sel[i] = -1.0000000150474662e30f;\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         const float w_val = __shfl_sync(0xffffffffu, my_w, owner_lane);\n\
+                         if (lane == 0u) {{\n\
+                             topk_ids[out_base + k] = best_e;\n\
+                             s_scores[k] = w_val;\n\
+                             w_sum += w_val;\n\
+                         }}\n\
+                     }}\n\
+                     if (lane == 0u) {{\n\
+                         const float scale = (renorm != 0u)\n\
+                             ? (routed_scaling_factor / (w_sum + 9.999999682655225e-21f))\n\
+                             : routed_scaling_factor;\n\
+                         for (uint32_t k = 0u; k < top_k; ++k) {{\n\
+                             topk_weights[out_base + k] = s_scores[k] * scale;\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 return;\n\
+             }}\n\
+             __shared__ float s_grp[64];\n\
+             __shared__ uint32_t s_grp_ok[64];\n\
+             __shared__ float s_red[256];\n\
+             __shared__ uint32_t s_red_idx[256];\n\
+             if (scoring_mode == 0u) {{\n\
+                 float lmax = -3.4028234663852886e38f;\n\
+                 for (uint32_t e = tid; e < num_experts; e += 256u) lmax = fmaxf(lmax, logits[row_base + e]);\n\
+                 s_red[tid] = lmax;\n\
+                 __syncthreads();\n\
+                 if (tid < 32u) {{\n\
+                     float mv = s_red[tid];\n\
+                     for (uint32_t w = 1u; w < 8u; ++w) mv = fmaxf(mv, s_red[tid + (w << 5u)]);\n\
+                     for (int off = 16; off >= 1; off >>= 1) mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, off));\n\
+                     if (tid == 0u) s_red[0] = mv;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 const float row_max = s_red[0];\n\
+                 float lsum = 0.0f;\n\
+                 for (uint32_t e = tid; e < num_experts; e += 256u) {{\n\
+                     const float ex = expf(logits[row_base + e] - row_max);\n\
+                     s_scores[e] = ex;\n\
+                     lsum += ex;\n\
+                 }}\n\
+                 s_red[tid] = lsum;\n\
+                 __syncthreads();\n\
+                 if (tid < 32u) {{\n\
+                     float sv = s_red[tid];\n\
+                     for (uint32_t w = 1u; w < 8u; ++w) sv += s_red[tid + (w << 5u)];\n\
+                     sv = siphon_dsl::warp_sum_f32(sv);\n\
+                     if (tid == 0u) s_red[0] = sv;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 const float inv_sum = 1.0f / (s_red[0] + 9.999999682655225e-21f);\n\
+                 for (uint32_t e = tid; e < num_experts; e += 256u) s_scores[e] *= inv_sum;\n\
+             }} else {{\n\
+                 for (uint32_t e = tid; e < num_experts; e += 256u) {{\n\
+                     const float lv = logits[row_base + e];\n\
+                     if (scoring_mode == 1u) s_scores[e] = 1.0f / (1.0f + expf(-lv));\n\
+                     else {{\n\
+                         const float sp = (lv > 20.0f) ? lv : logf(1.0f + expf(lv));\n\
+                         s_scores[e] = sqrtf(fmaxf(sp, 0.0f));\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             for (uint32_t e = tid; e < num_experts; e += 256u) {{\n\
+                 const float s = s_scores[e];\n\
+                 s_sel[e] = (has_bias != 0u) ? (s + __ldg(bias + e)) : s;\n\
+             }}\n\
+             __syncthreads();\n\
+             if (n_group > 1u && topk_group < n_group) {{\n\
+                 const uint32_t gs = num_experts / n_group;\n\
+                 if (tid < n_group) {{\n\
+                     float b1 = -1.0000000150474662e30f, b2 = -1.0000000150474662e30f;\n\
+                     const uint32_t g_base = tid * gs;\n\
+                     for (uint32_t j = 0u; j < gs; ++j) {{\n\
+                         const float sv = s_sel[g_base + j];\n\
+                         if (sv > b1) {{ b2 = b1; b1 = sv; }} else if (sv > b2) {{ b2 = sv; }}\n\
+                     }}\n\
+                     s_grp[tid] = (gs >= 2u) ? (b1 + b2) : b1;\n\
+                     s_grp_ok[tid] = 0u;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 if (tid == 0u) {{\n\
+                     for (uint32_t gk = 0u; gk < topk_group; ++gk) {{\n\
+                         float bgv = -3.4028234663852886e38f; uint32_t bgi = 0u;\n\
+                         for (uint32_t g = 0u; g < n_group; ++g) {{\n\
+                             if (s_grp_ok[g] == 0u && s_grp[g] > bgv) {{ bgv = s_grp[g]; bgi = g; }}\n\
+                         }}\n\
+                         s_grp_ok[bgi] = 1u;\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 for (uint32_t e = tid; e < num_experts; e += 256u) {{\n\
+                     if (s_grp_ok[e / gs] == 0u) s_sel[e] = -1.0000000150474662e30f;\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             float w_sum = 0.0f;\n\
+             for (uint32_t k = 0u; k < top_k; ++k) {{\n\
+                 float lv = -3.4028234663852886e38f; uint32_t le = 0xffffffffu;\n\
+                 for (uint32_t e = tid; e < num_experts; e += 256u) {{\n\
+                     const float sv = s_sel[e];\n\
+                     if (sv > lv) {{ lv = sv; le = e; }}\n\
+                 }}\n\
+                 #pragma unroll\n\
+                 for (int off = 16; off >= 1; off >>= 1) {{\n\
+                     const float ov = __shfl_xor_sync(0xffffffffu, lv, off);\n\
+                     const uint32_t oe = __shfl_xor_sync(0xffffffffu, le, off);\n\
+                     if (ov > lv || (ov == lv && oe < le)) {{ lv = ov; le = oe; }}\n\
+                 }}\n\
+                 if ((tid & 31u) == 0u) {{ s_red[tid >> 5u] = lv; s_red_idx[tid >> 5u] = le; }}\n\
+                 __syncthreads();\n\
+                 if (tid == 0u) {{\n\
+                     float bv = s_red[0]; uint32_t be = s_red_idx[0];\n\
+                     for (uint32_t w = 1u; w < 8u; ++w) {{\n\
+                         const float ov = s_red[w]; const uint32_t oe = s_red_idx[w];\n\
+                         if (ov > bv || (ov == bv && oe < be)) {{ bv = ov; be = oe; }}\n\
+                     }}\n\
+                     const float w_val = s_scores[be];\n\
+                     s_sel[be] = -1.0000000150474662e30f;\n\
+                     topk_ids[out_base + k] = be;\n\
+                     topk_weights[out_base + k] = w_val;\n\
+                     w_sum += w_val;\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             if (tid == 0u) {{\n\
+                 const float scale = (renorm != 0u)\n\
+                     ? (routed_scaling_factor / (w_sum + 9.999999682655225e-21f))\n\
+                     : routed_scaling_factor;\n\
+                 for (uint32_t k = 0u; k < top_k; ++k) topk_weights[out_base + k] *= scale;\n\
              }}\n\
          }}"
     );

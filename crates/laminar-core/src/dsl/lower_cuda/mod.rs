@@ -373,6 +373,15 @@ fn emit_cuda_body(
             entry_symbol,
         ));
     }
+    if entry_symbol == "laminar_mhc_post_bf16" {
+        return Ok(mhc_fast::emit_mhc_post_bf16_and_add_cuda(src, entry_symbol));
+    }
+    if entry_symbol == "laminar_moe_router_group_topk" {
+        return Ok(hy41_fast::emit_moe_router_group_topk_cuda(
+            src,
+            entry_symbol,
+        ));
+    }
     if entry_symbol == "laminar_moe_csr_group_u32" {
         return Ok(hy41_fast::emit_moe_csr_group_u32_cuda(src, entry_symbol));
     }

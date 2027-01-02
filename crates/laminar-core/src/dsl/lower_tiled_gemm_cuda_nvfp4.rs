@@ -53,6 +53,10 @@ pub(crate) fn emit_modelopt_nvfp4_cuda(
 
     let _ = writeln!(out, "}}");
 
+    if sym == "laminar_gemv_nvfp4_bf16" {
+        emit_nvfp4_gemv_companions_cuda(out);
+    }
+
     let gx = (spec.n as u32).div_ceil(spec.bn.max(1)).max(1);
     let gy = if spec.bm <= 1 {
         1
@@ -1905,5 +1909,188 @@ fn emit_w4a16_prefill_body(out: &mut String, fusion: OutputFusion) {
                      else {{ for (uint32_t j = 0u; j < 8u; ++j) if (gn + j < n) y[static_cast<uint64_t>(gm) * static_cast<uint64_t>(n) + gn + j] = s_out[mr * 64u + nc * 8u + j]; }}\n\
                  }}\n\
              }}"
+    );
+}
+
+/// Emits zero-spill B=1 NVFP4 GEMV companion kernels alongside `laminar_gemv_nvfp4_bf16`:
+/// 1. `laminar_gemv_nvfp4_add_bf16`: residual-accumulating GEMV (`y[r] = bf16(y[r] + bf16(dot))`)
+/// 2. `laminar_gemv_nvfp4_gate_up_clipped_swiglu_bf16`: fused gate+up+clipped-SwiGLU (reads `x` once)
+/// 3. `laminar_gemv_nvfp4_grouped4_bf16`: up to 4 independent NVFP4 GEMVs in one launch (saturates all SMs)
+#[expect(
+    clippy::too_many_lines,
+    reason = "Three compact zero-spill B=1 NVFP4 GEMV fusion companions sharing dot32_nvfp4_reg."
+)]
+fn emit_nvfp4_gemv_companions_cuda(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "\n// Fused B=1 NVFP4 W4A16 GEMV + BF16 residual add (bit-exact with gemv + add_inplace)\n\
+         extern \"C\" __global__ __launch_bounds__(128, 6)\n\
+         void laminar_gemv_nvfp4_add_bf16(\n\
+             const __nv_bfloat16* __restrict__ x,\n\
+             const uint8_t* __restrict__ w_u8,\n\
+             const uint8_t* __restrict__ sc_u8,\n\
+             __nv_bfloat16* __restrict__ y,\n\
+             float gs2,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
+             const uint32_t row0 = blockIdx.x * 8u + warp * 2u;\n\
+             if (row0 >= n) return;\n\
+             const uint32_t row1 = row0 + 1u;\n\
+             const bool has1 = (row1 < n);\n\
+             const uint32_t half_k = k >> 1u, n_blk = k >> 4u;\n\
+             const uint8_t* w0 = w_u8 + static_cast<uint64_t>(row0) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* s0 = sc_u8 + static_cast<uint64_t>(row0) * static_cast<uint64_t>(n_blk);\n\
+             const uint8_t* w1 = has1 ? (w_u8 + static_cast<uint64_t>(row1) * static_cast<uint64_t>(half_k)) : w0;\n\
+             const uint8_t* s1 = has1 ? (sc_u8 + static_cast<uint64_t>(row1) * static_cast<uint64_t>(n_blk)) : s0;\n\
+             float acc0 = 0.0f, acc1 = 0.0f;\n\
+             if ((n_blk & 1u) == 0u) {{\n\
+                 const uint32_t n_pairs = n_blk >> 1u;\n\
+                 const uint4* x_u4 = reinterpret_cast<const uint4*>(x);\n\
+                 const uint4* w0_u4 = reinterpret_cast<const uint4*>(w0), *w1_u4 = reinterpret_cast<const uint4*>(w1);\n\
+                 const uint16_t* s0_u16 = reinterpret_cast<const uint16_t*>(s0), *s1_u16 = reinterpret_cast<const uint16_t*>(s1);\n\
+                 for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
+                     const uint4 wv0 = siphon_dsl::load_u4_stream(w0_u4 + p);\n\
+                     const uint32_t sv0 = siphon_dsl::load_u16_stream(s0_u16 + p);\n\
+                     const uint4 wv1 = siphon_dsl::load_u4_stream(w1_u4 + p);\n\
+                     const uint32_t sv1 = siphon_dsl::load_u16_stream(s1_u16 + p);\n\
+                     const uint4 x0 = x_u4[p * 4u + 0u], x1 = x_u4[p * 4u + 1u], x2 = x_u4[p * 4u + 2u], x3 = x_u4[p * 4u + 3u];\n\
+                     acc0 += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wv0, sv0);\n\
+                     acc1 += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wv1, sv1);\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t b = lane; b < n_blk; b += 32u) {{\n\
+                     acc0 += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, w0 + b * 8u, s0[b]);\n\
+                     if (has1) acc1 += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, w1 + b * 8u, s1[b]);\n\
+                 }}\n\
+             }}\n\
+             acc0 = siphon_dsl::warp_sum_f32(acc0) * gs2;\n\
+             acc1 = siphon_dsl::warp_sum_f32(acc1) * gs2;\n\
+             if (lane == 0u) {{\n\
+                 const float d0 = __bfloat162float(__float2bfloat16_rn(acc0));\n\
+                 y[row0] = __float2bfloat16_rn(__bfloat162float(y[row0]) + d0);\n\
+                 if (has1) {{\n\
+                     const float d1 = __bfloat162float(__float2bfloat16_rn(acc1));\n\
+                     y[row1] = __float2bfloat16_rn(__bfloat162float(y[row1]) + d1);\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         \n\
+         // Fused B=1 NVFP4 W4A16 Gate+Up+Clipped-SwiGLU (bit-exact with separate gate + up + clipped_swiglu)\n\
+         extern \"C\" __global__ __launch_bounds__(128, 6)\n\
+         void laminar_gemv_nvfp4_gate_up_clipped_swiglu_bf16(\n\
+             const __nv_bfloat16* __restrict__ x,\n\
+             const uint8_t* __restrict__ w_gate,\n\
+             const uint8_t* __restrict__ sc_gate,\n\
+             const uint8_t* __restrict__ w_up,\n\
+             const uint8_t* __restrict__ sc_up,\n\
+             __nv_bfloat16* __restrict__ y,\n\
+             float gs2_gate,\n\
+             float gs2_up,\n\
+             float swiglu_limit,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
+             const uint32_t row = blockIdx.x * 4u + warp;\n\
+             if (row >= n) return;\n\
+             const uint32_t half_k = k >> 1u, n_blk = k >> 4u;\n\
+             const uint8_t* wg = w_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* wu = w_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* sg = sc_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
+             const uint8_t* su = sc_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
+             float acc_g = 0.0f, acc_u = 0.0f;\n\
+             if ((n_blk & 1u) == 0u) {{\n\
+                 const uint32_t n_pairs = n_blk >> 1u;\n\
+                 const uint4* x_u4 = reinterpret_cast<const uint4*>(x);\n\
+                 const uint4* wg_u4 = reinterpret_cast<const uint4*>(wg);\n\
+                 const uint4* wu_u4 = reinterpret_cast<const uint4*>(wu);\n\
+                 const uint16_t* sg_u16 = reinterpret_cast<const uint16_t*>(sg);\n\
+                 const uint16_t* su_u16 = reinterpret_cast<const uint16_t*>(su);\n\
+                 for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
+                     const uint4 wvg = siphon_dsl::load_u4_stream(wg_u4 + p);\n\
+                     const uint32_t svg = siphon_dsl::load_u16_stream(sg_u16 + p);\n\
+                     const uint4 wvu = siphon_dsl::load_u4_stream(wu_u4 + p);\n\
+                     const uint32_t svu = siphon_dsl::load_u16_stream(su_u16 + p);\n\
+                     const uint4 x0 = x_u4[p * 4u + 0u], x1 = x_u4[p * 4u + 1u], x2 = x_u4[p * 4u + 2u], x3 = x_u4[p * 4u + 3u];\n\
+                     acc_g += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvg, svg);\n\
+                     acc_u += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvu, svu);\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t b = lane; b < n_blk; b += 32u) {{\n\
+                     acc_g += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, wg + b * 8u, sg[b]);\n\
+                     acc_u += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, wu + b * 8u, su[b]);\n\
+                 }}\n\
+             }}\n\
+             float g = __bfloat162float(__float2bfloat16_rn(siphon_dsl::warp_sum_f32(acc_g) * gs2_gate));\n\
+             float u = __bfloat162float(__float2bfloat16_rn(siphon_dsl::warp_sum_f32(acc_u) * gs2_up));\n\
+             if (lane == 0u) {{\n\
+                 const float lim = (swiglu_limit > 0.0f) ? swiglu_limit : 1.0e30f;\n\
+                 g = fminf(fmaxf(g, -lim), lim);\n\
+                 u = fminf(fmaxf(u, -lim), lim);\n\
+                 y[row] = __float2bfloat16_rn((g / (1.0f + expf(-g))) * u);\n\
+             }}\n\
+         }}\n\
+         \n\
+         // Grouped B=1 NVFP4 W4A16 GEMV (up to 4 independent groups in 1 launch -> saturates all SMs!)\n\
+         // Grid: ((n_per_group + 7)/8, n_groups, 1), Block: (128, 1, 1).\n\
+         extern \"C\" __global__ __launch_bounds__(128, 6)\n\
+         void laminar_gemv_nvfp4_grouped4_bf16(\n\
+             const __nv_bfloat16* __restrict__ x_base,\n\
+             __nv_bfloat16* __restrict__ y_base,\n\
+             const uint8_t* __restrict__ w0_in, const uint8_t* __restrict__ s0_in, float gs2_0,\n\
+             const uint8_t* __restrict__ w1_in, const uint8_t* __restrict__ s1_in, float gs2_1,\n\
+             const uint8_t* __restrict__ w2_in, const uint8_t* __restrict__ s2_in, float gs2_2,\n\
+             const uint8_t* __restrict__ w3_in, const uint8_t* __restrict__ s3_in, float gs2_3,\n\
+             uint32_t n_groups,\n\
+             uint32_t n,\n\
+             uint32_t k\n\
+         ) {{\n\
+             const uint32_t g = blockIdx.y;\n\
+             if (g >= n_groups) return;\n\
+             const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
+             const uint32_t row0 = blockIdx.x * 8u + warp * 2u;\n\
+             if (row0 >= n) return;\n\
+             const uint32_t row1 = row0 + 1u;\n\
+             const bool has1 = (row1 < n);\n\
+             const uint8_t* w_u8 = (g == 0u) ? w0_in : (g == 1u) ? w1_in : (g == 2u) ? w2_in : w3_in;\n\
+             const uint8_t* sc_u8 = (g == 0u) ? s0_in : (g == 1u) ? s1_in : (g == 2u) ? s2_in : s3_in;\n\
+             const float gs2 = (g == 0u) ? gs2_0 : (g == 1u) ? gs2_1 : (g == 2u) ? gs2_2 : gs2_3;\n\
+             const __nv_bfloat16* x = x_base + static_cast<uint64_t>(g) * static_cast<uint64_t>(k);\n\
+             __nv_bfloat16* y = y_base + static_cast<uint64_t>(g) * static_cast<uint64_t>(n);\n\
+             const uint32_t half_k = k >> 1u, n_blk = k >> 4u;\n\
+             const uint8_t* w0 = w_u8 + static_cast<uint64_t>(row0) * static_cast<uint64_t>(half_k);\n\
+             const uint8_t* s0 = sc_u8 + static_cast<uint64_t>(row0) * static_cast<uint64_t>(n_blk);\n\
+             const uint8_t* w1 = has1 ? (w_u8 + static_cast<uint64_t>(row1) * static_cast<uint64_t>(half_k)) : w0;\n\
+             const uint8_t* s1 = has1 ? (sc_u8 + static_cast<uint64_t>(row1) * static_cast<uint64_t>(n_blk)) : s0;\n\
+             float acc0 = 0.0f, acc1 = 0.0f;\n\
+             if ((n_blk & 1u) == 0u) {{\n\
+                 const uint32_t n_pairs = n_blk >> 1u;\n\
+                 const uint4* x_u4 = reinterpret_cast<const uint4*>(x);\n\
+                 const uint4* w0_u4 = reinterpret_cast<const uint4*>(w0), *w1_u4 = reinterpret_cast<const uint4*>(w1);\n\
+                 const uint16_t* s0_u16 = reinterpret_cast<const uint16_t*>(s0), *s1_u16 = reinterpret_cast<const uint16_t*>(s1);\n\
+                 for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
+                     const uint4 wv0 = siphon_dsl::load_u4_stream(w0_u4 + p);\n\
+                     const uint32_t sv0 = siphon_dsl::load_u16_stream(s0_u16 + p);\n\
+                     const uint4 wv1 = siphon_dsl::load_u4_stream(w1_u4 + p);\n\
+                     const uint32_t sv1 = siphon_dsl::load_u16_stream(s1_u16 + p);\n\
+                     const uint4 x0 = x_u4[p * 4u + 0u], x1 = x_u4[p * 4u + 1u], x2 = x_u4[p * 4u + 2u], x3 = x_u4[p * 4u + 3u];\n\
+                     acc0 += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wv0, sv0);\n\
+                     acc1 += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wv1, sv1);\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t b = lane; b < n_blk; b += 32u) {{\n\
+                     acc0 += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, w0 + b * 8u, s0[b]);\n\
+                     if (has1) acc1 += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, w1 + b * 8u, s1[b]);\n\
+                 }}\n\
+             }}\n\
+             acc0 = siphon_dsl::warp_sum_f32(acc0) * gs2;\n\
+             acc1 = siphon_dsl::warp_sum_f32(acc1) * gs2;\n\
+             if (lane == 0u) {{\n\
+                 y[row0] = __float2bfloat16_rn(acc0);\n\
+                 if (has1) y[row1] = __float2bfloat16_rn(acc1);\n\
+             }}\n\
+         }}"
     );
 }

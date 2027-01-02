@@ -431,3 +431,184 @@ extern "C" __global__ __launch_bounds__(256) void laminar_mhc_mixes_fused_bf16(
     );
     [1, 1, 1]
 }
+
+/// Emits a zero-spill `uint4`-vectorized CUDA kernel for `laminar_mhc_post_bf16` plus its
+/// 1-pass all-4-streams fused companion `laminar_mhc_post_add_bf16` (supporting an optional
+/// `peer_branch` pointer to eliminate the preceding `laminar_add_inplace_bf16` on RDMA RX!).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Self-contained zero-spill CUDA kernel emitter for vectorized mhc_post_bf16 + fused 4-stream mhc_post_add_bf16."
+)]
+pub(super) fn emit_mhc_post_bf16_and_add_cuda(src: &mut String, entry_symbol: &str) -> [u32; 3] {
+    let _ = writeln!(
+        src,
+        r#"
+// Fast mHC stream post-update (`laminar_mhc_post_bf16`, exact ABI match)
+extern "C" __global__ __launch_bounds__(256, 2) void {entry_symbol}(
+    const __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ branch,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t n_tokens,
+    uint32_t num_streams,
+    uint32_t dim
+) {{
+    const uint32_t k = blockIdx.y;
+    const uint32_t tok = blockIdx.z;
+    if (k >= num_streams || tok >= n_tokens) return;
+    const uint32_t d = blockIdx.x * 256u + threadIdx.x;
+    if (d >= dim) return;
+    const uint64_t s64 = static_cast<uint64_t>(num_streams);
+    const uint64_t dim64 = static_cast<uint64_t>(dim);
+    const uint64_t tok_s = static_cast<uint64_t>(tok) * s64;
+    const float post_k = __ldg(post + tok_s + static_cast<uint64_t>(k));
+    const uint64_t comb_base = tok_s * s64 + static_cast<uint64_t>(k);
+    const uint64_t res_tok_base = tok_s * dim64;
+    const uint64_t branch_base = static_cast<uint64_t>(tok) * dim64;
+    const uint64_t out_base = res_tok_base + static_cast<uint64_t>(k) * dim64;
+    float acc = post_k * __bfloat162float(branch[branch_base + static_cast<uint64_t>(d)]);
+    if (num_streams == 4u) {{
+        const float c0 = __ldg(comb + comb_base + 0ull);
+        const float c1 = __ldg(comb + comb_base + 4ull);
+        const float c2 = __ldg(comb + comb_base + 8ull);
+        const float c3 = __ldg(comb + comb_base + 12ull);
+        acc = fmaf(c0, __bfloat162float(residual[res_tok_base + 0ull * dim64 + d]), acc);
+        acc = fmaf(c1, __bfloat162float(residual[res_tok_base + 1ull * dim64 + d]), acc);
+        acc = fmaf(c2, __bfloat162float(residual[res_tok_base + 2ull * dim64 + d]), acc);
+        acc = fmaf(c3, __bfloat162float(residual[res_tok_base + 3ull * dim64 + d]), acc);
+    }} else {{
+        for (uint32_t j = 0u; j < num_streams; ++j) {{
+            const float c_jk = __ldg(comb + comb_base + static_cast<uint64_t>(j) * s64);
+            acc = fmaf(c_jk, __bfloat162float(residual[res_tok_base + static_cast<uint64_t>(j) * dim64 + d]), acc);
+        }}
+    }}
+    out[out_base + static_cast<uint64_t>(d)] = __float2bfloat16_rn(acc);
+}}
+
+// Fused 1-pass all-4-streams uint4 mHC post-update with optional peer_branch add (eliminates RDMA add_inplace + 4x reads!)
+// Grid: ((dim / 8 + 127) / 128, n_tokens, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128, 4) void laminar_mhc_post_add_bf16(
+    const __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ branch,
+    const __nv_bfloat16* __restrict__ peer_branch,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t n_tokens,
+    uint32_t num_streams,
+    uint32_t dim
+) {{
+    const uint32_t tok = blockIdx.y;
+    if (tok >= n_tokens) return;
+    const uint32_t vec_i = blockIdx.x * 128u + threadIdx.x;
+    const uint64_t dim64 = static_cast<uint64_t>(dim);
+    if (num_streams == 4u && (dim & 7u) == 0u) {{
+        const uint32_t n_vec = dim >> 3u;
+        if (vec_i >= n_vec) return;
+        const uint64_t tok4 = static_cast<uint64_t>(tok) * 4ull;
+        const float p0 = __ldg(post + tok4 + 0ull);
+        const float p1 = __ldg(post + tok4 + 1ull);
+        const float p2 = __ldg(post + tok4 + 2ull);
+        const float p3 = __ldg(post + tok4 + 3ull);
+        const float* cb = comb + static_cast<uint64_t>(tok) * 16ull;
+        const float c00 = __ldg(cb + 0u),  c01 = __ldg(cb + 1u),  c02 = __ldg(cb + 2u),  c03 = __ldg(cb + 3u);
+        const float c10 = __ldg(cb + 4u),  c11 = __ldg(cb + 5u),  c12 = __ldg(cb + 6u),  c13 = __ldg(cb + 7u);
+        const float c20 = __ldg(cb + 8u),  c21 = __ldg(cb + 9u),  c22 = __ldg(cb + 10u), c23 = __ldg(cb + 11u);
+        const float c30 = __ldg(cb + 12u), c31 = __ldg(cb + 13u), c32 = __ldg(cb + 14u), c33 = __ldg(cb + 15u);
+
+        const uint64_t b_off = static_cast<uint64_t>(tok) * dim64;
+        const uint4 bv = reinterpret_cast<const uint4*>(branch + b_off)[vec_i];
+        float b[8];
+        b[0] = siphon_dsl::bf16_lo(bv.x); b[1] = siphon_dsl::bf16_hi(bv.x);
+        b[2] = siphon_dsl::bf16_lo(bv.y); b[3] = siphon_dsl::bf16_hi(bv.y);
+        b[4] = siphon_dsl::bf16_lo(bv.z); b[5] = siphon_dsl::bf16_hi(bv.z);
+        b[6] = siphon_dsl::bf16_lo(bv.w); b[7] = siphon_dsl::bf16_hi(bv.w);
+        if (peer_branch != nullptr) {{
+            const uint4 pv = reinterpret_cast<const uint4*>(peer_branch + b_off)[vec_i];
+            // Exact BF16 rounding matches `add_inplace_bf16` + `mhc_post_bf16` bit-for-bit!
+            b[0] = __bfloat162float(__float2bfloat16_rn(b[0] + siphon_dsl::bf16_lo(pv.x)));
+            b[1] = __bfloat162float(__float2bfloat16_rn(b[1] + siphon_dsl::bf16_hi(pv.x)));
+            b[2] = __bfloat162float(__float2bfloat16_rn(b[2] + siphon_dsl::bf16_lo(pv.y)));
+            b[3] = __bfloat162float(__float2bfloat16_rn(b[3] + siphon_dsl::bf16_hi(pv.y)));
+            b[4] = __bfloat162float(__float2bfloat16_rn(b[4] + siphon_dsl::bf16_lo(pv.z)));
+            b[5] = __bfloat162float(__float2bfloat16_rn(b[5] + siphon_dsl::bf16_hi(pv.z)));
+            b[6] = __bfloat162float(__float2bfloat16_rn(b[6] + siphon_dsl::bf16_lo(pv.w)));
+            b[7] = __bfloat162float(__float2bfloat16_rn(b[7] + siphon_dsl::bf16_hi(pv.w)));
+        }}
+        const uint64_t r_base = tok4 * dim64;
+        const uint4 r0v = reinterpret_cast<const uint4*>(residual + r_base + 0ull * dim64)[vec_i];
+        const uint4 r1v = reinterpret_cast<const uint4*>(residual + r_base + 1ull * dim64)[vec_i];
+        const uint4 r2v = reinterpret_cast<const uint4*>(residual + r_base + 2ull * dim64)[vec_i];
+        const uint4 r3v = reinterpret_cast<const uint4*>(residual + r_base + 3ull * dim64)[vec_i];
+        float r0[8] = {{
+            siphon_dsl::bf16_lo(r0v.x), siphon_dsl::bf16_hi(r0v.x),
+            siphon_dsl::bf16_lo(r0v.y), siphon_dsl::bf16_hi(r0v.y),
+            siphon_dsl::bf16_lo(r0v.z), siphon_dsl::bf16_hi(r0v.z),
+            siphon_dsl::bf16_lo(r0v.w), siphon_dsl::bf16_hi(r0v.w)
+        }};
+        float r1[8] = {{
+            siphon_dsl::bf16_lo(r1v.x), siphon_dsl::bf16_hi(r1v.x),
+            siphon_dsl::bf16_lo(r1v.y), siphon_dsl::bf16_hi(r1v.y),
+            siphon_dsl::bf16_lo(r1v.z), siphon_dsl::bf16_hi(r1v.z),
+            siphon_dsl::bf16_lo(r1v.w), siphon_dsl::bf16_hi(r1v.w)
+        }};
+        float r2[8] = {{
+            siphon_dsl::bf16_lo(r2v.x), siphon_dsl::bf16_hi(r2v.x),
+            siphon_dsl::bf16_lo(r2v.y), siphon_dsl::bf16_hi(r2v.y),
+            siphon_dsl::bf16_lo(r2v.z), siphon_dsl::bf16_hi(r2v.z),
+            siphon_dsl::bf16_lo(r2v.w), siphon_dsl::bf16_hi(r2v.w)
+        }};
+        float r3[8] = {{
+            siphon_dsl::bf16_lo(r3v.x), siphon_dsl::bf16_hi(r3v.x),
+            siphon_dsl::bf16_lo(r3v.y), siphon_dsl::bf16_hi(r3v.y),
+            siphon_dsl::bf16_lo(r3v.z), siphon_dsl::bf16_hi(r3v.z),
+            siphon_dsl::bf16_lo(r3v.w), siphon_dsl::bf16_hi(r3v.w)
+        }};
+        auto pack2 = [](float a, float c) -> uint32_t {{
+            return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(a)))
+                | (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(c))) << 16u);
+        }};
+        auto emit_stream = [&](uint64_t k, float pk, float ck0, float ck1, float ck2, float ck3) {{
+            float v[8];
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {{
+                v[e] = fmaf(ck3, r3[e], fmaf(ck2, r2[e], fmaf(ck1, r1[e], fmaf(ck0, r0[e], pk * b[e]))));
+            }}
+            uint4 ov;
+            ov.x = pack2(v[0], v[1]); ov.y = pack2(v[2], v[3]);
+            ov.z = pack2(v[4], v[5]); ov.w = pack2(v[6], v[7]);
+            reinterpret_cast<uint4*>(out + r_base + k * dim64)[vec_i] = ov;
+        }};
+        emit_stream(0ull, p0, c00, c10, c20, c30);
+        emit_stream(1ull, p1, c01, c11, c21, c31);
+        emit_stream(2ull, p2, c02, c12, c22, c32);
+        emit_stream(3ull, p3, c03, c13, c23, c33);
+        return;
+    }}
+    const uint32_t d0 = vec_i * 8u;
+    const uint64_t s64 = static_cast<uint64_t>(num_streams);
+    const uint64_t tok_s = static_cast<uint64_t>(tok) * s64;
+    const uint64_t res_tok_base = tok_s * dim64;
+    const uint64_t branch_base = static_cast<uint64_t>(tok) * dim64;
+    for (uint32_t e = 0u; e < 8u; ++e) {{
+        const uint32_t d = d0 + e;
+        if (d >= dim) break;
+        float bv = __bfloat162float(branch[branch_base + d]);
+        if (peer_branch != nullptr) {{
+            bv = __bfloat162float(__float2bfloat16_rn(bv + __bfloat162float(peer_branch[branch_base + d])));
+        }}
+        for (uint32_t k = 0u; k < num_streams; ++k) {{
+            float acc = __ldg(post + tok_s + k) * bv;
+            for (uint32_t j = 0u; j < num_streams; ++j) {{
+                acc = fmaf(__ldg(comb + tok_s * s64 + static_cast<uint64_t>(j) * s64 + k),
+                           __bfloat162float(residual[res_tok_base + static_cast<uint64_t>(j) * dim64 + d]), acc);
+            }}
+            out[res_tok_base + static_cast<uint64_t>(k) * dim64 + d] = __float2bfloat16_rn(acc);
+        }}
+    }}
+}}
+"#
+    );
+    [1, 1, 1]
+}
